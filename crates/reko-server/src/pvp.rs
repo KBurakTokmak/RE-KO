@@ -495,6 +495,8 @@ pub(crate) fn hit_player(
         killer_np: Option<(u32, u32)>,
         victim_np: Option<(u32, u32)>,
         quest_packets: Vec<Vec<u8>>,
+        experience: Option<Session>,
+        armor_wear: Option<([crate::starter::Item; 14], Vec<Vec<u8>>)>,
     }
 
     let result = (|| -> anyhow::Result<HitOutcome> {
@@ -603,6 +605,31 @@ pub(crate) fn hit_player(
             }
         }
 
+        let experience = if dead {
+            crate::death::on_death(
+                &tx,
+                lobby,
+                &target_player.account,
+                &target_player.s,
+                &mut next,
+                crate::death::Killer::Player,
+            )?
+        } else {
+            None
+        };
+        // Known 1453 behavior: basic attacks (not skills) wear the victim's armour.
+        let armor_wear = match lobby.combat.as_ref() {
+            Some(catalog) if actual > 0 && !attack.skill && attack.magic.is_none() => {
+                crate::durability::defence_in(
+                    &tx,
+                    &target_player.account,
+                    target_player.s.character.slot,
+                    catalog,
+                    actual.min(65535) as u16,
+                )?
+            }
+            _ => None,
+        };
         skills::save_in(
             &tx,
             &target_player.account,
@@ -699,6 +726,8 @@ pub(crate) fn hit_player(
 
         tx.commit()?;
         Ok(HitOutcome {
+            experience,
+            armor_wear,
             quest_packets,
             next,
             actual,
@@ -725,6 +754,8 @@ pub(crate) fn hit_player(
         killer_np,
         victim_np,
         quest_packets,
+        experience,
+        armor_wear,
     } = match result {
         Ok(ok) => ok,
         Err(_) => return Err("The target is unavailable."),
@@ -737,6 +768,31 @@ pub(crate) fn hit_player(
 
     // Victim HP (and MP if Mana Shield absorbed damage)
     hub.send(target_id, next.hp_packet_from(caster.player_id));
+    if let Some((gear, packets)) = armor_wear {
+        for packet in packets {
+            hub.send(target_id, packet);
+        }
+        if let Some(catalog) = lobby.combat.as_ref() {
+            let mut worn = target_player.s.clone();
+            worn.equipment = gear;
+            worn.skills = next.clone();
+            crate::durability::refresh(&mut worn, catalog, lobby.skills.as_ref());
+            if (worn.combat.attack, worn.combat.defence)
+                != (
+                    target_player.s.combat.attack,
+                    target_player.s.combat.defence,
+                )
+            {
+                hub.send(target_id, crate::inventory::attributes(&worn.combat, 2));
+            }
+            if let Some(p) = hub.players.get_mut(&target_id) {
+                p.s.equipment = worn.equipment;
+                p.s.base_combat = worn.base_combat;
+                p.s.combat = worn.combat;
+            }
+        }
+        hub.refresh.insert(target_id);
+    }
     if mana_changed {
         hub.send(target_id, next.mana_packet());
     }
@@ -823,6 +879,14 @@ pub(crate) fn hit_player(
 
     if dead {
         hub.player_died(target_id);
+    }
+    if let Some(changed) = experience {
+        let level = changed.progress.level != target_player.s.progress.level;
+        if let Some(p) = hub.players.get_mut(&target_id) {
+            crate::death::adopt(&mut p.s, &changed);
+        }
+        hub.progress_refresh.insert(target_id);
+        hub.send(target_id, crate::death::packet(level, &changed));
     }
     for packet in quest_packets {
         hub.send(caster.player_id, packet);

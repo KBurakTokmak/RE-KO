@@ -278,6 +278,8 @@ pub(crate) async fn handle(
                 damage.min(32767) as u16,
             )
             .await;
+            crate::item_drain::apply(sock, peer, lobby, account, session, &[(target, damage)])
+                .await;
             if !crate::pvp::is_player_id(target)
                 && spell.types[1] == 4
                 && let Some(row) = secondary

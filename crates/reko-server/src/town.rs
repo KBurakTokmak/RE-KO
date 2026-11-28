@@ -160,8 +160,20 @@ pub(crate) async fn respawn(
         }
         return;
     }
-    let Ok(position) = destination(lobby, s, true) else {
-        return;
+    // A saved bind point in this zone wins over the town start (WORLD-05).
+    let bound =
+        crate::bind::respawn_point(&lobby.db.lock().unwrap(), account, s).unwrap_or_else(|error| {
+            tracing::error!(%error, "bind point lookup failed");
+            None
+        });
+    let position = match bound {
+        Some(position) => position,
+        None => {
+            let Ok(position) = destination(lobby, s, true) else {
+                return;
+            };
+            position
+        }
     };
     let result = (|| -> rusqlite::Result<(skills::State, crate::combat::Stats)> {
         let db = lobby.db.lock().unwrap();
@@ -174,6 +186,8 @@ pub(crate) async fn respawn(
         next.hp = next.max_hp;
         skills::save_in(&tx, account, s.character.slot, &next)?;
         movement::save(&tx, account, s.character.slot, position)?;
+        // Respawning forfeits the resurrection refund (known 1453 behavior).
+        crate::death::clear(&tx, account, s.character.slot)?;
         tx.commit()?;
         Ok((next, stats))
     })();

@@ -2065,6 +2065,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lethal_monster_melee_takes_death_experience_and_wears_armour() {
+        let Some((mut lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        let world =
+            std::sync::Arc::new(super::super::World::load(&reko_common::game_dir()).unwrap());
+        s.position = Position {
+            zone: 21,
+            x: 3250,
+            z: 4000,
+            y: 0,
+        };
+        s.progress.level = 30;
+        s.max_exp = crate::quest_rewards::maximum(30).unwrap();
+        s.equipment[4] = crate::starter::Item {
+            id: 201001001,
+            durability: 4000,
+            count: 1,
+        };
+        crate::durability::refresh(&mut s, lobby.combat.as_ref().unwrap(), None);
+        s.skills.set_limits(s.combat.hp, s.combat.mp);
+        s.skills.hp = 50;
+        s.rewards.experience = 200_000;
+        {
+            let db = lobby.db.lock().unwrap();
+            crate::progress::save(&db, "test", 0, &s.progress).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO character_quest_rewards VALUES('test',0,200000,300,0)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO character_equipment VALUES('test',0,4,201001001,4000)",
+                [],
+            )
+            .unwrap();
+            skills::save(&db, "test", 0, &s.skills).unwrap();
+        }
+        let loss = crate::death::amount(
+            30,
+            s.max_exp,
+            21,
+            1,
+            crate::death::monster(world.kind(10000)),
+        );
+        assert!(loss > 0);
+        world.ai.lock().unwrap().strikes.insert(
+            s.player_id,
+            VecDeque::from([Strike {
+                npc: 10000,
+                zone: 21,
+                amount: 1000,
+                spell: None,
+            }]),
+        );
+        lobby.monsters = Some(world.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut socket, peer) = listener.accept().await.unwrap();
+        crate::utility::npc_strikes(&mut socket, peer, &lobby, "test", &mut s, skills::now_ms())
+            .await;
+        assert_eq!(s.skills.hp, 0);
+        assert_eq!(s.rewards.experience, 200_000 - loss);
+        let db = lobby.db.lock().unwrap();
+        assert_eq!(
+            crate::quest_rewards::load(&db, "test", 0)
+                .unwrap()
+                .experience,
+            200_000 - loss
+        );
+        assert_eq!(crate::death::pending(&db, "test", 0).unwrap(), loss);
+        // floor(sqrt(50 / 10)) = 2 durability from the melee hit.
+        assert_eq!(
+            crate::starter::equipment(&db, "test", 0).unwrap()[4].durability,
+            3998
+        );
+        assert_eq!(s.equipment[4].durability, 3998);
+    }
+
+    #[tokio::test]
     async fn incoming_damage_packet_names_the_attacker_instead_of_encoding_a_delta() {
         let Some((mut lobby, mut s)) = crate::world_service_tests::setup() else {
             return;

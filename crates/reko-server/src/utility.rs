@@ -271,7 +271,10 @@ pub(crate) async fn npc_strikes(
         let spell = strike.spell.clone();
         // Guards and towers reflect only where enemy players may hit them.
         let reflectable = world.reflectable(strike.npc, s.character.nation());
+        let killer = crate::death::monster(world.kind(strike.npc));
         let mut spell_outcome = SpellOutcome::default();
+        let mut experience = None;
+        let mut armor_wear = None;
         let result = (|| -> rusqlite::Result<(skills::State, u16, Option<u8>, bool)> {
             let db = lobby.db.lock().unwrap();
             let tx = db.unchecked_transaction()?;
@@ -326,6 +329,16 @@ pub(crate) async fn npc_strikes(
             }
             if next.hp == 0 {
                 crate::travel::clear_zone_effects(&mut next, lobby.skills.as_ref());
+                experience = crate::death::on_death(&tx, lobby, account, s, &mut next, killer)?;
+            }
+            // Known 1453 behavior: monster melee hits wear the victim's armour.
+            if spell.is_none()
+                && amount > 0
+                && let Some(catalog) = lobby.combat.as_ref()
+            {
+                armor_wear =
+                    crate::durability::defence_in(&tx, account, s.character.slot, catalog, amount)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
             }
             skills::save_in(&tx, account, s.character.slot, &next)?;
             tx.commit()?;
@@ -351,7 +364,16 @@ pub(crate) async fn npc_strikes(
                 .remove(&(s.player_id, key));
         }
         let old_mana = s.skills.mana;
+        let level_changed = experience
+            .as_ref()
+            .is_some_and(|next| next.progress.level != s.progress.level);
+        if let Some(changed) = &experience {
+            crate::death::adopt(s, changed);
+        }
         s.skills = next;
+        if let Some((gear, packets)) = armor_wear.take() {
+            crate::durability::apply_wear(sock, peer, lobby, s, gear, packets).await;
+        }
         if stealth_broken {
             crate::magic::visibility(lobby, s, false);
             super::send_response(
@@ -431,6 +453,10 @@ pub(crate) async fn npc_strikes(
             let mut dead = vec![0x11];
             dead.extend(s.player_id.to_le_bytes());
             super::send_response(sock, peer, &None, &dead, "PLAYER_DEAD").await;
+            if experience.is_some() {
+                let packet = crate::death::packet(level_changed, s);
+                super::send_response(sock, peer, &None, &packet, "DEATH_EXPERIENCE").await;
+            }
             // Bystanders, trades, merchants and challenges learn of the death too.
             lobby.social.lock().unwrap().announce_death(s.player_id);
         }

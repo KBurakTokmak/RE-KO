@@ -67,3 +67,16 @@ socket. Localhost/LAN/VPN connections therefore receive the address they connect
 to, preserving the current IP-based login/game association. `REKO_ADVERTISE_IP` or
 starter `-AdvertiseIp` optionally forces a host address for NAT/proxy setups; there
 is no interface scan or startup prompt. See [setup](../setup.md).
+
+## Character deletion
+
+`WIZ_DEL_CHAR` (`03`, slot u8, name u16+bytes, confirmation u16+bytes) from the
+select screen deletes the named character of that slot. The supplied 1453
+server checks the confirmation string in its database; RE-KO accounts have no
+ID number, so it must equal the account password. Clan chiefs are refused
+(native text 1515: disband first), as are characters online or already selected
+on the connection. One transaction removes every table keyed by account and
+slot (inventory, equipment, skills, buffs, quests, wallet, skillbar, rewards,
+binds, grant markers) and the clan membership. Success answers `03 01 slot`
+and the client clears that slot; every refusal answers `03 00 FF`. The account
+nation stays locked.

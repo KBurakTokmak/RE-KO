@@ -29,6 +29,8 @@ pub(crate) struct Hub {
     queues: HashMap<u16, Vec<Vec<u8>>>,
     pub refresh: HashSet<u16>,
     pub skill_refresh: HashSet<u16>,
+    /// Players whose level/experience another task changed in the save.
+    pub progress_refresh: HashSet<u16>,
     pub periodic_sources: HashMap<(u16, u32), u16>,
     skill_notice: HashSet<u16>,
     pub transfers: HashMap<u16, Position>,
@@ -313,6 +315,7 @@ impl Hub {
         self.whisper_blocked.remove(&id);
         self.gm_public.remove(&id);
         self.skill_refresh.remove(&id);
+        self.progress_refresh.remove(&id);
         self.skill_notice.remove(&id);
         self.take_transfer(id);
         party::leave(self, id, id);
@@ -728,6 +731,45 @@ pub(crate) fn synchronize(lobby: &Lobby, account: &str, s: &mut Session) {
                         .lock()
                         .unwrap()
                         .skill_refresh
+                        .insert(s.player_id);
+                }
+            }
+        }
+        if lobby
+            .social
+            .lock()
+            .unwrap()
+            .progress_refresh
+            .remove(&s.player_id)
+        {
+            let db = lobby.db.lock().unwrap();
+            let slot = s.character.slot;
+            match (
+                crate::progress::load(&db, account, slot),
+                crate::quest_rewards::load(&db, account, slot),
+                crate::stat_points::load(&db, account, slot),
+            ) {
+                (Ok(progress), Ok(rewards), Ok(points)) => {
+                    drop(db);
+                    let level = progress.level != s.progress.level;
+                    s.progress = progress;
+                    s.rewards = rewards;
+                    s.stat_points = points;
+                    if let Ok(max) = crate::quest_rewards::maximum(s.progress.level) {
+                        s.max_exp = max;
+                    }
+                    if level && let Some(c) = &lobby.combat {
+                        crate::durability::refresh(s, c, lobby.skills.as_ref());
+                    }
+                }
+                _ => {
+                    drop(db);
+                    tracing::error!(character=%s.character.name,"remote progress refresh failed");
+                    lobby
+                        .social
+                        .lock()
+                        .unwrap()
+                        .progress_refresh
                         .insert(s.player_id);
                 }
             }

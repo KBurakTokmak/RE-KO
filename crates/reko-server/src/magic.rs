@@ -944,6 +944,8 @@ pub(crate) async fn handle(
                 )
                 .await;
             }
+            crate::item_drain::apply(sock, peer, lobby, account, session, &[(target, damage)])
+                .await;
             if !crate::pvp::is_player_id(target)
                 && damage > 0
                 && !dead

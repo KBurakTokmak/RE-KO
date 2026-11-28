@@ -366,6 +366,14 @@ pub(crate) async fn handle(
                 reply.extend(npc.to_le_bytes());
                 super::send_response(sock, peer, &None, &reply, "ANVIL_OPEN").await;
             }
+            Ok((kind @ (crate::bind::BIND | crate::bind::REMOVE_BIND), position)) => {
+                let reply = if in_range(s.position, position) {
+                    crate::bind::touch(&lobby.db.lock().unwrap(), account, s, index)
+                } else {
+                    vec![0x33, kind, 0]
+                };
+                super::send_response(sock, peer, &None, &reply, "OBJECT_BIND").await;
+            }
             Ok((kind, _)) => {
                 super::send_response(sock, peer, &None, &[0x33, kind, 0], "OBJECT_UNAVAILABLE")
                     .await

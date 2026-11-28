@@ -114,6 +114,9 @@ fn move_items(
             gear[source] = to;
             bag[destination] = from;
         }
+        // Known 1453 behavior and the native client: a bag move swaps or moves
+        // whole slots; stacks never merge or split here (the client expects
+        // the target icon back in the source slot).
         3 => bag.swap(source, destination),
         4 => gear.swap(source, destination),
         _ => unreachable!(),
@@ -290,6 +293,16 @@ pub(crate) fn handle(
         .is_some_and(|direction| matches!(direction, 7 | 8))
     {
         return crate::costumes::handle(lobby, account, session, payload);
+    }
+    // Known 1453 behavior: no item moves while trading, running a selling
+    // stall or inside the Chaos Dungeon.
+    let busy = {
+        let hub = lobby.social.lock().unwrap();
+        crate::trade::busy(&hub, session.player_id) || hub.stalls.contains_key(&session.player_id)
+    };
+    if busy || session.position.zone == 85 {
+        tracing::info!(account, "item move refused while busy");
+        return vec![0x1f, 0];
     }
     let result = move_items(
         &mut lobby.db.lock().unwrap(),
@@ -711,6 +724,89 @@ mod tests {
         assert_eq!(s.inventory, before);
         assert_eq!(starter::equipment(&db, "test", 0).unwrap()[10].id, 0);
         assert_eq!(starter::coins(&db, "test", 0).unwrap(), 1_000_000);
+    }
+
+    #[test]
+    fn bag_stacks_move_and_swap_whole_without_merging_and_refuse_stale_or_busy_moves() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        {
+            let db = lobby.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO character_inventory VALUES ('test',0,0,379006000,1,500),('test',0,1,379006000,1,20),('test',0,3,379256000,1,7)",
+                [],
+            )
+            .unwrap();
+            s.inventory = starter::inventory(&db, "test", 0).unwrap();
+        }
+        let request = |id: u32, from: u8, to: u8| {
+            let mut p = vec![0x1f, 3];
+            p.extend(id.to_le_bytes());
+            p.extend([from, to]);
+            p
+        };
+        let saved =
+            |lobby: &Lobby| starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
+        // Same-item stacks swap whole: the native client expects the target
+        // icon back in the source slot, so counts never merge or split.
+        assert_eq!(
+            handle(
+                &lobby,
+                Some("test"),
+                Some(&mut s),
+                &request(379006000, 0, 1)
+            )[..2],
+            [0x1f, 1]
+        );
+        let bag = saved(&lobby);
+        assert_eq!((bag[0].count, bag[1].count), (20, 500));
+        assert_eq!(s.inventory, bag);
+        // A move to an empty slot carries the whole stack.
+        assert_eq!(
+            handle(
+                &lobby,
+                Some("test"),
+                Some(&mut s),
+                &request(379006000, 1, 2)
+            )[..2],
+            [0x1f, 1]
+        );
+        let bag = saved(&lobby);
+        assert_eq!((bag[1].id, bag[2].id, bag[2].count), (0, 379006000, 500));
+        // Replays naming an item no longer at the source change nothing.
+        assert_eq!(
+            handle(
+                &lobby,
+                Some("test"),
+                Some(&mut s),
+                &request(379006000, 1, 2)
+            ),
+            [0x1f, 0]
+        );
+        assert_eq!(
+            handle(
+                &lobby,
+                Some("test"),
+                Some(&mut s),
+                &request(379006000, 3, 0)
+            ),
+            [0x1f, 0]
+        );
+        assert_eq!(saved(&lobby), bag);
+        // Known 1453 behavior: no item moves inside the Chaos Dungeon.
+        s.position.zone = 85;
+        assert_eq!(
+            handle(
+                &lobby,
+                Some("test"),
+                Some(&mut s),
+                &request(379256000, 3, 4)
+            ),
+            [0x1f, 0]
+        );
+        assert_eq!(saved(&lobby), bag);
+        assert_eq!(bag.iter().map(|i| u32::from(i.count)).sum::<u32>(), 527);
     }
 
     #[test]

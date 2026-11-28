@@ -498,6 +498,8 @@ async fn execute(
             }
         }
     }
+    // Owner extension: equipment drains also apply to staff (magic) hits.
+    crate::item_drain::apply(sock, peer, lobby, account, session, &hits).await;
     if physical {
         for &(_, damage) in &hits {
             crate::durability::attack(

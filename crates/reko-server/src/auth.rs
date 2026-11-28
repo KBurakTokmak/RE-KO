@@ -56,6 +56,15 @@ fn credentials(payload: &[u8]) -> Option<(String, Vec<u8>)> {
     parse_credentials(payload, 0xf3, false)
 }
 
+/// Confirms an account password (character deletion re-asks for it).
+pub(crate) fn confirm(lobby: &Lobby, account: &str, password: &[u8]) -> bool {
+    !password.is_empty()
+        && verify_existing(lobby, account, password).unwrap_or_else(|error| {
+            tracing::error!(%error, "password confirmation unavailable");
+            false
+        })
+}
+
 fn verify_existing(lobby: &Lobby, account: &str, password: &[u8]) -> anyhow::Result<bool> {
     let Some(hash) = stored(&lobby.db.lock().unwrap(), account)? else {
         return Ok(false);

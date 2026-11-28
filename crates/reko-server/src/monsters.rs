@@ -1181,6 +1181,15 @@ impl World {
     /// Marks invaded homeland zones (`op invade`; war invasions will call it);
     /// their guards and towers then attack enemy-nation players. Not persisted.
     /// Whether Mage Armor of a `nation` player can reflect onto this NPC.
+    /// Original NPC type of a live entity (for example 12 = patrol guard).
+    pub(crate) fn kind(&self, id: u16) -> Option<u8> {
+        self.inner
+            .lock()
+            .unwrap()
+            .mobs
+            .get(&id)
+            .and_then(|m| m.definition.as_ref().map(|d| d.kind))
+    }
     pub(crate) fn reflectable(&self, id: u16, nation: u8) -> bool {
         self.inner
             .lock()

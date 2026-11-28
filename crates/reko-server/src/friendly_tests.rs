@@ -94,6 +94,63 @@ async fn native_swift_targets_a_nonparty_player_and_received_foreign_class_buffs
     assert_eq!(target.skills.mana, before);
 }
 
+#[test]
+fn resurrection_refunds_the_kept_death_loss_share_once() {
+    let Some((lobby, s)) = setup() else {
+        return;
+    };
+    let mut dead = ally(&lobby, &s, "Fallen");
+    dead.skills.hp = 0;
+    dead.max_exp = crate::quest_rewards::maximum(80).unwrap();
+    {
+        let db = lobby.db.lock().unwrap();
+        skills::save(&db, "Fallen", 0, &dead.skills).unwrap();
+        db.execute(
+            "INSERT INTO character_quest_rewards VALUES('Fallen',0,1000,300,0) ON CONFLICT(account,slot) DO UPDATE SET experience=1000",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO character_death_experience VALUES('Fallen',0,10000)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO character_inventory VALUES('Fallen',0,0,379006000,1,40)",
+            [],
+        )
+        .unwrap();
+    }
+    dead.rewards.experience = 1000;
+    social::synchronize(&lobby, "Fallen", &mut dead);
+    let resurrection = spell(&lobby, 111733);
+    supply(&lobby, &resurrection);
+    assert!(apply(&lobby, "test", &s, &resurrection, dead.player_id).is_ok());
+    let db = lobby.db.lock().unwrap();
+    // Resurrection of love returns 60% of the kept loss (client tooltip).
+    assert_eq!(
+        crate::quest_rewards::load(&db, "Fallen", 0)
+            .unwrap()
+            .experience,
+        1000 + 6000
+    );
+    assert_eq!(crate::death::pending(&db, "Fallen", 0).unwrap(), 0);
+    assert!(skills::load(&db, "Fallen", 0).unwrap().hp > 0);
+    drop(db);
+    let hub = lobby.social.lock().unwrap();
+    assert!(hub.progress_refresh.contains(&dead.player_id));
+    assert_eq!(hub.players[&dead.player_id].s.rewards.experience, 7000);
+    drop(hub);
+    // The target is alive now: a replay refunds nothing more.
+    assert!(apply(&lobby, "test", &s, &resurrection, dead.player_id).is_err());
+    assert_eq!(
+        crate::quest_rewards::load(&lobby.db.lock().unwrap(), "Fallen", 0)
+            .unwrap()
+            .experience,
+        7000
+    );
+}
+
 fn setup() -> Option<(Lobby, Session)> {
     let (mut lobby, mut s) = crate::world_service_tests::setup()?;
     lobby.skills = Some(skills::Catalog::load(&reko_common::game_dir()).unwrap());

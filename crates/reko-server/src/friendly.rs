@@ -101,6 +101,21 @@ fn apply(
         if tstate.hp != 0 {
             return Err("The target is already alive.");
         }
+        // Known 1453 behavior: the skill's experience-recovery share of the
+        // last monster-death loss comes back once (client tooltips 60/70/80%).
+        let previous_level = dead_player.s.progress.level;
+        let refund = crate::death::refund(
+            &tx,
+            lobby,
+            &dead_player.account,
+            &dead_player.s,
+            &mut tstate,
+            combat::integer(row, 2).max(0) as u32,
+        )
+        .map_err(|_| "Unable to restore lost experience.")?;
+        if let Some(changed) = &refund {
+            crate::death::adopt(&mut dead_player.s, changed);
+        }
         crate::travel::clear_zone_effects(&mut tstate, Some(catalog));
         let tstats = utility::effective(
             &dead_player.s,
@@ -124,6 +139,16 @@ fn apply(
         hub.skill_refresh.insert(target);
         if need_stones > 0 {
             hub.refresh.insert(target);
+        }
+        if refund.is_some() {
+            hub.progress_refresh.insert(target);
+            hub.send(
+                target,
+                crate::death::packet(
+                    previous_level != dead_player.s.progress.level,
+                    &dead_player.s,
+                ),
+            );
         }
         let mut regene = vec![0x12];
         regene.extend(dead_player.s.position.x.to_le_bytes());

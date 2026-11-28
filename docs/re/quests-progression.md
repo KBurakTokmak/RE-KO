@@ -188,8 +188,36 @@ Reward eligibility requires a living entered character in the same zone within
 thresholds; at80 it caps at that level's threshold. Level-up gives3 stat points
 through60,5afterward, and2 skill points per level starting at10; stats/vitals
 recalculate. Normal point allocation preserves current HP/MP on max increases.
-Death XP loss/delevel/refunds remain unimplemented. Party XP and nearby quest
-kill sharing are described in [social systems](social.md).
+Party XP and nearby quest kill sharing are described in [social systems](social.md).
+
+## Death experience and resurrection
+
+Known 1453 `OnDeath`/`ExpChange` behavior, implemented in `death.rs` inside the
+transaction that saves the death:
+
+| Death | Loss of the level's maximum XP |
+| --- | --- |
+| Monster (melee, spell or damage over time) | 5% |
+| Patrol guard (NPC type12), or any monster in the enemy homeland (zone1/2) | 1% |
+| Player, in the enemy homeland | 1% |
+| Player elsewhere | none |
+
+Nothing is lost below level6 or in zones30, 31, 48, 55, 61..66, 69, 75, 84, 85,
+87, 93 and94 (the 1453 war-flagged zones, Forgotten Temple, Moradon arena and
+Delos). Below zero XP the level drops and the remainder comes off the previous
+level's maximum, repeatedly if needed. Stat and skill points stay, as in the
+source; the level-up budget check keeps a regain from granting them twice. Max
+HP/MP follow the new level while the victim stays dead. The victim gets native
+`0x1A` (XP) or `0x1B` (level row).
+
+Only a monster death keeps a refundable loss (`character_death_experience`),
+so it survives relog. A normal respawn or leaving the zone forfeits it, as
+does a later player death. Priest resurrection returns the skill's
+experience-recovery share of it once, inside the resurrection transaction: the
+client tooltips say 60/70/80% for the three tiers, matching the loaded
+MAGIC_TYPE5 rule (the supplied 1453 database lists 10% for most tiers;
+treated as operator tuning). Deaths from PvP curses, mana drains and Mage Armor
+reflection take no loss yet.
 
 Normal new characters receive20,000Noah,300NP,0monthlyNP and the configured
 original+1 starter gear. The300NP insertion trigger runs at creation and never

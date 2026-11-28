@@ -386,6 +386,25 @@ impl State {
         self.totals.experience = u32::try_from(xp)?;
         Ok(())
     }
+    /// Death experience loss: below zero the level drops and the remainder
+    /// comes off the previous level's maximum, as known 1453 behavior does.
+    /// Stat and skill points stay; the level-up budget check stops a regain.
+    pub fn lose(&mut self, amount: u32) -> anyhow::Result<()> {
+        let mut xp = i64::from(self.totals.experience) - i64::from(amount);
+        if xp < 0 {
+            let rates = thresholds()?;
+            while xp < 0 && self.progress.level > 1 {
+                self.progress.level -= 1;
+                self.max_exp = *rates
+                    .get(&self.progress.level)
+                    .filter(|n| **n > 0)
+                    .ok_or_else(|| anyhow::anyhow!("missing original experience threshold"))?;
+                xp += i64::from(self.max_exp);
+            }
+        }
+        self.totals.experience = u32::try_from(xp.max(0))?;
+        Ok(())
+    }
     pub fn save(&self, db: &Connection, account: &str, slot: u8) -> rusqlite::Result<()> {
         db.execute("INSERT INTO character_quest_rewards VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,slot) DO UPDATE SET experience=excluded.experience,loyalty=excluded.loyalty,monthly=excluded.monthly",params![account,slot,self.totals.experience,self.totals.loyalty,self.totals.monthly])?;
         progress::save(db, account, slot, &self.progress)?;

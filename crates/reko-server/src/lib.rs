@@ -15,6 +15,7 @@ mod admin;
 mod archery;
 mod auth;
 mod bifrost;
+mod bind;
 mod bosses;
 mod challenge;
 mod chaotic;
@@ -28,6 +29,7 @@ mod combat_zone_tests;
 mod costumes;
 pub mod crypto;
 pub mod database;
+mod death;
 mod durability;
 mod environment;
 mod event_runtime;
@@ -42,6 +44,7 @@ mod hotkeys;
 mod inventory;
 #[cfg(test)]
 mod inventory_service_tests;
+mod item_drain;
 #[cfg(test)]
 mod item_scroll_tests;
 mod lobby;
@@ -591,6 +594,11 @@ async fn handle_game_payload_inner(
             };
             send_response(sock, peer, &None, &[0x02, result], "WIZ_NEW_CHAR").await;
         }
+        // WIZ_DEL_CHAR at the select screen: [result, slot], 1 removes the slot.
+        0x03 => {
+            let reply = characters::delete_request(lobby, account, world.as_ref(), payload);
+            send_response(sock, peer, &None, &reply, "WIZ_DEL_CHAR").await;
+        }
         0x05 => {
             let result = if payload.len() == 2 {
                 account.map(|account| {
@@ -1020,6 +1028,15 @@ async fn handle_game_payload_inner(
                                 account,
                                 session,
                                 damage.min(32767) as u16,
+                            )
+                            .await;
+                            item_drain::apply(
+                                sock,
+                                peer,
+                                lobby,
+                                account,
+                                session,
+                                &[(target, damage)],
                             )
                             .await;
                             match magic::remove_stealth(lobby, account, session, false) {
@@ -1699,10 +1716,12 @@ async fn tick_character(
                 .await;
             }
             let mut last_source = None;
+            let mut player_dot = false;
             {
                 let mut hub = lobby.social.lock().unwrap();
                 for (key, damage, current) in periodic_damage {
                     let source = hub.periodic_sources.get(&(session.player_id, key)).copied();
+                    player_dot |= source.is_some();
                     if let Some(source) = source.filter(|id| {
                         hub.players.get(id).is_some_and(|player| {
                             player.s.entered
@@ -1775,6 +1794,15 @@ async fn tick_character(
             if died {
                 if let Some(source) = last_source {
                     pvp::credit_periodic_kill(lobby, source, session);
+                }
+                // A monster damage-over-time death takes experience like a hit.
+                let killer = if player_dot {
+                    death::Killer::Player
+                } else {
+                    death::Killer::Monster { patrol: false }
+                };
+                if let Some(packet) = death::after_death(lobby, account, session, killer) {
+                    send_response(sock, peer, &None, &packet, "DEATH_EXPERIENCE").await;
                 }
                 session.pending_cast = None;
                 session.merchant = None;

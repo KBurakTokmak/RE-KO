@@ -455,8 +455,19 @@ the supplied1453 `SetZoneAbilityChange` and map rules.
 Town via menu and `/town` share source eligibility and persisted travel.
 Clickable nation gates use historical SMD warp data; Eslant walkthrough triggers
 combine source EVENT actions with terrain tiles. Test movement crossing a trigger
-as well as stationary endpoints. Death returns to the source town and clears
-relevant effects; spell resurrection and death XP penalties are separate work.
+as well as stationary endpoints. Death returns to the saved bind point or the
+source town and clears relevant effects; death experience is described in
+[progression](quests-progression.md#death-experience-and-resurrection).
+
+### Bind points
+
+`WIZ_OBJECT_EVENT` (`33`, object index u16, NPC u16) on a K_OBJECTPOS type0
+bind object (type7 behaves the same) within 10m saves it per character
+(`character_binds`) and answers `33 type 1`; an object of the other nation
+(`Belong` not 0 or the player's nation) answers `33 type 0`. Known 1453 `Regene`
+respawns at a saved bind of the current zone when the object is alive
+(`byLife` 1), never in Delos, otherwise at the town start. Any zone change clears
+the bind. Gate/Escape warps to the bind point remain separate work.
 
 `Repair-1453MageTravel.py` repairs bounded missing travel rules offline. Legacy
 Colony Zone destination201 is normalized to original1453 zone71 while keeping

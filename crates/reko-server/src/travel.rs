@@ -308,6 +308,10 @@ pub(crate) fn save_destination(
     let mut state = skills::load(db, account, slot)?;
     clear_zone_effects(&mut state, catalog);
     skills::save_in(db, account, slot, &state)?;
+    // Known 1453 behavior: leaving the zone forfeits the bind point and the
+    // refundable death experience.
+    crate::bind::clear(db, account, slot)?;
+    crate::death::clear(db, account, slot)?;
     movement::save(db, account, slot, position)?;
     if let Some(transaction) = transaction {
         transaction.commit()?;

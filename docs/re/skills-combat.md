@@ -430,8 +430,20 @@ Mage spell and elemental-arrow magic-power reads include effective bonuses
 without truncating the total to a byte. Login sends base/bonus byte pairs;
 equipment/buff updates send the existing u16 bonus fields. Source MYINFO in
 User::SendMyInfo and Open-KO GameProcMain corroborate these layouts.
-Weapon-defense reductions, elemental weapon effects, drains and full PvP
-equipment behavior remain incomplete. Imported NPC stats and timed AC/max-HP modifiers affect their damage
+Weapon-defense reductions, elemental weapon effects and full PvP equipment
+behavior remain incomplete.
+
+### Equipment drains
+
+Known 1453 `SetSlotItemValue` collects each equipped item's HPDrain, MPDamage
+and MPDrain percents (client Item_Ext zero-based columns25..27; they match the
+1453 item table), and `GetDamage` applies them to physical hits. `item_drain.rs`
+sums all equipped items and, after each damaging basic attack, physical skill,
+archery hit or staff (magic) skill hit, returns that share of the damage dealt
+as HP and MP, capped at the maxima, with native `17`/`18` updates and the skills
+save. MP damage burns that share of a player target's MP (monsters have none).
+Misses, zero damage and dead attackers gain nothing. Staff skills are an owner
+extension: the 1453 magic damage path applies only elemental item bonuses. Imported NPC stats and timed AC/max-HP modifiers affect their damage
 and effective maximum without overwriting prototypes.
 
 Supplementary2086 magic damage at00940640 uses charisma/186,
@@ -444,8 +456,15 @@ Successful physical hits wear equipped non-shield weapons by
 trunc(sqrt(damage/10)), corroborated by Open-KO User::ItemWoreOut and2086.
 Misses, pure spells, drains and periodic ticks do not. Durability persists and
 repair recalculates attributes. Broken equipment halves its item contribution
-following older Open-KO; exact1453 equivalence remains inferred. Defensive armor
-wear, appearance thresholds and full killing-hit wear equivalence remain open.
+following older Open-KO; exact1453 equivalence remains inferred.
+
+Known 1453 `ItemWoreOut(DEFENCE)` wears the victim's helmet, pauldron, pads,
+gauntlets and boots (not shields or accessories) by the same amount when a
+monster melee hit or a player's basic attack lands; monster spells and player
+skills do not. Broken items are skipped and durability stops at0. The wear
+commits in the hit's save transaction, sends native `38 slot durability` and
+refreshes attributes only when the stats change. Appearance thresholds and
+full killing-hit wear equivalence remain open.
 
 ## Recovery
 

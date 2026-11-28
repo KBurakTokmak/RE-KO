@@ -280,6 +280,171 @@ pub(crate) fn list_payload(db: &Connection, account: Option<&str>) -> rusqlite::
     Ok(payload)
 }
 
+/// Native `WIZ_DEL_CHAR` request: slot, character name and the confirmation
+/// text the select screen asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Deletion {
+    pub slot: u8,
+    pub name: String,
+    pub key: Vec<u8>,
+}
+
+impl Deletion {
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        let (&opcode, rest) = payload.split_first()?;
+        let (&slot, mut rest) = rest.split_first()?;
+        let mut field = || {
+            let len = usize::from(u16::from_le_bytes(rest.get(..2)?.try_into().ok()?));
+            let value = rest.get(2..2 + len)?;
+            rest = &rest[2 + len..];
+            Some(value)
+        };
+        let name = field()?;
+        let key = field()?;
+        if opcode != 0x03
+            || !rest.is_empty()
+            || slot > 2
+            || name.is_empty()
+            || name.len() > 20
+            || key.is_empty()
+            || key.len() > 32
+        {
+            return None;
+        }
+        Some(Self {
+            slot,
+            name: String::from_utf8(name.to_vec()).ok()?,
+            key: key.to_vec(),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Deleted {
+    Done,
+    NotFound,
+    ClanChief,
+}
+
+/// Deletes the character and every per-character row in one transaction.
+/// Clan chiefs must disband first (native text 1515); members leave their clan.
+pub(crate) fn delete(
+    db: &Connection,
+    account: &str,
+    slot: u8,
+    name: &str,
+) -> rusqlite::Result<Deleted> {
+    let tx = db.unchecked_transaction()?;
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lobby_characters WHERE account=?1 AND slot=?2 AND name=?3)",
+        params![account, slot, name],
+        |r| r.get(0),
+    )?;
+    if !owned {
+        return Ok(Deleted::NotFound);
+    }
+    let chief: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clan_members')
+        AND EXISTS(SELECT 1 FROM clan_members WHERE account=?1 AND slot=?2 AND fame=1)",
+        params![account, slot],
+        |r| r.get(0),
+    )?;
+    if chief {
+        return Ok(Deleted::ClanChief);
+    }
+    // Every table keyed by (account, slot) belongs to the character, including
+    // one-time grant markers, so a new character in this slot starts fresh.
+    let tables: Vec<String> = tx
+        .prepare(
+            "SELECT m.name FROM sqlite_master m WHERE m.type='table' AND m.name<>'lobby_characters'
+            AND EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='account')
+            AND EXISTS(SELECT 1 FROM pragma_table_info(m.name) WHERE name='slot')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for table in tables {
+        tx.execute(
+            &format!(
+                "DELETE FROM \"{}\" WHERE account=?1 AND slot=?2",
+                table.replace('"', "")
+            ),
+            params![account, slot],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM lobby_characters WHERE account=?1 AND slot=?2",
+        params![account, slot],
+    )?;
+    tx.commit()?;
+    Ok(Deleted::Done)
+}
+
+/// Handles `WIZ_DEL_CHAR (0x03)`; the key must be the account password.
+pub(crate) fn delete_request(
+    lobby: &crate::lobby::Lobby,
+    account: Option<&str>,
+    world: Option<&crate::world_entry::Session>,
+    payload: &[u8],
+) -> Vec<u8> {
+    const REFUSED: [u8; 3] = [0x03, 0, 0xff];
+    let (Some(account), Some(request)) = (account, Deletion::parse(payload)) else {
+        return REFUSED.to_vec();
+    };
+    if world.is_some_and(|s| s.entered || s.character.slot == request.slot) {
+        tracing::info!(
+            account,
+            slot = request.slot,
+            "deletion refused: character in use"
+        );
+        return REFUSED.to_vec();
+    }
+    let online = lobby.social.lock().unwrap().players.values().any(|p| {
+        p.account.eq_ignore_ascii_case(account)
+            && (p.s.character.slot == request.slot
+                || p.s.character.name.eq_ignore_ascii_case(&request.name))
+    });
+    if online {
+        tracing::info!(
+            account,
+            slot = request.slot,
+            "deletion refused: character online"
+        );
+        return REFUSED.to_vec();
+    }
+    if !crate::auth::confirm(lobby, account, &request.key) {
+        tracing::info!(
+            account,
+            slot = request.slot,
+            "deletion refused: wrong confirmation"
+        );
+        return REFUSED.to_vec();
+    }
+    let result = delete(
+        &lobby.db.lock().unwrap(),
+        account,
+        request.slot,
+        &request.name,
+    );
+    match result {
+        Ok(Deleted::Done) => {
+            if let Some(world) = &lobby.monsters {
+                world.take_experience(&request.name);
+                world.take_quest_kills(&request.name);
+            }
+            tracing::info!(account, slot = request.slot, name = %request.name, "character deleted");
+            vec![0x03, 1, request.slot]
+        }
+        Ok(outcome) => {
+            tracing::info!(account, slot = request.slot, ?outcome, "deletion refused");
+            REFUSED.to_vec()
+        }
+        Err(error) => {
+            tracing::error!(%error, account, "character deletion failed");
+            REFUSED.to_vec()
+        }
+    }
+}
+
 pub(crate) fn find(
     db: &Connection,
     account: &str,
@@ -291,6 +456,10 @@ pub(crate) fn find(
         Ok(Character { slot: row.get(0)?, name: row.get(1)?, race: row.get(2)?, class: row.get(3)?, face: row.get(4)?, hair: row.get(5)?, stats })
     }).optional()
 }
+
+#[cfg(test)]
+#[path = "character_delete_tests.rs"]
+mod delete_tests;
 
 #[cfg(test)]
 mod tests {

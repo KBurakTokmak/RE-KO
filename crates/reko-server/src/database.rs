@@ -27,6 +27,8 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("npc_ai.sql"))?;
     crate::quests::initialize(db)?;
     crate::event_runtime::initialize(db)?;
+    crate::death::initialize(db)?;
+    crate::bind::initialize(db)?;
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }

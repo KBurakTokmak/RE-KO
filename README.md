@@ -12,8 +12,8 @@ renderer/client and an in-process game host have not been implemented.
 ## What works today
 
 - First-login password registration, password validation, permanent per-server
-  nation selection, character creation and persistent characters. One live game
-  session per account.
+  nation selection, character creation, password-confirmed character deletion
+  and persistent characters. One live game session per account.
 - Maps load with the server’s local time. Players share hourly weather with zone-specific skies.
 - Movement, sitting, location persistence, Town and zone gates, including
   walkthrough Eslant teleport triggers.
@@ -28,7 +28,9 @@ renderer/client and an in-process game host have not been implemented.
   reset on server startup. Town guards attack monsters near their posts; guard-damaged
   monsters give no rewards.
 - Monster loot boxes, drop tables, item pickup, optional `/autoloot`, coins,
-  solo/party XP and leveling to 80.
+  solo/party XP and leveling to 80; death experience loss with delevel, and the
+  priest resurrection refund.
+- Bind points saved from map bind objects and used for respawn in that zone.
 - Ordinary kill/item quests, rewards, progress notifications, level10 first job
   change, paid stat and skill resets at Kaishan, and up to **40 concurrent
   accepted quests** with separate kill counters.
@@ -40,7 +42,8 @@ renderer/client and an in-process game host have not been implemented.
   clan Arena challenges. Challenge results remain open.
 - Scheduled events with operator control: Forgotten Temple waves and chests,
   Lunar and Dark Lunar Wars with invasion, and the Castle Siege War for Delos.
-- HP/MP potions, natural regeneration, weapon durability and recovery updates.
+- HP/MP potions, natural regeneration, weapon and armour durability wear, item
+  HP/MP drain and MP damage, and recovery updates.
 - Eight-member parties with invitations, chat, shared XP/quest kills and loot routing.
 - Private messages with the client’s whisper target and block controls.
 - Persistent nation-specific clans: creation, invitations, member roles and clan chat.
