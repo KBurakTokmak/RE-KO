@@ -404,6 +404,27 @@ def quest_content(db, historical, template):
         db.execute("INSERT INTO world_drop_rules VALUES (?,?,?,?) ON CONFLICT(drop_id,slot) DO UPDATE SET item=excluded.item,chance=excluded.chance",
                    (drop, slot, item, chance))
 
+# Border Defence War (owner rules). Row 1 holds timings, room size, the local reward
+# proposal (NP) and the local monument placement; brackets hold monument stats for
+# the owner to tune. There is no schedule row: sign-up opens by `op event start bdw`
+# or an owner-added EVENT_SCHEDULE row {"event": "bdw", ...}.
+BDW_RULE = dict(signup_minutes=5, prepare_seconds=30, fight_minutes=20, result_seconds=20, room_size=8,
+                win_np=200, participation_np=50, karus_monument=[60, 75], elmorad_monument=[205, 200],
+                native_ui=True)
+BDW_BRACKETS = {
+    1: dict(level_min=50, level_max=59, monument_hp=50000, monument_armor=300, monument_resistance=100),
+    2: dict(level_min=60, level_max=69, monument_hp=80000, monument_armor=400, monument_resistance=100),
+    3: dict(level_min=70, level_max=80, monument_hp=120000, monument_armor=500, monument_resistance=100),
+}
+
+
+def border_defence(db, historical, template):
+    """Border Defence War rules and per-bracket monument defaults; local edits are kept."""
+    db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('BDW_RULE',1,?)", (json.dumps(BDW_RULE, sort_keys=True),))
+    for key, value in BDW_BRACKETS.items():
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('BDW_BRACKET',?,?)", (key, json.dumps(value, sort_keys=True)))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -412,7 +433,7 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('009-monster-magic', monster_magic), ('010-accessory-compound', accessory_compound),
               ('011-world-events', world_events), ('012-quest-corrections', quest_corrections),
               ('013-siege-schedule', siege_schedule),
-              ('014-quest-content', quest_content))
+              ('014-quest-content', quest_content), ('015-border-defence-war', border_defence))
 
 
 def migrate_content(db, historical, template=None):

@@ -12,7 +12,7 @@ Migration `011-world-events` imports the 1453 Forgotten Temple summon list
 (`MONSTER_CHALLENGE_SUMMON_LIST`) and writes the owner schedule as
 `EVENT_SCHEDULE` rows in `world_reference_rules`. Rows are JSON and stay
 editable; local edits are never overwritten. Fields: `event`
-(`temple|lunar|darklunar|siege`), `days` (`daily` or weekday list), `time`
+(`temple|lunar|darklunar|siege|bdw`), `days` (`daily` or weekday list), `time`
 (`HH:MM`, local), `enabled`, plus event rules (levels, chest, fee, capacity,
 war zones, nation cap, NP per kill/death, invasion, victory rewards, siege
 countdown/duration). Restart the server after editing.
@@ -128,10 +128,52 @@ on each player's next tick. The artifact is captured once per siege
 (owner-confirmed); the battle continues to its end, which names the owner.
 Registration follows 1453 (none).
 
+## Border Defence War (zone 84)
+
+Owner rules; the 1453 server only sketches this event (it never counts kills and
+places no side objective). Migration `015-border-defence-war` writes `BDW_RULE`
+row 1 (timings, room size, rewards, monument places, `native_ui`) and
+`BDW_BRACKET` rows 1-3 (levels and monument HP/armor/resistance per bracket, for
+the owner to tune). No schedule ships: sign-up opens with `op event start bdw` or
+an owner `EVENT_SCHEDULE` row `{"event":"bdw","days":...,"time":...}`.
+
+- Sign-up (5 min): each player types `bdw` (or the 1453 `+bdw`) to join or leave.
+  Queues are per bracket (50-59, 60-69, 70-80) and nation, with no parties.
+  Administrators, dead players and players in zone 84, the temple, the Arena or
+  a war zone cannot join; queued players who go offline are dropped.
+  Without a running event `bdw` is ordinary chat.
+- Rooms: per bracket, repeatedly `n = min(Karus, El Morad, 8)` from each side,
+  first queued first (14 against 15 gives 8v8 and 6v6; the last El Morad player is
+  told no opponent was available, nothing is charged). Only players alive, loaded
+  and outside those event zones at the close are matched. Several rooms run at once.
+- Players are moved to their nation's 1453 start area in zone 84. After 30 s of
+  loading, anyone who did not arrive is out, both monuments spawn and the 20-minute
+  fight starts (native timer `0x7B 05`).
+- Monuments are the client boundary stones (Karus 4060/look 14104, El Morad
+  4059/look 14103) at a documented local placement near each start, because no
+  reference places them. Destroying the enemy monument wins at once; a side cannot
+  damage its own. Otherwise the side with more kills wins at time-out; equal kills
+  is a draw. Kills count opposite-nation player kills in the room, including the
+  final damage-over-time tick and Mage Armor reflection.
+- Isolation: the session's `event_room` and each monument's room decide
+  player visibility, NPC visibility and targeting, area skills, friendly skills,
+  parties and PvP (opposite nation, same room, fight running). Chat and whispers
+  stay zone-wide. Outside zone 84 rooms never apply; operators see every room.
+- Deaths respawn at the own start in the same room. Disconnecting, relogging or
+  leaving zone 84 is out for good; the team plays short and an empty side loses.
+  A relog in zone 84 starts in the homeland (known 1453 behavior), and any
+  non-administrator in zone 84 without a room is sent home.
+- Result: room notices with the score, native `WIZ_EVENT` finish (`0x5F 0A`) for
+  a decided room, and after 20 s everyone returns home. Rewards (local proposal,
+  queued like other event rewards): 200 NP for the winning side and 50 NP for
+  every player still in the room, also on a draw. The victory bonus needs both
+  sides to have arrived; a stop pays nothing.
+
 ## Pending
 
-- Border Defence War: infrastructure only; owner rules are pending (rooms,
-  scoring, rewards).
+- Border Defence War in-game checks: crystal monument rendering and placement,
+  the native timer and result UI (set `native_ui` false if the client
+  misbehaves), and room isolation with two rooms side by side.
 - Snow War, King events, XP/Noah bonus events, war captains/commander fame,
   `WIZ_BATTLE_EVENT` result UI, Delos tax and siege registration.
 - Keepers and monuments do not fight back; the owner packet on Delos entry.

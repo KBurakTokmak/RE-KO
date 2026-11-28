@@ -92,7 +92,7 @@ fn schedule_rows_parse_owner_data_and_reject_invalid_rows() {
             .is_none()
     );
     for bad in [
-        r#"{"event":"bdw","time":"20:00"}"#,
+        r#"{"event":"snowwar","time":"20:00"}"#,
         r#"{"event":"lunar","time":"20:00","zones":[71]}"#,
         r#"{"event":"temple","time":"25:00"}"#,
         r#"{"event":"temple","time":"20:00","days":["someday"]}"#,
@@ -691,7 +691,7 @@ fn operator_commands_start_stop_advance_and_report() {
     c.command("advance siege", now);
     c.tick(now + Duration::seconds(1));
     assert!(c.gates().siege_battle());
-    assert!(c.command("start bdw", now)[0].contains("pending"));
+    assert!(c.command("start bdw", now)[0].contains("not imported"));
     assert_eq!(c.command("list", now).len(), 5);
     assert!(c.command("dance", now)[0].starts_with("Use op event"));
 }
@@ -1161,7 +1161,25 @@ fn controller_loads_migrated_schedule_waves_and_castle_owner() {
         "INSERT INTO clans VALUES(4,'Keepers',1); INSERT INTO castle_siege_owner VALUES(1,4,'test');",
     )
     .unwrap();
+    assert!(crate::event_runtime::load(&db).unwrap().bdw_rule.is_none());
+    // The exact rows shipped by migration 015-border-defence-war.
+    db.execute_batch(
+        r#"INSERT INTO world_reference_rules VALUES('BDW_RULE',1,'{"elmorad_monument": [205, 200], "fight_minutes": 20, "karus_monument": [60, 75], "native_ui": true, "participation_np": 50, "prepare_seconds": 30, "result_seconds": 20, "room_size": 8, "signup_minutes": 5, "win_np": 200}');
+           INSERT INTO world_reference_rules VALUES('BDW_BRACKET',3,'{"level_max": 80, "level_min": 70, "monument_armor": 500, "monument_hp": 120000, "monument_resistance": 100}');
+           INSERT INTO world_reference_rules VALUES('BDW_BRACKET',1,'{"level_max": 59, "level_min": 50, "monument_armor": 300, "monument_hp": 50000, "monument_resistance": 100}');
+           INSERT INTO world_reference_rules VALUES('BDW_BRACKET',2,'{"level_max": 69, "level_min": 60, "monument_armor": 400, "monument_hp": 80000, "monument_resistance": 100}');"#,
+    )
+    .unwrap();
     let c = crate::event_runtime::load(&db).unwrap();
+    let bdw = c.bdw_rule.as_ref().unwrap();
+    assert_eq!(
+        bdw.brackets
+            .iter()
+            .map(|b| (b.level_min, b.monument_hp))
+            .collect::<Vec<_>>(),
+        [(50, 50000), (60, 80000), (70, 120000)]
+    );
+    assert_eq!((bdw.fight_minutes, bdw.room_size), (20, 8));
     assert_eq!(c.schedule.len(), 3, "invalid rows are skipped");
     assert_eq!(c.waves[&3][0].sid, 2903);
     assert_eq!(c.castle_owner, Some((4, "Keepers".into())));

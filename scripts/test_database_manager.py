@@ -315,6 +315,27 @@ class DatabaseTests(unittest.TestCase):
             manager.siege_schedule(db, self.historical, None)
             self.assertEqual(db.execute(siege).fetchone()[0], edited)
 
+    def test_border_defence_rules_seed_once_and_keep_owner_edits(self):
+        rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
+        with manager.connect(self.save) as db:
+            db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
+            manager.border_defence(db, self.historical, None)
+            brackets = [json.loads(r[0]) for r in db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' ORDER BY rule_id")]
+            self.assertEqual([(b["level_min"], b["level_max"]) for b in brackets], [(50, 59), (60, 69), (70, 80)])
+            self.assertTrue(all(b["monument_hp"] > 0 for b in brackets))
+            data = json.loads(db.execute(rule).fetchone()[0])
+            self.assertEqual((data["fight_minutes"], data["room_size"], data["signup_minutes"]), (20, 8, 5))
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=2",
+                       (json.dumps(dict(manager.BDW_BRACKETS[2], monument_hp=1234)),))
+            manager.border_defence(db, self.historical, None)
+            edited = json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=2").fetchone()[0])
+            self.assertEqual(edited["monument_hp"], 1234)
+            self.assertEqual(manager.BDW_BRACKETS[2]["monument_hp"], 80000, "shipped defaults stay unchanged")
+            self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name IN ('BDW_RULE','BDW_BRACKET')").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE'").fetchone()[0], 0,
+                             "no Border Defence War schedule ships")
+            self.assertEqual(db.execute("SELECT password FROM lobby_accounts").fetchone()[0], 'secret')
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])

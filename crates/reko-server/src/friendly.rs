@@ -152,6 +152,7 @@ fn apply(
             state.entered
                 && !state.zone_loading
                 && state.skills.hp > 0
+                && crate::events::same_room(s, state)
                 && (id == s.player_id
                     || group_cast
                     || area_friend
@@ -332,6 +333,7 @@ fn friendly(hub: &social::Hub, caster: &Session, target: &Session) -> bool {
         crate::events::DELOS if gates.siege_battle() => {
             caster.clan.id == 0 || target.clan.id == 0 || caster.clan.id == target.clan.id
         }
+        crate::events::BDW_ZONE => same_nation && crate::events::same_room(caster, target),
         _ => true,
     }
 }

@@ -1,0 +1,809 @@
+//! Border Defence War (zone 84) under the owner rules: individual sign-up per
+//! level bracket and nation, rooms of up to `room_size` against `room_size`
+//! formed first-queued first, a monument per side and a kill score. Rooms run
+//! side by side in zone 84 and are isolated by the session's `event_room`.
+//!
+//! This is part of the pure event controller; `event_runtime` feeds it player
+//! presence, kills and monument deaths and applies its actions.
+use super::{Action, Controller, notice};
+use crate::monsters::EventTag;
+use chrono::{Duration, NaiveDateTime};
+
+pub(crate) const BDW_ZONE: u8 = 84;
+pub(crate) const BDW_SOURCE: &str = "border-defence";
+/// National points pseudo-item of the reward queue.
+pub(crate) const NATIONAL_POINTS: u32 = 900002000;
+/// Client mob rows of the side boundary stones (Karus, El Morad).
+pub(crate) const MONUMENT_PROTOTYPES: [u16; 2] = [4060, 4059];
+/// Client looks of the boundary-stone crystals (Karus, El Morad).
+pub(crate) const MONUMENT_LOOKS: [u16; 2] = [14104, 14103];
+
+/// Whether two sessions share a Border Defence War room. Always true outside
+/// zone 84, so other zones never change.
+pub(crate) fn same_room(a: &crate::world_entry::Session, b: &crate::world_entry::Session) -> bool {
+    a.position.zone != BDW_ZONE || b.position.zone != BDW_ZONE || a.event_room == b.event_room
+}
+
+/// Whether an entity of `entity_room` is visible to a viewer of `viewer_room`.
+/// Room 0 entities are ordinary; a room-0 viewer (operator) sees every room.
+pub(crate) fn room_visible(entity_room: u16, viewer_room: u16) -> bool {
+    entity_room == 0 || viewer_room == 0 || entity_room == viewer_room
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub(crate) struct Bracket {
+    pub level_min: u8,
+    pub level_max: u8,
+    pub monument_hp: u32,
+    #[serde(default)]
+    pub monument_armor: u16,
+    #[serde(default)]
+    pub monument_resistance: u16,
+}
+
+/// Owner data (`BDW_RULE` row 1 and `BDW_BRACKET` rows).
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct BdwRule {
+    pub signup_minutes: i64,
+    /// Loading time between teleport and the fight.
+    pub prepare_seconds: i64,
+    pub fight_minutes: i64,
+    /// Delay between the result and the eviction (1453 countdown: 20 s).
+    pub result_seconds: i64,
+    pub room_size: usize,
+    /// Local proposal: NP for the winning side and for every finisher.
+    pub win_np: u32,
+    pub participation_np: u32,
+    /// Local placement (map coordinates) of each side's monument.
+    pub karus_monument: [u16; 2],
+    pub elmorad_monument: [u16; 2],
+    /// Native timer and result packets (disable if the client misbehaves).
+    pub native_ui: bool,
+    #[serde(skip)]
+    pub brackets: Vec<Bracket>,
+}
+
+impl Default for BdwRule {
+    fn default() -> Self {
+        Self {
+            signup_minutes: 5,
+            prepare_seconds: 30,
+            fight_minutes: 20,
+            result_seconds: 20,
+            room_size: 8,
+            win_np: 200,
+            participation_np: 50,
+            karus_monument: [60, 75],
+            elmorad_monument: [205, 200],
+            native_ui: true,
+            brackets: Vec::new(),
+        }
+    }
+}
+
+impl BdwRule {
+    fn bracket(&self, level: u8) -> Option<usize> {
+        self.brackets
+            .iter()
+            .position(|b| (b.level_min..=b.level_max).contains(&level))
+    }
+    fn levels(&self) -> String {
+        self.brackets
+            .iter()
+            .map(|b| format!("{}-{}", b.level_min, b.level_max))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Parses the rule row and bracket rows (in bracket order).
+pub(crate) fn parse_rule<'a>(
+    rule: &str,
+    brackets: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<BdwRule> {
+    let mut rule: BdwRule = serde_json::from_str(rule)?;
+    for text in brackets {
+        rule.brackets.push(serde_json::from_str(text)?);
+    }
+    anyhow::ensure!(
+        rule.signup_minutes >= 1
+            && rule.prepare_seconds >= 10
+            && rule.fight_minutes >= 1
+            && rule.result_seconds >= 0
+            && (1..=8).contains(&rule.room_size)
+            && !rule.brackets.is_empty(),
+        "invalid Border Defence War rule"
+    );
+    for (i, b) in rule.brackets.iter().enumerate() {
+        anyhow::ensure!(
+            b.level_min >= 1
+                && b.level_min <= b.level_max
+                && b.level_max <= 83
+                && b.monument_hp > 0,
+            "invalid Border Defence War bracket {}",
+            i + 1
+        );
+        anyhow::ensure!(
+            rule.brackets[..i]
+                .iter()
+                .all(|o| b.level_max < o.level_min || b.level_min > o.level_max),
+            "overlapping Border Defence War bracket {}",
+            i + 1
+        );
+    }
+    Ok(rule)
+}
+
+/// Karus and El Morad members of one room.
+pub(crate) type Pairing<T> = (Vec<T>, Vec<T>);
+
+/// Forms rooms first-queued first: each room takes `n = min(karus, elmorad,
+/// size)` from both sides until one side is exhausted. Returns the rooms and
+/// the unmatched players.
+pub(crate) fn form_rooms<T: Clone>(
+    karus: &[T],
+    elmorad: &[T],
+    size: usize,
+) -> (Vec<Pairing<T>>, Vec<T>) {
+    let (mut k, mut e) = (karus, elmorad);
+    let mut rooms = Vec::new();
+    loop {
+        let n = k.len().min(e.len()).min(size);
+        if n == 0 {
+            break;
+        }
+        rooms.push((k[..n].to_vec(), e[..n].to_vec()));
+        k = &k[n..];
+        e = &e[n..];
+    }
+    (rooms, k.iter().chain(e).cloned().collect())
+}
+
+/// Zones whose own event or match must not be interrupted by a room
+/// assignment: Forgotten Temple, the Arena and the war zones.
+fn event_zone(zone: u8) -> bool {
+    matches!(zone, super::TEMPLE_ZONE | 48 | 61..=64)
+}
+
+/// One online player as seen by the event tick.
+#[derive(Clone, Debug)]
+pub(crate) struct Presence {
+    pub key: String,
+    pub zone: u8,
+    pub room: u16,
+    /// Alive, entered and not loading: able to be moved into a room.
+    pub ready: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Signup {
+    key: String,
+    name: String,
+    nation: u8,
+    bracket: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    key: String,
+    name: String,
+    nation: u8,
+    arrived: bool,
+    active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Phase {
+    Prepare { fight_at: NaiveDateTime },
+    Fight { end_at: NaiveDateTime },
+    Finished { release_at: NaiveDateTime },
+    Released,
+}
+
+#[derive(Clone, Debug)]
+struct Room {
+    id: u16,
+    bracket: usize,
+    members: Vec<Member>,
+    /// Monument entity and the nation it belongs to.
+    monuments: Vec<(u16, u8)>,
+    /// Kills scored by Karus and El Morad.
+    kills: [u32; 2],
+    phase: Phase,
+}
+
+impl Room {
+    fn active(&self, nation: u8) -> usize {
+        self.members
+            .iter()
+            .filter(|m| m.active && m.nation == nation)
+            .count()
+    }
+    fn active_keys(&self, nation: Option<u8>) -> Vec<String> {
+        self.members
+            .iter()
+            .filter(|m| m.active && nation.is_none_or(|n| m.nation == n))
+            .map(|m| m.key.clone())
+            .collect()
+    }
+    fn score(&self) -> String {
+        format!("(Karus) {} : {} (El Morad)", self.kills[0], self.kills[1])
+    }
+    fn running(&self) -> bool {
+        matches!(self.phase, Phase::Prepare { .. } | Phase::Fight { .. })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Bdw {
+    rule: BdwRule,
+    signup_until: Option<NaiveDateTime>,
+    queue: Vec<Signup>,
+    rooms: Vec<Room>,
+    /// Queued players able to enter a room (sampled before each tick).
+    ready: std::collections::HashSet<String>,
+}
+
+/// Zone policy published to sessions: rooms whose fight is running.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BdwGate {
+    pub signup: bool,
+    pub fighting: Vec<u16>,
+}
+
+fn nation_name(nation: u8) -> &'static str {
+    super::nation_name(nation)
+}
+
+impl Controller {
+    pub(super) fn bdw_gate(&self) -> Option<BdwGate> {
+        self.bdw.as_ref().map(|b| BdwGate {
+            signup: b.signup_until.is_some(),
+            fighting: b
+                .rooms
+                .iter()
+                .filter(|r| matches!(r.phase, Phase::Fight { .. }))
+                .map(|r| r.id)
+                .collect(),
+        })
+    }
+
+    pub fn start_bdw(&mut self, now: NaiveDateTime) -> Result<(), String> {
+        if self.bdw.is_some() {
+            return Err("The Border Defence War is already running.".into());
+        }
+        let rule = self.bdw_rule.clone().ok_or(
+            "Border Defence War rules are not imported; run the database update.".to_owned(),
+        )?;
+        self.push(notice(format!(
+            "Border Defence War sign-up is open for {} minutes (levels {}). Type bdw to join or leave.",
+            rule.signup_minutes,
+            rule.levels()
+        )));
+        self.bdw = Some(Bdw {
+            signup_until: Some(now + Duration::minutes(rule.signup_minutes)),
+            rule,
+            queue: Vec::new(),
+            rooms: Vec::new(),
+            ready: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// Player chat command: joins or leaves the sign-up queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bdw_toggle(
+        &mut self,
+        key: &str,
+        name: &str,
+        nation: u8,
+        level: u8,
+        admin: bool,
+        zone: u8,
+        alive: bool,
+    ) -> String {
+        let Some(bdw) = self.bdw.as_mut().filter(|b| b.signup_until.is_some()) else {
+            return "Border Defence War sign-up is not open.".into();
+        };
+        if let Some(index) = bdw.queue.iter().position(|s| s.key == key) {
+            bdw.queue.remove(index);
+            return "You left the Border Defence War queue.".into();
+        }
+        if admin {
+            return "Administrators cannot join the Border Defence War.".into();
+        }
+        if !matches!(nation, 1 | 2) || !alive || zone == BDW_ZONE || event_zone(zone) {
+            return "You cannot sign up for the Border Defence War right now.".into();
+        }
+        let Some(bracket) = bdw.rule.bracket(level) else {
+            return format!(
+                "Your level does not qualify for the Border Defence War (levels {}).",
+                bdw.rule.levels()
+            );
+        };
+        bdw.queue.push(Signup {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            nation,
+            bracket,
+        });
+        let b = &bdw.rule.brackets[bracket];
+        let count = |n: u8| {
+            bdw.queue
+                .iter()
+                .filter(|s| s.bracket == bracket && s.nation == n)
+                .count()
+        };
+        format!(
+            "You joined the Border Defence War queue for levels {}-{} (Karus {} : {} El Morad). Type bdw again to leave.",
+            b.level_min,
+            b.level_max,
+            count(1),
+            count(2)
+        )
+    }
+
+    /// Online players, and names that left (disconnect or relog), sampled
+    /// before each tick.
+    pub fn bdw_observe(&mut self, present: &[Presence], left: &[String]) {
+        let Some(bdw) = self.bdw.as_mut() else {
+            return;
+        };
+        let online = |key: &str| {
+            (!left.iter().any(|l| l == key))
+                .then(|| present.iter().find(|p| p.key == key))
+                .flatten()
+        };
+        bdw.queue.retain(|s| online(&s.key).is_some());
+        // Formation only takes players who can be moved right now.
+        bdw.ready = present
+            .iter()
+            .filter(|p| p.ready && !event_zone(p.zone) && !left.contains(&p.key))
+            .map(|p| p.key.clone())
+            .collect();
+        let mut released = Vec::new();
+        let mut notices = Vec::new();
+        for room in bdw.rooms.iter_mut().filter(|r| r.running()) {
+            for m in room.members.iter_mut().filter(|m| m.active) {
+                let out = match online(&m.key) {
+                    None => true,
+                    Some(p) if p.zone == BDW_ZONE && p.room == room.id => {
+                        m.arrived = true;
+                        false
+                    }
+                    Some(_) => m.arrived,
+                };
+                if out {
+                    m.active = false;
+                    released.push(m.key.clone());
+                    notices.push((room.id, format!("{} left the battle.", m.name)));
+                }
+            }
+        }
+        if !released.is_empty() {
+            self.push(Action::BdwRelease { names: released });
+        }
+        for (room, text) in notices {
+            self.push(Action::BdwRoomNotice { room, text });
+        }
+    }
+
+    /// An opposite-nation player kill inside a room.
+    pub fn bdw_kill(&mut self, room: u16, killer_nation: u8) {
+        let Some(r) = self.bdw.as_mut().and_then(|b| {
+            b.rooms
+                .iter_mut()
+                .find(|r| r.id == room && matches!(r.phase, Phase::Fight { .. }))
+        }) else {
+            return;
+        };
+        let Some(index) = killer_nation.checked_sub(1).filter(|i| *i < 2) else {
+            return;
+        };
+        r.kills[usize::from(index)] += 1;
+        let text = format!("Border Defence War score: {}", r.score());
+        self.push(Action::BdwRoomNotice { room, text });
+    }
+
+    /// Entity IDs of the monuments spawned for a room.
+    pub fn bdw_set_monuments(&mut self, room: u16, monuments: &[(u16, u8)]) {
+        if let Some(r) = self
+            .bdw
+            .as_mut()
+            .and_then(|b| b.rooms.iter_mut().find(|r| r.id == room))
+        {
+            r.monuments = monuments.to_vec();
+        }
+    }
+
+    /// A monument died: its enemy wins the room at once.
+    pub fn bdw_monument_destroyed(&mut self, entity: u16, now: NaiveDateTime) {
+        let Some((room, nation)) = self.bdw.as_ref().and_then(|b| {
+            b.rooms.iter().find_map(|r| {
+                matches!(r.phase, Phase::Fight { .. })
+                    .then(|| r.monuments.iter().find(|(id, _)| *id == entity))
+                    .flatten()
+                    .map(|(_, nation)| (r.id, *nation))
+            })
+        }) else {
+            return;
+        };
+        let winner = 3 - nation;
+        self.bdw_finish(
+            room,
+            Some(winner),
+            &format!(
+                "{} destroyed the {} monument",
+                nation_name(winner),
+                nation_name(nation)
+            ),
+            now,
+        );
+    }
+
+    fn bdw_finish(&mut self, room: u16, winner: Option<u8>, reason: &str, now: NaiveDateTime) {
+        let Some(bdw) = self.bdw.as_mut() else {
+            return;
+        };
+        let rule = bdw.rule.clone();
+        let Some(r) = bdw.rooms.iter_mut().find(|r| r.id == room && r.running()) else {
+            return;
+        };
+        r.phase = Phase::Finished {
+            release_at: now + Duration::seconds(rule.result_seconds),
+        };
+        let score = r.score();
+        let everyone = r.active_keys(None);
+        // A side that never arrived gives no victory bonus (no free wins).
+        let contested = [1, 2]
+            .iter()
+            .all(|n| r.members.iter().any(|m| m.nation == *n && m.arrived));
+        let winners = winner
+            .filter(|_| contested)
+            .map(|n| r.active_keys(Some(n)))
+            .unwrap_or_default();
+        let mut actions = vec![
+            Action::BdwRoomNotice {
+                room,
+                text: match winner {
+                    Some(n) => format!(
+                        "{} wins the Border Defence War: {reason}. {score}",
+                        nation_name(n)
+                    ),
+                    None => format!("The Border Defence War ended in a draw: {reason}. {score}"),
+                },
+            },
+            Action::BdwResult {
+                room,
+                winner,
+                native: rule.native_ui,
+            },
+            Action::BdwDespawnRoom { room },
+        ];
+        // Rewards are a local proposal; only players still in the room count.
+        let mut reward = |names: Vec<String>, np: u32| {
+            if np > 0 && !names.is_empty() {
+                actions.push(Action::BdwReward {
+                    room,
+                    names,
+                    items: vec![(NATIONAL_POINTS, np)],
+                });
+            }
+        };
+        if !everyone.is_empty() {
+            reward(winners, rule.win_np);
+            reward(everyone, rule.participation_np);
+        }
+        self.log.push(format!(
+            "Border Defence War room {room} result: {} ({reason}), {score}",
+            winner.map_or("draw", nation_name)
+        ));
+        self.actions.extend(actions);
+    }
+
+    pub(super) fn tick_bdw(&mut self, now: NaiveDateTime) {
+        let Some(mut bdw) = self.bdw.take() else {
+            return;
+        };
+        let rule = bdw.rule.clone();
+        let mut pending = Vec::new();
+        if bdw.signup_until.is_some_and(|t| now >= t) {
+            bdw.signup_until = None;
+            for (index, bracket) in rule.brackets.iter().enumerate() {
+                let side = |n: u8| -> Vec<Signup> {
+                    bdw.queue
+                        .iter()
+                        .filter(|s| {
+                            s.bracket == index && s.nation == n && bdw.ready.contains(&s.key)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let (rooms, mut leftover) = form_rooms(&side(1), &side(2), rule.room_size);
+                // Players who could not be moved at the close are not matched.
+                leftover.extend(
+                    bdw.queue
+                        .iter()
+                        .filter(|s| s.bracket == index && !bdw.ready.contains(&s.key))
+                        .cloned(),
+                );
+                for (karus, elmorad) in rooms {
+                    self.next_room = self.next_room.checked_add(1).unwrap_or(1);
+                    let id = self.next_room;
+                    let n = karus.len();
+                    let members: Vec<Member> = karus
+                        .into_iter()
+                        .chain(elmorad)
+                        .map(|s| Member {
+                            key: s.key,
+                            name: s.name,
+                            nation: s.nation,
+                            arrived: false,
+                            active: true,
+                        })
+                        .collect();
+                    let names: Vec<String> = members.iter().map(|m| m.key.clone()).collect();
+                    pending.push(Action::BdwAssign {
+                        room: id,
+                        names: names.clone(),
+                    });
+                    pending.push(Action::BdwTell {
+                        names,
+                        text: format!(
+                            "Border Defence War room {id} (levels {}-{}, {n} vs {n}): the battle starts in {} seconds.",
+                            bracket.level_min, bracket.level_max, rule.prepare_seconds
+                        ),
+                    });
+                    bdw.rooms.push(Room {
+                        id,
+                        bracket: index,
+                        members,
+                        monuments: Vec::new(),
+                        kills: [0; 2],
+                        phase: Phase::Prepare {
+                            fight_at: now + Duration::seconds(rule.prepare_seconds),
+                        },
+                    });
+                }
+                if !leftover.is_empty() {
+                    pending.push(Action::BdwTell {
+                        names: leftover.into_iter().map(|s| s.key).collect(),
+                        text: "No Border Defence War opponent was available for you this time. Nothing was charged.".into(),
+                    });
+                }
+            }
+            bdw.queue.clear();
+            if bdw.rooms.is_empty() {
+                pending.push(notice(
+                    "The Border Defence War was cancelled: not enough players signed up.",
+                ));
+            } else {
+                pending.push(notice(format!(
+                    "Border Defence War sign-up closed: {} battle room(s) formed.",
+                    bdw.rooms.len()
+                )));
+            }
+        }
+        let mut finished = Vec::new();
+        for room in &mut bdw.rooms {
+            let sides = [room.active(1), room.active(2)];
+            match room.phase.clone() {
+                Phase::Prepare { fight_at } if now >= fight_at => {
+                    // Players who never arrived (dead, offline or still loading
+                    // elsewhere) are out of the match.
+                    let mut late = Vec::new();
+                    for m in room.members.iter_mut().filter(|m| m.active && !m.arrived) {
+                        m.active = false;
+                        late.push(m.key.clone());
+                    }
+                    if !late.is_empty() {
+                        pending.push(Action::BdwRelease { names: late });
+                    }
+                    room.phase = Phase::Fight {
+                        end_at: now + Duration::minutes(rule.fight_minutes),
+                    };
+                    let b = &rule.brackets[room.bracket];
+                    pending.push(Action::BdwSpawn {
+                        room: room.id,
+                        hp: b.monument_hp,
+                        armor: b.monument_armor,
+                        resistance: b.monument_resistance,
+                        level: b.level_max,
+                        karus: rule.karus_monument,
+                        elmorad: rule.elmorad_monument,
+                    });
+                    pending.push(Action::BdwRoomNotice {
+                        room: room.id,
+                        text: format!(
+                            "The Border Defence War has begun! Destroy the enemy monument or score more kills within {} minutes.",
+                            rule.fight_minutes
+                        ),
+                    });
+                    pending.push(Action::BdwTimer {
+                        room: room.id,
+                        seconds: (rule.fight_minutes * 60).clamp(0, 65535) as u16,
+                        native: rule.native_ui,
+                    });
+                    let sides = [room.active(1), room.active(2)];
+                    if sides.contains(&0) {
+                        finished.push((room.id, side_result(sides), "a side is empty"));
+                    }
+                }
+                Phase::Prepare { .. } if sides.contains(&0) => {
+                    finished.push((room.id, side_result(sides), "a side is empty"));
+                }
+                Phase::Fight { .. } if sides.contains(&0) => {
+                    finished.push((room.id, side_result(sides), "a side is empty"));
+                }
+                Phase::Fight { end_at } if now >= end_at => {
+                    let winner = super::compare(u64::from(room.kills[0]), u64::from(room.kills[1]));
+                    finished.push((room.id, winner, "time is up"));
+                }
+                Phase::Finished { release_at } if now >= release_at => {
+                    room.phase = Phase::Released;
+                    let names = room.active_keys(None);
+                    if !names.is_empty() {
+                        pending.push(Action::BdwRelease { names });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let done =
+            bdw.signup_until.is_none() && bdw.rooms.iter().all(|r| r.phase == Phase::Released);
+        self.bdw = Some(bdw);
+        self.actions.extend(pending);
+        for (room, winner, reason) in finished {
+            self.bdw_finish(room, winner, reason, now);
+        }
+        if done {
+            self.bdw = None;
+            self.push(Action::Despawn(EventTag::Bdw));
+        }
+    }
+
+    pub(super) fn stop_bdw(&mut self) {
+        let Some(bdw) = self.bdw.take() else {
+            return;
+        };
+        let names: Vec<String> = bdw
+            .rooms
+            .iter()
+            .filter(|r| r.phase != Phase::Released)
+            .flat_map(|r| r.active_keys(None))
+            .collect();
+        if !names.is_empty() {
+            self.push(Action::BdwRelease { names });
+        }
+        self.push(Action::Despawn(EventTag::Bdw));
+    }
+
+    pub(super) fn advance_bdw(&mut self, now: NaiveDateTime) -> Result<String, String> {
+        let bdw = self
+            .bdw
+            .as_mut()
+            .ok_or("The Border Defence War is not running.")?;
+        if bdw.signup_until.is_some() {
+            bdw.signup_until = Some(now);
+            return Ok("Sign-up closed; rooms form on the next tick.".into());
+        }
+        let mut prepared = false;
+        for room in &mut bdw.rooms {
+            if let Phase::Prepare { fight_at } = &mut room.phase {
+                *fight_at = now;
+                prepared = true;
+            }
+        }
+        if prepared {
+            return Ok("Battles start on the next tick.".into());
+        }
+        let mut fighting = false;
+        for room in &mut bdw.rooms {
+            if let Phase::Fight { end_at } = &mut room.phase {
+                *end_at = now;
+                fighting = true;
+            }
+        }
+        if fighting {
+            return Ok("Battles are decided by kills on the next tick.".into());
+        }
+        Err("Every Border Defence War room is already finished.".into())
+    }
+
+    /// `op event result bdw <room> karus|elmorad|draw`.
+    pub(super) fn bdw_admin_result(
+        &mut self,
+        room: Option<&str>,
+        side: Option<&str>,
+        now: NaiveDateTime,
+    ) -> Result<String, String> {
+        let usage = "Use op event result bdw <room> karus|elmorad|draw.";
+        let room: u16 = room.and_then(|r| r.parse().ok()).ok_or(usage)?;
+        let winner = match side.map(str::to_ascii_lowercase).as_deref() {
+            Some("karus") => Some(1),
+            Some("elmorad") => Some(2),
+            Some("draw") => None,
+            _ => return Err(usage.into()),
+        };
+        let running = self
+            .bdw
+            .as_ref()
+            .is_some_and(|b| b.rooms.iter().any(|r| r.id == room && r.running()));
+        if !running {
+            return Err(format!("Border Defence War room {room} is not running."));
+        }
+        self.bdw_finish(room, winner, "decided by an operator", now);
+        Ok(format!("Border Defence War room {room} result applied."))
+    }
+
+    pub(super) fn bdw_status(&self, now: NaiveDateTime, lines: &mut Vec<String>) {
+        let Some(bdw) = &self.bdw else {
+            return;
+        };
+        if let Some(until) = bdw.signup_until {
+            let queues = bdw
+                .rule
+                .brackets
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let count = |n: u8| {
+                        bdw.queue
+                            .iter()
+                            .filter(|s| s.bracket == i && s.nation == n)
+                            .count()
+                    };
+                    format!(
+                        "{}-{} K{}/E{}",
+                        b.level_min,
+                        b.level_max,
+                        count(1),
+                        count(2)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "Border Defence War: sign-up, {} s left, queue {queues}.",
+                (until - now).num_seconds()
+            ));
+        }
+        for r in &bdw.rooms {
+            let b = &bdw.rule.brackets[r.bracket];
+            let phase = match r.phase {
+                Phase::Prepare { fight_at } => {
+                    format!("preparing, {} s", (fight_at - now).num_seconds())
+                }
+                Phase::Fight { end_at } => {
+                    format!("fight, {} s left", (end_at - now).num_seconds())
+                }
+                Phase::Finished { .. } => "finished".into(),
+                Phase::Released => "closed".into(),
+            };
+            lines.push(format!(
+                "BDW room {} ({}-{}): {phase}, players K{}/E{}, kills {}:{}.",
+                r.id,
+                b.level_min,
+                b.level_max,
+                r.active(1),
+                r.active(2),
+                r.kills[0],
+                r.kills[1]
+            ));
+        }
+    }
+}
+
+/// Result when a side is empty: the other side wins; both empty is a draw.
+fn side_result(sides: [usize; 2]) -> Option<u8> {
+    match sides {
+        [0, 0] => None,
+        [0, _] => Some(2),
+        _ => Some(1),
+    }
+}
+
+#[cfg(test)]
+#[path = "bdw_tests.rs"]
+mod tests;

@@ -26,11 +26,11 @@ pub(crate) fn simulated_guard(s: &Spawn) -> bool {
 pub(crate) fn same_region_view(a: Position, b: Position) -> bool {
     a.zone == b.zone && (a.x / 480).abs_diff(b.x / 480) <= 1 && (a.z / 480).abs_diff(b.z / 480) <= 1
 }
-fn nearby_packets(lobby: &crate::lobby::Lobby, position: Position) -> Vec<Vec<u8>> {
+fn nearby_packets(lobby: &crate::lobby::Lobby, position: Position, room: u16) -> Vec<Vec<u8>> {
     let mut packets = lobby
         .monsters
         .as_ref()
-        .map_or_else(Vec::new, |w| w.nearby_spawns(position));
+        .map_or_else(Vec::new, |w| w.nearby_spawns(position, room));
     // Static NPCs armed by an event are represented by their combat entity.
     let armed = lobby
         .monsters
@@ -67,7 +67,7 @@ pub(crate) async fn request(
         .iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
-    let packets = nearby_packets(lobby, s.position)
+    let packets = nearby_packets(lobby, s.position, s.event_room)
         .into_iter()
         .filter(|p| requested.contains(&u16::from_le_bytes([p[2], p[3]])))
         .collect::<Vec<_>>();
@@ -95,7 +95,7 @@ pub(crate) async fn refresh(
     if session.entity_region == Some(region) {
         return;
     }
-    let packets = nearby_packets(lobby, session.position);
+    let packets = nearby_packets(lobby, session.position, session.event_room);
     let current: HashSet<_> = packets
         .iter()
         .map(|p| u16::from_le_bytes([p[2], p[3]]))
@@ -144,7 +144,7 @@ pub(crate) fn event_packet(
         let visible = lobby
             .monsters
             .as_ref()
-            .is_some_and(|w| w.visible_from(id, s.position));
+            .is_some_and(|w| w.visible_from(id, s.position, s.event_room));
         if !visible {
             return s.visible_entities.remove(&id).then(|| {
                 let mut p = vec![0x0a, 2];
@@ -156,7 +156,7 @@ pub(crate) fn event_packet(
             return lobby
                 .monsters
                 .as_ref()?
-                .nearby_spawns(s.position)
+                .nearby_spawns(s.position, s.event_room)
                 .into_iter()
                 .find(|p| u16::from_le_bytes([p[2], p[3]]) == id);
         }
@@ -208,7 +208,7 @@ pub(crate) fn event_visible(
             && lobby
                 .monsters
                 .as_ref()
-                .is_some_and(|w| w.visible_from(id, session.position))
+                .is_some_and(|w| w.visible_from(id, session.position, session.event_room))
         {
             session.visible_entities.insert(id);
             return true;
@@ -546,7 +546,7 @@ pub(crate) mod tests {
         };
         let world =
             std::sync::Arc::new(crate::monsters::World::load(&reko_common::game_dir()).unwrap());
-        let expected = world.nearby_spawns(s.position).remove(0);
+        let expected = world.nearby_spawns(s.position, 0).remove(0);
         lobby.monsters = Some(world);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
@@ -609,6 +609,6 @@ pub(crate) mod tests {
         let world = crate::monsters::World::load(&game).unwrap();
         world.load_population(&db, &game).unwrap();
         assert_eq!(world.spawns(21).len(), 511);
-        assert!(world.nearby_spawns(Position::default()).len() < 100);
+        assert!(world.nearby_spawns(Position::default(), 0).len() < 100);
     }
 }

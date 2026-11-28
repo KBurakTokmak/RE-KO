@@ -408,6 +408,8 @@ fn player_effect(
                         && !p.s.zone_loading
                         && p.s.skills.hp > 0
                         && p.s.character.nation() == s.character.nation()
+                        && crate::events::same_room(s, &p.s)
+                        && hub.can_see(s.player_id, p.s.player_id)
                         && (spell.moral != 4
                             || hub.party(s.player_id).is_some()
                                 && hub.party(s.player_id) == hub.party(p.s.player_id))

@@ -38,6 +38,13 @@ pub(crate) struct Shared {
     /// Event repositioning per lowercase name, applied by the session tick
     /// while the player is still in that zone.
     moves: HashMap<String, Position>,
+    /// Border Defence War room per lowercase name; the session tick moves a
+    /// newly assigned player into zone 84 and out again once released.
+    pub bdw_rooms: HashMap<String, u16>,
+    /// Opposite-nation player kills inside a room: (room, killer nation).
+    pub bdw_kills: Vec<(u16, u8)>,
+    /// Assigned players who disconnected or relogged (out of the match).
+    pub bdw_left: Vec<String>,
 }
 
 #[cfg(test)]
@@ -88,10 +95,28 @@ pub(crate) fn load(db: &Connection) -> anyhow::Result<Controller> {
             .filter_map(|(id, data)| serde_json::from_str(&data).ok().map(|v| (id, v))),
     );
     controller.castle_owner = castle_owner(db)?;
+    let rule: Option<String> = db
+        .query_row(
+            "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(rule) = rule {
+        let brackets = db
+            .prepare("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' ORDER BY rule_id")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match events::parse_bdw_rule(&rule, brackets.iter().map(String::as_str)) {
+            Ok(rule) => controller.bdw_rule = Some(rule),
+            Err(error) => tracing::error!(%error, "invalid Border Defence War rules ignored"),
+        }
+    }
     tracing::info!(
         scheduled = controller.schedule.len(),
         temple_brackets = controller.waves.len(),
         castle_owner = ?controller.castle_owner,
+        bdw = controller.bdw_rule.is_some(),
         "event controller loaded"
     );
     Ok(controller)
@@ -133,8 +158,18 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
     let (deaths, alive) = lobby.monsters.as_ref().map_or((Vec::new(), 0), |w| {
         (w.take_event_deaths(), w.event_alive(EventTag::Temple))
     });
-    let (pvp_deaths, killers) = {
+    let (pvp_deaths, killers, presence, bdw_kills, bdw_left) = {
         let mut hub = lobby.social.lock().unwrap();
+        let presence: Vec<events::Presence> = hub
+            .players
+            .values()
+            .map(|p| events::Presence {
+                key: p.s.character.name.to_ascii_lowercase(),
+                zone: p.s.position.zone,
+                room: p.s.event_room,
+                ready: p.s.entered && !p.s.zone_loading && p.s.skills.hp > 0,
+            })
+            .collect();
         let killers: Vec<_> = deaths
             .iter()
             .map(|d| {
@@ -145,7 +180,13 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
                     .map(|s| (s.character.name.clone(), s.clan.id, s.clan.name.clone()))
             })
             .collect();
-        (std::mem::take(&mut hub.events.deaths), killers)
+        (
+            std::mem::take(&mut hub.events.deaths),
+            killers,
+            presence,
+            std::mem::take(&mut hub.events.bdw_kills),
+            std::mem::take(&mut hub.events.bdw_left),
+        )
     };
     // Killers who went offline keep their credit through the attacker's clan.
     let killers: Vec<(String, u16, String)> = deaths
@@ -176,6 +217,10 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
     let (actions, gates, log) = {
         c.set_temple_alive(alive);
         c.add_deaths(pvp_deaths[0], pvp_deaths[1]);
+        c.bdw_observe(&presence, &bdw_left);
+        for (room, nation) in bdw_kills {
+            c.bdw_kill(room, nation);
+        }
         for (death, (name, clan_id, clan)) in deaths.iter().zip(killers) {
             match death.tag {
                 EventTag::War => match death.captured_by {
@@ -185,6 +230,7 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
                 EventTag::Siege if death.prototype == ARTIFACT => {
                     c.artifact_destroyed(clan_id, &clan)
                 }
+                EventTag::Bdw => c.bdw_monument_destroyed(death.id, now),
                 _ => {}
             }
         }
@@ -263,6 +309,84 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
             Action::Operator(text) => {
                 operator_notice(lobby, &text);
                 Ok(())
+            }
+            Action::BdwAssign { room, names } => {
+                let mut hub = lobby.social.lock().unwrap();
+                for name in names {
+                    hub.events.bdw_rooms.insert(name, room);
+                }
+                Ok(())
+            }
+            Action::BdwRelease { names } => {
+                let mut hub = lobby.social.lock().unwrap();
+                for name in &names {
+                    hub.events.bdw_rooms.remove(name);
+                }
+                Ok(())
+            }
+            Action::BdwTell { names, text } => {
+                send_where(lobby, &crate::operator_chat::notice(&latin(&text)), |s| {
+                    names.contains(&s.character.name.to_ascii_lowercase())
+                });
+                Ok(())
+            }
+            Action::BdwRoomNotice { room, text } => {
+                send_where(lobby, &crate::operator_chat::notice(&latin(&text)), |s| {
+                    s.event_room == room
+                });
+                Ok(())
+            }
+            Action::BdwSpawn {
+                room,
+                hp,
+                armor,
+                resistance,
+                level,
+                karus,
+                elmorad,
+            } => spawn_monuments(
+                lobby,
+                c,
+                room,
+                (hp, armor, resistance, level),
+                [karus, elmorad],
+            ),
+            Action::BdwDespawnRoom { room } => {
+                if let Some(world) = &lobby.monsters {
+                    world.despawn_room(EventTag::Bdw, room);
+                }
+                Ok(())
+            }
+            Action::BdwTimer {
+                room,
+                seconds,
+                native,
+            } => {
+                if native {
+                    send_where(lobby, &bdw_timer(seconds), |s| s.event_room == room);
+                }
+                Ok(())
+            }
+            Action::BdwResult {
+                room,
+                winner,
+                native,
+            } => {
+                if native && let Some(winner) = winner {
+                    for nation in [1, 2] {
+                        send_where(lobby, &bdw_result(nation == winner, winner), |s| {
+                            s.event_room == room && s.character.nation() == nation
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Action::BdwReward { room, names, items } => {
+                reward(lobby, &items, events::BDW_SOURCE, |s| {
+                    s.event_room == room
+                        && s.position.zone == events::BDW_ZONE
+                        && names.contains(&s.character.name.to_ascii_lowercase())
+                })
             }
         };
         if let Err(error) = result {
@@ -377,6 +501,154 @@ pub(crate) fn notice(lobby: &Lobby, zone: Option<u8>, nation: Option<u8>, text: 
         .map(|(&id, _)| id)
         .collect();
     hub.send_many(&ids, &packet);
+}
+
+fn latin(text: &str) -> Vec<u8> {
+    text.chars().take(240).map(|c| c as u8).collect()
+}
+
+/// Sends a packet to every entered player matching `filter`.
+fn send_where(lobby: &Lobby, packet: &[u8], filter: impl Fn(&Session) -> bool) {
+    let mut hub = lobby.social.lock().unwrap();
+    let ids: Vec<u16> = hub
+        .players
+        .iter()
+        .filter(|(_, p)| p.s.entered && filter(&p.s))
+        .map(|(&id, _)| id)
+        .collect();
+    hub.send_many(&ids, packet);
+}
+
+/// Native event timer (`WIZ_BIFROST` 0x7B, monster-squad type 5, seconds).
+pub(crate) fn bdw_timer(seconds: u16) -> Vec<u8> {
+    let mut p = vec![0x7b, 5];
+    p.extend(seconds.to_le_bytes());
+    p
+}
+
+/// Native temple-event result (`WIZ_EVENT` 0x5F, finish 10): win 1 or lose
+/// 2, then the winning side (1 Karus, 2 El Morad).
+pub(crate) fn bdw_result(won: bool, winner: u8) -> Vec<u8> {
+    let mut p = vec![0x5f, 10, if won { 1 } else { 2 }, 0, winner, 20];
+    p.extend(0u32.to_le_bytes());
+    p
+}
+
+/// Places a room's monuments (client boundary stones) near each side's start.
+fn spawn_monuments(
+    lobby: &Lobby,
+    c: &mut Controller,
+    room: u16,
+    (hp, armor, resistance, level): (u32, u16, u16, u8),
+    places: [[u16; 2]; 2],
+) -> anyhow::Result<()> {
+    let world = lobby
+        .monsters
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("monster world unavailable"))?;
+    let reserved = crate::gm_spawn::reserved_ids(&lobby.db.lock().unwrap())?;
+    let mut placed = Vec::new();
+    for (index, [x, z]) in places.into_iter().enumerate() {
+        let nation = index as u8 + 1;
+        let position = Position {
+            zone: events::BDW_ZONE,
+            x: x.saturating_mul(10),
+            z: z.saturating_mul(10),
+            y: 0,
+        };
+        let spawn = crate::population::Spawn {
+            id: 0,
+            monster: true,
+            position,
+            prototype: events::MONUMENT_PROTOTYPES[index],
+            appearance: events::MONUMENT_LOOKS[index],
+            name: if nation == 1 {
+                "Karus Monument"
+            } else {
+                "El Morad Monument"
+            }
+            .into(),
+            kind: 0,
+            group: 0,
+            nation,
+            level,
+            size: 100,
+            weapons: [0; 2],
+            direction: 0,
+            bounds: [position.x, position.z, position.x, position.z],
+            hp,
+            armor,
+            resistance: [resistance; 6],
+            respawn_ms: 1000,
+            regen_type: 1,
+            move_type: 0,
+        };
+        // The crystal look exists in NPC_Looks; its model radius is not
+        // imported, so the model check is skipped like map objects.
+        let id = world.summon_in_room(
+            spawn,
+            &reserved,
+            Some(EventTag::Bdw),
+            Some(Restriction::Room { nation, room }),
+            false,
+            room,
+        )?;
+        placed.push((id, nation));
+    }
+    tracing::info!(room, ?placed, "Border Defence War monuments placed");
+    c.bdw_set_monuments(room, &placed);
+    Ok(())
+}
+
+/// A random point of the side's zone-84 start area.
+fn bdw_start(db: &Connection, nation: u8) -> anyhow::Result<Position> {
+    let (kx, kz, ex, ez, rx, rz): (u16, u16, u16, u16, u16, u16) = db.query_row(
+        "SELECT karus_x,karus_z,elmo_x,elmo_z,range_x,range_z FROM world_town_starts WHERE zone=?1",
+        [events::BDW_ZONE],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+    let (x, z) = if nation == 1 { (kx, kz) } else { (ex, ez) };
+    let mut seed = crate::skills::now_ms();
+    let x = u64::from(x) + random(&mut seed) % (u64::from(rx) + 1);
+    let z = u64::from(z) + random(&mut seed) % (u64::from(rz) + 1);
+    Ok(Position {
+        zone: events::BDW_ZONE,
+        x: u16::try_from(x * 10)?,
+        z: u16::try_from(z * 10)?,
+        y: 0,
+    })
+}
+
+/// Player chat command `bdw` (also `+bdw`): join or leave the sign-up queue.
+pub(crate) fn bdw_chat(lobby: &Lobby, s: &Session, text: &[u8]) -> Option<Vec<u8>> {
+    let word = text.trim_ascii();
+    if !["bdw", "+bdw", "/bdw"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w.as_bytes()))
+    {
+        return None;
+    }
+    // Without a running Border Defence War the word is ordinary chat.
+    lobby.social.lock().unwrap().events.gates.bdw.as_ref()?;
+    let reply = lobby.events.lock().unwrap().bdw_toggle(
+        &s.character.name.to_ascii_lowercase(),
+        &s.character.name,
+        s.character.nation(),
+        s.progress.level,
+        s.is_admin,
+        s.position.zone,
+        s.skills.hp > 0,
+    );
+    Some(crate::operator_chat::notice(&latin(&reply)))
 }
 
 fn random(seed: &mut u64) -> u64 {
@@ -728,12 +1000,17 @@ pub(crate) fn session_tick(
         return Ok(Vec::new());
     }
     let name = s.character.name.to_ascii_lowercase();
-    let (exit, moved, deliver_now) = {
+    let (exit, moved, deliver_now, assigned) = {
         let mut hub = lobby.social.lock().unwrap();
-        let exit = hub
+        let assigned = hub.events.bdw_rooms.get(&name).copied();
+        let mut exit = hub
             .events
             .gates
             .exit(s.position.zone, s.character.nation(), s.is_admin);
+        // Zone 84 is only for players of a running Border Defence War room.
+        if s.position.zone == events::BDW_ZONE && !s.is_admin && assigned.is_none() {
+            exit = Some(Exit::Home);
+        }
         let moved = hub
             .events
             .moves
@@ -751,8 +1028,30 @@ pub(crate) fn session_tick(
                 .next_attempt
                 .insert(name.clone(), now + REWARD_RETRY);
         }
-        (exit, moved, due)
+        (exit, moved, due, assigned)
     };
+    if assigned.is_none() {
+        s.event_room = 0;
+    }
+    if let Some(room) = assigned.filter(|room| *room != s.event_room) {
+        // A newly formed room: move to the side's start in zone 84.
+        let destination = {
+            let db = lobby.db.lock().unwrap();
+            let destination = bdw_start(&db, s.character.nation())?;
+            crate::travel::save_destination(
+                &db,
+                account,
+                s.character.slot,
+                s.position.zone,
+                destination,
+                lobby.skills.as_ref(),
+            )?;
+            destination
+        };
+        s.event_room = room;
+        tracing::info!(character=%s.character.name, room, "Border Defence War entry");
+        return Ok(vec![crate::travel::begin(lobby, s, destination)]);
+    }
     // An eviction wins over a pending in-zone repositioning.
     let target = match (exit, moved) {
         (Some(exit), _) => Some(Err(exit)),
@@ -817,6 +1116,10 @@ pub(crate) fn login(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::Re
         let mut hub = lobby.social.lock().unwrap();
         hub.events.capped_told.remove(&name);
         hub.events.moves.remove(&name);
+        // Relogging leaves a Border Defence War match (no rejoin).
+        if hub.events.bdw_rooms.remove(&name).is_some() {
+            hub.events.bdw_left.push(name.clone());
+        }
         let nation = s.character.nation();
         let present = hub
             .players

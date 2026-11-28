@@ -58,6 +58,7 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
         || target.skills.hp == 0
         || caster.position.zone != target.position.zone
         || target.is_admin
+        || !crate::events::same_room(caster, target)
     {
         return false;
     }
@@ -83,6 +84,11 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
         crate::events::DELOS if hub.events.gates.siege_battle() => {
             caster.clan.id != 0 && target.clan.id != 0 && caster.clan.id != target.clan.id
         }
+        // Border Defence War: the other nation inside the same fighting room.
+        crate::events::BDW_ZONE => {
+            hub.events.gates.bdw_fighting(caster.event_room)
+                && caster.character.nation() != target.character.nation()
+        }
         _ => false,
     }
 }
@@ -103,11 +109,28 @@ pub(crate) fn quest_kill_counts(
         && !(zone == crate::events::DELOS && gates.siege_battle())
 }
 
+/// Scores an opposite-nation kill inside a fighting Border Defence War room.
+fn record_bdw_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
+    if killer.position.zone == crate::events::BDW_ZONE
+        && victim.position.zone == crate::events::BDW_ZONE
+        && killer.event_room != 0
+        && killer.event_room == victim.event_room
+        && killer.character.nation() != victim.character.nation()
+    {
+        hub.events
+            .bdw_kills
+            .push((killer.event_room, killer.character.nation()));
+    }
+}
+
 /// Quest credit for a death by damage over time: 1453 `OnDeath` credits the
 /// player whose effect dealt the final tick. The caller holds no locks.
 pub(crate) fn credit_periodic_kill(lobby: &Lobby, killer: u16, victim: &Session) {
     let owner = {
-        let hub = lobby.social.lock().unwrap();
+        let mut hub = lobby.social.lock().unwrap();
+        if let Some(source) = hub.players.get(&killer).map(|p| p.s.clone()) {
+            record_bdw_kill(&mut hub, &source, victim);
+        }
         hub.players
             .get(&killer)
             .filter(|p| {
@@ -599,6 +622,9 @@ pub(crate) fn hit_player(
             // War casualty count for status notices and kill-based results.
             *count += 1;
         }
+        if dead {
+            record_bdw_kill(&mut hub, caster, &target_player.s);
+        }
         let np_rule = if matches!(caster.position.zone, 71 | 72) {
             Some((50, 25))
         } else {
@@ -778,6 +804,7 @@ pub(crate) fn hit_player(
         );
         if refl.dead {
             hub.player_died(caster.player_id);
+            record_bdw_kill(&mut hub, &target_player.s, caster);
         }
     }
 

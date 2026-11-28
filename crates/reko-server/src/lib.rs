@@ -1320,6 +1320,12 @@ async fn handle_game_payload_inner(
             {
                 return;
             }
+            if channel == 1
+                && let Some(packet) = event_runtime::bdw_chat(lobby, session, text)
+            {
+                send_response(sock, peer, &None, &packet, "BDW_COMMAND").await;
+                return;
+            }
             if channel == 1 && text.eq_ignore_ascii_case(b"/town") {
                 if let Some(account) = account {
                     town::handle(sock, peer, lobby, account, session).await;

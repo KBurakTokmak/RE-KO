@@ -177,7 +177,20 @@ impl Hub {
         }
         self.targets.remove(&id);
     }
+    /// Player visibility: hidden operators, and Border Defence War rooms that
+    /// never see each other (operators see every room).
     pub fn can_see(&self, viewer: u16, target: u16) -> bool {
+        self.identity_visible(viewer, target)
+            && self
+                .players
+                .get(&viewer)
+                .zip(self.players.get(&target))
+                .is_some_and(|(v, t)| {
+                    v.s.is_admin || t.s.is_admin || crate::events::same_room(&v.s, &t.s)
+                })
+    }
+    /// Operator invisibility only (whispers reach other event rooms).
+    fn identity_visible(&self, viewer: u16, target: u16) -> bool {
         self.players
             .get(&viewer)
             .zip(self.players.get(&target))
@@ -277,6 +290,14 @@ impl Hub {
             .unwrap_or_else(|| vec![id])
     }
     pub fn disconnect(&mut self, id: u16) {
+        if let Some(p) = self.players.get(&id) {
+            let name = p.s.character.name.to_ascii_lowercase();
+            if self.events.bdw_rooms.contains_key(&name) {
+                // A disconnect leaves the Border Defence War match for good.
+                self.events.bdw_rooms.remove(&name);
+                self.events.bdw_left.push(name);
+            }
+        }
         self.periodic_sources
             .retain(|(target, _), source| *target != id && *source != id);
         crate::trade::cancel(self, id, "Trade cancelled: player disconnected.");
@@ -515,7 +536,7 @@ impl Hub {
         (sender != recipient
             && target.entered
             && !target.zone_loading
-            && self.can_see(sender, recipient))
+            && self.identity_visible(sender, recipient))
         .then_some(target)
     }
 

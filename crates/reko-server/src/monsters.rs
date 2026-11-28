@@ -35,6 +35,7 @@ pub(crate) enum EventTag {
     Temple,
     War,
     Siege,
+    Bdw,
 }
 
 /// Who may damage an event entity.
@@ -44,6 +45,9 @@ pub(crate) enum Restriction {
     Nation(u8),
     /// Only clan members outside the owning clan may damage it.
     Clan { owner: u16 },
+    /// Border Defence War monument: only players of the other nation inside
+    /// the same event room may damage it.
+    Room { nation: u8, room: u16 },
 }
 
 /// An event entity died or a monument changed hands.
@@ -68,6 +72,8 @@ struct EventMark {
     capture: bool,
     /// Temporary ID: removed and reusable after death.
     summoned: bool,
+    /// Border Defence War room; 0 for ordinary entities visible to everyone.
+    room: u16,
     dead_since: u64,
     /// Nation and clan of the last permitted attacker, kept for kill credit
     /// when the killer has since gone offline.
@@ -78,12 +84,18 @@ struct EventMark {
 /// processed the death before the ID is reused.
 const SUMMON_ID_REUSE_MS: u64 = 10_000;
 
-fn permits(restriction: Option<Restriction>, attacker: Option<(u8, u16)>) -> bool {
+/// Nation, clan and event room of an online attacker.
+type Attacker = (u8, u16, u16);
+
+fn permits(restriction: Option<Restriction>, attacker: Option<Attacker>) -> bool {
     match restriction {
         None => true,
-        Some(Restriction::Nation(nation)) => attacker.is_some_and(|(n, _)| n != nation),
+        Some(Restriction::Nation(nation)) => attacker.is_some_and(|(n, _, _)| n != nation),
         Some(Restriction::Clan { owner }) => {
-            attacker.is_some_and(|(_, clan)| clan != 0 && clan != owner)
+            attacker.is_some_and(|(_, clan, _)| clan != 0 && clan != owner)
+        }
+        Some(Restriction::Room { nation, room }) => {
+            attacker.is_some_and(|(n, _, r)| n != nation && r == room)
         }
     }
 }
@@ -232,7 +244,7 @@ mod tests {
                 }
                 let out = vec![0x0a, 2, 0xe0, 0x2e]; // source entity12000
                 assert_eq!(packets.contains(&out), !boss);
-                assert!(!world.visible_from(12000, position));
+                assert!(!world.visible_from(12000, position, 0));
                 assert_eq!(world.suppression_deadline(zone).is_some(), boss);
                 let deadline = world.suppression_deadline(zone);
                 assert!(
@@ -258,7 +270,7 @@ mod tests {
                 );
                 world.tick(now + 100000000);
                 assert_eq!(world.suppression_deadline(zone), deadline);
-                assert!(!world.visible_from(12000, position));
+                assert!(!world.visible_from(12000, position, 0));
             }
         }
     }
@@ -1413,11 +1425,25 @@ impl World {
     /// objects whose look comes from the zone file instead of NPC_Looks.
     pub(crate) fn summon_with(
         &self,
+        s: crate::population::Spawn,
+        reserved: &std::collections::HashSet<u16>,
+        tag: Option<EventTag>,
+        restriction: Option<Restriction>,
+        model_checked: bool,
+    ) -> anyhow::Result<u16> {
+        self.summon_in_room(s, reserved, tag, restriction, model_checked, 0)
+    }
+
+    /// [`World::summon_with`] for an entity seen only inside one Border
+    /// Defence War room (`room` 0: everyone).
+    pub(crate) fn summon_in_room(
+        &self,
         mut s: crate::population::Spawn,
         reserved: &std::collections::HashSet<u16>,
         tag: Option<EventTag>,
         restriction: Option<Restriction>,
         model_checked: bool,
+        room: u16,
     ) -> anyhow::Result<u16> {
         if model_checked {
             anyhow::ensure!(
@@ -1447,6 +1473,7 @@ impl World {
             tag,
             restriction,
             summoned: true,
+            room,
             ..EventMark::default()
         };
         let event = Event {
@@ -1471,15 +1498,16 @@ impl World {
             .store(count, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Nation and clan of a named attacker, only while restricted entities exist.
-    fn attacker(&self, owner: Option<&str>) -> Option<(u8, u16)> {
+    /// Nation, clan and event room of a named attacker, only while restricted
+    /// entities exist.
+    fn attacker(&self, owner: Option<&str>) -> Option<Attacker> {
         if self.restricted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return None;
         }
         let hub = self.social.as_ref()?.lock().unwrap();
         let id = hub.named(owner?)?;
         let s = &hub.players[&id].s;
-        Some((s.character.nation(), s.clan.id))
+        Some((s.character.nation(), s.clan.id, s.event_room))
     }
 
     /// Turns static NPCs into one-life combat entities with their existing IDs.
@@ -1518,11 +1546,20 @@ impl World {
     /// Removes every entity of an event. Temporary entities leave client view;
     /// armed static NPCs revert to their static entries.
     pub(crate) fn despawn_event(&self, tag: EventTag) -> usize {
+        self.despawn_matching(tag, None)
+    }
+
+    /// Removes one Border Defence War room's entities of an event.
+    pub(crate) fn despawn_room(&self, tag: EventTag, room: u16) -> usize {
+        self.despawn_matching(tag, Some(room))
+    }
+
+    fn despawn_matching(&self, tag: EventTag, room: Option<u16>) -> usize {
         let mut inner = self.inner.lock().unwrap();
         let ids: Vec<u16> = inner
             .mobs
             .values()
-            .filter(|m| m.event.tag == Some(tag))
+            .filter(|m| m.event.tag == Some(tag) && room.is_none_or(|r| m.event.room == r))
             .map(|m| m.id)
             .collect();
         let mut events = Vec::new();
@@ -1549,7 +1586,7 @@ impl World {
         self.event_deaths
             .lock()
             .unwrap()
-            .retain(|death| death.tag != tag);
+            .retain(|death| death.tag != tag || room.is_some() && !ids.contains(&death.id));
         self.recount(&inner);
         drop(inner);
         for event in events {
@@ -1685,23 +1722,28 @@ impl World {
         mobs.into_iter().map(Mob::spawn).collect()
     }
 
-    pub fn nearby_spawns(&self, position: Position) -> Vec<Vec<u8>> {
+    /// Living entities in view of `position`; Border Defence War entities
+    /// only for viewers of their `room` (see [`crate::events::room_visible`]).
+    pub fn nearby_spawns(&self, position: Position, room: u16) -> Vec<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
         let mut mobs: Vec<_> = inner
             .mobs
             .values()
-            .filter(|m| m.hp > 0 && crate::population::same_region_view(m.position, position))
+            .filter(|m| {
+                m.hp > 0
+                    && crate::events::room_visible(m.event.room, room)
+                    && crate::population::same_region_view(m.position, position)
+            })
             .collect();
         mobs.sort_by_key(|m| m.id);
         mobs.into_iter().map(Mob::spawn).collect()
     }
-    pub fn visible_from(&self, id: u16, position: Position) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .mobs
-            .get(&id)
-            .is_some_and(|m| m.hp > 0 && crate::population::same_region_view(m.position, position))
+    pub fn visible_from(&self, id: u16, position: Position, room: u16) -> bool {
+        self.inner.lock().unwrap().mobs.get(&id).is_some_and(|m| {
+            m.hp > 0
+                && crate::events::room_visible(m.event.room, room)
+                && crate::population::same_region_view(m.position, position)
+        })
     }
 
     pub fn slow(&self, id: u16, percent: u16, duration: u64, refresh: bool, nation: u8) {
@@ -1878,8 +1920,10 @@ impl World {
         if !permits(mob.event.restriction, attacker) {
             return Err("You cannot attack this target.");
         }
-        if mob.event.tag.is_some() && attacker.is_some() {
-            mob.event.last_attacker = attacker;
+        if mob.event.tag.is_some()
+            && let Some((nation, clan, _)) = attacker
+        {
+            mob.event.last_attacker = Some((nation, clan));
         }
         let position = motion.map_or(position, |m| {
             m.combat_position(position, mob.position, std::time::Instant::now())

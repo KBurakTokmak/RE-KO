@@ -375,7 +375,7 @@ fn players_cannot_hit_area_debuff_or_validate_guards() {
     }
     // The target bar still works for guards.
     assert!(world.health(GUARD, 21).is_some());
-    assert!(world.visible_from(GUARD, POST));
+    assert!(world.visible_from(GUARD, POST, 0));
 }
 
 #[test]

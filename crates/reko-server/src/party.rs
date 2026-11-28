@@ -145,6 +145,7 @@ pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
                 || actor.zone_loading
                 || other.zone_loading
                 || actor.position.zone != other.position.zone
+                || !crate::events::same_room(actor, other)
                 || (actor.character.nation() != other.character.nation()
                     && !matches!(actor.position.zone, 21 | 55))
             {
@@ -194,6 +195,7 @@ pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
                 || h.party(id).is_some()
                 || h.parties[&leader].len() >= 8
                 || h.players[&leader].s.position.zone != h.players[&id].s.position.zone
+                || !crate::events::same_room(&h.players[&leader].s, &h.players[&id].s)
             {
                 fail(h, leader, -1);
                 if h.parties.get(&leader).is_some_and(|m| m.len() == 1) {

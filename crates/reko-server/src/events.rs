@@ -9,6 +9,13 @@ use crate::monsters::EventTag;
 use chrono::{Datelike, Duration, NaiveDateTime, NaiveTime, Weekday};
 use std::collections::HashMap;
 
+#[path = "bdw.rs"]
+mod bdw;
+pub(crate) use bdw::{
+    BDW_SOURCE, BDW_ZONE, BdwGate, BdwRule, MONUMENT_LOOKS, MONUMENT_PROTOTYPES, Presence,
+    parse_rule as parse_bdw_rule, room_visible, same_room,
+};
+
 pub(crate) const TEMPLE_ZONE: u8 = 55;
 pub(crate) const DELOS: u8 = 30;
 pub(crate) const MORADON: u8 = 21;
@@ -31,6 +38,7 @@ pub(crate) enum Kind {
     Lunar,
     DarkLunar,
     Siege,
+    Bdw,
 }
 
 impl Kind {
@@ -40,6 +48,7 @@ impl Kind {
             "lunar" | "lunarwar" | "war" => Self::Lunar,
             "darklunar" | "darklunarwar" | "dark" => Self::DarkLunar,
             "siege" | "csw" | "castlesiege" => Self::Siege,
+            "bdw" | "borderdefence" | "borderdefencewar" | "borderdefense" => Self::Bdw,
             _ => return None,
         })
     }
@@ -49,6 +58,7 @@ impl Kind {
             Self::Lunar => "lunar",
             Self::DarkLunar => "darklunar",
             Self::Siege => "siege",
+            Self::Bdw => "bdw",
         }
     }
     pub fn title(self) -> &'static str {
@@ -57,6 +67,7 @@ impl Kind {
             Self::Lunar => "Lunar War",
             Self::DarkLunar => "Dark Lunar War",
             Self::Siege => "Castle Siege War",
+            Self::Bdw => "Border Defence War",
         }
     }
 }
@@ -98,6 +109,8 @@ pub(crate) enum Rule {
     Temple(TempleRule),
     War(WarRule),
     Siege(SiegeRule),
+    /// Border Defence War sign-up; its rules are the `BDW_RULE` data.
+    Bdw,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +229,7 @@ pub(crate) fn parse_entry(id: u32, text: &str) -> anyhow::Result<Option<Entry>> 
             );
             Rule::Siege(rule)
         }
+        Kind::Bdw => Rule::Bdw,
     };
     Ok(Some(Entry {
         id,
@@ -319,6 +333,53 @@ pub(crate) enum Action {
     },
     /// Message for online operators (and the server log).
     Operator(String),
+    /// Border Defence War: assign named players (lowercase) to a room.
+    BdwAssign {
+        room: u16,
+        names: Vec<String>,
+    },
+    /// Border Defence War: players leave their room (out of the match).
+    BdwRelease {
+        names: Vec<String>,
+    },
+    /// Notice to named online players.
+    BdwTell {
+        names: Vec<String>,
+        text: String,
+    },
+    BdwRoomNotice {
+        room: u16,
+        text: String,
+    },
+    /// Spawn the room's two monuments (map coordinates).
+    BdwSpawn {
+        room: u16,
+        hp: u32,
+        armor: u16,
+        resistance: u16,
+        level: u8,
+        karus: [u16; 2],
+        elmorad: [u16; 2],
+    },
+    BdwDespawnRoom {
+        room: u16,
+    },
+    BdwTimer {
+        room: u16,
+        seconds: u16,
+        native: bool,
+    },
+    BdwResult {
+        room: u16,
+        winner: Option<u8>,
+        native: bool,
+    },
+    /// Queue rewards for named players still in the room.
+    BdwReward {
+        room: u16,
+        names: Vec<String>,
+        items: Vec<(u32, u32)>,
+    },
 }
 
 fn notice(text: impl Into<String>) -> Action {
@@ -366,6 +427,7 @@ pub(crate) struct Gates {
     /// Homeland zone (1 or 2) open to the other nation.
     pub invasion: Option<u8>,
     pub siege: Option<SiegeGate>,
+    pub bdw: Option<BdwGate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,7 +470,9 @@ impl Gates {
             return None;
         }
         match zone {
-            TEMPLE_ZONE => Some(Exit::Home),
+            // Known 1453 behavior: relogging inside the temple or the Border
+            // Defence War returns home (a disconnect leaves the match).
+            TEMPLE_ZONE | BDW_ZONE => Some(Exit::Home),
             61..=64 => self.exit(zone, nation, false).or_else(|| {
                 let war = self.war.as_ref()?;
                 (level < war.level_min
@@ -452,6 +516,14 @@ impl Gates {
     }
     pub fn siege_battle(&self) -> bool {
         self.siege.is_some_and(|s| s.battle)
+    }
+    /// Whether a Border Defence War room is fighting (PvP enabled).
+    pub fn bdw_fighting(&self, room: u16) -> bool {
+        room != 0
+            && self
+                .bdw
+                .as_ref()
+                .is_some_and(|b| b.fighting.contains(&room))
     }
 }
 
@@ -540,6 +612,10 @@ pub(crate) struct Controller {
     temple: Option<Temple>,
     war: Option<War>,
     siege: Option<Siege>,
+    pub bdw_rule: Option<BdwRule>,
+    bdw: Option<bdw::Bdw>,
+    /// Border Defence War room IDs increase across runs.
+    next_room: u16,
     temple_alive: usize,
     actions: Vec<Action>,
     log: Vec<String>,
@@ -560,6 +636,7 @@ impl Controller {
             Kind::Temple => self.temple.is_some(),
             Kind::Lunar | Kind::DarkLunar => self.war.as_ref().is_some_and(|w| w.kind == kind),
             Kind::Siege => self.siege.is_some(),
+            Kind::Bdw => self.bdw.is_some(),
         }
     }
 
@@ -593,6 +670,7 @@ impl Controller {
                 battle: s.battle,
                 owner: self.castle_owner.as_ref().map_or(0, |(id, _)| *id),
             }),
+            bdw: self.bdw_gate(),
         }
     }
 
@@ -619,6 +697,7 @@ impl Controller {
         self.tick_temple(now);
         self.tick_war(now);
         self.tick_siege(now);
+        self.tick_bdw(now);
         self.take_actions()
     }
 
@@ -668,6 +747,16 @@ impl Controller {
                 Rule::Siege(rule) => {
                     if crossed(0)
                         && let Err(error) = self.start_siege(rule.clone(), now)
+                    {
+                        self.skipped(entry, &error);
+                    }
+                }
+                Rule::Bdw => {
+                    if crossed(300) && self.bdw.is_none() {
+                        self.push(notice("Border Defence War sign-up opens in 5 minutes."));
+                    }
+                    if crossed(0)
+                        && let Err(error) = self.start_bdw(now)
                     {
                         self.skipped(entry, &error);
                     }
@@ -1175,6 +1264,7 @@ impl Controller {
                 self.push(Action::DelosAbility { battle: false });
                 self.push(notice("The Castle Siege War has ended!"));
             }
+            Kind::Bdw => self.stop_bdw(),
         }
         self.push(notice(format!(
             "The {} was stopped by an operator.",
@@ -1231,6 +1321,7 @@ impl Controller {
                 siege.end_at -= shift;
                 Ok("The siege battle begins on the next tick.".into())
             }
+            Kind::Bdw => self.advance_bdw(now),
         }
     }
 
@@ -1245,10 +1336,11 @@ impl Controller {
             return vec!["The level or zone must be a number.".into()];
         }
         let kind = name.and_then(Kind::parse);
-        if name.is_some_and(|n| n.eq_ignore_ascii_case("bdw")) {
-            return vec!["Border Defence War is pending owner rules.".into()];
-        }
         let result = match (verb.as_str(), kind) {
+            ("start", Some(Kind::Bdw)) => self
+                .start_bdw(now)
+                .map(|()| "Border Defence War sign-up opened.".into()),
+            ("result", Some(Kind::Bdw)) => self.bdw_admin_result(raw, words.next(), now),
             ("list", _) => return self.list(),
             ("status", _) => return self.status(now),
             ("start", Some(kind)) => self.admin_start(kind, arg, now),
@@ -1257,7 +1349,7 @@ impl Controller {
                 .map(|()| format!("{} stopped.", kind.title())),
             ("advance", Some(kind)) => self.advance(kind, now),
             ("result", _) => self.admin_result(name, now),
-            _ => Err("Use op event list|status, op event start|stop|advance temple|lunar|darklunar|siege [level|zone], or op event result karus|elmorad|draw.".into()),
+            _ => Err("Use op event list|status, op event start|stop|advance temple|lunar|darklunar|siege|bdw [level|zone], op event result karus|elmorad|draw, or op event result bdw <room> karus|elmorad|draw.".into()),
         };
         vec![result.unwrap_or_else(|e| e)]
     }
@@ -1300,6 +1392,9 @@ impl Controller {
             Rule::Siege(rule) => self
                 .start_siege(rule, now)
                 .map(|()| "Castle Siege War countdown started.".into()),
+            Rule::Bdw => self
+                .start_bdw(now)
+                .map(|()| "Border Defence War sign-up opened.".into()),
         }
     }
 
@@ -1349,6 +1444,7 @@ impl Controller {
                         r.countdown_s / 60,
                         r.duration_s / 60
                     ),
+                    Rule::Bdw => "sign-up".into(),
                 };
                 format!(
                     "#{} {} {} {} {}",
@@ -1410,6 +1506,7 @@ impl Controller {
                     .map_or("none", |(_, n)| n.as_str())
             ));
         }
+        self.bdw_status(now, &mut lines);
         if lines.is_empty() {
             lines.push("No event is running.".into());
         }

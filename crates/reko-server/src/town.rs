@@ -16,7 +16,10 @@ fn destination(
     {
         return Err("You need at least half your HP to return to town.");
     }
-    if session.position.zone / 10 == 5 || matches!(session.position.zone, 84 | 85) {
+    // Border Defence War deaths respawn at the side's start inside the room.
+    let bdw_respawn = respawning && session.position.zone == crate::events::BDW_ZONE;
+    if !bdw_respawn && (session.position.zone / 10 == 5 || matches!(session.position.zone, 84 | 85))
+    {
         return Err("Town teleport is unavailable in this event zone.");
     }
     if session
@@ -223,6 +226,38 @@ pub(crate) async fn respawn(
 mod tests {
     use super::*;
     use tokio::{io::AsyncReadExt, net::TcpListener};
+    #[test]
+    fn border_defence_deaths_respawn_at_the_side_start_but_town_stays_blocked() {
+        let lobby = crate::social::tests::lobby();
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO world_town_starts VALUES(84,41,53,218,195,10,30,'test')",
+                [],
+            )
+            .unwrap();
+        let mut s = crate::social::tests::player(&lobby, "bdwdead", 2, 75);
+        s.event_room = 4;
+        s.position = movement::Position {
+            zone: 84,
+            x: 1280,
+            z: 1280,
+            y: 0,
+        };
+        s.skills.hp = 0;
+        let position = destination(&lobby, &s, true).unwrap();
+        assert_eq!(position.zone, 84);
+        assert!((218..=228).contains(&(position.x / 10)));
+        assert!((195..=225).contains(&(position.z / 10)));
+        s.skills.hp = s.skills.max_hp;
+        assert!(destination(&lobby, &s, false).is_err());
+        // Other event zones keep refusing even the respawn path.
+        s.position.zone = 85;
+        s.skills.hp = 0;
+        assert!(destination(&lobby, &s, true).is_err());
+    }
     #[tokio::test]
     async fn dead_player_respawns_at_reference_town_and_clears_buffs_atomically() {
         let Some((lobby, mut s)) = crate::world_service_tests::setup() else {

@@ -181,7 +181,7 @@ async fn abyss_floor_and_queued_party_arrivals_stream_npcs_and_monsters_without_
         .unwrap();
     lobby.monsters = Some(world.clone());
     let mut expected = world
-        .nearby_spawns(destination)
+        .nearby_spawns(destination, 0)
         .iter()
         .map(|p| u16::from_le_bytes([p[2], p[3]]))
         .collect::<std::collections::HashSet<_>>();
