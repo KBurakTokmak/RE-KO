@@ -8,6 +8,17 @@ pub(crate) fn notice(text: &[u8]) -> Vec<u8> {
     chat::packet(7, 0, u16::MAX, "", text)
 }
 
+/// Server announcement: `WIZ_CHAT` type 8 (`WAR_SYSTEM_CHAT`), which the
+/// client draws in bold at the top of the screen instead of the chat log.
+/// Known 1453 server behavior wraps the text as `#### NOTICE : %s ####`
+/// (`IDP_ANNOUNCEMENT`) for event announcements and GM announcements.
+pub(crate) fn announcement(text: &[u8]) -> Vec<u8> {
+    let mut message = b"#### NOTICE : ".to_vec();
+    message.extend_from_slice(&text[..text.len().min(220)]);
+    message.extend_from_slice(b" ####");
+    chat::packet(8, 0, u16::MAX, "", &message)
+}
+
 pub(crate) fn is_muted(hub: &mut Hub, account: &str) -> bool {
     let account = account.to_ascii_lowercase();
     let Some(until) = hub.chat_mutes.get(&account) else {
@@ -103,9 +114,7 @@ pub(crate) fn command(
             })
             .map(|(&id, _)| id)
             .collect();
-        let mut message = b"[Server] ".to_vec();
-        message.extend_from_slice(args);
-        let packet = notice(&message);
+        let packet = announcement(args);
         hub.send_many(&recipients, &packet);
         tracing::info!(operator=%actor.character.name, recipients=recipients.len() + 1, "operator announcement");
         return Some(packet);

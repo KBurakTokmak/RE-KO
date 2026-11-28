@@ -751,6 +751,7 @@ pub(crate) async fn handle(
                 session.position,
                 radius.max(f32::from(spell.range)),
                 session.character.nation(),
+                session.event_room,
             )
         } else {
             if monsters

@@ -406,8 +406,7 @@ def quest_content(db, historical, template):
 
 # Border Defence War (owner rules). Row 1 holds timings, room size, the local reward
 # proposal (NP) and the local monument placement; brackets hold monument stats for
-# the owner to tune. There is no schedule row: sign-up opens by `op event start bdw`
-# or an owner-added EVENT_SCHEDULE row {"event": "bdw", ...}.
+# the owner to tune. 015 shipped no schedule row; 016 adds the owner schedule and rewards.
 BDW_RULE = dict(signup_minutes=5, prepare_seconds=30, fight_minutes=20, result_seconds=20, room_size=8,
                 win_np=200, participation_np=50, karus_monument=[60, 75], elmorad_monument=[205, 200],
                 native_ui=True)
@@ -425,6 +424,31 @@ def border_defence(db, historical, template):
         db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('BDW_BRACKET',?,?)", (key, json.dumps(value, sort_keys=True)))
 
 
+# Owner decisions: winners still in the room get one Red Treasure Chest (379154000)
+# and the bracket NP; losers and draws who stayed get 75 NP; leavers nothing.
+# Sign-up runs 10 minutes with a server-wide reminder 5 minutes in, daily at
+# 12:00 and 19:30 (server local time) for every bracket.
+BDW_RULE_016 = dict(BDW_RULE, signup_minutes=10, signup_reminder_minutes=5, win_np=0,
+                    win_item=379154000, participation_np=75)
+BDW_WIN_NP = {1: 250, 2: 300, 3: 400}
+BDW_SCHEDULE = {6: dict(event='bdw', days='daily', time='12:00', enabled=True),
+                7: dict(event='bdw', days='daily', time='19:30', enabled=True)}
+
+
+def border_defence_owner(db, historical, template):
+    """BDW rewards, registration window and schedule. Only rows still equal to the
+    015 defaults are updated; owner-edited rows are kept. Schedule rows are added
+    once (an existing owner row with the same ID is kept)."""
+    def update(table, key, shipped, value):
+        db.execute("UPDATE world_reference_rules SET data=? WHERE table_name=? AND rule_id=? AND data=?",
+                   (json.dumps(value, sort_keys=True), table, key, json.dumps(shipped, sort_keys=True)))
+    update('BDW_RULE', 1, BDW_RULE, BDW_RULE_016)
+    for key, value in BDW_BRACKETS.items():
+        update('BDW_BRACKET', key, value, dict(value, win_np=BDW_WIN_NP[key]))
+    for key, value in BDW_SCHEDULE.items():
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('EVENT_SCHEDULE',?,?)", (key, json.dumps(value, sort_keys=True)))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -433,7 +457,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('009-monster-magic', monster_magic), ('010-accessory-compound', accessory_compound),
               ('011-world-events', world_events), ('012-quest-corrections', quest_corrections),
               ('013-siege-schedule', siege_schedule),
-              ('014-quest-content', quest_content), ('015-border-defence-war', border_defence))
+              ('014-quest-content', quest_content), ('015-border-defence-war', border_defence),
+              ('016-border-defence-owner-rules', border_defence_owner))
 
 
 def migrate_content(db, historical, template=None):

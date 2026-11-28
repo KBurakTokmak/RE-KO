@@ -96,7 +96,12 @@ async fn execute(
             1,
             |_| Ok(()),
         )?);
-        for id in world.area_targets(center, radius, session.character.nation()) {
+        for id in world.area_targets(
+            center,
+            radius,
+            session.character.nation(),
+            session.event_room,
+        ) {
             let _ = world.curse(
                 id,
                 center,

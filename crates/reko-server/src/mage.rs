@@ -340,7 +340,12 @@ async fn execute(
         if !launched {
             paid = Some(pay(lobby, account, session, spell)?);
         }
-        for id in world.area_targets(center, radius, session.character.nation()) {
+        for id in world.area_targets(
+            center,
+            radius,
+            session.character.nation(),
+            session.event_room,
+        ) {
             if let Ok(hit) = world.hit_owned(
                 id,
                 make_attack(center, (radius - 2.0).max(0.0)),

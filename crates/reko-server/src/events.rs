@@ -286,6 +286,9 @@ pub(crate) fn waves_from_rows(
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
+    /// Server-wide announcement shown at the top of every player's screen
+    /// (1453 `Announcement`, chat type 8).
+    Announce(String),
     /// Native notice to everyone, a zone and/or a nation.
     Notice {
         zone: Option<u8>,
@@ -380,6 +383,17 @@ pub(crate) enum Action {
         names: Vec<String>,
         items: Vec<(u32, u32)>,
     },
+}
+
+fn announce(text: impl Into<String>) -> Action {
+    Action::Announce(text.into())
+}
+
+/// Server-wide announcements before a scheduled start (owner rule).
+const PRE_START_MINUTES: [i64; 3] = [10, 5, 1];
+
+fn minutes(n: i64) -> String {
+    format!("{n} minute{}", if n == 1 { "" } else { "s" })
 }
 
 fn notice(text: impl Into<String>) -> Action {
@@ -715,10 +729,38 @@ impl Controller {
                 let t = at - Duration::seconds(offset);
                 last < t && t <= now
             };
+            // Owner rule: every event is announced 10, 5 and 1 minute before
+            // its scheduled start (Border Defence War: before sign-up opens).
+            let ahead = PRE_START_MINUTES
+                .into_iter()
+                .find(|m| crossed(m * 60))
+                .filter(|_| match entry.rule {
+                    // One war at a time, whichever kind.
+                    Rule::War(_) => self.war.is_none(),
+                    _ => !self.running(entry.kind),
+                });
+            if let Some(m) = ahead {
+                let text = match &entry.rule {
+                    Rule::Temple(rule) => format!(
+                        "The Forgotten Temple Event for level {}~{} will start at {} (in {}).",
+                        rule.level_min,
+                        rule.level_max,
+                        entry.time.format("%H:%M"),
+                        minutes(m)
+                    ),
+                    Rule::War(_) => {
+                        format!("The {} commences in {}.", entry.kind.title(), minutes(m))
+                    }
+                    Rule::Siege(_) => format!("The Castle Siege War begins in {}.", minutes(m)),
+                    Rule::Bdw => format!("Border Defence War sign-up opens in {}.", minutes(m)),
+                };
+                self.push(announce(text));
+            }
             match &entry.rule {
                 Rule::Temple(rule) => {
-                    if (crossed(300) || crossed(20)) && self.temple.is_none() {
-                        self.push(notice(format!(
+                    // Known 1453 behavior: a last reminder 20 s before the gate.
+                    if crossed(20) && self.temple.is_none() {
+                        self.push(announce(format!(
                             "The Forgotten Temple Event for level {}~{} will start at {}.",
                             rule.level_min,
                             rule.level_max,
@@ -732,11 +774,6 @@ impl Controller {
                     }
                 }
                 Rule::War(rule) => {
-                    if crossed(300) && self.war.is_none() {
-                        self.push(notice(
-                            "There are 5 minutes remaining until the war commences.",
-                        ));
-                    }
                     if crossed(0) {
                         let zone = rotation(rule, date);
                         if let Err(error) = self.start_war(entry.kind, rule.clone(), zone, now) {
@@ -752,9 +789,6 @@ impl Controller {
                     }
                 }
                 Rule::Bdw => {
-                    if crossed(300) && self.bdw.is_none() {
-                        self.push(notice("Border Defence War sign-up opens in 5 minutes."));
-                    }
                     if crossed(0)
                         && let Err(error) = self.start_bdw(now)
                     {

@@ -1071,7 +1071,7 @@ async fn operator_chat_broadcasts_across_zones_and_mutes_before_chat_or_shout_co
                 .remove(&target_id)
                 .unwrap()
                 .iter()
-                .any(|p| p == &crate::operator_chat::notice(b"[Server] First test"))
+                .any(|p| p == &crate::operator_chat::announcement(b"First test"))
         );
         assert!(
             !h.queues

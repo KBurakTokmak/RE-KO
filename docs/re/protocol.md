@@ -151,3 +151,17 @@ For a rejected pickup with a full bag, send 26/7. Original 1453's 26/0
 handler checks for a free bag slot at 004FED69 and can write through a stale
 loot slot at 004FEDBF when the bag is full. The 26/7 handler at 004FF886
 displays the full-inventory message without touching the selected loot slot.
+
+## Chat notices and announcements
+
+`WIZ_CHAT` (`0x10`) server messages are `type:u8 nation:u8 sender:i16
+name_len:u8 name msg_len:u16 msg`; RE-KO sends nation 0, sender -1 and no name.
+Type 7 (`PUBLIC_CHAT`) is a yellow notice line in the chat log. Type 8
+(`WAR_SYSTEM_CHAT`) is the server announcement: the client draws it in bold at
+the top of the screen (Open-KO `GameProcMain` hands type 8 to its war-message
+display instead of the chat log). Known 1453 server behavior sends event
+announcements (`Announcement`, default type 8) and GM announcements as type 8
+wrapped in the `IDP_ANNOUNCEMENT` text `#### NOTICE : %s ####`. RE-KO uses it
+for `op announce`, event pre-start announcements and Border Defence War
+sign-up; other event notices stay type 7. Native rendering in the 1453 client
+is still to be confirmed in game.

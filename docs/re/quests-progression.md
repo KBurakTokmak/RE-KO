@@ -74,6 +74,15 @@ drive live counters. Accepting another quest cannot overwrite existing counts;
 completion, abandonment and reaccept reset only that quest. Each kill advances
 all matching accepted quests independently up to their source requirements.
 
+Kill credit and monster XP wait in memory (`World.quest_kills`/`experience`)
+until the owner's session tick saves them, about once a second. A failed save
+is requeued and retried (at most 256 pending per character, oldest dropped).
+Logout applies the character's pending XP and kills before the final save. Kills
+credited to an offline character (for example a damage-over-time kill after
+logout) are written straight to its save by a once-a-second pass; offline XP is
+dropped, as 1453 gives XP only to players present near the kill. Remaining
+window: a crash or restart within that second of a kill loses its credit.
+
 The native client has one counter context. Select each changed quest using
 640901 with its previous counts, then640902 for its increment. NPC dialogs
 select the viewed quest; login selects the first active monster quest. Server

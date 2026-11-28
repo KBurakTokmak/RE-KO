@@ -146,6 +146,8 @@ pub(crate) async fn run(lobby: std::sync::Arc<Lobby>) {
     loop {
         interval.tick().await;
         tick(&lobby, chrono::Local::now().naive_local());
+        // Not an event duty, but the same once-a-second server pass.
+        crate::quest_rewards::settle_offline(&lobby);
     }
 }
 
@@ -167,6 +169,7 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
                 key: p.s.character.name.to_ascii_lowercase(),
                 zone: p.s.position.zone,
                 room: p.s.event_room,
+                level: p.s.progress.level,
                 ready: p.s.entered && !p.s.zone_loading && p.s.skills.hp > 0,
             })
             .collect();
@@ -268,6 +271,11 @@ fn publish(lobby: &Lobby, gates: Gates) {
 pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
     for action in actions {
         let result = match action.clone() {
+            Action::Announce(text) => {
+                let packet = crate::operator_chat::announcement(&latin(&text));
+                send_where(lobby, &packet, |_| true);
+                Ok(())
+            }
             Action::Notice { zone, nation, text } => {
                 notice(lobby, zone, nation, &text);
                 Ok(())
@@ -637,8 +645,20 @@ pub(crate) fn bdw_chat(lobby: &Lobby, s: &Session, text: &[u8]) -> Option<Vec<u8
     {
         return None;
     }
-    // Without a running Border Defence War the word is ordinary chat.
-    lobby.social.lock().unwrap().events.gates.bdw.as_ref()?;
+    // Outside the sign-up window (no event, or rooms already fighting) the
+    // word is ordinary chat; the queue exists only while sign-up is open.
+    let signup = lobby
+        .social
+        .lock()
+        .unwrap()
+        .events
+        .gates
+        .bdw
+        .as_ref()?
+        .signup;
+    if !signup {
+        return None;
+    }
     let reply = lobby.events.lock().unwrap().bdw_toggle(
         &s.character.name.to_ascii_lowercase(),
         &s.character.name,
@@ -1048,6 +1068,10 @@ pub(crate) fn session_tick(
             )?;
             destination
         };
+        // Entering a room leaves any party, like a 1453 zone change, so party
+        // chat and member lists never join two rooms or a room and outside
+        // (travel::begin does this too, but only for a zone change).
+        crate::party::zone_leave(&mut lobby.social.lock().unwrap(), s.player_id);
         s.event_room = room;
         tracing::info!(character=%s.character.name, room, "Border Defence War entry");
         return Ok(vec![crate::travel::begin(lobby, s, destination)]);

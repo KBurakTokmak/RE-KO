@@ -12,7 +12,7 @@ the same text is sent as ordinary chat. Details and evidence are in
 | --- | --- | --- |
 | `op players` | `op players [page]` | Private online roster, five names per page, with zone |
 | `op kick` | `op kick <name>` | Disconnect a character; the account can sign in again |
-| `op announce` | `op announce <text>` | Server notice to every player in all zones |
+| `op announce` | `op announce <text>` | Server announcement (`WIZ_CHAT` type 8, `#### NOTICE : text ####`, top of the screen) to every player in all zones |
 | `op mute` | `op mute <name> <1-60>` | Mute the character's account for N minutes |
 | `op unmute` | `op unmute <name>` | Remove a mute |
 | `op invade` | `op invade <zone> on\|off` | Make a zone's guards and towers attack enemy-nation players |

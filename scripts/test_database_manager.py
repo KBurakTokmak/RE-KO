@@ -336,6 +336,31 @@ class DatabaseTests(unittest.TestCase):
                              "no Border Defence War schedule ships")
             self.assertEqual(db.execute("SELECT password FROM lobby_accounts").fetchone()[0], 'secret')
 
+    def test_border_defence_owner_rules_update_only_shipped_rows(self):
+        rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
+        bracket = "SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?"
+        with manager.connect(self.save) as db:
+            manager.border_defence(db, self.historical, None)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=3",
+                       (json.dumps(dict(manager.BDW_BRACKETS[3], monument_hp=1234), sort_keys=True),))
+            db.execute("INSERT INTO world_reference_rules VALUES('EVENT_SCHEDULE',7,'{\"event\": \"temple\"}')")
+            for _ in range(2):
+                manager.border_defence_owner(db, self.historical, None)
+            data = json.loads(db.execute(rule).fetchone()[0])
+            self.assertEqual((data["signup_minutes"], data["signup_reminder_minutes"], data["win_item"],
+                              data["participation_np"], data["win_np"]), (10, 5, 379154000, 75, 0))
+            self.assertEqual(json.loads(db.execute(bracket, (1,)).fetchone()[0])["win_np"], 250)
+            self.assertEqual(json.loads(db.execute(bracket, (2,)).fetchone()[0])["win_np"], 300)
+            edited = json.loads(db.execute(bracket, (3,)).fetchone()[0])
+            self.assertEqual((edited["monument_hp"], edited.get("win_np")), (1234, None), "owner edits are kept")
+            schedule = {r[0]: json.loads(r[1]) for r in db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE'")}
+            self.assertEqual(schedule[6], dict(event="bdw", days="daily", time="12:00", enabled=True))
+            self.assertEqual(schedule[7], {"event": "temple"}, "an existing owner row is kept")
+            # An owner-edited rule row is kept too.
+            db.execute("UPDATE world_reference_rules SET data='{}' WHERE table_name='BDW_RULE'")
+            manager.border_defence_owner(db, self.historical, None)
+            self.assertEqual(db.execute(rule).fetchone()[0], '{}')
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])

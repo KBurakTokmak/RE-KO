@@ -1558,21 +1558,8 @@ async fn tick_character(
         for credit in world.take_experience(&session.character.name) {
             quest_rewards::monster(sock, peer, lobby, account, session, &credit).await;
         }
-        for prototype in world.take_quest_kills(&session.character.name) {
-            let result = quests::kill(
-                &lobby.db.lock().unwrap(),
-                account,
-                session.character.slot,
-                prototype,
-            );
-            match result {
-                Ok(packets) => {
-                    for packet in packets {
-                        send_response(sock, peer, &None, &packet, "QUEST_MONSTER_PROGRESS").await;
-                    }
-                }
-                Err(error) => tracing::error!(%error,"quest kill progress could not be saved"),
-            }
+        for packet in quest_rewards::quest_kills(lobby, account, session) {
+            send_response(sock, peer, &None, &packet, "QUEST_MONSTER_PROGRESS").await;
         }
     }
     let recovery_due = now >= session.next_regen;
@@ -2037,6 +2024,13 @@ async fn handle_game_client(mut sock: TcpStream, peer: SocketAddr, lobby: Arc<lo
     };
     if kicked {
         tracing::info!(%peer, "closing game connection at operator request");
+    }
+    if let (Some(session), Some(account)) = (
+        world.as_mut(),
+        lease.as_ref().map(lobby::AccountLease::name),
+    ) {
+        // Pending kill credit is saved before the final flush.
+        quest_rewards::settle_logout(&lobby, account, session);
     }
     if let (Some(session), Some(account)) = (
         world.as_ref().filter(|s| s.entered),

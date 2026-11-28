@@ -56,9 +56,23 @@ fn presence(names: &[(&str, u16)]) -> Vec<Presence> {
             key: (*key).into(),
             zone: if *room == 0 { 21 } else { BDW_ZONE },
             room: *room,
+            level: 75,
             ready: true,
         })
         .collect()
+}
+
+/// Presence at each queued player's bracket (others at level 75).
+fn queued(c: &Controller, names: &[(&str, u16)]) -> Vec<Presence> {
+    let mut online = presence(names);
+    if let Some(bdw) = &c.bdw {
+        for p in &mut online {
+            if let Some(s) = bdw.queue.iter().find(|s| s.key == p.key) {
+                p.level = bdw.rule.brackets[s.bracket].level_min;
+            }
+        }
+    }
+    online
 }
 
 fn room_notices(actions: &[Action], room: u16) -> Vec<String> {
@@ -71,13 +85,14 @@ fn room_notices(actions: &[Action], room: u16) -> Vec<String> {
         .collect()
 }
 
+/// NP rewards (names, NP); winners' chests are checked separately.
 fn rewards(actions: &[Action]) -> Vec<(Vec<String>, u32)> {
     actions
         .iter()
         .filter_map(|a| match a {
             Action::BdwReward { names, items, .. } => {
-                assert_eq!(items[0].0, NATIONAL_POINTS);
-                Some((names.clone(), items[0].1))
+                let np = items.iter().find(|(id, _)| *id == NATIONAL_POINTS)?;
+                Some((names.clone(), np.1))
             }
             _ => None,
         })
@@ -92,10 +107,10 @@ fn fighting() -> (Controller, u16) {
         join(&mut c, name, nation, 75);
     }
     let all = ["k1", "k2", "e1", "e2"];
-    c.bdw_observe(&presence(&all.map(|n| (n, 0))), &[]);
+    c.bdw_observe(&queued(&c, &all.map(|n| (n, 0))), &[]);
     let formed = run(&mut c, 0, 300);
     let room = rooms(&formed)[0].0;
-    c.bdw_observe(&presence(&all.map(|n| (n, room))), &[]);
+    c.bdw_observe(&queued(&c, &all.map(|n| (n, room))), &[]);
     let started = run(&mut c, 300, 330);
     assert!(started.contains(&Action::BdwSpawn {
         room,
@@ -200,7 +215,7 @@ fn bracket_queues_form_rooms_and_tell_the_unmatched() {
     join(&mut c, "gone", 1, 55);
     names.retain(|n| n != "gone");
     let online: Vec<(&str, u16)> = names.iter().map(|n| (n.as_str(), 0)).collect();
-    c.bdw_observe(&presence(&online), &[]);
+    c.bdw_observe(&queued(&c, &online), &[]);
     let status = c.command("status", at(10));
     assert!(status[0].contains("70-80 K14/E15"), "{status:?}");
     assert!(status[0].contains("50-59 K2/E1"), "{status:?}");
@@ -240,7 +255,7 @@ fn nobody_matched_cancels_the_run() {
     let mut c = controller();
     c.start_bdw(at(0)).unwrap();
     join(&mut c, "alone", 1, 75);
-    c.bdw_observe(&presence(&[("alone", 0)]), &[]);
+    c.bdw_observe(&queued(&c, &[("alone", 0)]), &[]);
     let actions = run(&mut c, 0, 301);
     assert!(rooms(&actions).is_empty());
     assert!(actions.contains(&Action::Despawn(EventTag::Bdw)));
@@ -278,13 +293,14 @@ fn destroying_the_enemy_monument_wins_and_rewards_the_room() {
         rewards(&actions),
         vec![
             (vec!["k1".into(), "k2".into()], 200),
-            (vec!["k1".into(), "k2".into(), "e1".into(), "e2".into()], 50)
-        ]
+            (vec!["e1".into(), "e2".into()], 50)
+        ],
+        "winners get the victory NP, losers who stayed the participation NP"
     );
     assert!(!c.gates().bdw_fighting(room), "PvP ends with the result");
     // Released after the result countdown, then the run closes.
     let all = ["k1", "k2", "e1", "e2"];
-    c.bdw_observe(&presence(&all.map(|n| (n, room))), &[]);
+    c.bdw_observe(&queued(&c, &all.map(|n| (n, room))), &[]);
     let later = run(&mut c, 341, 362);
     assert!(later.contains(&Action::BdwRelease {
         names: all.map(String::from).to_vec()
@@ -336,7 +352,10 @@ fn leavers_are_out_and_an_empty_side_loses() {
     let (mut c, room) = fighting();
     // A disconnect is out for good, even if the name comes back online.
     c.bdw_observe(
-        &presence(&[("k1", room), ("k2", room), ("e1", room), ("e2", room)]),
+        &queued(
+            &c,
+            &[("k1", room), ("k2", room), ("e1", room), ("e2", room)],
+        ),
         &["e1".into()],
     );
     let actions = c.take_actions();
@@ -344,12 +363,12 @@ fn leavers_are_out_and_an_empty_side_loses() {
         names: vec!["e1".into()]
     }));
     // Leaving zone 84 after arriving is out as well; the team plays short.
-    c.bdw_observe(&presence(&[("k1", room), ("k2", 0), ("e2", room)]), &[]);
+    c.bdw_observe(&queued(&c, &[("k1", room), ("k2", 0), ("e2", room)]), &[]);
     assert!(c.take_actions().contains(&Action::BdwRelease {
         names: vec!["k2".into()]
     }));
     assert!(c.gates().bdw_fighting(room));
-    c.bdw_observe(&presence(&[("k1", room)]), &[]);
+    c.bdw_observe(&queued(&c, &[("k1", room)]), &[]);
     let actions = run(&mut c, 330, 331);
     assert!(actions.contains(&Action::BdwResult {
         room,
@@ -358,7 +377,8 @@ fn leavers_are_out_and_an_empty_side_loses() {
     }));
     assert_eq!(
         rewards(&actions),
-        vec![(vec!["k1".into()], 200), (vec!["k1".into()], 50)]
+        vec![(vec!["k1".into()], 200)],
+        "leavers get nothing"
     );
 }
 
@@ -370,13 +390,13 @@ fn players_who_never_arrive_are_out_at_the_fight_start() {
         join(&mut c, name, nation, 55);
     }
     c.bdw_observe(
-        &presence(&[("k1", 0), ("e1", 0), ("e2", 0), ("k2", 0)]),
+        &queued(&c, &[("k1", 0), ("e1", 0), ("e2", 0), ("k2", 0)]),
         &[],
     );
     let room = rooms(&run(&mut c, 0, 300))[0].0;
     // e2 is still elsewhere at the fight start; k2 never arrives either.
     c.bdw_observe(
-        &presence(&[("k1", room), ("e1", room), ("e2", 0), ("k2", 0)]),
+        &queued(&c, &[("k1", room), ("e1", room), ("e2", 0), ("k2", 0)]),
         &[],
     );
     let actions = run(&mut c, 300, 330);
@@ -404,13 +424,16 @@ fn operator_start_advance_result_status_and_stop() {
         join(&mut c, name, nation, 65);
     }
     c.bdw_observe(
-        &presence(&[("k1", 0), ("e1", 0), ("k2", 0), ("e2", 0)]),
+        &queued(&c, &[("k1", 0), ("e1", 0), ("k2", 0), ("e2", 0)]),
         &[],
     );
     assert!(c.command("advance bdw", at(5))[0].contains("rooms form"));
     let room = rooms(&c.tick(at(6)))[0].0;
     c.bdw_observe(
-        &presence(&[("k1", room), ("e1", room), ("k2", room), ("e2", room)]),
+        &queued(
+            &c,
+            &[("k1", room), ("e1", room), ("k2", room), ("e2", room)],
+        ),
         &[],
     );
     assert!(c.command("advance bdw", at(7))[0].contains("start on the next tick"));
@@ -458,7 +481,7 @@ fn a_scheduled_row_opens_sign_up() {
     let actions = run(&mut c, 0, 600);
     assert!(
         actions.iter().any(
-            |a| matches!(a, Action::Notice { text, .. } if text.contains("opens in 5 minutes"))
+            |a| matches!(a, Action::Announce(text) if text == "Border Defence War sign-up opens in 5 minutes.")
         )
     );
     assert!(c.gates().bdw.unwrap().signup);
@@ -491,7 +514,7 @@ fn event_zones_cannot_sign_up_and_unready_players_are_not_matched() {
     for (name, nation) in [("k1", 1), ("e1", 2), ("e2", 2)] {
         join(&mut c, name, nation, 75);
     }
-    // e1 is loading at the close: e2 takes the slot and e1 is unmatched.
+    // e1 is loading at the close: e2 takes the slot and e1 leaves the queue.
     let mut online = presence(&[("k1", 0), ("e1", 0), ("e2", 0)]);
     online[1].ready = false;
     c.bdw_observe(&online, &[]);
@@ -499,6 +522,101 @@ fn event_zones_cannot_sign_up_and_unready_players_are_not_matched() {
     assert_eq!(rooms(&actions)[0].1, ["k1", "e2"]);
     assert!(actions.contains(&Action::BdwTell {
         names: vec!["e1".into()],
+        text: "You could not enter the Border Defence War (busy in another activity, dead or loading) and left the queue."
+            .into()
+    }));
+}
+
+#[test]
+fn players_busy_in_protected_zones_are_dropped_not_pulled_out() {
+    let mut c = controller();
+    c.start_bdw(at(0)).unwrap();
+    for zone in [55, 48, 61, 64, 69, 81, 82, 83, 85, BDW_ZONE] {
+        assert!(
+            c.bdw_toggle("busy", "busy", 1, 75, false, zone, true)
+                .contains("right now"),
+            "{zone}"
+        );
+    }
+    // Delos is ordinary until a Castle Siege runs.
+    assert!(
+        c.bdw_toggle("delos", "delos", 1, 75, false, 30, true)
+            .contains("joined")
+    );
+    c.start_siege(
+        crate::events::SiegeRule {
+            countdown_s: 600,
+            duration_s: 3600,
+        },
+        at(0),
+    )
+    .unwrap();
+    assert!(
+        c.bdw_toggle("delos", "delos", 1, 75, false, 30, true)
+            .contains("left")
+    );
+    assert!(
+        c.bdw_toggle("delos", "delos", 1, 75, false, 30, true)
+            .contains("right now")
+    );
+    // Queued in Moradon, then entered the Chaos Dungeon, MSS or Delos (siege).
+    let signups = [
+        ("k1", 1),
+        ("k2", 1),
+        ("k3", 1),
+        ("e1", 2),
+        ("e2", 2),
+        ("e3", 2),
+    ];
+    for (name, nation) in signups {
+        join(&mut c, name, nation, 75);
+    }
+    let mut online = presence(&signups.map(|(n, _)| (n, 0)));
+    online[0].zone = 85;
+    online[1].zone = 81;
+    online[3].zone = 30;
+    c.bdw_observe(&online, &[]);
+    let actions = run(&mut c, 0, 300);
+    assert_eq!(rooms(&actions), vec![(1, vec!["k3".into(), "e2".into()])]);
+    assert!(actions.contains(&Action::BdwTell {
+        names: vec!["k1".into(), "k2".into(), "e1".into()],
+        text: "You could not enter the Border Defence War (busy in another activity, dead or loading) and left the queue."
+            .into()
+    }));
+    let assigned: Vec<String> = rooms(&actions).into_iter().flat_map(|r| r.1).collect();
+    assert!(
+        !assigned
+            .iter()
+            .any(|n| ["k1", "k2", "e1"].contains(&n.as_str()))
+    );
+}
+
+#[test]
+fn level_changes_move_the_queue_bracket_until_sign_up_closes() {
+    let mut c = controller();
+    c.start_bdw(at(0)).unwrap();
+    join(&mut c, "k59", 1, 59);
+    join(&mut c, "e65", 2, 65);
+    join(&mut c, "k80", 1, 80);
+    join(&mut c, "e80", 2, 80);
+    let mut online = presence(&[("k59", 0), ("e65", 0), ("k80", 0), ("e80", 0)]);
+    online[0].level = 60;
+    online[1].level = 65;
+    online[2].level = 81;
+    online[3].level = 80;
+    c.bdw_observe(&online, &[]);
+    let told = c.take_actions();
+    assert!(told.contains(&Action::BdwTell {
+        names: vec!["k59".into()],
+        text: "Your level changed: you are now queued for levels 60-69.".into()
+    }));
+    assert!(told.iter().any(|a| matches!(a,
+        Action::BdwTell { names, text } if names == &["k80"] && text.contains("no longer qualifies"))));
+    let actions = run(&mut c, 0, 300);
+    // k59 (now 60) meets e65 in 60-69; k80 left, so e80 is unmatched.
+    assert_eq!(rooms(&actions), vec![(1, vec!["k59".into(), "e65".into()])]);
+    assert!(actions.contains(&Action::BdwTell {
+        names: vec!["e80".into()],
         text: "No Border Defence War opponent was available for you this time. Nothing was charged."
             .into()
     }));
@@ -510,9 +628,9 @@ fn a_side_that_never_arrived_gives_no_victory_bonus() {
     c.start_bdw(at(0)).unwrap();
     join(&mut c, "k1", 1, 75);
     join(&mut c, "e1", 2, 75);
-    c.bdw_observe(&presence(&[("k1", 0), ("e1", 0)]), &[]);
+    c.bdw_observe(&queued(&c, &[("k1", 0), ("e1", 0)]), &[]);
     let room = rooms(&run(&mut c, 0, 300))[0].0;
-    c.bdw_observe(&presence(&[("k1", room), ("e1", 0)]), &[]);
+    c.bdw_observe(&queued(&c, &[("k1", room), ("e1", 0)]), &[]);
     let actions = run(&mut c, 300, 330);
     assert!(actions.contains(&Action::BdwResult {
         room,
@@ -520,6 +638,116 @@ fn a_side_that_never_arrived_gives_no_victory_bonus() {
         native: true
     }));
     assert_eq!(rewards(&actions), vec![(vec!["k1".into()], 50)]);
+}
+
+#[test]
+fn owner_rewards_schedule_and_registration_announcements() {
+    let mut rule = parse_rule(
+        r#"{"signup_minutes":10,"signup_reminder_minutes":5,"prepare_seconds":30,"fight_minutes":20,"result_seconds":20,"room_size":8,"win_np":0,"win_item":379154000,"participation_np":75}"#,
+        [
+            r#"{"level_min":50,"level_max":59,"monument_hp":50000,"win_np":250}"#,
+            r#"{"level_min":60,"level_max":69,"monument_hp":80000,"win_np":300}"#,
+            r#"{"level_min":70,"level_max":80,"monument_hp":120000,"win_np":400}"#,
+        ],
+    )
+    .unwrap();
+    assert!(
+        parse_rule(
+            r#"{"signup_minutes":5,"signup_reminder_minutes":5}"#,
+            [r#"{"level_min":50,"level_max":59,"monument_hp":1}"#]
+        )
+        .is_err(),
+        "the reminder falls inside sign-up"
+    );
+    rule.native_ui = false;
+    let mut c = Controller {
+        bdw_rule: Some(rule),
+        ..Controller::default()
+    };
+    for time in ["12:00", "19:30"] {
+        c.schedule.push(
+            parse_entry(
+                6,
+                &format!(r#"{{"event":"bdw","days":"daily","time":"{time}"}}"#),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+    }
+    let start = at(0) - Duration::hours(8) - Duration::minutes(15); // 11:45
+    c.tick(start);
+    let mut actions = Vec::new();
+    for s in 1..=(15 * 60 + 6 * 60) {
+        actions.extend(c.tick(start + Duration::seconds(s)));
+        if s == 15 * 60 + 60 {
+            for (name, nation, level) in [("k", 1, 55), ("e", 2, 55), ("k2", 1, 75), ("e2", 2, 79)]
+            {
+                assert!(join(&mut c, name, nation, level).contains("joined"));
+            }
+        }
+    }
+    let announced: Vec<String> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Announce(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        announced,
+        [
+            "Border Defence War sign-up opens in 10 minutes.",
+            "Border Defence War sign-up opens in 5 minutes.",
+            "Border Defence War sign-up opens in 1 minute.",
+            "Border Defence War sign-up is open for 10 minutes (levels 50-59, 60-69, 70-80). Type bdw to join or leave.",
+            "Border Defence War sign-up closes in 5 minutes (levels 50-59, 60-69, 70-80). Type bdw to join.",
+        ]
+    );
+    assert!(
+        c.gates().bdw.unwrap().signup,
+        "registration lasts 10 minutes"
+    );
+    let names = [("k", 0), ("e", 0), ("k2", 0), ("e2", 0)];
+    c.bdw_observe(&queued(&c, &names), &[]);
+    let close = start + Duration::minutes(25);
+    let formed = rooms(
+        &(1..=5)
+            .flat_map(|s| c.tick(close + Duration::seconds(s - 5)))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(formed.len(), 2);
+    let (low, high) = (formed[0].0, formed[1].0);
+    let placed: Vec<(&str, u16)> = vec![("k", low), ("e", low), ("k2", high), ("e2", high)];
+    c.bdw_observe(&queued(&c, &placed), &[]);
+    c.tick(close + Duration::seconds(31));
+    c.bdw_set_monuments(low, &[(30001, 1), (30002, 2)]);
+    c.bdw_set_monuments(high, &[(30003, 1), (30004, 2)]);
+    c.bdw_monument_destroyed(30002, close + Duration::seconds(32));
+    c.command(
+        &format!("result bdw {high} draw"),
+        close + Duration::seconds(32),
+    );
+    type Reward = (Vec<String>, Vec<(u32, u32)>);
+    let rewarded: Vec<Reward> = c
+        .take_actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::BdwReward { names, items, .. } => Some((names, items)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rewarded,
+        vec![
+            (
+                vec!["k".into()],
+                vec![(379154000, 1), (NATIONAL_POINTS, 250)]
+            ),
+            (vec!["e".into()], vec![(NATIONAL_POINTS, 75)]),
+            (vec!["k2".into(), "e2".into()], vec![(NATIONAL_POINTS, 75)]),
+        ],
+        "winners: Red Treasure Chest and bracket NP; losers and draws: 75 NP"
+    );
 }
 
 // ------------------------------------------------------------- runtime
@@ -674,6 +902,15 @@ fn monuments_are_per_room_and_immune_to_their_own_side() {
     expected.sort_unstable();
     assert_eq!(room_1, expected);
     assert_eq!(ids(2), vec![elmo_2]);
+    let area = |nation: u8, room: u16| -> Vec<u16> {
+        world
+            .area_targets(karus.position, 20.0, nation, room)
+            .into_iter()
+            .filter(|id| [elmo_1, karus_1, elmo_2].contains(id))
+            .collect()
+    };
+    assert_eq!(area(1, 1), expected, "area skills see only the own room");
+    assert_eq!(area(1, 2), vec![elmo_2]);
     assert!(!world.visible_from(elmo_2, karus.position, 1));
     assert!(
         world.visible_from(elmo_2, karus.position, 0),
@@ -778,6 +1015,15 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
         "without a running event the word is ordinary chat"
     );
     assert!(crate::event_runtime::bdw_chat(&lobby, &k, b"bdwx").is_none());
+    // A Karus party member who stays outside.
+    let mut mate = crate::social::tests::player(&lobby, "livemate", 1, 75);
+    place(&mut mate, 21, 0);
+    crate::social::synchronize(&lobby, "livemate", &mut mate);
+    {
+        let mut hub = lobby.social.lock().unwrap();
+        hub.parties
+            .insert(k.player_id, vec![k.player_id, mate.player_id]);
+    }
     open(&lobby);
     assert!(reply(&k).contains("joined"));
     assert!(reply(&e).contains("joined"));
@@ -799,9 +1045,21 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
             .unwrap()
             .is_empty()
     );
+    {
+        let hub = lobby.social.lock().unwrap();
+        assert!(
+            hub.party(k.player_id).is_none(),
+            "room entry leaves the party"
+        );
+        assert!(hub.party(mate.player_id).is_none());
+    }
     crate::event_runtime::tick(&lobby, at(301));
     crate::event_runtime::tick(&lobby, at(330));
     assert!(lobby.social.lock().unwrap().events.gates.bdw_fighting(1));
+    assert!(
+        crate::event_runtime::bdw_chat(&lobby, &spare, b"bdw").is_none(),
+        "after sign-up closes the word is ordinary chat"
+    );
     {
         let hub = lobby.social.lock().unwrap();
         assert!(crate::pvp::is_hostile(&hub, &k, &e));
@@ -873,14 +1131,7 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(
-        queued,
-        vec![
-            ("livee".into(), 50),
-            ("livek".into(), 50),
-            ("livek".into(), 200)
-        ]
-    );
+    assert_eq!(queued, vec![("livee".into(), 50), ("livek".into(), 200)]);
     // After the result countdown both leave zone 84 for their homeland.
     crate::event_runtime::tick(&lobby, at(353));
     for (name, s, home) in [("livek", &mut k, 1), ("livee", &mut e, 2)] {

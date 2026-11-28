@@ -353,7 +353,7 @@ fn players_cannot_hit_area_debuff_or_validate_guards() {
     assert!(world.reflect(GUARD, POST, 1000, 1, "P").is_err());
     assert!(world.validate(GUARD, POST, 5.0, 2).is_err());
     assert!(world.position_if_valid(GUARD, POST, 5.0, 2).is_err());
-    assert!(!world.area_targets(POST, 50.0, 2).contains(&GUARD));
+    assert!(!world.area_targets(POST, 50.0, 2, 0).contains(&GUARD));
     let curse = Curse {
         category: 2,
         percent: 50,
@@ -488,9 +488,9 @@ fn enemy_players_kill_guards_only_where_guards_attack_players_without_rewards() 
         "same-nation players never hit their guards"
     );
     assert!(world.validate(GUARD, ardream, 5.0, 1).is_err());
-    assert!(!world.area_targets(ardream, 50.0, 1).contains(&GUARD));
+    assert!(!world.area_targets(ardream, 50.0, 1, 0).contains(&GUARD));
     assert!(world.validate(GUARD, ardream, 5.0, 2).is_ok());
-    assert!(world.area_targets(ardream, 50.0, 2).contains(&GUARD));
+    assert!(world.area_targets(ardream, 50.0, 2, 0).contains(&GUARD));
     assert!(world.reflectable(GUARD, 2) && !world.reflectable(GUARD, 1));
     world.stun(GUARD, 10000, 1);
     assert_eq!(world.inner.lock().unwrap().mobs[&GUARD].stunned_until, 0);

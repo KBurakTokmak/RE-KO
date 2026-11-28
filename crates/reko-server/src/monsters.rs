@@ -1062,6 +1062,28 @@ struct Inner {
     rng: u64,
 }
 
+/// Most pending credits kept per character while saving keeps failing.
+const MAX_PENDING_CREDITS: usize = 256;
+
+fn requeue<T>(map: &Mutex<HashMap<String, Vec<T>>>, name: &str, mut items: Vec<T>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut map = map.lock().unwrap();
+    let entry = map.entry(name.to_owned()).or_default();
+    items.append(entry);
+    let excess = items.len().saturating_sub(MAX_PENDING_CREDITS);
+    if excess > 0 {
+        tracing::warn!(
+            character = name,
+            excess,
+            "pending credit limit reached; oldest dropped"
+        );
+        items.drain(..excess);
+    }
+    *entry = items;
+}
+
 pub(crate) struct World {
     pub social: Option<std::sync::Arc<Mutex<crate::social::Hub>>>,
     bosses: Mutex<Option<crate::bosses::Scheduler>>,
@@ -1318,7 +1340,10 @@ impl World {
         }
         Ok(mob.position)
     }
-    pub fn area_targets(&self, center: Position, radius: f32, nation: u8) -> Vec<u16> {
+    /// Living, affectable entities around `center`. Border Defence War
+    /// entities count only for casters of their own `room`; ordinary
+    /// (room 0) entities count for everyone.
+    pub fn area_targets(&self, center: Position, radius: f32, nation: u8, room: u16) -> Vec<u16> {
         let mut ids: Vec<_> = self
             .inner
             .lock()
@@ -1328,6 +1353,7 @@ impl World {
             .filter(|m| {
                 m.hp > 0
                     && m.position.zone == center.zone
+                    && (m.event.room == 0 || m.event.room == room)
                     && self.affectable(m, Some(nation))
                     && f32::from(m.position.x.abs_diff(center.x))
                         .hypot(f32::from(m.position.z.abs_diff(center.z)))
@@ -2234,6 +2260,22 @@ impl World {
             .unwrap()
             .remove(name)
             .unwrap_or_default()
+    }
+    /// Puts quest kills whose save failed back in front of newer credit, so
+    /// the next drain retries them (bounded per character, oldest dropped).
+    pub fn requeue_quest_kills(&self, name: &str, kills: Vec<u16>) {
+        requeue(&self.quest_kills, name, kills);
+    }
+    pub fn requeue_experience(&self, name: &str, credits: Vec<ExperienceCredit>) {
+        requeue(&self.experience, name, credits);
+    }
+    /// Characters with pending quest kills or experience credit.
+    pub fn pending_owners(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.quest_kills.lock().unwrap().keys().cloned().collect();
+        names.extend(self.experience.lock().unwrap().keys().cloned());
+        names.sort_unstable();
+        names.dedup();
+        names
     }
     fn drop(&self, mob: &Mob) -> Option<Vec<u8>> {
         if mob.guarded {

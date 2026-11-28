@@ -65,7 +65,7 @@ fn texts(actions: &[Action]) -> Vec<String> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Notice { text, .. } => Some(text.clone()),
+            Action::Notice { text, .. } | Action::Announce(text) => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -136,7 +136,13 @@ fn scheduler_fires_on_local_time_without_replaying_startup_or_clock_jumps() {
             .iter()
             .filter(|t| t.contains("level 60~80 will start at 22:15"))
             .count(),
-        2
+        3,
+        "5 and 1 minute before, then 20 s: {notices:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Announce(t) if t.ends_with("22:15 (in 1 minute).")))
     );
     assert!(c.running(Kind::Temple));
     assert_eq!(c.gates().temple.unwrap().level_min, 60);
@@ -167,7 +173,7 @@ fn weekly_wars_and_siege_start_only_on_their_days() {
     assert!(
         texts(&actions)
             .iter()
-            .any(|t| t.contains("5 minutes remaining"))
+            .any(|t| t == "The Dark Lunar War commences in 5 minutes.")
     );
     assert!(c.running(Kind::DarkLunar));
     assert_eq!(c.gates().war.unwrap().zone, 63);
@@ -564,9 +570,7 @@ fn scheduler_respects_manual_runs_and_reports_skipped_starts() {
     c.tick(before);
     let actions = run(&mut c, before, at(Weekday::Fri, 20, 0, 0));
     assert!(
-        !texts(&actions)
-            .iter()
-            .any(|t| t.contains("5 minutes remaining")),
+        !texts(&actions).iter().any(|t| t.contains("commences in")),
         "no war pre-start notice while a war runs"
     );
     assert!(
@@ -1183,6 +1187,41 @@ fn controller_loads_migrated_schedule_waves_and_castle_owner() {
     assert_eq!(c.schedule.len(), 3, "invalid rows are skipped");
     assert_eq!(c.waves[&3][0].sid, 2903);
     assert_eq!(c.castle_owner, Some((4, "Keepers".into())));
+    // The rows as updated and added by migration 016-border-defence-owner-rules.
+    db.execute_batch(
+        r#"UPDATE world_reference_rules SET data='{"elmorad_monument": [205, 200], "fight_minutes": 20, "karus_monument": [60, 75], "native_ui": true, "participation_np": 75, "prepare_seconds": 30, "result_seconds": 20, "room_size": 8, "signup_minutes": 10, "signup_reminder_minutes": 5, "win_item": 379154000, "win_np": 0}' WHERE table_name='BDW_RULE';
+           UPDATE world_reference_rules SET data='{"level_max": 80, "level_min": 70, "monument_armor": 500, "monument_hp": 120000, "monument_resistance": 100, "win_np": 400}' WHERE table_name='BDW_BRACKET' AND rule_id=3;
+           DELETE FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE' AND rule_id=6;
+           INSERT INTO world_reference_rules VALUES('EVENT_SCHEDULE',6,'{"days": "daily", "enabled": true, "event": "bdw", "time": "12:00"}');
+           INSERT INTO world_reference_rules VALUES('EVENT_SCHEDULE',7,'{"days": "daily", "enabled": true, "event": "bdw", "time": "19:30"}');"#,
+    )
+    .unwrap();
+    let c = crate::event_runtime::load(&db).unwrap();
+    let bdw = c.bdw_rule.as_ref().unwrap();
+    assert_eq!(
+        (
+            bdw.signup_minutes,
+            bdw.signup_reminder_minutes,
+            bdw.win_item,
+            bdw.participation_np
+        ),
+        (10, 5, 379154000, 75)
+    );
+    assert_eq!(bdw.brackets[2].win_np, Some(400));
+    assert_eq!(bdw.brackets[0].win_np, None);
+    let bdw_rows: Vec<NaiveTime> = c
+        .schedule
+        .iter()
+        .filter(|e| e.kind == Kind::Bdw && e.days.is_empty())
+        .map(|e| e.time)
+        .collect();
+    assert_eq!(
+        bdw_rows,
+        [
+            NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
+            NaiveTime::from_hms_opt(19, 30, 0).unwrap()
+        ]
+    );
 }
 
 #[test]

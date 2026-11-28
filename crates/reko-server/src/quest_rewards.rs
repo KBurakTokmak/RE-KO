@@ -205,8 +205,116 @@ pub(crate) async fn monster(
         }
         Ok(None) => (),
         Err(error) => {
-            tracing::error!(%error,character=%s.character.name,"monster experience persistence failed")
+            tracing::error!(%error,character=%s.character.name,"monster experience persistence failed; retrying");
+            if let Some(world) = &lobby.monsters {
+                world.requeue_experience(&s.character.name, vec![credit.clone()]);
+            }
         }
+    }
+}
+
+/// Applies pending quest kills to the save; returns their progress packets.
+/// Kills whose save fails are requeued for the next drain.
+pub(crate) fn quest_kills(lobby: &crate::lobby::Lobby, account: &str, s: &Session) -> Vec<Vec<u8>> {
+    let Some(world) = &lobby.monsters else {
+        return Vec::new();
+    };
+    let mut packets = Vec::new();
+    let mut failed = Vec::new();
+    for prototype in world.take_quest_kills(&s.character.name) {
+        match crate::quests::kill(
+            &lobby.db.lock().unwrap(),
+            account,
+            s.character.slot,
+            prototype,
+        ) {
+            Ok(progress) => packets.extend(progress),
+            Err(error) => {
+                tracing::error!(%error,character=%s.character.name,prototype,"quest kill progress could not be saved; retrying");
+                failed.push(prototype);
+            }
+        }
+    }
+    world.requeue_quest_kills(&s.character.name, failed);
+    packets
+}
+
+/// Logout: applies the character's pending experience and quest kills before
+/// the final save, so a clean logout never loses credit. Kills that still
+/// fail stay queued and [`settle_offline`] writes them to the save later.
+pub(crate) fn settle_logout(lobby: &crate::lobby::Lobby, account: &str, s: &mut Session) {
+    let Some(world) = &lobby.monsters else {
+        return;
+    };
+    for credit in world.take_experience(&s.character.name) {
+        match apply_monster(lobby, account, s, &credit) {
+            Ok(Some(next)) => *s = next,
+            Ok(None) => (),
+            Err(error) => {
+                tracing::error!(%error,character=%s.character.name,"monster experience at logout could not be saved")
+            }
+        }
+    }
+    quest_kills(lobby, account, s);
+}
+
+/// Credit of characters who are not online (a damage-over-time kill after
+/// logout, or kills requeued at logout). Quest kills are written straight to
+/// the save; experience is dropped, as 1453 gives it only to players present
+/// near the kill. Failed saves stay queued (bounded) for the next pass.
+pub(crate) fn settle_offline(lobby: &crate::lobby::Lobby) {
+    let Some(world) = &lobby.monsters else {
+        return;
+    };
+    let owners = world.pending_owners();
+    if owners.is_empty() {
+        return;
+    }
+    let offline: Vec<String> = {
+        let hub = lobby.social.lock().unwrap();
+        owners
+            .into_iter()
+            .filter(|name| hub.named(name).is_none())
+            .collect()
+    };
+    for name in offline {
+        let dropped = world.take_experience(&name).len();
+        if dropped > 0 {
+            tracing::info!(character=%name,dropped,"experience credit of an offline character dropped");
+        }
+        let kills = world.take_quest_kills(&name);
+        if kills.is_empty() {
+            continue;
+        }
+        let mut failed = Vec::new();
+        {
+            let db = lobby.db.lock().unwrap();
+            let owner = db
+                .query_row(
+                    "SELECT account,slot FROM lobby_characters WHERE name=?1",
+                    [&name],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u8>(1)?)),
+                )
+                .optional();
+            match owner {
+                Ok(Some((account, slot))) => {
+                    for prototype in kills {
+                        if let Err(error) = crate::quests::kill(&db, &account, slot, prototype) {
+                            tracing::error!(%error,character=%name,prototype,"offline quest kill could not be saved; retrying");
+                            failed.push(prototype);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(character=%name,"quest kills of a deleted character dropped")
+                }
+                Err(error) => {
+                    tracing::error!(%error,character=%name,"offline quest kill owner lookup failed; retrying");
+                    failed = kills;
+                }
+            }
+        }
+        world.requeue_quest_kills(&name, failed);
     }
 }
 pub(crate) fn maximum(level: u8) -> anyhow::Result<u32> {
@@ -555,5 +663,61 @@ mod tests {
         state.save(&db, "test", 0).unwrap();
         assert_eq!(load(&db, "test", 0).unwrap(), state.totals);
         assert_eq!(progress::load(&db, "test", 0).unwrap(), state.progress);
+    }
+    #[test]
+    fn pending_quest_kills_retry_on_failure_and_survive_logout_and_offline() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let mut lobby = crate::social::tests::lobby();
+        let mut world = crate::monsters::World::load(&game).unwrap();
+        world.social = Some(lobby.social.clone());
+        lobby.monsters = Some(std::sync::Arc::new(world));
+        let mut s = crate::social::tests::player(&lobby, "QuestKeep", 1, 30);
+        let db = |sql: &str| lobby.db.lock().unwrap().execute_batch(sql).unwrap();
+        db(
+            r#"INSERT INTO world_reference_rules VALUES('QUEST_MONSTER',101,'{"sNum1a":"700","sCount1":"9"}');
+              INSERT INTO character_quests VALUES('QuestKeep',0,101,1);"#,
+        );
+        let world = lobby.monsters.clone().unwrap();
+        let count =
+            || crate::quests::counts(&lobby.db.lock().unwrap(), "QuestKeep", 0, 101).unwrap()[0];
+        // A failed save keeps the credit for the next drain.
+        db("ALTER TABLE character_quest_kills RENAME TO held_kills");
+        world.requeue_quest_kills("QuestKeep", vec![700]);
+        assert!(quest_kills(&lobby, "QuestKeep", &s).is_empty());
+        assert_eq!(world.pending_owners(), ["QuestKeep"]);
+        db("ALTER TABLE held_kills RENAME TO character_quest_kills");
+        assert!(!quest_kills(&lobby, "QuestKeep", &s).is_empty());
+        assert_eq!(count(), 1);
+        // A clean logout applies what is still pending.
+        world.requeue_quest_kills("QuestKeep", vec![700]);
+        settle_logout(&lobby, "QuestKeep", &mut s);
+        assert_eq!(count(), 2);
+        assert!(world.pending_owners().is_empty());
+        // Credit arriving while offline goes straight to the save; offline
+        // experience is dropped.
+        world.requeue_quest_kills("QuestKeep", vec![700, 700]);
+        world.requeue_experience(
+            "QuestKeep",
+            vec![crate::monsters::ExperienceCredit {
+                party: None,
+                prototype: 700,
+                level: 30,
+                position: s.position,
+                damage: 1,
+                total_damage: 1,
+            }],
+        );
+        settle_offline(&lobby);
+        assert_eq!(count(), 2, "online owners are left to their session");
+        lobby.social.lock().unwrap().disconnect(s.player_id);
+        settle_offline(&lobby);
+        assert_eq!(count(), 4);
+        assert!(world.pending_owners().is_empty());
+        // Persistent failures stay bounded.
+        world.requeue_quest_kills("Nobody", vec![1; 300]);
+        assert_eq!(world.take_quest_kills("Nobody").len(), 256);
     }
 }

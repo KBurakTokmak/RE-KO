@@ -24,10 +24,13 @@ countdown/duration). Restart the server after editing.
 | 3 | Lunar War, zones 61/62/64 by ISO week | Friday 20:00, 120 min |
 | 4 | Dark Lunar War, zone 63, levels 35-59 | Thursday 20:00, 120 min |
 | 5 | Castle Siege War (Delos) | Sunday 19:50 countdown, battle 20:00-21:00 |
+| 6, 7 | Border Defence War sign-up, all brackets | daily 12:00 and 19:30 |
 
 Migration `013-siege-schedule` moves an unedited row 5 from 20:00 to 19:50
 (owner decision). Missed ticks fire late; clock jumps over five minutes and
-server startup never replay a start. Pre-start notices are skipped while an
+server startup never replay a start. Every scheduled row is announced 10, 5 and
+1 minute before its time (owner decision; for the Border Defence War before
+sign-up opens). Pre-start announcements are skipped while an
 event of that kind (any war, for war rows) is already running, and a scheduled
 start that cannot run is logged and sent to online operators. **Events are not resumed after a restart** (owner decision):
 players inside closed event zones are moved out on their next tick.
@@ -53,6 +56,9 @@ players inside closed event zones are moved out on their next tick.
   dead and respawns there. If a login relocation fails it is logged and the
   normal eviction still runs after entry.
 - Notices are native type-7 server notices with the 1453 resource texts.
+  Pre-start announcements, Border Defence War sign-up opening and its reminder,
+  and `op announce` are server announcements (`WIZ_CHAT` type 8, see
+  [protocol](protocol.md)) drawn at the top of the screen.
 - Rewards are written to `character_event_rewards` in one transaction, then
   delivered by the player's own session tick (items, Noah, XP, NP). If the bag
   is full or too heavy the reward stays queued in the save, the player is told,
@@ -83,8 +89,8 @@ When every stage has spawned and every temple monster is dead, every living
 player in zone 55 receives the bracket's chest, and the zone clears 30 s later.
 Otherwise the run fails at 50 min: no chests, notice 202 after 30 s, monsters
 removed and zone cleared after 230 s. Death or `/town` in the temple returns to
-Moradon (revived, no XP loss). Pre-start notices (198) run 5 min and 20 s
-before. The 1453 client texts still advertise the original hours.
+Moradon (revived, no XP loss). Pre-start announcements (198) run 10, 5 and 1 min
+(owner decision) and 20 s (1453) before. The 1453 client texts still advertise the original hours.
 
 ## Lunar War and Dark Lunar War (zones 61-64)
 
@@ -133,20 +139,32 @@ Registration follows 1453 (none).
 Owner rules; the 1453 server only sketches this event (it never counts kills and
 places no side objective). Migration `015-border-defence-war` writes `BDW_RULE`
 row 1 (timings, room size, rewards, monument places, `native_ui`) and
-`BDW_BRACKET` rows 1-3 (levels and monument HP/armor/resistance per bracket, for
-the owner to tune). No schedule ships: sign-up opens with `op event start bdw` or
-an owner `EVENT_SCHEDULE` row `{"event":"bdw","days":...,"time":...}`.
+`BDW_BRACKET` rows 1-3 (levels, monument HP/armor/resistance and winner NP per
+bracket, for the owner to tune). Migration `016-border-defence-owner-rules`
+applies the owner decisions to rows still at their 015 defaults (edited rows are
+kept) and adds schedule rows 6 and 7. `op event start bdw` also opens sign-up.
 
-- Sign-up (5 min): each player types `bdw` (or the 1453 `+bdw`) to join or leave.
-  Queues are per bracket (50-59, 60-69, 70-80) and nation, with no parties.
-  Administrators, dead players and players in zone 84, the temple, the Arena or
-  a war zone cannot join; queued players who go offline are dropped.
-  Without a running event `bdw` is ordinary chat.
+- Sign-up (10 min, `signup_minutes`): each player types `bdw` (or the 1453
+  `+bdw`) to join or leave; a server announcement repeats 5 minutes in
+  (`signup_reminder_minutes`). Queues are per bracket (50-59, 60-69, 70-80) and
+  nation, with no parties. Administrators, dead players and players in a
+  protected zone cannot join. Protected zones (one shared list,
+  `protected_zone`): zone 84, Forgotten Temple 55, Arena 48, war zones 61-64,
+  Snow War 69, suppression dungeons 81-83, Chaos Dungeon 85, and Delos while a
+  Castle Siege runs. Queued players who go offline are dropped. Outside the
+  sign-up window (no event, or rooms already fighting) `bdw` is ordinary chat.
+- The bracket follows the current level until sign-up closes: a player who
+  levels into another bracket is told and matched there; one who leaves every
+  bracket is dropped with a notice.
 - Rooms: per bracket, repeatedly `n = min(Karus, El Morad, 8)` from each side,
   first queued first (14 against 15 gives 8v8 and 6v6; the last El Morad player is
   told no opponent was available, nothing is charged). Only players alive, loaded
-  and outside those event zones at the close are matched. Several rooms run at once.
-- Players are moved to their nation's 1453 start area in zone 84. After 30 s of
+  and outside protected zones at the close are matched; the others are never
+  pulled out of their activity and leave the queue with a notice. Several rooms
+  run at once.
+- Players are moved to their nation's 1453 start area in zone 84 and leave any
+  party on entry (like a 1453 zone change), so party chat and member lists never
+  join two rooms or a room and the outside. After 30 s of
   loading, anyone who did not arrive is out, both monuments spawn and the 20-minute
   fight starts (native timer `0x7B 05`).
 - Monuments are the client boundary stones (Karus 4060/look 14104, El Morad
@@ -156,7 +174,8 @@ an owner `EVENT_SCHEDULE` row `{"event":"bdw","days":...,"time":...}`.
   is a draw. Kills count opposite-nation player kills in the room, including the
   final damage-over-time tick and Mage Armor reflection.
 - Isolation: the session's `event_room` and each monument's room decide
-  player visibility, NPC visibility and targeting, area skills, friendly skills,
+  player visibility, NPC visibility and targeting, area skills (players and
+  monuments), friendly skills,
   parties and PvP (opposite nation, same room, fight running). Chat and whispers
   stay zone-wide. Outside zone 84 rooms never apply; operators see every room.
 - Deaths respawn at the own start in the same room. Disconnecting, relogging or
@@ -164,10 +183,12 @@ an owner `EVENT_SCHEDULE` row `{"event":"bdw","days":...,"time":...}`.
   A relog in zone 84 starts in the homeland (known 1453 behavior), and any
   non-administrator in zone 84 without a room is sent home.
 - Result: room notices with the score, native `WIZ_EVENT` finish (`0x5F 0A`) for
-  a decided room, and after 20 s everyone returns home. Rewards (local proposal,
-  queued like other event rewards): 200 NP for the winning side and 50 NP for
-  every player still in the room, also on a draw. The victory bonus needs both
-  sides to have arrived; a stop pays nothing.
+  a decided room, and after 20 s everyone returns home. Rewards (owner decision,
+  queued like other event rewards, only for players still in the room at the
+  end): each winner gets one Red Treasure Chest (379154000) and the bracket's NP
+  (250 / 300 / 400); losers and both sides of a draw get 75 NP; leavers and
+  disconnects get nothing. A side that never arrived gives no victory (the
+  remaining players get the 75 NP); a stop pays nothing.
 
 ## Pending
 
@@ -178,5 +199,6 @@ an owner `EVENT_SCHEDULE` row `{"event":"bdw","days":...,"time":...}`.
   `WIZ_BATTLE_EVENT` result UI, Delos tax and siege registration.
 - Keepers and monuments do not fight back; the owner packet on Delos entry.
 - In-game checks: artifact visibility (no NPC_Looks model), temple respawn zone
-  change while dead, monument look change, type-7 versus type-8 notices, Delos
+  change while dead, monument look change, the type-8 top-of-screen
+  announcement in the 1453 client (one line at a time, not in the chat log), Delos
   clan PvP under hostility 3 and the same-zone Delos re-placement.
