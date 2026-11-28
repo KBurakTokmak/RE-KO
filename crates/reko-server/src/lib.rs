@@ -1210,6 +1210,11 @@ async fn handle_game_payload_inner(
                 stat_points::handle(sock, peer, lobby, account, session, payload).await;
             }
         }
+        0x34 => {
+            if let (Some(session), Some(account)) = (world.as_mut(), account) {
+                stat_points::reset(sock, peer, lobby, account, session, payload).await;
+            }
+        }
         0x32 => {
             let (Some(session), Some(account)) = (world.as_mut().filter(|s| s.entered), account)
             else {

@@ -59,6 +59,8 @@ pub(crate) struct Session {
     pub entity_region: Option<(u8, u16, u16)>,
     pub merchant: Option<u16>,
     pub npc_dialog: Option<crate::npc_scripts::Context>,
+    /// Runtime ID of the NPC whose stat/skill reset window the server opened.
+    pub point_reset: Option<u16>,
     pub anvil: Option<(u16, u16, crate::movement::Position)>,
     pub stat_points: u16,
     pub character: Character,
@@ -107,6 +109,7 @@ impl Session {
             entity_region: None,
             merchant: None,
             npc_dialog: None,
+            point_reset: None,
             anvil: None,
             stat_points: 0,
             character,
@@ -328,6 +331,7 @@ mod tests {
             entity_region: None,
             merchant: None,
             npc_dialog: None,
+            point_reset: None,
             anvil: None,
             stat_points: 0,
             character: Character {

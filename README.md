@@ -30,7 +30,8 @@ renderer/client and an in-process game host have not been implemented.
 - Monster loot boxes, drop tables, item pickup, optional `/autoloot`, coins,
   solo/party XP and leveling to 80.
 - Ordinary kill/item quests, rewards, progress notifications, level10 first job
-  change, and up to **40 concurrent accepted quests** with separate kill counters.
+  change, paid stat and skill resets at Kaishan, and up to **40 concurrent
+  accepted quests** with separate kill counters.
 - Combat and many Rogue, Warrior, Mage and Priest skills, including timed buffs,
   healing, drains, multi-arrow attacks, area spells and supported NPC debuffs.
 - Mage party transport/Blink, NPC lightning stun/reactive armor and class

@@ -49,6 +49,20 @@ impl CreationRules {
         Ok(())
     }
 
+    /// Original creation stats for a race and any class stage (novice and
+    /// master classes use their beginner row).
+    pub fn base_stats(&self, race: u8, class: u16) -> Option<[u8; 5]> {
+        let job = match class % 100 {
+            1 | 5 | 6 => 1,
+            2 | 7 | 8 => 2,
+            3 | 9 | 10 => 3,
+            4 | 11 | 12 => 4,
+            _ => return None,
+        };
+        let key = u32::from(race) * 10_000 + u32::from(class / 100 * 100 + job);
+        self.entries.get(&key).map(|(base, _)| *base)
+    }
+
     #[cfg(test)]
     pub fn fixture() -> Self {
         Self {

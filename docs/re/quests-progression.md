@@ -229,6 +229,43 @@ rule: 1453 exchanges consume their products in both 408 and a skill quest.
 Migration 012 reopens these quests on saves that completed them under the old
 one-shot rule.
 
+## Stat and skill reset (407)
+
+Kaishan's helper 4070 (quest 407, level 10, any class) runs the reference
+script: menu 4070, then event 408 calls the bound `SendStatSkillDistribute`,
+which sends `34 01` and opens the native reset window. The server only accepts
+reset requests while that NPC is within reach, and from a living character.
+Quest 407 saves no state, so the service can be reused.
+
+| Request | Reply |
+| --- | --- |
+| `34 05 type:u8` (1 stats, 2 skills) | `34 05 fee:u32` |
+| `34 03` stat reset | `34 03 1 coins:u32 str sta dex int cha maxHp maxMp attack maxWeight freePoints` (all u16), or `34 03 code fee:u32` |
+| `34 04` skill reset | `34 04 1 coins:u32 freeSkillPoints:u8`, or `34 04 code fee:u32` |
+
+The native client (dispatch `0069C8B3`, stat reply `006B9C20`, skill reply
+`006BA350`) reads these layouts. Refusal codes: 0 not enough Noah (and, for
+skills, level below 10), 2 nothing to reset, 4 items equipped (stats only).
+Both resets cost the known 1453 fee: `(level*2)^3.4` in single precision,
+times 0.4 below level 30 and 1.5 from level 60 (10,606 Noah at 10, 46,784,200
+at 80). The optional 1453 war discounts are not configured.
+
+- **Stats:** all 14 equipment slots must be empty (cosplay slots excluded) and
+  the stats must not already total 290. Stats return to the original
+  `NewChrValue` row for the race and beginner class, with
+  `10 + 3*(level-1) + 2*max(0, level-60)` free points. The known 1453 server
+  hardcodes per-class values that swap the mage and priest rows and give
+  Tuarek priests rogue values; RE-KO keeps the original table that creation
+  validates against.
+- **Skills:** any spent branch point (1-8, including master) is required. All
+  branches clear and `(level-9)*2` free points remain.
+
+Stats, free points, skill points, Noah and the recalculated HP/MP limits
+commit in one transaction. The server then sends the native reply, the `1F`
+attribute refresh and HP/MP updates. A replayed request finds nothing to reset
+and charges nothing. The other `34` client requests (job-change window) are
+ignored; jobs change only through quests 406 and 408.
+
 ## Native list entries and generic quest steps
 
 The native client sends the status-255 list entry helper in `64 03`/`64 06`
@@ -252,7 +289,8 @@ same NPC and flag helper for the saved state: offer (0/4), active (1/3) or done
   in the arena, the Chaos Dungeon (85) and Delos during the Castle Siege battle
   do not count. 1453 also skips a running snow war; RE-KO schedules none.
 - **Bound script functions:** `PromoteUser` (only for the 408 helper), `isRoomForItem`,
-  `CheckSkillPoint`, `RunSelectExchange` (runs a fixed 1453 exchange),
+  `CheckSkillPoint`, `SendStatSkillDistribute` (reset window, see above),
+  `RunSelectExchange` (runs a fixed 1453 exchange),
   `CheckLoyalty`, and stubs for `CheckKnight` and `CheckClanGrade`.
   `GetMaxExchange` returns the summed stock of an exchange's first five inputs,
   as in 1453. `RunCountExchange(id, n)` repeats a fixed exchange as often as the
@@ -329,6 +367,5 @@ These need evidence or an owner decision before they can be implemented:
 - **Practice Dagger +4 (104):** no 1453 source.
 - **Alternate suppression flags 602/604/606/608:** no exchange or 2086 event.
 - **Sarvis (449):** the item has no source and the quest needs level 100.
-- **Kaishan's redistribution (407):** needs the stat and skill reset (PROG-02).
 - **Not quests:** Laek 445 (PvP bookkeeping), internal flag 500, Hemes name
   services (426-429, 450, 451, 556) and client-only quests 529-535/701/702.

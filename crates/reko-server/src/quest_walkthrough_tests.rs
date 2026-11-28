@@ -983,11 +983,28 @@ impl Harness {
     }
 
     fn told(&self, text: &str) -> bool {
+        self.sent(text.as_bytes())
+    }
+
+    fn sent(&self, bytes: &[u8]) -> bool {
         self.received
             .lock()
             .unwrap()
-            .windows(text.len())
-            .any(|w| w == text.as_bytes())
+            .windows(bytes.len())
+            .any(|w| w == bytes)
+    }
+
+    /// A native reset-window request (`WIZ_CLASS_CHANGE`).
+    async fn point_reset(&mut self, packet: &[u8]) {
+        crate::stat_points::reset(
+            &mut self.socket,
+            self.peer,
+            &self.lobby,
+            "test",
+            &mut self.s,
+            packet,
+        )
+        .await;
     }
 }
 
@@ -1077,6 +1094,114 @@ async fn master_and_first_job_changes_refresh_party_windows() {
     assert_eq!(h.s.character.class, 105);
     let queue = h.lobby.social.lock().unwrap().take_queue(partner);
     assert!(queue.contains(&party_class_change(h.s.player_id, 105)));
+}
+
+/// Waits briefly for the drain task to capture exact reply bytes.
+async fn wait_bytes(h: &Harness, bytes: &[u8]) -> bool {
+    for _ in 0..100 {
+        if h.sent(bytes) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn kaishan_redistribution_407_resets_stats_and_skills_once() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.lobby.rules = crate::characters::CreationRules::load(&reko_common::game_dir()).unwrap();
+    // Karus Tuarek hunter at level 40 with every point spent.
+    h.prepare(107, 40);
+    h.s.progress.points = [2, 0, 0, 0, 0, 30, 30, 0, 0];
+    h.s.equipment = [starter::Item::default(); 14];
+    {
+        let db = h.db();
+        crate::progress::save(&db, "test", 0, &h.s.progress).unwrap();
+        db.execute("DELETE FROM character_equipment", []).unwrap();
+    }
+    let fee = crate::stat_points::reset_fee(40);
+    h.seed(900000000, 2 * fee + 5).unwrap();
+    h.go_to(18004).unwrap();
+
+    // Without the NPC window the requests are ignored.
+    h.point_reset(&[0x34, 3]).await;
+    assert_eq!(h.count(900000000), 2 * fee + 5);
+
+    h.quest(3, 4070).await;
+    h.choose(408).await.unwrap();
+    assert!(h.s.point_reset.is_some(), "Kaishan opened no reset window");
+    assert!(wait_bytes(&h, &[0x34, 1]).await);
+
+    let mut quote = vec![0x34, 5];
+    quote.extend(fee.to_le_bytes());
+    h.point_reset(&[0x34, 5, 1]).await;
+    assert!(wait_bytes(&h, &quote).await, "no fee quote");
+
+    h.point_reset(&[0x34, 3]).await;
+    let stats: Vec<u8> = h
+        .db()
+        .query_row(
+            "SELECT stats FROM lobby_characters WHERE account='test' AND slot=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stats, [60, 60, 70, 50, 50]);
+    assert_eq!(h.s.character.stats, [60, 60, 70, 50, 50]);
+    let budget = crate::stat_points::stat_budget(40);
+    assert_eq!(budget, 127);
+    assert_eq!(h.s.stat_points, budget);
+    assert_eq!(
+        crate::stat_points::load(&h.db(), "test", 0).unwrap(),
+        budget
+    );
+    assert_eq!(h.count(900000000), fee + 5);
+    assert_eq!(h.s.skills.max_hp, h.s.combat.hp);
+    let mut success = vec![0x34, 3, 1];
+    success.extend((fee + 5).to_le_bytes());
+    success.extend([60, 0, 60, 0, 70, 0, 50, 0, 50, 0]);
+    assert!(wait_bytes(&h, &success).await, "no stat reset reply");
+
+    h.point_reset(&[0x34, 4]).await;
+    let progress = crate::progress::load(&h.db(), "test", 0).unwrap();
+    assert_eq!(progress.points, [62, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(h.s.progress.points, progress.points);
+    assert_eq!(h.count(900000000), 5);
+    let mut success = vec![0x34, 4, 1];
+    success.extend(5u32.to_le_bytes());
+    success.push(62);
+    assert!(wait_bytes(&h, &success).await, "no skill reset reply");
+
+    // Replays find nothing to reset and charge nothing.
+    h.point_reset(&[0x34, 3]).await;
+    h.point_reset(&[0x34, 4]).await;
+    assert_eq!(h.count(900000000), 5);
+    for sub in [3, 4] {
+        let mut refusal = vec![0x34, sub, 2];
+        refusal.extend(fee.to_le_bytes());
+        assert!(wait_bytes(&h, &refusal).await, "no replay refusal {sub}");
+    }
+
+    // A spent point with too little Noah is refused without changes.
+    assert!(
+        crate::progress::allocate(&h.db(), "test", 0, 107, 5)
+            .unwrap()
+            .1
+    );
+    let progress = crate::progress::load(&h.db(), "test", 0).unwrap();
+    h.s.progress = progress;
+    h.point_reset(&[0x34, 4]).await;
+    let mut refusal = vec![0x34, 4, 0];
+    refusal.extend(fee.to_le_bytes());
+    assert!(wait_bytes(&h, &refusal).await, "no Noah refusal");
+    assert_eq!(
+        crate::progress::load(&h.db(), "test", 0).unwrap().points[5],
+        1
+    );
+    assert_eq!(h.count(900000000), 5);
 }
 
 #[tokio::test]

@@ -1435,6 +1435,12 @@ fn execute(
         function!("CheckLoyalty", |_, _: Variadic<i64>| Ok(state.borrow().rewards.totals.loyalty));
         function!("CheckKnight", |_, _: Variadic<i64>| Ok(0));
         function!("CheckClanGrade", |_, _: Variadic<i64>| Ok(0));
+        // Known 1453 behavior: opens the native stat/skill reset window
+        // (`34 01`); the client then sends the fee quote and reset requests.
+        function!("SendStatSkillDistribute", |_, _: Variadic<i64>| {
+            state.borrow_mut().packets.push(vec![0x34, 1]);
+            Ok(())
+        });
         // 1453 QuestHandler PromoteUser: novice 5/7/9/11 -> master 6/8/10/12,
         // then the base-class flag (1..4) is saved as completed.
         function!("PromoteUser", |_, _: Variadic<i64>| {
@@ -1937,6 +1943,9 @@ pub(crate) async fn handle(
                 .await;
                 super::send_response(sock, peer, &None, &s.skills.hp_packet(0), "JOB_HP").await;
                 super::send_response(sock, peer, &None, &s.skills.mana_packet(), "JOB_MP").await;
+            }
+            if result.packets.iter().any(|p| p.as_slice() == [0x34, 1]) {
+                s.point_reset = Some(result.context.npc);
             }
             s.npc_dialog = Some(result.context);
             for p in result.packets {
