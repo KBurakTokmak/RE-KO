@@ -747,10 +747,19 @@ pub(crate) async fn handle(
             return true;
         }
         let ids: Vec<u16> = if spell.moral == 10 {
-            monsters.area_targets(session.position, radius.max(f32::from(spell.range)))
+            monsters.area_targets(
+                session.position,
+                radius.max(f32::from(spell.range)),
+                session.character.nation(),
+            )
         } else {
             if monsters
-                .validate(target, session.position, f32::from(spell.range))
+                .validate(
+                    target,
+                    session.position,
+                    f32::from(spell.range),
+                    session.character.nation(),
+                )
                 .is_err()
             {
                 refused(
@@ -769,9 +778,9 @@ pub(crate) async fn handle(
             Ok(paid) => {
                 for mob_id in ids {
                     if is_warrior {
-                        monsters.provoke(mob_id, session.player_id);
+                        monsters.provoke(mob_id, session.player_id, session.character.nation());
                     } else {
-                        monsters.sleep(mob_id, 20_000);
+                        monsters.sleep(mob_id, 20_000, session.character.nation());
                     }
                 }
                 resources::sync(sock, peer, lobby, account, session, paid).await;
@@ -946,6 +955,7 @@ pub(crate) async fn handle(
                     combat::integer(row, 5).clamp(1, 200) as u16,
                     combat::integer(row, 3).max(0) as u64 * 1000,
                     !matches!(id, 105520 | 106520 | 205520 | 206520),
+                    session.character.nation(),
                 );
             }
             if damage > 0
@@ -953,7 +963,7 @@ pub(crate) async fn handle(
                 && !crate::pvp::is_player_id(target)
                 && matches!(id, 106820 | 206820)
             {
-                monsters.stun(target, 3000);
+                monsters.stun(target, 3000, session.character.nation());
             }
             if damage > 0
                 && crate::pvp::is_player_id(target)

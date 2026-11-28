@@ -23,10 +23,13 @@ countdown/duration). Restart the server after editing.
 | 2 | Forgotten Temple 45-59, Green chest 379155000 | daily 23:30 |
 | 3 | Lunar War, zones 61/62/64 by ISO week | Friday 20:00, 120 min |
 | 4 | Dark Lunar War, zone 63, levels 35-59 | Thursday 20:00, 120 min |
-| 5 | Castle Siege War (Delos) | Sunday 20:00 countdown, 10 + 60 min |
+| 5 | Castle Siege War (Delos) | Sunday 19:50 countdown, battle 20:00-21:00 |
 
-Missed ticks fire late; clock jumps over five minutes and server startup never
-replay a start. **Events are not resumed after a restart** (owner decision):
+Migration `013-siege-schedule` moves an unedited row 5 from 20:00 to 19:50
+(owner decision). Missed ticks fire late; clock jumps over five minutes and
+server startup never replay a start. Pre-start notices are skipped while an
+event of that kind (any war, for war rows) is already running, and a scheduled
+start that cannot run is logged and sent to online operators. **Events are not resumed after a restart** (owner decision):
 players inside closed event zones are moved out on their next tick.
 
 ## Shared rules
@@ -34,15 +37,28 @@ players inside closed event zones are moved out on their next tick.
 - Zone eviction is a per-session policy (`Gates::exit`): Forgotten Temple
   without a running temple and Delos during the siege countdown go to Moradon;
   war zones without their war, the losing nation in a war zone, uninvited
-  enemies in a homeland and Colony Zone/Ardream/71-73 during a war go to the
-  nation castle. Administrators are exempt. Dead players move after respawning.
+  enemies in a homeland and the war lockout zones go to the nation castle.
+  Administrators are exempt. Dead players move after respawning.
+- Login (`Gates::login_exit`, known 1453 behavior): a character saved in the
+  temple always starts in its homeland; one saved in a war zone does too unless
+  that war is open to it (level window, nation cap, not the loser). Other closed
+  zones follow the eviction rules. The move is saved before the client loads.
+- The controller lock is held from a tick's input to its applied actions, so an
+  operator command never interleaves with a tick (no stale wave, armed keeper or
+  gate after a stop), and despawning an event drops its unreported deaths. Gates
+  are published under the database lock, so a temple sign-up (gate check and fee
+  in one transaction) is ordered entirely before or after a stop; it never
+  charges after the stop is published.
+- A character who died in the temple and relogs starts in its homeland still
+  dead and respawns there. If a login relocation fails it is logged and the
+  normal eviction still runs after entry.
 - Notices are native type-7 server notices with the 1453 resource texts.
 - Rewards are written to `character_event_rewards` in one transaction, then
   delivered by the player's own session tick (items, Noah, XP, NP). If the bag
   is full or too heavy the reward stays queued in the save, the player is told,
   and delivery retries every minute, after relogs and after restarts. Nothing is
   lost (owner decision; 1453 drops it); Noah over the 2.1 billion cap also
-  waits. A reward item missing from the client tables is logged and skipped
+  waits, with its notice sent once per login or new reward. A reward item missing from the client tables is logged and skipped
   without blocking later rewards.
 - Temporary entity IDs (30000-32767) return to the pool 10 s after death or
   when the event despawns them, after an out packet. GM summons share the pool.
@@ -75,8 +91,8 @@ before. The 1453 client texts still advertise the original hours.
 Entry is through the homeland Lunar Gate tiles while the war is open, at levels
 35-83 (Dark Lunar 35-59), at most 150 per nation; the losing nation cannot
 enter. Opening arms the zone's keepers and warders (half HP, a fifth of armor)
-or the seven Nereid monuments in zone 64, and evicts Ardream (and Colony Zone
-71/73 for the Lunar War). Status notices run every 5 min (2.5 min in zone 64).
+or the seven Nereid monuments in zone 64, and evicts Ardream (and, for the
+Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). Status notices run every 5 min (2.5 min in zone 64).
 
 - Zones 61-63: killing three enemy keepers/warders wins at once; kills are
   announced with the top damager's clan and name.
@@ -85,9 +101,11 @@ or the seven Nereid monuments in zone 64, and evicts Ardream (and Colony Zone
 - At half time without a winner: NPC kills (61-63) or monument points (64),
   then player deaths; a further tie is a draw that closes the war.
 - NP per war-zone kill: +64 / -50 (1453 code defaults, owner editable).
-- Result: winner notices, losers leave the zone, and online winners in their
-  homeland or the war zone receive 100,000 Noah and 5,000 XP (1453 victory
-  bonus). The Lunar War then opens the loser's homeland: winners may enter by
+- Result: winner notices and losers leave the zone. Only a keeper victory
+  (three kills, zones 61-63) pays the 1453 victory bonus of 100,000 Noah and
+  5,000 XP, to online winners standing in their own homeland (owner-confirmed;
+  also for Dark Lunar). Monument, half-time, operator and draw results pay
+  nothing. The Lunar War then opens the loser's homeland: winners may enter by
   the war-zone exits, homeland PvP and guards turn hostile (`set_guard_invaded`)
   until the war closes. The Dark Lunar War closes on its result.
 - Close at 120 min (notice 133); 60 s later all war zones and invaders clear.
@@ -97,12 +115,18 @@ invading; RE-KO does not depend on any character.
 
 ## Castle Siege War (Delos, zone 30)
 
-Countdown 10 min with notices at 10/3/2/1 min while Delos is closed. The battle
-lasts 60 min: the Center Artifact (541) is placed on its original Delos object
-position, players of different clans are hostile in Delos, and the clan whose
-member destroys the artifact becomes the persistent owner (`castle_siege_owner`,
-notices 179/194, native `WIZ_SIEGE` owner update). The battle continues to its
-end, which names the owner. Registration follows 1453 (none).
+Countdown 10 min (from 19:50) with notices at 10/3/2/1 min while Delos is
+closed. The battle runs 20:00-21:00 (owner decision): the Center Artifact (541)
+is placed on its original Delos object position, players of different clans are
+hostile in Delos, and Delos sends zone ability hostility 3 (siege type 1: other
+clans hostile) instead of 6 (siege disabled) until the battle ends or stops.
+The clan whose member destroys the artifact becomes the persistent owner
+(`castle_siege_owner`, notices 179/194, native `WIZ_SIEGE` owner update). Like
+known 1453 behavior, everyone in Delos is then re-placed: the owner clan at the
+castle (455/555, 790 by nation) and everyone else at the Delos start position,
+on each player's next tick. The artifact is captured once per siege
+(owner-confirmed); the battle continues to its end, which names the owner.
+Registration follows 1453 (none).
 
 ## Pending
 
@@ -110,7 +134,7 @@ end, which names the owner. Registration follows 1453 (none).
   scoring, rewards).
 - Snow War, King events, XP/Noah bonus events, war captains/commander fame,
   `WIZ_BATTLE_EVENT` result UI, Delos tax and siege registration.
-- Keepers and monuments do not fight back; artifact respawn/recapture, the
-  Delos re-positioning after capture and the owner packet on Delos entry.
+- Keepers and monuments do not fight back; the owner packet on Delos entry.
 - In-game checks: artifact visibility (no NPC_Looks model), temple respawn zone
-  change while dead, monument look change, and type-7 versus type-8 notices.
+  change while dead, monument look change, type-7 versus type-8 notices, Delos
+  clan PvP under hostility 3 and the same-zone Delos re-placement.

@@ -590,7 +590,14 @@ pub(crate) async fn handle(
             }
             s.zone_loading = false;
             s.entered = true;
-            super::send_response(sock, peer, &None, &s.zone_ability(), "ZONE_ABILITY").await;
+            super::send_response(
+                sock,
+                peer,
+                &None,
+                &crate::event_runtime::zone_ability(lobby, s),
+                "ZONE_ABILITY",
+            )
+            .await;
             crate::environment::sync(sock, peer, lobby, s, true, chrono::Local::now).await;
             crate::utility::restore_after_zone(sock, peer, lobby, account, s).await;
             crate::population::refresh(sock, peer, lobby, s).await;
@@ -955,7 +962,10 @@ mod tests {
         assert_eq!(reply, crate::frame_packet(&[0x27, 2]).as_slice());
         handle(&mut server, peer, &lobby, "test", &mut s, &[0x27, 2]).await;
         assert!(s.entered && !s.zone_loading);
-        assert_eq!(crate::tests::receive(&mut client).await, s.zone_ability());
+        assert_eq!(
+            crate::tests::receive(&mut client).await,
+            crate::event_runtime::zone_ability(&lobby, &s)
+        );
         let time = crate::tests::receive(&mut client).await;
         assert_eq!((time[0], time.len()), (0x13, 11));
         let weather = crate::tests::receive(&mut client).await;

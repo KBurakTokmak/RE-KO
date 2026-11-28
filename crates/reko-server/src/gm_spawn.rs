@@ -20,6 +20,18 @@ struct Template {
     resistance: [u16; 6],
 }
 
+/// A validated command: either replies, or a summon applied after the
+/// database lock is released (the monster world lock comes first).
+enum Plan {
+    Reply(Vec<String>),
+    Summon {
+        definition: crate::population::Spawn,
+        reserved: HashSet<u16>,
+        prototype: u16,
+    },
+}
+
+#[cfg(test)]
 fn execute(
     db: &Connection,
     world: &World,
@@ -28,8 +40,44 @@ fn execute(
     command: &str,
     args: &str,
 ) -> anyhow::Result<Vec<String>> {
+    finish(
+        plan(db, world, account, s, command, args)?,
+        world,
+        account,
+        s,
+    )
+}
+
+fn finish(plan: Plan, world: &World, account: &str, s: &Session) -> anyhow::Result<Vec<String>> {
+    let (definition, reserved, id) = match plan {
+        Plan::Reply(messages) => return Ok(messages),
+        Plan::Summon {
+            definition,
+            reserved,
+            prototype,
+        } => (definition, reserved, prototype),
+    };
+    let name = definition.name.clone();
+    let entity = world.summon(definition, &reserved)?;
+    tracing::info!(account, character=%s.character.name, prototype=id, entity,
+        zone=s.position.zone, x=s.position.x, z=s.position.z, "admin monster summoned");
+    Ok(vec![format!(
+        "Spawned {name} (ID {id}, entity {entity}); no respawn."
+    )])
+}
+
+fn plan(
+    db: &Connection,
+    world: &World,
+    account: &str,
+    s: &Session,
+    command: &str,
+    args: &str,
+) -> anyhow::Result<Plan> {
     if !admin::is_admin(db, account, s.character.slot)? {
-        return Ok(vec!["Monster commands require an admin character.".into()]);
+        return Ok(Plan::Reply(vec![
+            "Monster commands require an admin character.".into(),
+        ]));
     }
     anyhow::ensure!(
         s.entered && !s.zone_loading && s.skills.hp > 0,
@@ -40,12 +88,12 @@ fn execute(
         if status.is_empty() {
             status.push("No matching natural boss pools in this zone.".into());
         }
-        return Ok(status);
+        return Ok(Plan::Reply(status));
     }
     if args.is_empty() {
-        return Ok(vec![
+        return Ok(Plan::Reply(vec![
             "Usage: spawn <ID or name>; mobfind [page] <name>; bossstatus [name].".into(),
-        ]);
+        ]));
     }
     let (page, query) = if command == "/mobfind" {
         match args.split_once(' ') {
@@ -113,19 +161,17 @@ fn execute(
                 format!("More results: mobfind {query}")
             });
         }
-        return Ok(messages);
+        return Ok(Plan::Reply(messages));
     }
     let (id, _, _) = matches[0];
     let definition = template_spawn(db, *id, s.position)?;
     let mut reserved = reserved_ids(db)?;
     reserved.insert(s.player_id);
-    let name = definition.name.clone();
-    let entity = world.summon(definition, &reserved)?;
-    tracing::info!(account, character=%s.character.name, prototype=id, entity,
-        zone=s.position.zone, x=s.position.x, z=s.position.z, "admin monster summoned");
-    Ok(vec![format!(
-        "Spawned {name} (ID {id}, entity {entity}); no respawn."
-    )])
+    Ok(Plan::Summon {
+        definition,
+        reserved,
+        prototype: *id,
+    })
 }
 
 /// IDs owned by imported spawns and merchants, never used for temporary entities.
@@ -207,7 +253,10 @@ pub(crate) async fn handle(
         return false;
     };
     let result = match lobby.monsters.as_ref() {
-        Some(world) => execute(&lobby.db.lock().unwrap(), world, account, s, command, args),
+        Some(world) => {
+            let plan = plan(&lobby.db.lock().unwrap(), world, account, s, command, args);
+            plan.and_then(|plan| finish(plan, world, account, s))
+        }
         None => Err(anyhow::anyhow!("Monster world unavailable.")),
     };
     let messages = result.unwrap_or_else(|e| vec![format!("Monster command: {e}")]);
@@ -400,7 +449,7 @@ mod tests {
         );
         world.tick(skills::now_ms() + 1_000_000);
         assert!(
-            world.validate(entity, s.position, 5.0).is_err(),
+            world.validate(entity, s.position, 5.0, 1).is_err(),
             "summons must not respawn"
         );
         execute(&db, &world, "gm", &s, "+monsummon", "unique beast").unwrap();

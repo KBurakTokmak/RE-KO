@@ -269,8 +269,8 @@ pub(crate) async fn npc_strikes(
             continue;
         }
         let spell = strike.spell.clone();
-        // Guards and towers cannot be hit, so their strikes keep Mage Armor intact.
-        let reflectable = world.reflectable(strike.npc);
+        // Guards and towers reflect only where enemy players may hit them.
+        let reflectable = world.reflectable(strike.npc, s.character.nation());
         let mut spell_outcome = SpellOutcome::default();
         let result = (|| -> rusqlite::Result<(skills::State, u16, Option<u8>, bool)> {
             let db = lobby.db.lock().unwrap();

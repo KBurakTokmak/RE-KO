@@ -308,6 +308,17 @@ pub(crate) enum Action {
         zone: u8,
         open: bool,
     },
+    /// Re-places everyone in Delos after the artifact falls: the owning clan
+    /// at the castle, everyone else at the Delos start position.
+    DelosReposition {
+        owner: u16,
+    },
+    /// Delos zone ability for the siege battle (true) or normal state.
+    DelosAbility {
+        battle: bool,
+    },
+    /// Message for online operators (and the server log).
+    Operator(String),
 }
 
 fn notice(text: impl Into<String>) -> Action {
@@ -379,6 +390,33 @@ impl Gates {
             DELOS if self.siege.is_some_and(|s| !s.battle) => Some(Exit::Moradon),
             _ if self.war.as_ref().is_some_and(|w| w.lockout.contains(&zone)) => Some(Exit::Home),
             _ => None,
+        }
+    }
+    /// Where a character logging in inside `zone` is placed instead. Like known
+    /// 1453 behavior, the temple always returns to the homeland, and closed or
+    /// locked-out zones follow [`Gates::exit`]. An active war zone also requires
+    /// the war's level window and a free nation slot (`present` excludes self).
+    pub fn login_exit(
+        &self,
+        zone: u8,
+        nation: u8,
+        level: u8,
+        admin: bool,
+        present: usize,
+    ) -> Option<Exit> {
+        if admin {
+            return None;
+        }
+        match zone {
+            TEMPLE_ZONE => Some(Exit::Home),
+            61..=64 => self.exit(zone, nation, false).or_else(|| {
+                let war = self.war.as_ref()?;
+                (level < war.level_min
+                    || level > war.level_max
+                    || present >= usize::from(war.nation_cap))
+                .then_some(Exit::Home)
+            }),
+            _ => self.exit(zone, nation, false),
         }
     }
     /// War-zone gate check; `present` is the nation's player count in the zone.
@@ -546,7 +584,8 @@ impl Controller {
                 lockout: match (w.closing, w.kind) {
                     (Some(_), _) => Vec::new(),
                     (None, Kind::DarkLunar) => vec![72],
-                    (None, _) => vec![71, 72, 73],
+                    // Known 1453 behavior: Bifrost and zone 75 also close.
+                    (None, _) => vec![31, 71, 72, 73, 75],
                 },
             }),
             invasion: self.invasion(),
@@ -599,7 +638,7 @@ impl Controller {
             };
             match &entry.rule {
                 Rule::Temple(rule) => {
-                    if crossed(300) || crossed(20) {
+                    if (crossed(300) || crossed(20)) && self.temple.is_none() {
                         self.push(notice(format!(
                             "The Forgotten Temple Event for level {}~{} will start at {}.",
                             rule.level_min,
@@ -610,11 +649,11 @@ impl Controller {
                     if crossed(0)
                         && let Err(error) = self.start_temple(rule.clone(), now)
                     {
-                        self.log.push(format!("scheduled temple skipped: {error}"));
+                        self.skipped(entry, &error);
                     }
                 }
                 Rule::War(rule) => {
-                    if crossed(300) {
+                    if crossed(300) && self.war.is_none() {
                         self.push(notice(
                             "There are 5 minutes remaining until the war commences.",
                         ));
@@ -622,7 +661,7 @@ impl Controller {
                     if crossed(0) {
                         let zone = rotation(rule, date);
                         if let Err(error) = self.start_war(entry.kind, rule.clone(), zone, now) {
-                            self.log.push(format!("scheduled war skipped: {error}"));
+                            self.skipped(entry, &error);
                         }
                     }
                 }
@@ -630,11 +669,23 @@ impl Controller {
                     if crossed(0)
                         && let Err(error) = self.start_siege(rule.clone(), now)
                     {
-                        self.log.push(format!("scheduled siege skipped: {error}"));
+                        self.skipped(entry, &error);
                     }
                 }
             }
         }
+    }
+
+    /// A scheduled start that could not run is reported to operators.
+    fn skipped(&mut self, entry: &Entry, error: &str) {
+        let text = format!(
+            "Scheduled {} #{} at {} skipped: {error}",
+            entry.kind.title(),
+            entry.id,
+            entry.time.format("%H:%M")
+        );
+        self.log.push(text.clone());
+        self.push(Action::Operator(text));
     }
 
     // ---------------------------------------------------------------- temple
@@ -814,7 +865,7 @@ impl Controller {
         let decisive = war.killed[usize::from(npc_nation - 1)] >= 3;
         self.push(notice(text));
         if decisive {
-            self.war_result(3 - npc_nation, now);
+            self.war_result(3 - npc_nation, now, true);
         }
     }
 
@@ -849,7 +900,9 @@ impl Controller {
         });
     }
 
-    fn war_result(&mut self, winner: u8, now: NaiveDateTime) {
+    /// `flag` marks a keeper victory, the only result that pays the 1453
+    /// victory bonus (to winners standing in their own homeland).
+    fn war_result(&mut self, winner: u8, now: NaiveDateTime, flag: bool) {
         let Some(war) = self.war.as_mut() else {
             return;
         };
@@ -859,7 +912,7 @@ impl Controller {
         war.winner = Some(winner);
         war.next_status = now + war.status_interval();
         let [karus_dead, elmorad_dead] = war.deaths;
-        let (kind, zone, rule) = (war.kind, war.zone, war.rule.clone());
+        let (kind, rule) = (war.kind, war.rule.clone());
         let loser = 3 - winner;
         self.push(notice(if winner == 1 {
             format!("Karus is victorious. They killed {elmorad_dead} warriors and lost {karus_dead} warriors")
@@ -878,10 +931,10 @@ impl Controller {
             .into_iter()
             .filter(|(_, n)| *n > 0)
             .collect();
-        if !items.is_empty() {
+        if flag && !items.is_empty() {
             self.push(Action::RewardNation {
                 nation: winner,
-                zones: vec![winner, zone],
+                zones: vec![winner],
                 items,
                 source: "war-victory",
             });
@@ -964,7 +1017,7 @@ impl Controller {
                 None
             };
             if let Some(winner) = winner {
-                self.war_result(winner, now);
+                self.war_result(winner, now, false);
                 return;
             }
         }
@@ -972,7 +1025,7 @@ impl Controller {
         if war.winner.is_none() && !war.half_checked && elapsed >= war.rule.duration_s / 2 {
             war.half_checked = true;
             match Self::decide(war) {
-                Some(winner) => self.war_result(winner, now),
+                Some(winner) => self.war_result(winner, now, false),
                 None => self.close_war(now),
             }
             return;
@@ -1034,6 +1087,7 @@ impl Controller {
         self.push(notice(format!(
             "{name} clan has destroyed the Center Artifact."
         )));
+        self.push(Action::DelosReposition { owner: clan });
     }
 
     fn tick_siege(&mut self, now: NaiveDateTime) {
@@ -1057,6 +1111,7 @@ impl Controller {
             if now >= siege.battle_at {
                 siege.battle = true;
                 pending.push(notice("The Castle Siege War has begun!"));
+                pending.push(Action::DelosAbility { battle: true });
                 pending.push(Action::SpawnArtifact {
                     owner: owner.as_ref().map_or(0, |(id, _)| *id),
                 });
@@ -1068,6 +1123,7 @@ impl Controller {
                 pending.push(notice(format!("The Knights {name} is victorious")));
             }
             pending.push(Action::Despawn(EventTag::Siege));
+            pending.push(Action::DelosAbility { battle: false });
         }
         self.actions.extend(pending);
     }
@@ -1116,6 +1172,7 @@ impl Controller {
             Kind::Siege => {
                 self.siege = None;
                 self.push(Action::Despawn(EventTag::Siege));
+                self.push(Action::DelosAbility { battle: false });
                 self.push(notice("The Castle Siege War has ended!"));
             }
         }
@@ -1182,7 +1239,11 @@ impl Controller {
         let mut words = text.split_whitespace();
         let verb = words.next().unwrap_or("status").to_ascii_lowercase();
         let name = words.next();
-        let arg = words.next().and_then(|w| w.parse::<u16>().ok());
+        let raw = words.next();
+        let arg = raw.and_then(|w| w.parse::<u16>().ok());
+        if verb == "start" && raw.is_some() && arg.is_none() {
+            return vec!["The level or zone must be a number.".into()];
+        }
         let kind = name.and_then(Kind::parse);
         if name.is_some_and(|n| n.eq_ignore_ascii_case("bdw")) {
             return vec!["Border Defence War is pending owner rules.".into()];
@@ -1220,10 +1281,19 @@ impl Controller {
                 self.start_temple(rule, now).map(|()| text)
             }
             Rule::War(rule) => {
-                let zone = arg
-                    .and_then(|z| u8::try_from(z).ok())
-                    .filter(|z| rule.zones.contains(z))
-                    .unwrap_or_else(|| rotation(&rule, now.date()));
+                let zone = match arg {
+                    None => rotation(&rule, now.date()),
+                    Some(zone) => u8::try_from(zone)
+                        .ok()
+                        .filter(|z| rule.zones.contains(z))
+                        .ok_or_else(|| {
+                            format!(
+                                "Zone {zone} is not a {} zone (zones {:?}).",
+                                kind.title(),
+                                rule.zones
+                            )
+                        })?,
+                };
                 self.start_war(kind, rule, zone, now)
                     .map(|()| format!("{} started in zone {zone}.", kind.title()))
             }
@@ -1239,8 +1309,8 @@ impl Controller {
             return Err("The war already has a result.".into());
         }
         match name.map(str::to_ascii_lowercase).as_deref() {
-            Some("karus") => self.war_result(1, now),
-            Some("elmorad") => self.war_result(2, now),
+            Some("karus") => self.war_result(1, now, false),
+            Some("elmorad") => self.war_result(2, now, false),
             Some("draw") => self.close_war(now),
             _ => return Err("Use op event result karus|elmorad|draw.".into()),
         }

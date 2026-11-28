@@ -696,6 +696,12 @@ async fn handle_game_payload_inner(
                     }
                 }
             }
+            // On failure the session-tick eviction still applies after entry.
+            if let (Some(session), Some(account)) = (world.as_mut(), account)
+                && let Err(error) = event_runtime::login(lobby, account, session)
+            {
+                tracing::error!(%peer, %error, "event zone login relocation failed");
+            }
             if let (Some(session), Some(account)) = (world.as_mut(), account) {
                 let items = {
                     let db = lobby.db.lock().unwrap();
@@ -815,7 +821,14 @@ async fn handle_game_payload_inner(
             if first_entry {
                 session.next_regen = skills::now_ms() + 6000;
                 if let Some(account) = account {
-                    send_response(sock, peer, &None, &session.zone_ability(), "ZONE_ABILITY").await;
+                    send_response(
+                        sock,
+                        peer,
+                        &None,
+                        &event_runtime::zone_ability(lobby, session),
+                        "ZONE_ABILITY",
+                    )
+                    .await;
                     let packet = quests::snapshot(
                         &lobby.db.lock().unwrap(),
                         account,
@@ -2083,11 +2096,16 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     targets.load_ai(&lobby.db.lock().unwrap(), lobby.skills.as_ref())?;
     tokio::spawn(targets.clone().run());
     lobby.monsters = Some(targets);
-    {
+    // The event controller lock comes before the database lock.
+    let (controller, pending) = {
         let db = lobby.db.lock().unwrap();
-        *lobby.events.lock().unwrap() = event_runtime::load(&db)?;
-        lobby.social.lock().unwrap().events.pending = event_runtime::pending_names(&db)?;
-    }
+        (
+            event_runtime::load(&db)?,
+            event_runtime::pending_names(&db)?,
+        )
+    };
+    *lobby.events.lock().unwrap() = controller;
+    lobby.social.lock().unwrap().events.pending = pending;
     let lobby = Arc::new(lobby);
     tokio::spawn(event_runtime::run(lobby.clone()));
     let login_listener = TcpListener::bind(cfg.bind).await?;

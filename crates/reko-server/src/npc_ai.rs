@@ -668,7 +668,7 @@ impl Brain {
             self.invaded.remove(&zone);
         }
     }
-    fn guards_hostile_to_players(&self, zone: u8) -> bool {
+    pub(crate) fn guards_hostile_to_players(&self, zone: u8) -> bool {
         GUARD_PVP_ZONES.contains(&zone) || self.invaded.contains(&zone)
     }
     pub fn take_guard_strikes(&mut self) -> Vec<GuardStrike> {
@@ -727,7 +727,18 @@ impl Brain {
         let Some(rule) = self.guard_rules.get(&s.prototype) else {
             return;
         };
-        if mob.hp == 0 || (rule.damage == 0 && rule.magic == 0) {
+        if mob.hp == 0 {
+            // A killed guard (enemy players may kill guards) respawns without
+            // its old target or movement.
+            if let Some(agent) = self.guards.get_mut(&mob.id) {
+                agent.target = None;
+                agent.returning = false;
+                agent.roam = None;
+                agent.moving = false;
+            }
+            return;
+        }
+        if rule.damage == 0 && rule.magic == 0 {
             return;
         }
         let agent = self.guards.entry(mob.id).or_insert(GuardAgent {
@@ -743,6 +754,14 @@ impl Brain {
         });
         let elapsed = now.saturating_sub(agent.last).min(500) as f32 / 1000.0;
         agent.last = now;
+        if now < mob.stunned_until {
+            // Stunned or asleep (player skills): no movement or swings.
+            if agent.moving {
+                events.push(movement_event(mob, 0.0, mob.position));
+                agent.moving = false;
+            }
+            return;
+        }
         let candidates = prey.get(&mob.position.zone).map_or(&[][..], Vec::as_slice);
         let find = |id: u16| {
             candidates
@@ -984,11 +1003,27 @@ impl Brain {
         );
     }
     pub fn provoke(&mut self, mob_id: u16, player_id: u16) {
-        if self.players.contains_key(&player_id)
-            && let Some(agent) = self.agents.get_mut(&mob_id)
-        {
+        if !self.players.contains_key(&player_id) {
+            return;
+        }
+        if let Some(agent) = self.agents.get_mut(&mob_id) {
             agent.target = Some(player_id);
             agent.returning = false;
+        } else if let Some(guard) = self.guards.get_mut(&mob_id) {
+            // Guards keep their own enemy check and leash on the next tick.
+            guard.target = Some(player_id);
+            guard.returning = false;
+            guard.roam = None;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn guard_target(&self, id: u16) -> Option<Option<u16>> {
+        self.guards.get(&id).map(|g| g.target)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_guard_target(&mut self, id: u16, target: Option<u16>) {
+        if let Some(guard) = self.guards.get_mut(&id) {
+            guard.target = target;
         }
     }
     pub fn remove(&mut self, id: u16) {
@@ -2363,6 +2398,24 @@ mod tests {
             .unwrap()
             .target = None;
         assert_eq!(run(friend, 12), 0);
+        // A stunned or sleeping guard neither chases nor strikes.
+        world
+            .inner
+            .lock()
+            .unwrap()
+            .mobs
+            .get_mut(&GUARD)
+            .unwrap()
+            .stunned_until = u64::MAX;
+        assert_eq!(run(bystander(near, 0), 12), 0, "stunned guard");
+        world
+            .inner
+            .lock()
+            .unwrap()
+            .mobs
+            .get_mut(&GUARD)
+            .unwrap()
+            .stunned_until = 0;
         // Ending the invasion stops attacks on enemies.
         world.set_guard_invaded(21, false);
         world

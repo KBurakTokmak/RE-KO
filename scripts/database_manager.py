@@ -355,13 +355,23 @@ def quest_corrections(db, historical, template):
         marks = ','.join('?' * len(REPEATABLE_QUESTS))
         db.execute(f"UPDATE character_quests SET state=4 WHERE state=2 AND quest IN ({marks})", REPEATABLE_QUESTS)
 
+def siege_schedule(db, historical, template):
+    """Owner decision: the siege battle runs 20:00-21:00, so its 10-minute countdown
+    starts at 19:50. Only the row shipped by 011-world-events is moved."""
+    shipped = json.dumps(EVENT_SCHEDULE[5], sort_keys=True)
+    moved = json.dumps(dict(EVENT_SCHEDULE[5], time='19:50'), sort_keys=True)
+    db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='EVENT_SCHEDULE' AND rule_id=5 AND data=?",
+               (moved, shipped))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
               ('005-suppression-loot', suppression_loot), ('006-zone-metadata', zone_names),
               ('007-potion-balance', potion_balance), ('008-skill-type1-damage', skill_type1_damage),
               ('009-monster-magic', monster_magic), ('010-accessory-compound', accessory_compound),
-              ('011-world-events', world_events), ('012-quest-corrections', quest_corrections))
+              ('011-world-events', world_events), ('012-quest-corrections', quest_corrections),
+              ('013-siege-schedule', siege_schedule))
 
 
 def migrate_content(db, historical, template=None):

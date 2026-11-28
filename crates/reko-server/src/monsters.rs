@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(due.len(), 1);
         let now = skills::now_ms();
         world.tick(now + 21_599_000);
-        assert!(world.validate(12000, p, 100.0).is_err());
+        assert!(world.validate(12000, p, 100.0, 1).is_err());
         world.tick(now + 21_601_000);
         assert_eq!(world.inner.lock().unwrap().mobs[&12000].hp, 100);
         let mut definition = crate::population::load(&db, &game).unwrap().remove(0);
@@ -926,7 +926,8 @@ struct Mob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Monster,
-    /// Town guard: simulated, attacks monsters, immune to players.
+    /// Town guard or tower: simulated, attacks monsters. Only enemy-nation
+    /// players can attack it, and only where guards attack players.
     Guard,
 }
 
@@ -961,7 +962,7 @@ impl Mob {
             event: EventMark::default(),
         }
     }
-    /// Players may attack, debuff, heal-target or otherwise affect this entity.
+    /// Players may heal-target or otherwise assist this entity (monsters only).
     fn player_targetable(&self) -> bool {
         self.role == Role::Monster
     }
@@ -1145,17 +1146,40 @@ impl World {
     }
     /// Marks invaded homeland zones (`op invade`; war invasions will call it);
     /// their guards and towers then attack enemy-nation players. Not persisted.
-    /// Whether Mage Armor can reflect onto this NPC (guards and towers cannot be hit).
-    pub(crate) fn reflectable(&self, id: u16) -> bool {
+    /// Whether Mage Armor of a `nation` player can reflect onto this NPC.
+    pub(crate) fn reflectable(&self, id: u16, nation: u8) -> bool {
         self.inner
             .lock()
             .unwrap()
             .mobs
             .get(&id)
-            .is_some_and(Mob::player_targetable)
+            .is_some_and(|m| self.affectable(m, Some(nation)))
     }
     pub(crate) fn set_guard_invaded(&self, zone: u8, invaded: bool) {
         self.ai.lock().unwrap().set_invaded(zone, invaded);
+    }
+    /// Whether a player of `nation` may attack, debuff or reflect onto this
+    /// entity. Guards and towers are open only to enemy-nation players in zones
+    /// where guards attack players (PvP zones and invaded homelands).
+    fn affectable(&self, mob: &Mob, nation: Option<u8>) -> bool {
+        match mob.role {
+            Role::Monster => true,
+            Role::Guard => {
+                let guard = mob.definition.as_ref().map_or(0, |s| s.nation);
+                nation.is_some_and(|n| guard != 0 && n != guard)
+                    && self
+                        .ai
+                        .lock()
+                        .unwrap()
+                        .guards_hostile_to_players(mob.position.zone)
+            }
+        }
+    }
+    /// Nation of an online player by name.
+    fn owner_nation(&self, owner: Option<&str>) -> Option<u8> {
+        let hub = self.social.as_ref()?.lock().unwrap();
+        let id = hub.named(owner?)?;
+        Some(hub.players[&id].s.character.nation())
     }
     pub fn forget(&self, id: u16) {
         self.ai.lock().unwrap().remove(id);
@@ -1179,7 +1203,11 @@ impl World {
         let attacker = self.attacker(Some(owner));
         let mut inner = self.inner.lock().unwrap();
         let mob = inner.mobs.get_mut(&id).ok_or("Unknown combat target.")?;
-        if mob.position.zone != position.zone || mob.hp == 0 || !mob.player_targetable() {
+        let nation = match mob.role {
+            Role::Guard => self.owner_nation(Some(owner)),
+            Role::Monster => None,
+        };
+        if mob.position.zone != position.zone || mob.hp == 0 || !self.affectable(mob, nation) {
             return Err("The target is unavailable.");
         }
         if !permits(mob.event.restriction, attacker) {
@@ -1223,42 +1251,51 @@ impl World {
         let _ = self.events.send(event);
         Ok(())
     }
-    pub fn stun(&self, id: u16, duration_ms: u64) {
+    pub fn stun(&self, id: u16, duration_ms: u64, nation: u8) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(mob) = inner.mobs.get_mut(&id)
             && mob.hp > 0
-            && mob.player_targetable()
+            && self.affectable(mob, Some(nation))
         {
             mob.stunned_until = mob.stunned_until.max(skills::now_ms() + duration_ms);
         }
     }
-    pub fn sleep(&self, id: u16, duration_ms: u64) {
-        self.stun(id, duration_ms);
+    pub fn sleep(&self, id: u16, duration_ms: u64, nation: u8) {
+        self.stun(id, duration_ms, nation);
     }
-    pub fn provoke(&self, id: u16, player_id: u16) {
+    pub fn provoke(&self, id: u16, player_id: u16, nation: u8) {
         let alive = self
             .inner
             .lock()
             .unwrap()
             .mobs
             .get(&id)
-            .is_some_and(|m| m.hp > 0 && m.player_targetable());
+            .is_some_and(|m| m.hp > 0 && self.affectable(m, Some(nation)));
         if alive {
             self.ai.lock().unwrap().provoke(id, player_id);
         }
     }
-    pub fn validate(&self, id: u16, position: Position, range: f32) -> Result<(), &'static str> {
-        self.position_if_valid(id, position, range).map(|_| ())
+    pub fn validate(
+        &self,
+        id: u16,
+        position: Position,
+        range: f32,
+        nation: u8,
+    ) -> Result<(), &'static str> {
+        self.position_if_valid(id, position, range, nation)
+            .map(|_| ())
     }
     pub fn position_if_valid(
         &self,
         id: u16,
         position: Position,
         range: f32,
+        nation: u8,
     ) -> Result<Position, &'static str> {
         let inner = self.inner.lock().unwrap();
         let mob = inner.mobs.get(&id).ok_or("Unknown combat target.")?;
-        if mob.position.zone != position.zone || mob.hp == 0 || !mob.player_targetable() {
+        if mob.position.zone != position.zone || mob.hp == 0 || !self.affectable(mob, Some(nation))
+        {
             return Err("The target is unavailable.");
         }
         if f32::from(mob.position.x.abs_diff(position.x))
@@ -1269,7 +1306,7 @@ impl World {
         }
         Ok(mob.position)
     }
-    pub fn area_targets(&self, center: Position, radius: f32) -> Vec<u16> {
+    pub fn area_targets(&self, center: Position, radius: f32, nation: u8) -> Vec<u16> {
         let mut ids: Vec<_> = self
             .inner
             .lock()
@@ -1278,8 +1315,8 @@ impl World {
             .values()
             .filter(|m| {
                 m.hp > 0
-                    && m.player_targetable()
                     && m.position.zone == center.zone
+                    && self.affectable(m, Some(nation))
                     && f32::from(m.position.x.abs_diff(center.x))
                         .hypot(f32::from(m.position.z.abs_diff(center.z)))
                         <= radius * 10.0
@@ -1507,6 +1544,12 @@ impl World {
         }
         drop(ai);
         drop(armed);
+        // Deaths not yet reported belong to the despawned run (a death in the
+        // same tick as the run's end is dropped with it).
+        self.event_deaths
+            .lock()
+            .unwrap()
+            .retain(|death| death.tag != tag);
         self.recount(&inner);
         drop(inner);
         for event in events {
@@ -1661,11 +1704,11 @@ impl World {
             .is_some_and(|m| m.hp > 0 && crate::population::same_region_view(m.position, position))
     }
 
-    pub fn slow(&self, id: u16, percent: u16, duration: u64, refresh: bool) {
+    pub fn slow(&self, id: u16, percent: u16, duration: u64, refresh: bool, nation: u8) {
         let now = skills::now_ms();
         if let Some(mob) = self.inner.lock().unwrap().mobs.get_mut(&id)
             && mob.hp > 0
-            && mob.player_targetable()
+            && self.affectable(mob, Some(nation))
             && (refresh || now >= mob.slow_until)
         {
             mob.speed_percent = percent;
@@ -1687,7 +1730,11 @@ impl World {
                 .mobs
                 .get(&id)
                 .ok_or("Reflection target unavailable.")?;
-            if mob.hp == 0 || mob.position.zone != position.zone || !mob.player_targetable() {
+            let nation = match mob.role {
+                Role::Guard => self.owner_nation(Some(owner)),
+                Role::Monster => None,
+            };
+            if mob.hp == 0 || mob.position.zone != position.zone || !self.affectable(mob, nation) {
                 return Err("Reflection target unavailable.");
             }
             mob.resistance(element)
@@ -1821,7 +1868,11 @@ impl World {
         inner.rng ^= inner.rng << 17;
         let random = inner.rng;
         let mob = inner.mobs.get_mut(&id).ok_or("Unknown combat target.")?;
-        if mob.position.zone != position.zone || mob.hp == 0 || !mob.player_targetable() {
+        let nation = match mob.role {
+            Role::Guard => self.owner_nation(owner),
+            Role::Monster => None,
+        };
+        if mob.position.zone != position.zone || mob.hp == 0 || !self.affectable(mob, nation) {
             return Err("The target is unavailable.");
         }
         if !permits(mob.event.restriction, attacker) {
@@ -1989,7 +2040,6 @@ impl World {
             mob.respawn_at(now)
         };
         mob.dots.clear();
-        self.quest_death(mob, now);
         let zone = mob.position.zone;
         let event = |packet| Event {
             personal_hp: Vec::new(),
@@ -1997,6 +2047,11 @@ impl World {
             packet,
         };
         let mut events = vec![event(crate::social::death_packet(mob.id).to_vec())];
+        // A killed guard or tower grants no XP, NP, loot or quest credit.
+        if mob.role == Role::Guard {
+            return events;
+        }
+        self.quest_death(mob, now);
         events.extend(mob.gate_out().map(event));
         events.extend(self.drop(mob).map(event));
         events

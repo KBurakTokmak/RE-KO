@@ -295,7 +295,12 @@ async fn execute(
                     f32::from(spell.range),
                 )?;
             } else {
-                world.validate(target, origin, f32::from(spell.range))?;
+                world.validate(
+                    target,
+                    origin,
+                    f32::from(spell.range),
+                    session.character.nation(),
+                )?;
             }
         }
         let paid = pay(lobby, account, session, spell)?;
@@ -335,7 +340,7 @@ async fn execute(
         if !launched {
             paid = Some(pay(lobby, account, session, spell)?);
         }
-        for id in world.area_targets(center, radius) {
+        for id in world.area_targets(center, radius, session.character.nation()) {
             if let Ok(hit) = world.hit_owned(
                 id,
                 make_attack(center, (radius - 2.0).max(0.0)),
@@ -483,6 +488,7 @@ async fn execute(
                     combat::integer(slow, 5).clamp(1, 200) as u16,
                     combat::integer(slow, 3).max(0) as u64 * 1000,
                     true,
+                    session.character.nation(),
                 );
             }
         }

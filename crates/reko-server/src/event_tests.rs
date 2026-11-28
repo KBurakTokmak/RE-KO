@@ -316,6 +316,9 @@ fn three_keeper_kills_win_the_war_open_invasion_and_banish_losers() {
         Some(Exit::Home),
         "Ardream closes in war"
     );
+    for zone in [31, 71, 73, 75] {
+        assert_eq!(gates.exit(zone, 2, false), Some(Exit::Home), "zone {zone}");
+    }
     assert_eq!(gates.exit(1, 2, false), Some(Exit::Home), "no invasion yet");
     assert_eq!(gates.war_np(61), Some((64, 50)));
     // Two El Morad NPCs and one Karus NPC are not decisive.
@@ -336,9 +339,10 @@ fn three_keeper_kills_win_the_war_open_invasion_and_banish_losers() {
         zone: 2,
         open: true
     }));
+    // Known 1453 behavior: a keeper victory pays winners in their own homeland.
     assert!(actions.contains(&Action::RewardNation {
         nation: 1,
-        zones: vec![1, 61],
+        zones: vec![1],
         items: vec![(NOAH, 100000), (EXPERIENCE, 5000)],
         source: "war-victory",
     }));
@@ -410,6 +414,12 @@ fn half_time_decides_by_kills_or_draws_and_dark_lunar_closes_on_result() {
             .any(|t| t.starts_with("Karus is victorious"))
     );
     assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RewardNation { .. })),
+        "a half-time decision pays no victory bonus"
+    );
+    assert!(
         !actions.iter().any(|a| matches!(a, Action::Invasion { .. })),
         "no invasion"
     );
@@ -455,7 +465,143 @@ fn nereid_monuments_score_and_win_early_with_seven() {
             .iter()
             .any(|t| t.starts_with("Karus is victorious"))
     );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RewardNation { .. })),
+        "only a keeper victory pays the bonus"
+    );
     assert_eq!(c.gates().invasion, Some(2));
+}
+
+#[test]
+fn dark_lunar_keeper_victory_pays_homeland_winners_and_draws_pay_nothing() {
+    let mut c = controller();
+    let start = at(Weekday::Thu, 20, 0, 0);
+    let rule = match &c.schedule[3].rule {
+        Rule::War(r) => r.clone(),
+        _ => unreachable!(),
+    };
+    c.start_war(Kind::DarkLunar, rule.clone(), 63, start)
+        .unwrap();
+    c.take_actions();
+    for prototype in [21042, 21045, 21041] {
+        c.war_npc_killed(1, prototype, "Elmo", "Clan", start);
+    }
+    assert!(c.take_actions().contains(&Action::RewardNation {
+        nation: 2,
+        zones: vec![2],
+        items: vec![(NOAH, 100000), (EXPERIENCE, 5000)],
+        source: "war-victory",
+    }));
+    let mut c = controller();
+    c.start_war(Kind::DarkLunar, rule, 63, start).unwrap();
+    assert_eq!(c.command("result draw", start)[0], "War result applied.");
+    let actions = run(&mut c, start, start + Duration::seconds(120));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RewardNation { .. }))
+    );
+}
+
+#[test]
+fn login_inside_event_zones_rechecks_entry_rules() {
+    let mut c = controller();
+    let start = at(Weekday::Fri, 20, 0, 0);
+    // The temple always returns to the homeland on login, even while it runs.
+    assert_eq!(
+        c.gates().login_exit(TEMPLE_ZONE, 2, 70, false, 0),
+        Some(Exit::Home)
+    );
+    c.command("start temple 70", start);
+    let gates = c.gates();
+    assert_eq!(
+        gates.login_exit(TEMPLE_ZONE, 1, 70, false, 0),
+        Some(Exit::Home)
+    );
+    assert_eq!(gates.login_exit(TEMPLE_ZONE, 1, 70, true, 0), None, "GM");
+    // War zones: closed zones, wrong level and a full nation all relocate.
+    assert_eq!(gates.login_exit(63, 1, 50, false, 0), Some(Exit::Home));
+    let rule = match &c.schedule[3].rule {
+        Rule::War(r) => r.clone(),
+        _ => unreachable!(),
+    };
+    c.start_war(Kind::DarkLunar, rule, 63, start).unwrap();
+    let gates = c.gates();
+    assert_eq!(gates.login_exit(63, 1, 50, false, 149), None);
+    assert_eq!(gates.login_exit(63, 1, 60, false, 0), Some(Exit::Home));
+    assert_eq!(gates.login_exit(63, 1, 50, false, 150), Some(Exit::Home));
+    assert_eq!(gates.login_exit(62, 1, 50, false, 0), Some(Exit::Home));
+    assert_eq!(gates.login_exit(72, 1, 50, false, 0), Some(Exit::Home));
+    // Ordinary zones keep the saved position.
+    for zone in [1, 21, 30, 71] {
+        assert_eq!(gates.login_exit(zone, 1, 50, false, 0), None, "zone {zone}");
+    }
+    assert_eq!(gates.login_exit(2, 1, 50, false, 0), Some(Exit::Home));
+}
+
+#[test]
+fn scheduler_respects_manual_runs_and_reports_skipped_starts() {
+    let mut c = controller();
+    let before = at(Weekday::Mon, 22, 5, 0);
+    c.command("start temple 70", before);
+    c.take_actions();
+    // The 22:15 notices and start must not fire into the manual run.
+    c.tick(before);
+    let actions = run(&mut c, before, at(Weekday::Mon, 22, 15, 0));
+    assert!(
+        !texts(&actions).iter().any(|t| t.contains("will start at")),
+        "no pre-start notice during a manual run"
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Operator(text) if text.contains("Forgotten Temple #1") && text.contains("skipped")
+    )));
+    let mut c = controller();
+    let before = at(Weekday::Fri, 19, 50, 0);
+    c.command("start darklunar", before);
+    c.tick(before);
+    let actions = run(&mut c, before, at(Weekday::Fri, 20, 0, 0));
+    assert!(
+        !texts(&actions)
+            .iter()
+            .any(|t| t.contains("5 minutes remaining")),
+        "no war pre-start notice while a war runs"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Operator(text) if text.contains("Lunar War #3")))
+    );
+    // A wrong zone is refused instead of starting the rotation zone.
+    let mut c = controller();
+    assert!(c.command("start lunar 63", before)[0].contains("not a Lunar War zone"));
+    assert!(!c.running(Kind::Lunar));
+    assert!(c.command("start lunar abc", before)[0].contains("must be a number"));
+    assert!(!c.running(Kind::Lunar));
+    assert!(c.command("start darklunar 61", before)[0].contains("not a Dark Lunar War zone"));
+}
+
+#[test]
+fn artifact_destruction_repositions_delos_and_siege_sets_zone_ability() {
+    let mut c = controller();
+    let now = at(Weekday::Sun, 19, 50, 0);
+    c.command("start siege", now);
+    c.command("advance siege", now);
+    let actions = c.tick(now + Duration::seconds(1));
+    assert!(actions.contains(&Action::DelosAbility { battle: true }));
+    c.artifact_destroyed(7, "Knights");
+    let actions = c.take_actions();
+    assert!(actions.contains(&Action::DelosReposition { owner: 7 }));
+    assert!(actions.contains(&Action::CastleOwner { clan: 7 }));
+    c.stop(Kind::Siege).unwrap();
+    assert!(
+        c.take_actions()
+            .contains(&Action::DelosAbility { battle: false })
+    );
+    assert_eq!(crate::event_runtime::delos_hostility(true), 3);
+    assert_eq!(crate::event_runtime::delos_hostility(false), 6);
 }
 
 #[test]
@@ -723,8 +869,12 @@ fn full_bag_chest_waits_in_the_save_and_arrives_after_relog_when_space_frees() {
         .unwrap();
     }
     let coins = s.coins;
-    let (packets, remaining, blocked) =
-        crate::event_runtime::deliver(&lobby, "test", &mut s).unwrap();
+    let crate::event_runtime::Delivery {
+        packets,
+        remaining,
+        blocked,
+        ..
+    } = crate::event_runtime::deliver(&lobby, "test", &mut s).unwrap();
     assert!(remaining && blocked);
     assert!(String::from_utf8_lossy(packets.last().unwrap()).contains("stays reserved"));
     assert!(!s.inventory.iter().any(|i| i.id == blue));
@@ -744,8 +894,12 @@ fn full_bag_chest_waits_in_the_save_and_arrives_after_relog_when_space_frees() {
         .unwrap();
         s.inventory = crate::starter::inventory(&db, "test", 0).unwrap();
     }
-    let (packets, remaining, blocked) =
-        crate::event_runtime::deliver(&lobby, "test", &mut s).unwrap();
+    let crate::event_runtime::Delivery {
+        packets,
+        remaining,
+        blocked,
+        ..
+    } = crate::event_runtime::deliver(&lobby, "test", &mut s).unwrap();
     assert!(!remaining && !blocked);
     assert_eq!(s.inventory[5].id, blue);
     assert_eq!(s.coins, coins + 5000);
@@ -1047,5 +1201,203 @@ fn monuments_never_die_when_the_top_damager_went_offline() {
             .hit_owned(12600, partial(50), Some("finishe"), || Ok(()))
             .is_err(),
         "now El Morad's"
+    );
+}
+
+fn town_starts(lobby: &crate::lobby::Lobby) {
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO world_town_starts VALUES(21,306,352,310,354,0,0,'test');
+             INSERT INTO world_town_starts VALUES(1,441,1625,441,1625,0,0,'test');
+             INSERT INTO world_town_starts VALUES(2,219,1859,219,1859,0,0,'test');
+             INSERT INTO world_town_starts VALUES(30,505,250,500,250,0,0,'test');",
+        )
+        .unwrap();
+}
+
+#[test]
+fn relogging_into_a_running_temple_or_war_zone_relocates_before_entry() {
+    let lobby = crate::social::tests::lobby();
+    town_starts(&lobby);
+    lobby.social.lock().unwrap().events.gates = {
+        let mut c = controller();
+        c.command("start temple 70", at(Weekday::Mon, 22, 15, 0));
+        c.gates()
+    };
+    let mut s = crate::social::tests::player(&lobby, "relogtemple", 1, 70);
+    s.position = crate::movement::Position {
+        zone: TEMPLE_ZONE,
+        x: 1500,
+        z: 1500,
+        y: 0,
+    };
+    crate::event_runtime::login(&lobby, "relogtemple", &mut s).unwrap();
+    assert_eq!((s.position.zone, s.position.x), (1, 4410));
+    let saved = crate::movement::load(&lobby.db.lock().unwrap(), "relogtemple", 0).unwrap();
+    assert_eq!(saved.zone, 1, "the relocation is saved before entry");
+    // A normal login elsewhere keeps the saved position.
+    let mut other = crate::social::tests::player(&lobby, "relogmoradon", 2, 70);
+    other.position = crate::movement::Position {
+        zone: 21,
+        x: 3000,
+        z: 3000,
+        y: 0,
+    };
+    crate::event_runtime::login(&lobby, "relogmoradon", &mut other).unwrap();
+    assert_eq!((other.position.zone, other.position.x), (21, 3000));
+    // An over-level character cannot log back into the Dark Lunar zone.
+    lobby.social.lock().unwrap().events.gates = {
+        let mut c = controller();
+        c.command("start darklunar", at(Weekday::Thu, 20, 0, 0));
+        c.gates()
+    };
+    let mut high = crate::social::tests::player(&lobby, "relogwar", 2, 70);
+    high.position = crate::movement::Position {
+        zone: 63,
+        x: 1000,
+        z: 1000,
+        y: 0,
+    };
+    crate::event_runtime::login(&lobby, "relogwar", &mut high).unwrap();
+    assert_eq!(high.position.zone, 2);
+    let mut fit = crate::social::tests::player(&lobby, "relogfit", 2, 50);
+    fit.position = crate::movement::Position {
+        zone: 63,
+        x: 1000,
+        z: 1000,
+        y: 0,
+    };
+    crate::event_runtime::login(&lobby, "relogfit", &mut fit).unwrap();
+    assert_eq!(fit.position.zone, 63, "eligible characters may stay");
+}
+
+#[test]
+fn operator_stop_waits_for_the_tick_and_temple_fee_checks() {
+    let lobby = crate::social::tests::lobby();
+    *lobby.events.lock().unwrap() = controller();
+    crate::event_runtime::command(&lobby, "start temple 70");
+    assert!(lobby.social.lock().unwrap().events.gates.temple.is_some());
+    std::thread::scope(|scope| {
+        // A tick holding the controller lock finishes before a stop applies.
+        let tick = lobby.events.lock().unwrap();
+        let stop = scope.spawn(|| crate::event_runtime::command(&lobby, "stop temple"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(lobby.social.lock().unwrap().events.gates.temple.is_some());
+        // A temple sign-up holds the database while it checks and charges.
+        let iris = lobby.db.lock().unwrap();
+        drop(tick);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            lobby.social.lock().unwrap().events.gates.temple.is_some(),
+            "the stop is published only after the sign-up transaction"
+        );
+        drop(iris);
+        assert!(stop.join().unwrap()[0].contains("stopped"));
+    });
+    assert!(lobby.social.lock().unwrap().events.gates.temple.is_none());
+}
+
+#[test]
+fn capped_noah_notice_is_sent_once_per_login() {
+    let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+        return;
+    };
+    s.skills.hp = 100;
+    s.position.zone = 21;
+    let cap = 2_100_000_000u32;
+    {
+        let db = lobby.db.lock().unwrap();
+        db.execute(
+            "UPDATE character_wallets SET coins=?1 WHERE account='test' AND slot=0",
+            [cap - 1000],
+        )
+        .unwrap();
+        crate::event_runtime::queue_rewards(
+            &db,
+            &[("test".into(), 0, s.character.name.clone())],
+            &[(NOAH, 5000)],
+            "war-victory",
+        )
+        .unwrap();
+    }
+    s.coins = cap - 1000;
+    let name = s.character.name.to_ascii_lowercase();
+    lobby
+        .social
+        .lock()
+        .unwrap()
+        .events
+        .pending
+        .insert(name.clone());
+    let notices = |packets: Vec<Vec<u8>>| {
+        packets
+            .iter()
+            .filter(|p| String::from_utf8_lossy(p).contains("Noah is at the limit"))
+            .count()
+    };
+    let tick = |s: &mut crate::world_entry::Session| {
+        lobby.social.lock().unwrap().events.retry_now();
+        crate::event_runtime::session_tick(&lobby, "test", s).unwrap()
+    };
+    assert_eq!(notices(tick(&mut s)), 1);
+    for _ in 0..3 {
+        assert_eq!(notices(tick(&mut s)), 0, "no repeat on retries");
+    }
+    assert!(lobby.social.lock().unwrap().events.pending.contains(&name));
+    crate::event_runtime::login(&lobby, "test", &mut s).unwrap();
+    assert_eq!(notices(tick(&mut s)), 1, "told again after a relog");
+    assert_eq!(s.coins, cap - 1000, "the Noah stays reserved");
+}
+
+#[test]
+fn artifact_capture_moves_delos_players_by_clan_on_their_next_tick() {
+    let lobby = crate::social::tests::lobby();
+    town_starts(&lobby);
+    let mut winner = crate::social::tests::player(&lobby, "delosowner", 1, 70);
+    let mut loser = crate::social::tests::player(&lobby, "delosloser", 1, 70);
+    for (name, p, clan) in [
+        ("delosowner", &mut winner, 7),
+        ("delosloser", &mut loser, 8),
+    ] {
+        p.skills.hp = 100;
+        p.clan.id = clan;
+        p.position = crate::movement::Position {
+            zone: DELOS,
+            x: 5000,
+            z: 6000,
+            y: 0,
+        };
+        lobby.social.lock().unwrap().synchronize(name, p);
+    }
+    lobby.social.lock().unwrap().events.gates.siege = Some(SiegeGate {
+        battle: true,
+        owner: 7,
+    });
+    crate::event_runtime::apply(
+        &lobby,
+        &mut controller(),
+        vec![Action::DelosReposition { owner: 7 }],
+    );
+    assert!(
+        !crate::event_runtime::session_tick(&lobby, "delosowner", &mut winner)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(winner.position.zone, DELOS);
+    assert!((4550..=4600).contains(&winner.position.x));
+    assert!((7900..=7950).contains(&winner.position.z));
+    crate::event_runtime::session_tick(&lobby, "delosloser", &mut loser).unwrap();
+    assert_eq!(
+        (loser.position.zone, loser.position.x, loser.position.z),
+        (DELOS, 5050, 2500)
+    );
+    // Each move applies once.
+    assert!(
+        crate::event_runtime::session_tick(&lobby, "delosloser", &mut loser)
+            .unwrap()
+            .is_empty()
     );
 }

@@ -263,6 +263,24 @@ class DatabaseTests(unittest.TestCase):
             with manager.connect(partial) as db:
                 manager.world_events(db, self.historical, None)
 
+    def test_siege_schedule_moves_only_the_shipped_row_and_is_idempotent(self):
+        rows = [dict(sIndex=key, bLevel=2 if key < 56 else 3, bStage=key % 56 + 1, bStageLevel=1, sTime=310,
+                     sSid=1000 + key, sCount=5, sPosX=126, sPosZ=126, bRange=45) for key in range(224)]
+        (self.root / "logs/reference1453").mkdir(parents=True)
+        (self.root / "logs/reference1453/MONSTER_CHALLENGE_SUMMON_LIST.json").write_text(json.dumps(rows), encoding="utf-8")
+        siege = "SELECT data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE' AND rule_id=5"
+        with manager.connect(self.save) as db:
+            manager.world_events(db, self.historical, None)
+            for _ in range(2):
+                manager.siege_schedule(db, self.historical, None)
+            row = json.loads(db.execute(siege).fetchone()[0])
+            self.assertEqual((row["time"], row["countdown_minutes"], row["minutes"]), ("19:50", 10, 60))
+            self.assertEqual(json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE' AND rule_id=3").fetchone()[0])["time"], "20:00")
+            edited = json.dumps(dict(manager.EVENT_SCHEDULE[5], time="18:00"), sort_keys=True)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='EVENT_SCHEDULE' AND rule_id=5", (edited,))
+            manager.siege_schedule(db, self.historical, None)
+            self.assertEqual(db.execute(siege).fetchone()[0], edited)
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])

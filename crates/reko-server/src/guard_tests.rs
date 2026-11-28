@@ -351,9 +351,9 @@ fn players_cannot_hit_area_debuff_or_validate_guards() {
     );
     assert!(world.hit(GUARD, attack(POST, 0), pay).is_err());
     assert!(world.reflect(GUARD, POST, 1000, 1, "P").is_err());
-    assert!(world.validate(GUARD, POST, 5.0).is_err());
-    assert!(world.position_if_valid(GUARD, POST, 5.0).is_err());
-    assert!(!world.area_targets(POST, 50.0).contains(&GUARD));
+    assert!(world.validate(GUARD, POST, 5.0, 2).is_err());
+    assert!(world.position_if_valid(GUARD, POST, 5.0, 2).is_err());
+    assert!(!world.area_targets(POST, 50.0, 2).contains(&GUARD));
     let curse = Curse {
         category: 2,
         percent: 50,
@@ -361,9 +361,9 @@ fn players_cannot_hit_area_debuff_or_validate_guards() {
     };
     assert!(world.curse(GUARD, POST, 5.0, curse, "P", pay).is_err());
     world.inner.lock().unwrap().mobs.get_mut(&GUARD).unwrap().hp = 9000;
-    world.stun(GUARD, 10000);
-    world.sleep(GUARD, 10000);
-    world.slow(GUARD, 50, 10000, true);
+    world.stun(GUARD, 10000, 2);
+    world.sleep(GUARD, 10000, 2);
+    world.slow(GUARD, 50, 10000, true, 2);
     world.heal(GUARD, 21, 1);
     {
         let inner = world.inner.lock().unwrap();
@@ -424,4 +424,101 @@ fn guard_strikes_revalidate_so_a_concurrent_kill_finalises_once() {
             .apply_guard_strikes(&mut inner, vec![strike(500)], now)
             .is_empty()
     );
+}
+
+#[test]
+fn enemy_players_kill_guards_only_where_guards_attack_players_without_rewards() {
+    let Some((mut world, db)) = fixture() else {
+        return;
+    };
+    // Give the guard prototype a loot row so a missing drop is meaningful.
+    db.execute("INSERT INTO world_monster_loot VALUES (21020,1000,0)", [])
+        .unwrap();
+    let game = reko_common::game_dir();
+    let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
+    let catalog = crate::combat::Catalog::load(&game, rules).unwrap();
+    world.loot = Some(std::sync::Arc::new(
+        crate::loot::Book::load(&db, &catalog).unwrap(),
+    ));
+    let lobby = crate::social::tests::lobby();
+    crate::social::tests::player(&lobby, "Raider", 2, 60);
+    crate::social::tests::player(&lobby, "Defender", 1, 60);
+    world.social = Some(lobby.social.clone());
+    let lethal = |position| Attack {
+        magic: Some(MagicDamage {
+            element: 0,
+            first: 30000,
+            over_time: 0,
+            duration: 0,
+            charisma: 0,
+            bonus: 0,
+            raw_over_time: false,
+            raw_first: true,
+        }),
+        ..attack(position, 0)
+    };
+    let refuse = || -> Result<(), &'static str> { panic!("refused targets must not charge") };
+    let nation = world.inner.lock().unwrap().mobs[&GUARD]
+        .definition
+        .as_ref()
+        .unwrap()
+        .nation;
+    assert_eq!(nation, 1, "fixture guard is Karus");
+    // Moradon: guards do not attack players, so enemies cannot hit them either.
+    assert!(
+        world
+            .hit_owned(GUARD, lethal(POST), Some("Raider"), refuse)
+            .is_err()
+    );
+    assert!(world.validate(GUARD, POST, 5.0, 2).is_err());
+    // Ardream (72): guards attack enemy players and enemies may fight back.
+    let ardream = Position { zone: 72, ..POST };
+    world
+        .inner
+        .lock()
+        .unwrap()
+        .mobs
+        .get_mut(&GUARD)
+        .unwrap()
+        .position = ardream;
+    assert!(
+        world
+            .hit_owned(GUARD, lethal(ardream), Some("Defender"), refuse)
+            .is_err(),
+        "same-nation players never hit their guards"
+    );
+    assert!(world.validate(GUARD, ardream, 5.0, 1).is_err());
+    assert!(!world.area_targets(ardream, 50.0, 1).contains(&GUARD));
+    assert!(world.validate(GUARD, ardream, 5.0, 2).is_ok());
+    assert!(world.area_targets(ardream, 50.0, 2).contains(&GUARD));
+    assert!(world.reflectable(GUARD, 2) && !world.reflectable(GUARD, 1));
+    world.stun(GUARD, 10000, 1);
+    assert_eq!(world.inner.lock().unwrap().mobs[&GUARD].stunned_until, 0);
+    world.slow(GUARD, 50, 10000, true, 2);
+    assert_eq!(world.inner.lock().unwrap().mobs[&GUARD].speed_percent, 50);
+    world.tick(skills::now_ms());
+    let mut events = world.events.subscribe();
+    let hit = world
+        .hit_owned(GUARD, lethal(ardream), Some("Raider"), || Ok(()))
+        .unwrap();
+    assert!(hit.dead);
+    assert!(world.take_experience("Raider").is_empty());
+    assert!(world.take_quest_kills("Raider").is_empty());
+    let mut died = false;
+    while let Ok(e) = events.try_recv() {
+        assert_ne!(e.packet[0], 0x23, "killed guards drop no loot");
+        died |= e.packet[..] == crate::social::death_packet(GUARD)[..];
+    }
+    assert!(died);
+    // A dead guard forgets its target before respawning.
+    world.ai.lock().unwrap().set_guard_target(GUARD, Some(1));
+    world.tick(skills::now_ms());
+    assert_eq!(world.ai.lock().unwrap().guard_target(GUARD), Some(None));
+    // The guard respawns on its normal timer.
+    let respawn = world.inner.lock().unwrap().mobs[&GUARD].respawn;
+    assert!(respawn > 0 && respawn < u64::MAX);
+    world.tick(respawn + 1);
+    let inner = world.inner.lock().unwrap();
+    let guard = &inner.mobs[&GUARD];
+    assert!(guard.hp == guard.max_hp && guard.hp > 0);
 }

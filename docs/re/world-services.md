@@ -118,9 +118,16 @@ static. Combat stats come from the imported 1453 NPC table (`OBJECT_NPC`).
   death grants no XP, NP, loot or quest kill to anyone, solo or party, even
   after regeneration or a leash reset, until it respawns. Known1453 servers only
   reduce XP proportionally and still give loot to the top player.
-- Players cannot hit, area-target, debuff, stun, slow, provoke or heal-target
-  guards; the target bar still works. Known1453 servers also let enemy-nation
-  players attack guards in PvP zones; that awaits an owner decision. Supplied1453 data flags Moradon guards friendly to monsters;
+- Player attacks (owner decision, as on known 1453 servers): wherever guards
+  attack players (71, 72 and invaded zones), enemy-nation players may hit,
+  area-target, curse, stun, slow, provoke and reflect onto guards and towers
+  (`World::affectable`). Same-nation players, and everyone in other zones, still
+  cannot; nobody can heal-target them, and the target bar always works. A
+  stunned or sleeping guard stops moving and striking; a provoked guard targets
+  the enemy caster within its leash. A killed guard grants no XP, NP, loot or
+  quest credit, forgets its target, respawns on its normal timer and keeps
+  fighting back. War zones 61-64 have no guard entities.
+  Supplied 1453 data flags Moradon guards friendly to monsters;
   RE-KO follows Open-KO and the owner requirement instead.
 - Live checks pending: native guard attack animation on a monster, the death
   animation on result2 with `0x11`, smooth speed-7 runs and tower spell visuals

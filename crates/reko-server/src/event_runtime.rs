@@ -33,6 +33,19 @@ pub(crate) struct Shared {
     /// Lowercase character names with queued rewards.
     pub pending: HashSet<String>,
     next_attempt: HashMap<String, Instant>,
+    /// Names already told that their event Noah waits at the wallet cap.
+    capped_told: HashSet<String>,
+    /// Event repositioning per lowercase name, applied by the session tick
+    /// while the player is still in that zone.
+    moves: HashMap<String, Position>,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// Makes every queued reward due on the next session tick.
+    pub(crate) fn retry_now(&mut self) {
+        self.next_attempt.clear();
+    }
 }
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -113,6 +126,10 @@ pub(crate) async fn run(lobby: std::sync::Arc<Lobby>) {
 
 /// Feeds world input to the controller and applies its actions.
 pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
+    // The controller lock is held from input to applied actions, so an operator
+    // command never interleaves with a tick (order: events, then the monster
+    // world, database and social hub).
+    let mut c = lobby.events.lock().unwrap();
     let (deaths, alive) = lobby.monsters.as_ref().map_or((Vec::new(), 0), |w| {
         (w.take_event_deaths(), w.event_alive(EventTag::Temple))
     });
@@ -157,7 +174,6 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
         })
         .collect();
     let (actions, gates, log) = {
-        let mut c = lobby.events.lock().unwrap();
         c.set_temple_alive(alive);
         c.add_deaths(pvp_deaths[0], pvp_deaths[1]);
         for (death, (name, clan_id, clan)) in deaths.iter().zip(killers) {
@@ -179,24 +195,31 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
     for line in log {
         tracing::warn!("{line}");
     }
-    lobby.social.lock().unwrap().events.gates = gates;
-    apply(lobby, actions);
+    publish(lobby, gates);
+    apply(lobby, &mut c, actions);
 }
 
 /// Runs an operator command and applies its actions immediately.
 pub(crate) fn command(lobby: &Lobby, text: &str) -> Vec<String> {
     let now = chrono::Local::now().naive_local();
-    let (lines, actions, gates) = {
-        let mut c = lobby.events.lock().unwrap();
-        let lines = c.command(text, now);
-        (lines, c.take_actions(), c.gates())
-    };
-    lobby.social.lock().unwrap().events.gates = gates;
-    apply(lobby, actions);
+    let mut c = lobby.events.lock().unwrap();
+    let lines = c.command(text, now);
+    let actions = c.take_actions();
+    publish(lobby, c.gates());
+    apply(lobby, &mut c, actions);
     lines
 }
 
-pub(crate) fn apply(lobby: &Lobby, actions: Vec<Action>) {
+/// Publishes zone policy under the database lock, so a temple sign-up (gate
+/// check and fee in one database transaction) is ordered entirely before or
+/// after the published stop.
+fn publish(lobby: &Lobby, gates: Gates) {
+    let _db = lobby.db.lock().unwrap();
+    lobby.social.lock().unwrap().events.gates = gates;
+}
+
+/// Applies controller actions; the caller holds the controller lock.
+pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
     for action in actions {
         let result = match action.clone() {
             Action::Notice { zone, nation, text } => {
@@ -225,11 +248,20 @@ pub(crate) fn apply(lobby: &Lobby, actions: Vec<Action>) {
             } => reward(lobby, &items, source, |s| {
                 s.character.nation() == nation && zones.contains(&s.position.zone)
             }),
-            Action::ArmWar { zone } => arm_war(lobby, zone),
+            Action::ArmWar { zone } => arm_war(lobby, c, zone),
             Action::SpawnArtifact { owner } => spawn_artifact(lobby, owner),
             Action::CastleOwner { clan } => set_castle_owner(lobby, clan),
             Action::Invasion { zone, open } => {
                 set_invasion(lobby, zone, open);
+                Ok(())
+            }
+            Action::DelosReposition { owner } => delos_reposition(lobby, owner),
+            Action::DelosAbility { battle } => {
+                delos_ability(lobby, battle);
+                Ok(())
+            }
+            Action::Operator(text) => {
+                operator_notice(lobby, &text);
                 Ok(())
             }
         };
@@ -244,6 +276,90 @@ fn set_invasion(lobby: &Lobby, zone: u8, open: bool) {
     if let Some(world) = &lobby.monsters {
         world.set_guard_invaded(zone, open);
     }
+}
+
+/// Native zone ability of Delos: siege type 1 (members of different clans are
+/// hostile) during the battle, siege-disabled otherwise.
+pub(crate) fn delos_hostility(battle: bool) -> u8 {
+    if battle { 3 } else { 6 }
+}
+
+/// The native zone ability packet for the session's zone and event state.
+pub(crate) fn zone_ability(lobby: &Lobby, s: &Session) -> [u8; 7] {
+    let battle = lobby.social.lock().unwrap().events.gates.siege_battle();
+    s.zone_ability(battle)
+}
+
+fn delos_ability(lobby: &Lobby, battle: bool) {
+    let packet = vec![0x5e, 1, 1, delos_hostility(battle), 1, 0, 0];
+    let mut hub = lobby.social.lock().unwrap();
+    let ids: Vec<u16> = hub
+        .players
+        .iter()
+        .filter(|(_, p)| p.s.entered && p.s.position.zone == events::DELOS)
+        .map(|(&id, _)| id)
+        .collect();
+    hub.send_many(&ids, &packet);
+}
+
+/// Sends a notice to online operators; the controller log records it.
+fn operator_notice(lobby: &Lobby, text: &str) {
+    let bytes: Vec<u8> = text.chars().take(240).map(|c| c as u8).collect();
+    let packet = crate::operator_chat::notice(&bytes);
+    let mut hub = lobby.social.lock().unwrap();
+    let ids: Vec<u16> = hub
+        .players
+        .iter()
+        .filter(|(_, p)| p.s.entered && p.s.is_admin)
+        .map(|(&id, _)| id)
+        .collect();
+    hub.send_many(&ids, &packet);
+}
+
+/// Known 1453 behavior after the artifact falls: every non-admin in Delos is
+/// re-placed, members of the new owner clan at the castle (by nation) and
+/// everyone else at the Delos start position.
+fn delos_reposition(lobby: &Lobby, owner: u16) -> anyhow::Result<()> {
+    let start: (u16, u16, u16, u16) = lobby.db.lock().unwrap().query_row(
+        "SELECT karus_x,karus_z,elmo_x,elmo_z FROM world_town_starts WHERE zone=?1",
+        [events::DELOS],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let mut seed = crate::skills::now_ms();
+    let mut hub = lobby.social.lock().unwrap();
+    let players: Vec<(String, u8, u16)> = hub
+        .players
+        .values()
+        .filter(|p| p.s.position.zone == events::DELOS && !p.s.is_admin)
+        .map(|p| {
+            (
+                p.s.character.name.to_ascii_lowercase(),
+                p.s.character.nation(),
+                p.s.clan.id,
+            )
+        })
+        .collect();
+    for (name, nation, clan) in players {
+        let (x, z) = if owner != 0 && clan == owner {
+            let x = if nation == 1 { 455 } else { 555 };
+            (
+                x + (random(&mut seed) % 6) as u16,
+                790 + (random(&mut seed) % 6) as u16,
+            )
+        } else if nation == 1 {
+            (start.0, start.1)
+        } else {
+            (start.2, start.3)
+        };
+        let position = Position {
+            zone: events::DELOS,
+            x: x.saturating_mul(10),
+            z: z.saturating_mul(10),
+            y: 0,
+        };
+        hub.events.moves.insert(name, position);
+    }
+    Ok(())
 }
 
 pub(crate) fn notice(lobby: &Lobby, zone: Option<u8>, nation: Option<u8>, text: &str) {
@@ -343,6 +459,7 @@ fn reward(
     for (_, _, name) in &recipients {
         let name = name.to_ascii_lowercase();
         hub.events.next_attempt.remove(&name);
+        hub.events.capped_told.remove(&name);
         hub.events.pending.insert(name);
     }
     tracing::info!(
@@ -374,7 +491,7 @@ pub(crate) fn queue_rewards(
 }
 
 /// Builds the combat entities of the war zone from its static NPCs.
-fn arm_war(lobby: &Lobby, zone: u8) -> anyhow::Result<()> {
+fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
     let world = lobby
         .monsters
         .as_ref()
@@ -436,7 +553,7 @@ fn arm_war(lobby: &Lobby, zone: u8) -> anyhow::Result<()> {
     let armed = world.arm(spawns, EventTag::War, monuments);
     tracing::info!(zone, armed = armed.len(), "war entities armed");
     if monuments {
-        lobby.events.lock().unwrap().set_monuments(&armed);
+        c.set_monuments(&armed);
     }
     Ok(())
 }
@@ -611,12 +728,17 @@ pub(crate) fn session_tick(
         return Ok(Vec::new());
     }
     let name = s.character.name.to_ascii_lowercase();
-    let (exit, deliver_now) = {
+    let (exit, moved, deliver_now) = {
         let mut hub = lobby.social.lock().unwrap();
         let exit = hub
             .events
             .gates
             .exit(s.position.zone, s.character.nation(), s.is_admin);
+        let moved = hub
+            .events
+            .moves
+            .remove(&name)
+            .filter(|p| p.zone == s.position.zone);
         let now = Instant::now();
         let due = hub.events.pending.contains(&name)
             && hub
@@ -629,12 +751,21 @@ pub(crate) fn session_tick(
                 .next_attempt
                 .insert(name.clone(), now + REWARD_RETRY);
         }
-        (exit, due)
+        (exit, moved, due)
     };
-    if let Some(exit) = exit {
+    // An eviction wins over a pending in-zone repositioning.
+    let target = match (exit, moved) {
+        (Some(exit), _) => Some(Err(exit)),
+        (None, Some(position)) => Some(Ok(position)),
+        (None, None) => None,
+    };
+    if let Some(target) = target {
         let destination = {
             let db = lobby.db.lock().unwrap();
-            let destination = exit_position(&db, exit, s.character.nation())?;
+            let destination = match target {
+                Err(exit) => exit_position(&db, exit, s.character.nation())?,
+                Ok(position) => position,
+            };
             crate::travel::save_destination(
                 &db,
                 account,
@@ -651,17 +782,78 @@ pub(crate) fn session_tick(
     if !deliver_now {
         return Ok(Vec::new());
     }
-    let (packets, remaining, blocked) = deliver(lobby, account, s)?;
+    let Delivery {
+        mut packets,
+        remaining,
+        blocked,
+        capped,
+    } = deliver(lobby, account, s)?;
     let mut hub = lobby.social.lock().unwrap();
+    // The Noah-cap notice is sent once per login or reward change, not on every retry.
+    if !capped {
+        hub.events.capped_told.remove(&name);
+    } else if hub.events.capped_told.insert(name.clone()) {
+        packets.push(crate::operator_chat::notice(CAPPED_NOTICE));
+    }
     if !remaining {
         hub.events.pending.remove(&name);
         hub.events.next_attempt.remove(&name);
-    } else if blocked {
+    } else if blocked || capped {
         hub.events
             .next_attempt
             .insert(name, Instant::now() + FULL_RETRY);
     }
     Ok(packets)
+}
+
+const CAPPED_NOTICE: &[u8] =
+    b"Your Noah is at the limit. Your event Noah stays reserved until you have room.";
+
+/// Character selection: relocates a character saved inside an event zone it
+/// may not log into (see [`Gates::login_exit`]) and resets per-login notices.
+pub(crate) fn login(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::Result<()> {
+    let name = s.character.name.to_ascii_lowercase();
+    let exit = {
+        let mut hub = lobby.social.lock().unwrap();
+        hub.events.capped_told.remove(&name);
+        hub.events.moves.remove(&name);
+        let nation = s.character.nation();
+        let present = hub
+            .players
+            .values()
+            .filter(|p| {
+                p.s.position.zone == s.position.zone
+                    && p.s.character.nation() == nation
+                    && !p.s.character.name.eq_ignore_ascii_case(&s.character.name)
+            })
+            .count();
+        hub.events.gates.login_exit(
+            s.position.zone,
+            nation,
+            s.progress.level,
+            s.is_admin,
+            present,
+        )
+    };
+    let Some(exit) = exit else {
+        return Ok(());
+    };
+    let db = lobby.db.lock().unwrap();
+    let destination = exit_position(&db, exit, s.character.nation())?;
+    crate::travel::save_destination(
+        &db,
+        account,
+        s.character.slot,
+        s.position.zone,
+        destination,
+        lobby.skills.as_ref(),
+    )?;
+    if destination.zone != s.position.zone {
+        crate::travel::clear_zone_effects(&mut s.skills, lobby.skills.as_ref());
+    }
+    tracing::info!(character=%s.character.name, from=s.position.zone, to=destination.zone, "event zone login relocation");
+    s.position = destination;
+    Ok(())
 }
 
 fn give(
@@ -699,11 +891,19 @@ fn give(
     false
 }
 
-type Delivery = (Vec<Vec<u8>>, bool, bool);
+/// Outcome of one reward delivery attempt.
+pub(crate) struct Delivery {
+    pub packets: Vec<Vec<u8>>,
+    /// Rewards remain queued (bag full or Noah capped).
+    pub remaining: bool,
+    /// An item did not fit in the bag or weight limit.
+    pub blocked: bool,
+    /// Noah waits at the wallet cap; the caller sends that notice once.
+    pub capped: bool,
+}
 
 /// Delivers queued rewards in order until one does not fit.
-/// Capped Noah stays queued while later rewards continue. Returns packets,
-/// whether rewards remain, and whether the player must wait for room.
+/// Capped Noah stays queued while later rewards continue.
 pub(crate) fn deliver(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::Result<Delivery> {
     let catalog = lobby
         .combat
@@ -719,7 +919,12 @@ pub(crate) fn deliver(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.is_empty() {
-        return Ok((Vec::new(), false, false));
+        return Ok(Delivery {
+            packets: Vec::new(),
+            remaining: false,
+            blocked: false,
+            capped: false,
+        });
     }
     let before = starter::inventory(&tx, account, slot)?;
     let mut bag = before;
@@ -849,16 +1054,15 @@ pub(crate) fn deliver(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::
             b"Your bag is full or too heavy. Your event reward stays reserved and is delivered when space is free.",
         ));
     }
-    if capped {
-        packets.push(crate::operator_chat::notice(
-            b"Your Noah is at the limit. Your event Noah stays reserved until you have room.",
-        ));
-    }
-    tracing::info!(character=%s.character.name, delivered=delivered.len(), blocked, "event rewards delivered");
+    tracing::info!(character=%s.character.name, delivered=delivered.len(), blocked, capped, "event rewards delivered");
     *s = next;
     // Unknown items alone do not keep the player pending; they retry after a restart.
-    let waiting = blocked || capped;
-    Ok((packets, waiting, waiting))
+    Ok(Delivery {
+        packets,
+        remaining: blocked || capped,
+        blocked,
+        capped,
+    })
 }
 
 /// 1453-adapted Iris menu. The supplied later script compares clock hours;

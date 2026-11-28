@@ -166,7 +166,7 @@ fn transport(
     spell: &skills::Spell,
     target: u16,
 ) -> Result<(resources::Paid, Option<Position>), &'static str> {
-    let db = lobby.db.lock().unwrap();
+    let mut db = lobby.db.lock().unwrap();
     let (kind, radius) = match db.query_row(
         "SELECT data FROM world_reference_rules WHERE table_name='MAGIC_TYPE8' AND rule_id=?1",
         [spell.id],
@@ -198,6 +198,21 @@ fn transport(
     if active(s, 22) || s.position.zone == 55 || spell.moral == 6 && s.position.zone > 31 {
         return Err("Teleport is unavailable in this state or zone.");
     }
+    // Lock order: the monster world before the database and the social hub
+    // (see AGENTS.md), so the database lock is released for the target check.
+    let monster = if kind == 25 && spell.moral != 4 && !crate::pvp::is_player_id(target) {
+        drop(db);
+        let world = lobby
+            .monsters
+            .as_ref()
+            .ok_or("Combat targets unavailable.")?;
+        let position =
+            world.position_if_valid(target, s.position, f32::from(radius), s.character.nation())?;
+        db = lobby.db.lock().unwrap();
+        Some(position)
+    } else {
+        None
+    };
     let mut hub = lobby.social.lock().unwrap();
     let group = hub.group(s.player_id);
     let mut recipients = Vec::new();
@@ -233,11 +248,7 @@ fn transport(
             }
             player.s.position
         } else {
-            let world = lobby
-                .monsters
-                .as_ref()
-                .ok_or("Combat targets unavailable.")?;
-            world.position_if_valid(target, s.position, f32::from(radius))?
+            monster.ok_or("Combat targets unavailable.")?
         };
         recipients.push((
             social::Player {
