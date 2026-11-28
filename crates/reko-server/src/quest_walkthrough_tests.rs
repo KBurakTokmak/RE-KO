@@ -12,17 +12,53 @@ struct Harness {
     socket: TcpStream,
     peer: SocketAddr,
     all: Vec<Helper>,
+    /// The real save the tables were copied from (read-only).
+    source: Connection,
+    /// Bytes the server sent to this client, for refusal-message checks.
+    received: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// When false, `seed` refuses items: every input must be bought or looted.
+    seeding: bool,
+    weight_limit: u16,
+}
+
+/// Missing inputs fail the run when `REKO_GAME_DIR` names the data on
+/// purpose; otherwise the test reports an explicit skip instead of passing.
+fn unavailable<T>(reason: &str) -> Option<T> {
+    assert!(
+        std::env::var_os("REKO_GAME_DIR").is_none(),
+        "quest walkthrough inputs missing: {reason}"
+    );
+    eprintln!("SKIPPED quest walkthrough: {reason}");
+    None
 }
 
 /// Copies the imported 1453 quest tables, NPC population and town starts.
 async fn harness() -> Option<Harness> {
     let path = std::path::Path::new("../../reko.db");
     if !path.exists() {
-        return None;
+        return unavailable("../../reko.db is absent");
     }
-    let (mut lobby, s) = crate::world_service_tests::setup()?;
+    let Some((mut lobby, s)) = crate::world_service_tests::setup() else {
+        return unavailable("original game data or logs/reference-coefficients.csv is absent");
+    };
     let source =
         Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    {
+        let db = lobby.db.lock().unwrap();
+        let mut q = source.prepare("SELECT * FROM world_town_starts").unwrap();
+        let columns = q.column_count();
+        let mut rows = q.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> =
+                (0..columns).map(|i| row.get(i).unwrap()).collect();
+            let marks = vec!["?"; columns].join(",");
+            db.execute(
+                &format!("INSERT OR REPLACE INTO world_town_starts VALUES ({marks})"),
+                rusqlite::params_from_iter(values),
+            )
+            .unwrap();
+        }
+    }
     {
         let db = lobby.db.lock().unwrap();
         let mut q = source
@@ -54,9 +90,21 @@ async fn harness() -> Option<Harness> {
         .unwrap();
     let (socket, peer) = listener.accept().await.unwrap();
     // Drain native replies so long walkthroughs never block on socket buffers.
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = received.clone();
     tokio::spawn(async move {
         let mut buffer = [0u8; 8192];
-        while client.read(&mut buffer).await.is_ok_and(|n| n > 0) {}
+        while let Ok(n) = client.read(&mut buffer).await {
+            if n == 0 {
+                break;
+            }
+            let mut sink = sink.lock().unwrap();
+            // Keep only recent replies; checks look at the latest refusal.
+            if sink.len() > 1 << 20 {
+                sink.clear();
+            }
+            sink.extend_from_slice(&buffer[..n]);
+        }
     });
     Some(Harness {
         lobby,
@@ -64,6 +112,10 @@ async fn harness() -> Option<Harness> {
         socket,
         peer,
         all,
+        source,
+        received,
+        seeding: true,
+        weight_limit: u16::MAX,
     })
 }
 
@@ -154,6 +206,10 @@ impl Harness {
 
     /// Places drop items (and Noah) directly; quest products are earned instead.
     fn seed(&mut self, item: u32, count: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.seeding || item == 900000000,
+            "item {item} must be bought or looted"
+        );
         let db = self.lobby.db.lock().unwrap();
         if item == 900000000 {
             db.execute(
@@ -193,7 +249,7 @@ impl Harness {
     }
 
     async fn send(&mut self, packet: &[u8]) {
-        self.s.combat.max_weight = u16::MAX;
+        self.s.combat.max_weight = self.weight_limit;
         handle(
             &mut self.socket,
             self.peer,
@@ -466,8 +522,9 @@ async fn every_synthesized_quest_walks_from_native_list_to_single_reward() {
         .iter()
         .filter(|x| matches!(x.status, 0 | 4) && x.flag > 0)
     {
-        // 406 and 603/605 have dedicated tests; unpopulated NPCs are listed gaps.
-        if matches!(helper.flag, 406 | 603 | 605)
+        // 406 and the suppression entries 600/603/605 have dedicated tests;
+        // unpopulated NPCs are listed gaps.
+        if matches!(helper.flag, 406 | 600 | 603 | 605)
             || !h.lobby.merchants.iter().any(|m| m.prototype == helper.npc)
             || database_quest_script(
                 &h.all,
@@ -644,6 +701,7 @@ async fn seven_key_suffering_and_reconnaissance_chains_complete_through_referenc
         .unwrap()
         .join("kn_2086_patch_private_server/lCAFILES/Quests");
     if !scripts.join("26051_key01.lua").exists() {
+        unavailable::<()>("supplementary key scripts are absent");
         return;
     }
     for nation in 1..=2u16 {
@@ -774,6 +832,7 @@ impl Harness {
 fn every_quest_monster_target_is_spawned_or_a_player_nation() {
     let path = std::path::Path::new("../../reko.db");
     if !path.exists() {
+        unavailable::<()>("../../reko.db is absent");
         return;
     }
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -812,4 +871,453 @@ fn every_quest_monster_target_is_spawned_or_a_player_nation() {
         }
     }
     assert!(missing.is_empty(), "unspawned quest targets: {missing:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Round 2: real-source walkthroughs. Inputs are bought at the RE-KO shops or
+// looted from spawned monsters through the real drop rules; nothing is seeded.
+
+impl Harness {
+    /// Content migrations the test relies on must be applied to the save.
+    fn require_migration(&self, revision: &str) {
+        let applied: bool = self
+            .source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM reko_content_migrations WHERE revision=?1)",
+                [revision],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        assert!(
+            applied,
+            "reko.db lacks content migration {revision}; run `python scripts/database_manager.py update`"
+        );
+    }
+
+    /// Enters the destination after a script transfer, as the client would.
+    fn arrive(&mut self) {
+        self.s.entered = true;
+        self.s.zone_loading = false;
+    }
+
+    /// Buys `count` of an item at a populated shop whose native selling group
+    /// lists it (the rule `shops::trade` enforces), paying in Noah.
+    fn buy(&mut self, item: u32, count: u32) -> anyhow::Result<()> {
+        self.seed(900000000, 100_000_000)?;
+        let c = self.lobby.combat.as_ref().unwrap();
+        let (row, _) = c
+            .item(item)
+            .ok_or_else(|| anyhow::anyhow!("unknown item {item}"))?;
+        let group = combat::integer(row, 35) as u32 * 1000 + item % 1000;
+        let merchant = self
+            .lobby
+            .merchants
+            .iter()
+            .find(|m| m.group == group && matches!(m.kind, 21 | 22))
+            .ok_or_else(|| anyhow::anyhow!("no shop sells {item}"))?;
+        self.s.position = merchant.position;
+        self.s.combat.max_weight = u16::MAX;
+        let mut left = count;
+        while left > 0 {
+            let db = self.lobby.db.lock().unwrap();
+            let bag = starter::inventory(&db, "test", 0)?;
+            let pos = bag
+                .iter()
+                .position(|i| i.id == item)
+                .or_else(|| bag.iter().position(|i| i.id == 0))
+                .ok_or_else(|| anyhow::anyhow!("bag full"))?;
+            let n = left.min(9999 - u32::from(bag[pos].count)) as u16;
+            anyhow::ensure!(n > 0, "stack full");
+            let mut payload = vec![0x21, 1];
+            payload.extend(group.to_le_bytes());
+            payload.extend(merchant.id.to_le_bytes());
+            payload.extend(item.to_le_bytes());
+            payload.push(pos as u8);
+            payload.extend(n.to_le_bytes());
+            let (bag, coins, _, _) =
+                crate::shops::trade(&db, merchant, c, "test", &self.s, &payload)?;
+            self.s.inventory = bag;
+            self.s.coins = coins;
+            left -= u32::from(n);
+        }
+        Ok(())
+    }
+
+    /// Kills an enabled spawn of `prototype` until `count` of `item` dropped.
+    fn hunt(&mut self, prototype: u16, item: u32, count: u32) -> anyhow::Result<u32> {
+        let spawned: bool = self.source.query_row(
+            "SELECT EXISTS(SELECT 1 FROM world_spawns WHERE prototype=?1 AND monster=1 AND id NOT IN (SELECT entity_id FROM world_spawn_conditions WHERE enabled=0))",
+            [prototype],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(spawned, "monster {prototype} is not spawned");
+        let book = crate::loot::Book::load(&self.source, self.lobby.combat.as_ref().unwrap())?;
+        for kills in 0..50_000 {
+            if self.count(item) >= count {
+                return Ok(kills);
+            }
+            book.kill_and_loot(&self.lobby, "test", &mut self.s, prototype, item)?;
+        }
+        anyhow::bail!("monster {prototype} never dropped {item}")
+    }
+
+    /// Registers this character and a partied partner standing beside it.
+    fn party_with_partner(&mut self) -> u16 {
+        let mut partner = self.s.clone();
+        partner.player_id = self.s.player_id.wrapping_add(5000);
+        partner.character.name = "Partner".into();
+        {
+            let mut db = self.lobby.db.lock().unwrap();
+            // A saved character lets party travel persist the partner too.
+            crate::characters::ensure_account(&db, "partner").unwrap();
+            let _ = crate::characters::set_nation(&db, "partner", partner.character.nation());
+            crate::characters::create(&mut db, "partner", &partner.character).unwrap();
+        }
+        let mut hub = self.lobby.social.lock().unwrap();
+        hub.synchronize("test", &self.s);
+        hub.synchronize("partner", &partner);
+        hub.parties
+            .insert(self.s.player_id, vec![self.s.player_id, partner.player_id]);
+        hub.take_queue(partner.player_id);
+        partner.player_id
+    }
+
+    fn told(&self, text: &str) -> bool {
+        self.received
+            .lock()
+            .unwrap()
+            .windows(text.len())
+            .any(|w| w == text.as_bytes())
+    }
+}
+
+/// Waits briefly for the drain task to capture a reply.
+async fn wait_for(h: &Harness, text: &str) -> bool {
+    for _ in 0..100 {
+        if h.told(text) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[test]
+fn capacity_refusals_name_the_bag_instead_of_missing_content() {
+    let full = anyhow::Error::from(mlua::Error::external(anyhow::anyhow!("inventory full")));
+    assert!(refusal_message(&full).contains("inventory is full"));
+    let heavy = anyhow::anyhow!("inventory too heavy");
+    assert!(refusal_message(&heavy).contains("too heavy"));
+    let reward = anyhow::anyhow!("no compatible quest reward or free inventory slot");
+    assert!(refusal_message(&reward).contains("No reward fits"));
+    let other = anyhow::anyhow!("no matching event in supplied NPC script");
+    assert!(refusal_message(&other).contains("unavailable"));
+}
+
+#[tokio::test]
+async fn full_or_heavy_bag_refuses_quest_items_atomically_with_a_bag_message() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    // Quest 9 hands over the seven-key order on acceptance.
+    h.prepare(class_for(1, 1, false), 60);
+    {
+        let db = h.db();
+        for pos in 0..28 {
+            db.execute(
+                "INSERT INTO character_inventory VALUES ('test',0,?1,110110001,4000,1)",
+                [pos],
+            )
+            .unwrap();
+        }
+    }
+    let (offer, entry) = h.entry(9).unwrap();
+    h.go_to(offer.npc).unwrap();
+    h.quest(3, entry.id).await;
+    h.quest(6, entry.id).await;
+    assert_eq!(h.state(9), 0, "a full bag refuses the whole acceptance");
+    assert!(wait_for(&h, "Your inventory is full").await);
+
+    h.prepare(class_for(1, 1, false), 60);
+    h.seed(389010000, 100).unwrap();
+    assert!(h.lobby.combat.as_ref().unwrap().bag_weight(&h.s.inventory) > 0);
+    h.weight_limit = 1;
+    h.go_to(offer.npc).unwrap();
+    h.quest(3, entry.id).await;
+    h.quest(6, entry.id).await;
+    assert_eq!(h.state(9), 0, "an overweight bag refuses the acceptance");
+    assert!(wait_for(&h, "too heavy").await);
+    h.weight_limit = u16::MAX;
+}
+
+#[tokio::test]
+async fn master_and_first_job_changes_refresh_party_windows() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    // 408: novice warrior to master.
+    h.prepare(class_for(1, 1, true), 80);
+    let partner = h.party_with_partner();
+    h.walk(408, 3).await.unwrap();
+    let class = class_for(1, 1, false);
+    let expected = party_class_change(h.s.player_id, class);
+    assert_eq!(expected[..2], [0x2f, 8]);
+    let queue = h.lobby.social.lock().unwrap().take_queue(partner);
+    assert!(
+        queue.contains(&expected),
+        "partner saw no master class change"
+    );
+
+    // 406: Kaishan's first job change for a level-10 beginner warrior.
+    h.prepare(101, 10);
+    let partner = h.party_with_partner();
+    h.seed(900000000, 1_000_000).unwrap();
+    h.click(18004).await.unwrap();
+    h.choose(2147483001).await.unwrap();
+    assert_eq!(h.s.character.class, 105);
+    let queue = h.lobby.social.lock().unwrap().take_queue(partner);
+    assert!(queue.contains(&party_class_change(h.s.player_id, 105)));
+}
+
+#[tokio::test]
+async fn pvp_quest_credit_follows_zone_rules_and_counts_damage_over_time_kills() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    let mut gates = crate::events::Gates::default();
+    assert!(crate::pvp::quest_kill_counts(&gates, 71, 1, 2));
+    assert!(!crate::pvp::quest_kill_counts(&gates, 71, 1, 1));
+    assert!(
+        crate::pvp::quest_kill_counts(&gates, 69, 1, 2),
+        "no snow war runs"
+    );
+    for zone in [48, 85] {
+        assert!(!crate::pvp::quest_kill_counts(&gates, zone, 1, 2));
+    }
+    assert!(crate::pvp::quest_kill_counts(
+        &gates,
+        crate::events::DELOS,
+        1,
+        2
+    ));
+    gates.siege = Some(crate::events::SiegeGate {
+        battle: true,
+        owner: 0,
+    });
+    assert!(!crate::pvp::quest_kill_counts(
+        &gates,
+        crate::events::DELOS,
+        1,
+        2
+    ));
+
+    h.prepare(class_for(1, 1, false), 70);
+    let (offer, entry) = h.entry(438).unwrap();
+    h.go_to(offer.npc).unwrap();
+    h.quest(3, entry.id).await;
+    h.quest(6, entry.id).await;
+    assert_eq!(h.state(438), 1);
+    let mut victim = h.s.clone();
+    victim.player_id = h.s.player_id.wrapping_add(6000);
+    victim.character.class = class_for(2, 1, false);
+    victim.character.race = 12;
+    let count = |h: &Harness| crate::quests::counts(&h.db(), "test", 0, 438).unwrap()[0];
+    for (zone, siege, credited) in [
+        (71, false, true),
+        (85, false, false),
+        (30, true, false),
+        (30, false, true),
+    ] {
+        h.s.position.zone = zone;
+        victim.position = h.s.position;
+        {
+            let mut hub = h.lobby.social.lock().unwrap();
+            hub.synchronize("test", &h.s);
+            hub.events.gates.siege = siege.then_some(crate::events::SiegeGate {
+                battle: true,
+                owner: 0,
+            });
+        }
+        let before = count(&h);
+        crate::pvp::credit_periodic_kill(&h.lobby, h.s.player_id, &victim);
+        assert_eq!(count(&h) > before, credited, "zone {zone} siege {siege}");
+    }
+}
+
+#[tokio::test]
+async fn helena_and_murka_brew_holy_water_from_shop_ingredients() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.seeding = false;
+    for (nation, npc) in [(2u16, 11810u16), (1, 21810)] {
+        h.prepare(class_for(nation, 4, false), 60);
+        h.s.progress.points[5] = 60;
+        crate::progress::save(&h.db(), "test", 0, &h.s.progress).unwrap();
+        h.buy(389010000, 5).unwrap();
+        h.buy(379004000, 3).unwrap();
+        h.buy(379001000, 1).unwrap();
+        // 412 / Water of Favors: the 2086 menu checks exchange 162 (read as 403).
+        h.click(npc).await.unwrap();
+        h.choose(4016).await.unwrap();
+        h.choose(4017).await.unwrap();
+        assert_eq!(h.count(389014000), 3, "one water per prayer");
+        assert_eq!(h.count(379004000), 0);
+        assert_eq!(h.count(389010000), 2);
+        // 400 / Water of Life.
+        h.click(npc).await.unwrap();
+        h.choose(4007).await.unwrap();
+        h.choose(4008).await.unwrap();
+        assert_eq!(h.count(389011000), 1);
+        assert_eq!(h.count(389010000), 1);
+    }
+}
+
+#[tokio::test]
+async fn shop_bought_ingredients_complete_102_125_225_564_and_569() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.seeding = false;
+    for (flag, nation, level, item, count) in [
+        (125u16, 2u16, 40u8, 379252000u32, 50u32),
+        (225, 1, 40, 379252000, 50),
+        (564, 1, 37, 379274000, 5),
+        (564, 2, 37, 379274000, 5),
+        (569, 1, 42, 379277000, 7),
+        (569, 2, 42, 379277000, 7),
+        (102, 1, 10, 379078000, 3),
+    ] {
+        h.prepare(class_for(nation, 1, false), level);
+        h.buy(item, count).unwrap();
+        assert_eq!(h.walk(flag, 0).await.unwrap(), 2, "quest {flag}/{nation}");
+    }
+}
+
+#[tokio::test]
+async fn looted_drops_complete_bandicoot_lich_and_rabuma_quests() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.require_migration("014-quest-content");
+    h.seeding = false;
+    // 102: Wild Bandicoot 851 in Moradon drops Teeth of Bandicoot again.
+    h.prepare(class_for(2, 2, false), 10);
+    h.hunt(851, 379078000, 3).unwrap();
+    assert_eq!(h.walk(102, 0).await.unwrap(), 2);
+    // 69: Karus needs El Morad Symbols from LICH 4501, El Morad Karus ones from 4551.
+    for (nation, lich, symbol) in [(1u16, 4501u16, 910090000u32), (2, 4551, 910091000)] {
+        h.prepare(class_for(nation, 3, false), 51);
+        h.hunt(lich, symbol, 1).unwrap();
+        assert_eq!(h.walk(69, 0).await.unwrap(), 2, "69 for nation {nation}");
+    }
+    let lich_zone: u8 = h
+        .source
+        .query_row(
+            "SELECT zone FROM world_spawns WHERE prototype=4501 LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(lich_zone, 2);
+    // 600: Kugar sends the player into MSS I (zone 81); boss Rabuma drops the proof.
+    for nation in 1..=2u16 {
+        h.prepare(class_for(nation, 1, false), 6);
+        let (offer, entry) = h.entry(600).unwrap();
+        h.go_to(offer.npc).unwrap();
+        h.quest(3, entry.id).await;
+        h.quest(6, entry.id).await;
+        assert_eq!(h.state(600), 1);
+        assert_eq!(h.s.position.zone, 81, "accepting enters MSS I");
+        h.arrive();
+        h.hunt(7003, 910117000, 1).unwrap();
+        h.go_to(offer.npc).unwrap();
+        h.quest(3, entry.id).await;
+        h.choose(TURN_IN).await.unwrap();
+        assert_eq!(h.state(600), 2);
+        assert_eq!((h.count(910115000), h.count(910116000)), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn spy_scripts_hand_out_secret_scrolls_for_63_and_64() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    // The spies stand in the Lunar War zones 61-63, open only during the war;
+    // this walks the script level.
+    h.seeding = false;
+    for nation in 1..=2u16 {
+        let spy = if nation == 1 { 24408 } else { 14408 };
+        for (flag, scroll, give) in [(63u16, 910084000u32, 120), (64, 910085000, 140)] {
+            h.prepare(class_for(nation, 1, false), 41);
+            let (offer, entry) = h.entry(flag).unwrap();
+            h.go_to(offer.npc).unwrap();
+            h.quest(3, entry.id).await;
+            h.quest(6, entry.id).await;
+            assert_eq!(h.state(flag), 1);
+            let active = h
+                .all
+                .iter()
+                .find(|x| x.npc == spy && x.flag == flag && x.status == 1)
+                .unwrap()
+                .id;
+            h.click(spy).await.unwrap();
+            assert!(matches!(h.s.position.zone, 61..=63));
+            h.quest(3, active).await;
+            h.choose(give).await.unwrap();
+            assert_eq!(
+                (h.state(flag), h.count(scroll)),
+                (3, 1),
+                "spy {spy} quest {flag}"
+            );
+            let xp = h.s.rewards.experience;
+            h.go_to(offer.npc).unwrap();
+            h.quest(3, entry.id).await;
+            h.choose(TURN_IN).await.unwrap();
+            assert_eq!(h.state(flag), 2);
+            assert!(h.s.rewards.experience != xp || h.s.progress.level != 41);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rothen_forges_the_lost_room_key_and_sends_the_party_inside() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.seeding = false;
+    h.prepare(class_for(1, 1, false), 61);
+    for (prototype, item) in [
+        (5851u16, 389160000u32),
+        (5951, 389161000),
+        (6051, 389162000),
+        (6151, 389163000),
+        (6251, 389164000),
+        (6351, 389165000),
+        (6451, 389166000),
+    ] {
+        h.hunt(prototype, item, 1).unwrap();
+    }
+    // 423: four fragments become the key (1453 helper 4245, exchange 478 items).
+    h.click(16095).await.unwrap();
+    h.choose(502).await.unwrap();
+    h.choose(503).await.unwrap();
+    assert_eq!((h.state(423), h.count(389190000)), (4, 1));
+    // 424: the key and three more fragments open the room for the party.
+    let partner = h.party_with_partner();
+    h.click(16095).await.unwrap();
+    h.choose(502).await.unwrap();
+    h.choose(506).await.unwrap();
+    assert_eq!(h.state(424), 4);
+    assert_eq!(h.count(389190000), 0);
+    assert_eq!(
+        (h.s.position.zone, h.s.position.x, h.s.position.z),
+        (31, 9400, 1860)
+    );
+    let hub = h.lobby.social.lock().unwrap();
+    assert_eq!(
+        hub.transfers.get(&partner).map(|p| (p.zone, p.x, p.z)),
+        Some((31, 9400, 1860))
+    );
 }

@@ -204,6 +204,40 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manager.quest_corrections(db, None, None)
 
+    def test_quest_content_adds_lich_and_quest_drops_once_and_refuses_conflicts(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.executescript("""
+                CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id));
+                CREATE TABLE world_monster_loot(prototype INTEGER PRIMARY KEY,coins INTEGER,drop_id INTEGER);
+                CREATE TABLE world_town_starts(zone INTEGER PRIMARY KEY);
+                CREATE TABLE world_spawns(id INTEGER PRIMARY KEY CHECK(id BETWEEN 12000 AND 32767),source TEXT,source_row INTEGER,
+                    ordinal INTEGER,monster INTEGER,zone INTEGER,prototype INTEGER,appearance INTEGER,name TEXT,kind INTEGER,
+                    selling_group INTEGER,nation INTEGER,level INTEGER,size INTEGER,weapon1 INTEGER,weapon2 INTEGER,direction INTEGER,
+                    x0 INTEGER,z0 INTEGER,x1 INTEGER,z1 INTEGER,hp INTEGER,armor INTEGER,fire_r INTEGER,cold_r INTEGER,
+                    lightning_r INTEGER,magic_r INTEGER,disease_r INTEGER,poison_r INTEGER,respawn_ms INTEGER,regen_type INTEGER,
+                    move_type INTEGER,path TEXT,UNIQUE(source,source_row,ordinal));
+                CREATE TABLE world_spawn_conditions(entity_id INTEGER PRIMARY KEY,enabled INTEGER,reason TEXT,dungeon INTEGER,special INTEGER,trap INTEGER);
+                CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER,PRIMARY KEY(drop_id,slot));
+                INSERT INTO world_monster_loot VALUES(4501,1365,4501);
+                INSERT INTO world_town_starts VALUES(81);
+                INSERT INTO world_spawns(id,source,source_row,ordinal) VALUES(16799,'x',0,0);
+                INSERT INTO world_drop_rules VALUES(851,2,0,5000),(7003,2,0,0);
+            """)
+            template = dict(appearance=4500, name='LICH', level=70, size=100, weapons=[0, 0], hp=8557, armor=477,
+                            resistance=[70, 70, 70, 130, 130, 180])
+            db.execute("INSERT INTO world_reference_rules VALUES('MONSTER_TEMPLATE',4501,?)", (json.dumps(template),))
+            for _ in range(2):
+                manager.quest_content(db, None, None)
+            spawns = db.execute("SELECT id,zone,prototype,hp,x0,z0,x1,z1 FROM world_spawns WHERE prototype=4501 ORDER BY id").fetchall()
+            self.assertEqual(len(spawns), 12)
+            self.assertEqual(spawns[0], (16800, 2, 4501, 8557, 13490, 18770, 13590, 18670))
+            self.assertEqual(db.execute("SELECT count(*) FROM world_spawn_conditions WHERE enabled=1").fetchone()[0], 12)
+            self.assertEqual(db.execute("SELECT drop_id,item,chance FROM world_drop_rules WHERE slot=2 ORDER BY drop_id").fetchall(),
+                             [(851, 379078000, 5000), (7003, 910117000, 10000)])
+            db.execute("UPDATE world_drop_rules SET item=1 WHERE drop_id=851")
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                manager.quest_content(db, None, None)
+
     def test_monster_magic_and_accessory_rules_are_idempotent_and_refuse_conflicts(self):
         for folder, name, rows, migrate, category, field in (
             ("reference1453", "MONSTER_MAGIC.json", [dict(sSid=100 + key, byMagicAttack=key % 6) for key in range(700)],

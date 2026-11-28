@@ -341,6 +341,42 @@ impl Book {
             })
     }
 }
+#[cfg(test)]
+impl Book {
+    /// Kills `prototype` once with the real drop rules and picks up `item`
+    /// when it dropped. Returns whether the item reached the bag.
+    pub(crate) fn kill_and_loot(
+        &self,
+        lobby: &Lobby,
+        account: &str,
+        s: &mut Session,
+        prototype: u16,
+        item: u32,
+    ) -> anyhow::Result<bool> {
+        let Some(notice) = self.create(prototype, 12000, s.position, &s.character.name) else {
+            return Ok(false);
+        };
+        let id = u32::from_le_bytes(notice[3..7].try_into()?);
+        let dropped = self.inner.lock().unwrap().bundles[&id]
+            .items
+            .iter()
+            .any(|(i, _)| *i == item);
+        let peer = "127.0.0.1:1".parse()?;
+        if dropped {
+            pickup(
+                self,
+                lobby,
+                account,
+                s,
+                (peer, NORMAL_REACH_SQUARED),
+                id,
+                item,
+            )?;
+        }
+        self.inner.lock().unwrap().bundles.remove(&id);
+        Ok(dropped)
+    }
+}
 fn allowed(bundle: &Bundle, session: &Session) -> bool {
     allowed_with_range(bundle, session, NORMAL_REACH_SQUARED)
 }

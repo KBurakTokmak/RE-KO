@@ -54,7 +54,7 @@ fn entries(db: &rusqlite::Connection, s: &Session, gate: &Gate) -> anyhow::Resul
         }
     }
     if out.is_empty()
-        && matches!(gate.source.zone, 82 | 83)
+        && matches!(gate.source.zone, 81..=83)
         && gate.source.zone == s.position.zone
         && gate.group == u16::from(s.position.zone) * 10 + u16::from(s.character.nation())
         && gate.object == gate.group * 10 + 1

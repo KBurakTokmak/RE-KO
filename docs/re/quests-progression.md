@@ -210,6 +210,9 @@ and Minerva (24201-24204 in Luferson, 14201-14204 in El Morad). Exchanges
 - Base-class flag 1-4 and quest 408 are saved as completed.
 - The native class packet is `34 06 class:u16 player:u16`, sent to the player
   and to visible players in the region.
+- Party members receive `2F 08 player:u16 class:u16` (PARTY_CLASSCHANGE), as in
+  known 1453 behavior, so party windows refresh. The first job change (406)
+  sends the same update. The 1453 clan member refresh is not replicated.
 
 The job-change (900006000) and skill (900007000) rewards are markers, as in 1453
 `RunExchange`, and never enter the bag. A 408 offer needs a novice. Offers whose
@@ -244,11 +247,36 @@ same NPC and flag helper for the saved state: offer (0/4), active (1/3) or done
   hand the Seventh key to Fargo or Falkwine (15,218,948 XP).
 - **PvP objectives:** quests 438/439/442/443 count opposing-nation player kills
   (QUEST_MONSTER target 1 or 2 is the victim's nation; `900008000` is the
-  objective). Direct PvP kills count. Arena deaths do not count, as in 1453.
-  Damage-over-time kills do not count yet.
+  objective). Direct and damage-over-time kills count; a DoT death credits the
+  player whose effect dealt the final tick. As in known 1453 `OnDeath`, kills
+  in the arena, the Chaos Dungeon (85) and Delos during the Castle Siege battle
+  do not count. 1453 also skips a running snow war; RE-KO schedules none.
 - **Bound script functions:** `PromoteUser` (only for the 408 helper), `isRoomForItem`,
   `CheckSkillPoint`, `RunSelectExchange` (runs a fixed 1453 exchange),
   `CheckLoyalty`, and stubs for `CheckKnight` and `CheckClanGrade`.
+  `GetMaxExchange` returns the summed stock of an exchange's first five inputs,
+  as in 1453. `RunCountExchange(id, n)` repeats a fixed exchange as often as the
+  scarcest input allows, capped by `n`, in one atomic step. 1453 moves one unit
+  per input and output instead; both agree for the 1:1 holy-water exchanges.
+- **Reference script typos:** Helena and Murka check exchange 162, absent from
+  the imported rules, before running Water of Favors; it is read as 403 (1453 helper 4136).
+  The El Morad spy saves Karus helper 4191 after the quest-63 scroll; it is read
+  as 4197, the El Morad 63 ready state.
+- **Holy water (400, 410-412):** priests with 30+ points in branch 5 brew at
+  Helena (El Morad) or Murka (Karus). Holy water and the prayers are sold at
+  RE-KO shops (see below).
+- **Spies (63/64):** after accepting at the councilor, the nation's spy in the
+  Lunar War zones 61-63 gives the Secret Scroll and sets the ready state. The
+  zones are open only during the war.
+- **Rothen (423/424, zone 31):** the four Fragments of Arrogance become the key
+  (helper 4245). The key and three more fragments send the party, alive and
+  within 50 m, to the Lost Room at 940,186 (helper 4246). This follows the
+  supplementary 2086 script; the destination is 2086-only evidence. 1453
+  `ZoneChangeParty` moves members without checks; the alive, nearby and
+  not-frozen rule is local, shared with the Abyss.
+- **Full bag:** an accept or turn-in that cannot fit its items, or would exceed
+  the weight limit, is refused with a bag-full or too-heavy message. Nothing is
+  taken or given.
 - **Quest 883:** the data names nonexistent prototype 1551. Its Karus twin, quest
   882, uses the spawned LICH 4551, so migration 012 corrects the target.
 
@@ -256,21 +284,51 @@ same NPC and flag helper for the saved state: offer (0/4), active (1/3) or done
 native list entry through acceptance, kills, items, turn-in, rewards and replay.
 It also covers the four class chains from novice to every skill quest, crafted
 only from raw drops, plus the key, suffering, reconnaissance and PvP chains.
+The quests in the next section, plus 63/64 and 423/424, are walked without
+seeded items: inputs are bought at RE-KO shops or looted from spawned monsters
+through the real drop rules. The tests read `reko.db` and the game data. They
+fail when `REKO_GAME_DIR` is set and an input is absent, and otherwise print a
+`SKIPPED` line.
+
+## Quest content repairs and shop rule
+
+These owner-approved local rules make every resolvable quest obtainable:
+
+- **Shops:** RE-KO shops sell any item whose client `item_org` selling-group
+  column matches the merchant (`shops.rs`). Sundries (group 255) therefore sell
+  Teeth of Bandicoot (102), Black silk spool (125/225), Rotten Eye (564), Ork
+  Talisman (569) and Prayer of favors (412). The known 1453 server refuses the
+  first four because their `ITEM.SellingGroup` is 0. The owner keeps the client
+  rule.
+- **Migration 014** (`quest_content`):
+  - LICH 4501, the El Morad Symbol dropper, spawns in zone 2: three groups of
+    four at the supplementary 2086 K_NPCPOS positions, with the 1453 monster
+    template. Karus quest 69 and El Morad 883 use it. Karus players reach zone 2
+    only while it is open to them.
+  - Wild Bandicoot 851 drops Teeth of Bandicoot (slot 2, 5000). Its 1453 twin
+    801, with the same name and stats, has that drop; 851 keeps the slot and
+    chance with the item stripped.
+  - Boss Rabuma 7003 drops Proof of Orc Bandit Boss (slot 2, 10000), extending
+    the suppression loot repair.
+- **MSS I (600):** Kugar in Moradon sends the player into zone 81 at its 1453
+  START_POSITION on acceptance, like 603/605. Portals 811/812 return home, and
+  so does cancelling inside zone 81. Unlike 82/83, Rabuma's death does not close
+  the shared zone, so later players can still enter and finish 600.
 
 ## Remaining quest gaps
 
 These need evidence or an owner decision before they can be implemented:
 
-- **No item source in 1453 data:** Teeth of Bandicoot (102), El Morad Symbol
-  (69), Secret Scrolls (63/64), Proof of Orc Bandit Boss (600), Black silk spool
-  (125/225), Rotten Eye (564), Ork Talisman (569) and Prayer of favors (412).
-- **Moira's treasure chests (402, 409, 448, 557):** need `RunCountExchange`,
-  `GetMaxExchange` and `RollDice`, and the chests have no drop source.
-- **Helena and Murka's holy water (400, 410-412):** the reference events are
-  incomplete.
+- **NPCs absent from 1453 data:** 525 (13016), 537-545 and 555 (18017/18018;
+  their scripts are absent too) and the Prisia chocolate event 574-578 (25000).
+  2086 places 13016 and 25000 only at new-Moradon coordinates.
+- **Moira's treasure chests (402, 409, 448, 557):** the dropper Etaroth
+  4102/4152 is unspawned in 1453 and 2086, and `RollDice` is unbound.
+- **Heppa crafting (130-134, 141-146):** rewards of 130, 141 and 146 are absent
+  from 1453 ITEM; the others need levels above 80.
+- **Practice Dagger +4 (104):** no 1453 source.
+- **Alternate suppression flags 602/604/606/608:** no exchange or 2086 event.
+- **Sarvis (449):** the item has no source and the quest needs level 100.
 - **Kaishan's redistribution (407):** needs the stat and skill reset (PROG-02).
-- **Heppa crafting (130, 141, 146):** rewards are absent from 1453 ITEM.
-- **Other unsynthesized quests:** Rothen (423/424), Laek (445), alternate
-  suppression flags 602/604/606/608, and NPCs that are not populated (525,
-  537-544, Prisia event 574-578).
-- **Out of scope:** Hemes name services and client-only quests 529-535/701/702.
+- **Not quests:** Laek 445 (PvP bookkeeping), internal flag 500, Hemes name
+  services (426-429, 450, 451, 556) and client-only quests 529-535/701/702.

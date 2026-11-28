@@ -265,6 +265,18 @@ fn entry_helper_special<'a>(all: &'a [Helper], h: &'a Helper, s: &Session) -> &'
     }
 }
 
+/// Suppression quests whose giver sends the player into the dungeon:
+/// Moradon Kugar's MSS I (600, owner-approved local entry) and the castle
+/// captains' MSS II/III (603/605). All use the 1453 START_POSITION of the zone.
+fn suppression_zone(npc: u16, flag: u16) -> Option<u8> {
+    match (npc, flag) {
+        (13009, 600) => Some(81),
+        (11510 | 21510, 603) => Some(82),
+        (11510 | 21510, 605) => Some(83),
+        _ => None,
+    }
+}
+
 fn database_quest_script(all: &[Helper], context: &Context) -> Option<Vec<u8>> {
     let h = all.iter().find(|h| h.id == context.helper)?;
     if h.flag == 0
@@ -360,7 +372,7 @@ end
             format!("if HowmuchItem(UID,{item})==0 then GiveItem(UID,{item},1) end;")
         });
     let promote = if h.promotion { "PromoteUser(UID);" } else { "" };
-    let suppression = matches!(h.npc, 11510 | 21510) && matches!(h.flag, 603 | 605);
+    let suppression = suppression_zone(h.npc, h.flag).is_some();
     let enter = if suppression {
         "EnterSuppression(UID)"
     } else {
@@ -761,6 +773,94 @@ fn exchange(
     }
     Ok((next.bag, next.coins, next.rewards))
 }
+/// Supplementary Helena/Murka scripts check exchange 162, absent from the imported rules,
+/// before running the Water of Favors exchange 403 (1453 helper 4136).
+fn exchange_alias(file: &str, id: i64) -> u32 {
+    let id = u32::try_from(id).unwrap_or(0);
+    if id == 162 && matches!(file, "11810_Helena.lua" | "21810_Murka.lua") {
+        403
+    } else {
+        id
+    }
+}
+
+/// The supplementary El Morad spy saves Karus helper 4191 (quest 64) after
+/// handing over the quest-63 scroll; 1453 helper 4197 is El Morad 63's ready state.
+fn save_alias(file: &str, id: u32) -> u32 {
+    if file == "14408_spy.lua" && id == 4191 {
+        4197
+    } else {
+        id
+    }
+}
+
+/// 1453 `GetMaxExchange`: the summed stock of the real input items in the
+/// first five origin slots (`ITEMS_IN_EXCHANGE_GROUP`).
+fn max_exchange(
+    db: &Connection,
+    c: &combat::Catalog,
+    state: &Changes,
+    id: u32,
+) -> anyhow::Result<u32> {
+    let v = exchange_rule(db, id)?;
+    Ok((1..=5)
+        .map(|i| number(&v, &format!("nOriginItemNum{i}")) as u32)
+        .filter(|item| *item != 0 && c.item(*item).is_some())
+        .map(|item| state.count(item))
+        .fold(0u32, u32::saturating_add))
+}
+
+/// `RunCountExchange`: repeats a fixed exchange as often as the scarcest input
+/// allows, capped by `count`, as one atomic step. 1453 moves one unit per input
+/// and output instead; both agree for the 1:1 holy-water exchanges.
+fn count_exchange(
+    db: &Connection,
+    c: &combat::Catalog,
+    state: &Changes,
+    id: u32,
+    count: u32,
+) -> anyhow::Result<ExchangeResult> {
+    let v = exchange_rule(db, id)?;
+    anyhow::ensure!(
+        matches!(number(&v, "bRandomFlag"), 0 | 10 | 11),
+        "unsupported counted exchange"
+    );
+    let pairs = |item: &str, amount: &str, n: usize| {
+        (1..=n)
+            .map(|i| {
+                (
+                    number(&v, &format!("{item}{i}")) as u32,
+                    number(&v, &format!("{amount}{i}")) as u32,
+                )
+            })
+            .filter(|(id, n)| *id != 0 && *n != 0)
+            .collect::<Vec<_>>()
+    };
+    let origins = pairs("nOriginItemNum", "nOriginItemCount", 11);
+    anyhow::ensure!(
+        !origins.is_empty() && origins.iter().all(|(id, _)| !MARKER_ITEMS.contains(id)),
+        "unsupported counted exchange"
+    );
+    let times = origins
+        .iter()
+        .map(|&(item, n)| state.count(item) / n)
+        .min()
+        .unwrap_or(0)
+        .min(count);
+    anyhow::ensure!(times > 0, "missing required item");
+    let mut next = state.scratch();
+    for (item, n) in origins {
+        next.take(item, n * times)?;
+    }
+    for (item, n) in pairs("nExchangeItemNum", "nExchangeItemCount", 5) {
+        let total = n
+            .checked_mul(times)
+            .ok_or_else(|| anyhow::anyhow!("exchange count overflow"))?;
+        next.give(c, item, total)?;
+    }
+    Ok((next.bag, next.coins, next.rewards))
+}
+
 fn execute(
     lobby: &Lobby,
     account: &str,
@@ -783,8 +883,14 @@ fn execute(
         && merchant.prototype == 13015
         && s.position.zone == 21
         && merchant.nearby(s);
+    // Supplementary 2086 Rothen event 506 moves the party into the Lost Room.
+    let rothen_script = context.file == "16095_Roden.lua"
+        && merchant.prototype == 16095
+        && s.position.zone == 31
+        && merchant.nearby(s);
     let (temple, temple_inside) = crate::event_runtime::temple_window(lobby, s);
-    let mut abyss_hub = abyss_trigger.map(|_| lobby.social.lock().unwrap());
+    let mut abyss_hub =
+        (abyss_trigger.is_some() || rothen_script).then(|| lobby.social.lock().unwrap());
     let party = abyss_hub.as_ref().map_or_else(Vec::new, |hub| {
         hub.group(s.player_id)
             .into_iter()
@@ -863,7 +969,7 @@ fn execute(
                     .contains_key(&player.s.player_id)
             {
                 return Err(mlua::Error::runtime(
-                    "All party members must be alive, nearby and available for Abyss travel.",
+                    "All party members must be alive, nearby and available for party travel.",
                 ));
             }
         }
@@ -927,6 +1033,26 @@ fn execute(
                 Ok(true)
             });
         }
+        if rothen_script {
+            function!("ZoneChangeParty",|_,a:Variadic<i64>| {
+                ready()?;
+                if s.skills.buffs.get(&22).is_some_and(|b| crate::skills::now_ms() < b.until) {
+                    return Err(mlua::Error::runtime("You cannot teleport while frozen"));
+                }
+                if a.as_slice()!=[i64::from(s.player_id),31,940,186] {
+                    return Err(mlua::Error::runtime("Invalid Lost Room travel request"));
+                }
+                let destination=crate::movement::Position{zone:31,x:9400,z:1860,y:0};
+                let mut st=state.borrow_mut();
+                if st.travel.is_some() {return Err(mlua::Error::runtime("Travel already selected"));}
+                for player in &party {
+                    crate::travel::save_destination(&tx,&player.account,player.s.character.slot,player.s.position.zone,destination,lobby.skills.as_ref()).map_err(mlua::Error::external)?;
+                }
+                st.travel=Some(destination);
+                *party_travel.borrow_mut()=Some(destination);
+                Ok(())
+            });
+        }
         if abyss_trigger.is_some() || bifrost_script || arena_script {
             function!("ZoneChange", |_, a: Variadic<i64>| {
                 let destination = if bifrost_script {
@@ -985,13 +1111,15 @@ fn execute(
             let mut st = state.borrow_mut();
             let helper = all.iter().find(|h| h.id == st.context.helper)
                 .ok_or_else(|| mlua::Error::runtime("invalid suppression helper"))?;
-            if !matches!(helper.npc,11510|21510) || !matches!(helper.flag,603|605)
-                || merchant.prototype != helper.npc || !eligible(helper,s)
-                || s.position.zone != s.character.nation() || s.zone_loading
+            let zone = suppression_zone(helper.npc, helper.flag)
+                .ok_or_else(|| mlua::Error::runtime("suppression entry unavailable"))?;
+            // Kugar (MSS I) stands in Moradon; the captains in their castle.
+            let origin = if zone == 81 {21} else {s.character.nation()};
+            if merchant.prototype != helper.npc || !eligible(helper,s)
+                || s.position.zone != origin || s.zone_loading
                 || !matches!(st.quests.get(&helper.flag),Some(1|3)) || st.travel.is_some() {
                 return Err(mlua::Error::runtime("suppression entry unavailable"));
             }
-            let zone = if helper.flag == 603 {82} else {83};
             if lobby.monsters.as_ref().and_then(|w|w.suppression_deadline(zone)).is_some_and(|end|crate::skills::now_ms()>=end) {
                 return Err(mlua::Error::runtime("This shared suppression run has ended."));
             }
@@ -1144,7 +1272,7 @@ fn execute(
             Ok(())
         });
         function!("SaveEvent", |_, a: Variadic<i64>| {
-            let id = *a.get(1).unwrap_or(&0) as u32;
+            let id = save_alias(&state.borrow().context.file, *a.get(1).unwrap_or(&0) as u32);
             let h = all
                 .iter()
                 .find(|h| h.id == id)
@@ -1230,12 +1358,13 @@ fn execute(
             let Some(c) = lobby.combat.as_ref() else {
                 return Ok(false);
             };
+            let st = state.borrow();
             Ok(exchange(
                 &tx,
                 (account,s.character.slot),
                 c,
-                &state.borrow(),
-                *a.get(1).unwrap_or(&0) as u32,
+                &st,
+                exchange_alias(&st.context.file, *a.get(1).unwrap_or(&0)),
                 true,
                 None,
             )
@@ -1261,6 +1390,18 @@ fn execute(
             st.coins = coins;
             st.rewards=rewards;
             Ok(true)
+        });
+        function!("GetMaxExchange", |_,a:Variadic<i64>| {
+            let c=lobby.combat.as_ref().ok_or_else(||mlua::Error::runtime("item catalog unavailable"))?;
+            let st=state.borrow();
+            max_exchange(&tx,c,&st,exchange_alias(&st.context.file,*a.get(1).unwrap_or(&0))).map_err(mlua::Error::external)
+        });
+        function!("RunCountExchange", |_,a:Variadic<i64>| {
+            let c=lobby.combat.as_ref().ok_or_else(||mlua::Error::runtime("item catalog unavailable"))?;
+            let count=u32::try_from(*a.get(2).unwrap_or(&0)).unwrap_or(0);
+            let id=exchange_alias(&state.borrow().context.file,*a.get(1).unwrap_or(&0));
+            let (bag,coins,rewards)=count_exchange(&tx,c,&state.borrow(),id,count).map_err(mlua::Error::external)?;
+            let mut st=state.borrow_mut();st.bag=bag;st.coins=coins;st.rewards=rewards;Ok(true)
         });
         function!("CheckQuestExchange", |_,a:Variadic<i64>| {
             let Some(c)=lobby.combat.as_ref() else {return Ok(false);};
@@ -1422,6 +1563,34 @@ fn execute(
     Ok(result)
 }
 
+/// Player-facing reason for an atomically refused NPC request. Capacity
+/// failures name the bag (1453 scripts show message 832) instead of blaming
+/// missing content.
+fn refusal_message(error: &anyhow::Error) -> &'static str {
+    let text = format!("{error:#}");
+    if text.contains("quest log is full") {
+        "Your quest log is full (40 active quests). Complete or abandon a quest first."
+    } else if text.contains("too heavy") {
+        "Your inventory is too heavy. Lighten your bag and try again. No items or coins were taken."
+    } else if text.contains("inventory full") {
+        "Your inventory is full. Free a bag slot and try again. No items or coins were taken."
+    } else if text.contains("free inventory slot") {
+        "No reward fits your class or bag. Free a bag slot and try again. No items or coins were taken."
+    } else if text.contains("party travel") {
+        "All party members must be alive, nearby and able to travel. No items or coins were taken."
+    } else {
+        "This NPC action is unavailable in the supplied 1453 content. No items or coins were taken."
+    }
+}
+
+/// `WIZ_PARTY PARTY_CLASSCHANGE`: socket ID and new class for party windows.
+fn party_class_change(player: u16, class: u16) -> Vec<u8> {
+    let mut packet = vec![0x2f, 8];
+    packet.extend(player.to_le_bytes());
+    packet.extend(class.to_le_bytes());
+    packet
+}
+
 pub(crate) fn cancellation_request(
     db: &Connection,
     account: &str,
@@ -1478,25 +1647,26 @@ pub(crate) async fn handle(
                 .into_iter()
                 .find(|h| h.id == id && h.flag > 0 && eligible(h, s))
                 .ok_or_else(|| anyhow::anyhow!("invalid quest cancellation"))?;
-            let destination = if matches!((h.flag, s.position.zone), (603, 82) | (605, 83)) {
-                let nation = s.character.nation();
-                let (kx, kz, ex, ez): (u16, u16, u16, u16) = db.query_row(
-                    "SELECT karus_x,karus_z,elmo_x,elmo_z FROM world_town_starts WHERE zone=?1",
-                    [nation],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )?;
-                let (x, z) = if nation == 1 { (kx, kz) } else { (ex, ez) };
-                Some(crate::movement::Position {
-                    zone: nation,
-                    x: x.checked_mul(10)
-                        .ok_or_else(|| anyhow::anyhow!("invalid home X"))?,
-                    z: z.checked_mul(10)
-                        .ok_or_else(|| anyhow::anyhow!("invalid home Z"))?,
-                    y: 0,
-                })
-            } else {
-                None
-            };
+            let destination =
+                if matches!((h.flag, s.position.zone), (600, 81) | (603, 82) | (605, 83)) {
+                    let nation = s.character.nation();
+                    let (kx, kz, ex, ez): (u16, u16, u16, u16) = db.query_row(
+                        "SELECT karus_x,karus_z,elmo_x,elmo_z FROM world_town_starts WHERE zone=?1",
+                        [nation],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?;
+                    let (x, z) = if nation == 1 { (kx, kz) } else { (ex, ez) };
+                    Some(crate::movement::Position {
+                        zone: nation,
+                        x: x.checked_mul(10)
+                            .ok_or_else(|| anyhow::anyhow!("invalid home X"))?,
+                        z: z.checked_mul(10)
+                            .ok_or_else(|| anyhow::anyhow!("invalid home Z"))?,
+                        y: 0,
+                    })
+                } else {
+                    None
+                };
             if destination.is_some() {
                 crate::quests::cancel_at(
                     &db,
@@ -1736,9 +1906,14 @@ pub(crate) async fn handle(
                 packet.extend(class.to_le_bytes());
                 packet.extend(s.player_id.to_le_bytes());
                 super::send_response(sock, peer, &None, &packet, "JOB_CHANGE").await;
-                // 1453 sends the class change to the region, then refreshes the hub copy.
+                // 1453 sends the class change to the region and the party
+                // (WIZ_PARTY PARTY_CLASSCHANGE), then refreshes the hub copy.
                 let mut hub = lobby.social.lock().unwrap();
                 hub.broadcast_visual(s.player_id, None, None, &packet);
+                let members = hub.group(s.player_id);
+                if members.len() > 1 {
+                    hub.send_many(&members, &party_class_change(s.player_id, class));
+                }
                 if let Some(player) = hub.players.get_mut(&s.player_id) {
                     player.s.character.class = class;
                 }
@@ -1848,11 +2023,7 @@ pub(crate) async fn handle(
         }
         Err(error) => {
             tracing::warn!(%peer,%error,"NPC script request refused atomically");
-            let message = if error.to_string().contains("quest log is full") {
-                "Your quest log is full (40 active quests). Complete or abandon a quest first."
-            } else {
-                "This NPC action is unavailable in the supplied 1453 content. No items or coins were taken."
-            };
+            let message = refusal_message(&error);
             let p = crate::chat::packet(7, s.character.nation(), u16::MAX, "", message.as_bytes());
             super::send_response(sock, peer, &None, &p, "NPC_SCRIPT_UNAVAILABLE").await;
         }

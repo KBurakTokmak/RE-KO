@@ -87,6 +87,61 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
     }
 }
 
+const ZONE_CHAOS_DUNGEON: u8 = 85;
+
+/// Known 1453 `OnDeath` credits "kill opponent country" quests only for
+/// opposing-nation kills outside the arena, the Chaos Dungeon, a running snow
+/// war (zone 69; RE-KO schedules none) and Delos during the Castle Siege battle.
+pub(crate) fn quest_kill_counts(
+    gates: &crate::events::Gates,
+    zone: u8,
+    killer_nation: u8,
+    victim_nation: u8,
+) -> bool {
+    killer_nation != victim_nation
+        && !matches!(zone, challenge::ZONE_ARENA | ZONE_CHAOS_DUNGEON)
+        && !(zone == crate::events::DELOS && gates.siege_battle())
+}
+
+/// Quest credit for a death by damage over time: 1453 `OnDeath` credits the
+/// player whose effect dealt the final tick. The caller holds no locks.
+pub(crate) fn credit_periodic_kill(lobby: &Lobby, killer: u16, victim: &Session) {
+    let owner = {
+        let hub = lobby.social.lock().unwrap();
+        hub.players
+            .get(&killer)
+            .filter(|p| {
+                p.s.position.zone == victim.position.zone
+                    && quest_kill_counts(
+                        &hub.events.gates,
+                        victim.position.zone,
+                        p.s.character.nation(),
+                        victim.character.nation(),
+                    )
+            })
+            .map(|p| (p.account.clone(), p.s.character.slot))
+    };
+    let Some((account, slot)) = owner else {
+        return;
+    };
+    let packets = (|| -> anyhow::Result<Vec<Vec<u8>>> {
+        let db = lobby.db.lock().unwrap();
+        let tx = db.unchecked_transaction()?;
+        let packets = crate::quests::player_kill(&tx, &account, slot, victim.character.nation())?;
+        tx.commit()?;
+        Ok(packets)
+    })();
+    match packets {
+        Ok(packets) => {
+            let mut hub = lobby.social.lock().unwrap();
+            for packet in packets {
+                hub.send(killer, packet);
+            }
+        }
+        Err(error) => tracing::error!(%error, "PvP quest progress could not be saved"),
+    }
+}
+
 fn distance_meters(a: Position, b: Position) -> f32 {
     f32::from(a.x.abs_diff(b.x)).hypot(f32::from(a.z.abs_diff(b.z))) / 10.0
 }
@@ -586,11 +641,14 @@ pub(crate) fn hit_player(
         }
 
         // Opposing-nation kills advance "kill opponent country" quests.
-        // 1453 skips arena deaths; a failed credit never undoes the kill.
+        // A failed credit never undoes the kill.
         let quest_packets = if dead
-            && caster.character.nation() != target_player.s.character.nation()
-            && caster.position.zone != crate::challenge::ZONE_ARENA
-        {
+            && quest_kill_counts(
+                &hub.events.gates,
+                target_player.s.position.zone,
+                caster.character.nation(),
+                target_player.s.character.nation(),
+            ) {
             // A savepoint keeps partial counter writes from committing with the kill.
             tx.execute_batch("SAVEPOINT pvp_quest_credit")?;
             match crate::quests::player_kill(

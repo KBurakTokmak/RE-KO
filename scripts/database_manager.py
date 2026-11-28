@@ -364,6 +364,46 @@ def siege_schedule(db, historical, template):
                (moved, shipped))
 
 
+# Owner-approved quest content (round 2). Supplementary 2086 K_NPCPOS places LICH
+# 4501 (the El Morad Symbol dropper for Karus quest 69) in zone 2; NumNPC 4, range 5.
+LICH_SOURCE = 'owner-approved/2086-K_NPCPOS-lich-4501'
+LICH_GROUPS = ((1354, 1872), (1332, 1777), (1338, 1820))
+# (drop table, slot, required empty item, item, chance). 851 is the spawned twin of
+# Wild Bandicoot 801, whose 1453 slot 2 drops Teeth of Bandicoot at 5000; 851 keeps the
+# same slot and chance with the item stripped. Rabuma 7003 gives the MSS I proof.
+QUEST_DROPS = ((851, 2, 379078000, 5000), (7003, 2, 910117000, 10000))
+
+
+def quest_content(db, historical, template):
+    """LICH 4501 in zone 2, Wild Bandicoot teeth and the Rabuma proof (quests 69,
+    102 and 600). Idempotent; refuses to overwrite customized drop slots."""
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MONSTER_TEMPLATE' AND rule_id=4501").fetchone()
+    if not row or not db.execute("SELECT 1 FROM world_monster_loot WHERE prototype=4501").fetchone():
+        raise ValueError('LICH 4501 template or loot is missing; import the 1453 monster catalog first.')
+    if not db.execute("SELECT 1 FROM world_town_starts WHERE zone=81").fetchone():
+        raise ValueError('Zone 81 start position is missing.')
+    if not db.execute("SELECT 1 FROM world_spawns WHERE source=?", (LICH_SOURCE,)).fetchone():
+        t = json.loads(row[0])
+        next_id = db.execute("SELECT MAX(id) FROM world_spawns").fetchone()[0] + 1
+        for group, (x, z) in enumerate(LICH_GROUPS):
+            for ordinal in range(4):
+                if next_id > 29999:
+                    raise ValueError('No free world spawn IDs for LICH 4501.')
+                db.execute("INSERT INTO world_spawns VALUES (?,?,?,?,1,2,4501,?,?,0,0,0,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,30000,0,1,'')",
+                           (next_id, LICH_SOURCE, group, ordinal, t['appearance'], t['name'], t['level'], t['size'],
+                            *t['weapons'], (x - 5) * 10, (z + 5) * 10, (x + 5) * 10, (z - 5) * 10, t['hp'], t['armor'],
+                            *t['resistance']))
+                db.execute("INSERT INTO world_spawn_conditions VALUES (?,1,'',0,0,0)", (next_id,))
+                next_id += 1
+    for drop, slot, item, chance in QUEST_DROPS:
+        old = db.execute("SELECT item,chance FROM world_drop_rules WHERE drop_id=? AND slot=?", (drop, slot)).fetchone()
+        if old == (item, chance):
+            continue
+        if old is not None and old[0] != 0:
+            raise ValueError(f'Drop slot {drop}/{slot} customization conflicts.')
+        db.execute("INSERT INTO world_drop_rules VALUES (?,?,?,?) ON CONFLICT(drop_id,slot) DO UPDATE SET item=excluded.item,chance=excluded.chance",
+                   (drop, slot, item, chance))
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -371,7 +411,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('007-potion-balance', potion_balance), ('008-skill-type1-damage', skill_type1_damage),
               ('009-monster-magic', monster_magic), ('010-accessory-compound', accessory_compound),
               ('011-world-events', world_events), ('012-quest-corrections', quest_corrections),
-              ('013-siege-schedule', siege_schedule))
+              ('013-siege-schedule', siege_schedule),
+              ('014-quest-content', quest_content))
 
 
 def migrate_content(db, historical, template=None):

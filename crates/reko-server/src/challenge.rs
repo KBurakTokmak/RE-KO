@@ -100,7 +100,7 @@ fn parse_name(payload: &[u8]) -> Option<&str> {
 }
 
 fn is_forbidden_zone(zone: u8) -> bool {
-    matches!(zone, 30 | 31 | 61..=69 | 71..=75 | 82 | 83)
+    matches!(zone, 30 | 31 | 61..=69 | 71..=75 | 81..=83)
 }
 
 pub(crate) fn busy(hub: &Hub, id: u16) -> bool {

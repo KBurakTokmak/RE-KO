@@ -1775,6 +1775,9 @@ async fn tick_character(
                 send_response(sock, peer, &None, &[0x5e, 2, 3, 0], "SLOW_STATUS_END").await;
             }
             if died {
+                if let Some(source) = last_source {
+                    pvp::credit_periodic_kill(lobby, source, session);
+                }
                 session.pending_cast = None;
                 session.merchant = None;
                 session.anvil = None;

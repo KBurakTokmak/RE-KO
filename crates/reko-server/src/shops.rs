@@ -11,7 +11,7 @@ pub(crate) struct Merchant {
     pub(crate) prototype: u16,
     appearance: u16,
     pub(crate) name: String,
-    group: u32,
+    pub(crate) group: u32,
     nation: u8,
     level: u8,
     pub(crate) kind: u8,
@@ -273,7 +273,7 @@ fn repair(
     Ok((gear, bag, coins, cost))
 }
 
-fn trade(
+pub(crate) fn trade(
     db: &Connection,
     merchant: &Merchant,
     catalog: &combat::Catalog,
