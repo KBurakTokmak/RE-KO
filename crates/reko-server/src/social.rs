@@ -524,7 +524,8 @@ impl Hub {
         p.extend(crate::transformation::appearance(s).to_le_bytes());
         p.extend([1, 1, u8::from(self.party(id) == Some(id)), 0, 0]);
         p.extend(0u16.to_le_bytes());
-        p.extend([0; 4]);
+        // Beginner flag, king flag, then the NP rank symbol bytes.
+        p.extend([0, 0, s.np_rank[0], s.np_rank[1]]);
         // Native remote appearance order: chest, legs, head, gloves, boots, cape, hands.
         for slot in [4, 10, 1, 12, 13, 5, 6, 8] {
             let item = s.equipment[slot];

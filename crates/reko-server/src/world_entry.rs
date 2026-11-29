@@ -49,6 +49,9 @@ pub(crate) struct Session {
     pub suppression_notice: Option<(u8, u64, u64)>,
     pub clan: crate::clans::Info,
     pub is_admin: bool,
+    /// NP rank symbol bytes `[total, monthly]` read at character selection
+    /// (`np_ranks::UNRANKED` when absent).
+    pub np_rank: [u8; 2],
     /// Border Defence War room (0 outside the event); see `events::same_room`.
     pub event_room: u16,
     pub rewards: crate::quest_rewards::Totals,
@@ -100,6 +103,7 @@ impl Session {
             suppression_notice: None,
             clan: crate::clans::Info::default(),
             is_admin: false,
+            np_rank: [crate::np_ranks::UNRANKED; 2],
             event_room: 0,
             rewards: crate::quest_rewards::Totals::default(),
             max_exp: 0,
@@ -220,7 +224,7 @@ impl Session {
             packet.push(value.min(255) as u8);
         }
         put_u32(&mut packet, self.coins);
-        packet.extend_from_slice(&[u8::from(!self.is_admin), 0, 0]);
+        packet.extend_from_slice(&[u8::from(!self.is_admin), self.np_rank[0], self.np_rank[1]]);
         packet.extend_from_slice(&self.progress.points);
         for item in self.equipment {
             put_u32(&mut packet, item.id);
@@ -322,6 +326,7 @@ mod tests {
             suppression_notice: None,
             clan: crate::clans::Info::default(),
             is_admin: false,
+            np_rank: [crate::np_ranks::UNRANKED; 2],
             event_room: 0,
             rewards: crate::quest_rewards::Totals::default(),
             max_exp: 0,

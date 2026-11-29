@@ -60,6 +60,9 @@ mod merchant;
 mod model_radius;
 mod monsters;
 mod movement;
+mod np_ranks;
+#[cfg(test)]
+mod np_ranks_tests;
 mod npc_magic;
 mod npc_scripts;
 mod operator_chat;
@@ -656,6 +659,10 @@ async fn handle_game_payload_inner(
                 session.is_admin =
                     admin::is_admin(&lobby.db.lock().unwrap(), account, session.character.slot)
                         .unwrap_or(false);
+                session.np_rank = np_ranks::symbol_bytes(
+                    np_ranks::load(&lobby.db.lock().unwrap(), account, session.character.slot)
+                        .unwrap_or_default(),
+                );
                 let position =
                     movement::load(&lobby.db.lock().unwrap(), account, session.character.slot);
                 match position {
@@ -2145,6 +2152,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     lobby.social.lock().unwrap().events.pending = pending;
     let lobby = Arc::new(lobby);
     tokio::spawn(event_runtime::run(lobby.clone()));
+    tokio::spawn(np_ranks::run(lobby.clone()));
     let login_listener = TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, "listening for login client connections");
 

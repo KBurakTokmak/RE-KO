@@ -571,7 +571,7 @@ fn periodic_tick_amount(target: &Session, magic: monsters::MagicDamage) -> Optio
     Some((-per_tick, duration_ms))
 }
 
-fn loyalty_packet(loyalty: u32, monthly: u32) -> Vec<u8> {
+pub(crate) fn loyalty_packet(loyalty: u32, monthly: u32) -> Vec<u8> {
     let mut p = vec![0x2a, 1];
     p.extend(loyalty.to_le_bytes());
     p.extend(monthly.to_le_bytes());

@@ -987,6 +987,34 @@ fn execute(
         }
         Ok(())
     };
+    // Known 1453 knight clerk stipends: once per 1440 minutes per kind,
+    // paid by the current total (RequestReward) or monthly
+    // (RequestPersonalRankReward) NP rank. 0 = unranked, 1 = paid,
+    // 2 = already collected.
+    let stipend = |monthly: bool| -> mlua::Result<u8> {
+        if !matches!(merchant.prototype, 11610 | 21610) {
+            return Err(mlua::Error::runtime("knight stipend unavailable"));
+        }
+        let claim = crate::np_ranks::claim(
+            &tx,
+            account,
+            s.character.slot,
+            monthly,
+            chrono::Local::now().timestamp(),
+        )
+        .map_err(mlua::Error::external)?;
+        if let crate::np_ranks::Claim::Granted(amount) = claim {
+            let c = lobby
+                .combat
+                .as_ref()
+                .ok_or_else(|| mlua::Error::runtime("item catalog unavailable"))?;
+            state
+                .borrow_mut()
+                .give(c, 900000000, amount)
+                .map_err(mlua::Error::external)?;
+        }
+        Ok(claim.code())
+    };
     lua.scope(|scope| {
         macro_rules! function {
             ($name:literal,$f:expr) => {
@@ -1452,6 +1480,8 @@ fn execute(
             Ok(state.borrow().rewards.progress.points.get(category).copied().unwrap_or(0))
         });
         function!("CheckLoyalty", |_, _: Variadic<i64>| Ok(state.borrow().rewards.totals.loyalty));
+        function!("RequestReward", |_, _: Variadic<i64>| stipend(false));
+        function!("RequestPersonalRankReward", |_, _: Variadic<i64>| stipend(true));
         function!("CheckKnight", |_, _: Variadic<i64>| Ok(0));
         function!("CheckClanGrade", |_, _: Variadic<i64>| Ok(0));
         // Known 1453 behavior: opens the native stat/skill reset window
@@ -3394,6 +3424,66 @@ mod tests {
         let db = l.db.lock().unwrap();
         assert_eq!(starter::coins(&db, "test", 0).unwrap(), 999900);
         assert_eq!(starter::inventory(&db, "test", 0).unwrap()[0].id, 110110001);
+    }
+    #[test]
+    fn knight_clerk_stipend_pays_ranked_players_once_per_day_and_kind() {
+        let Some((mut l, s)) = setup() else {
+            return;
+        };
+        let context = Context {
+            npc: l.merchants[0].id,
+            file: "21610_delaga.lua".into(),
+            // A menu reply (button 4156 leads to event 380).
+            choices: [380, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            ..Context::default()
+        };
+        let run = |l: &Lobby, script: &[u8]| {
+            execute(
+                l,
+                "test",
+                &s,
+                &l.merchants[0],
+                context.clone(),
+                (380, -1),
+                script,
+            )
+        };
+        // Only the knight clerks pay.
+        assert!(run(&l, b"RequestReward(UID)").is_err());
+        l.merchants[0].prototype = 21610;
+        {
+            let db = l.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO character_np_ranks VALUES ('test',0,3,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let paid = run(
+            &l,
+            b"assert(RequestPersonalRankReward(UID) == 0); assert(RequestReward(UID) == 1)",
+        )
+        .unwrap();
+        assert_eq!(paid.coins, 1_700_000);
+        let again = run(&l, b"assert(RequestReward(UID) == 2)").unwrap();
+        assert_eq!(again.coins, 1_700_000);
+        let db = l.db.lock().unwrap();
+        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 1_700_000);
+        // A failed script rolls the claim back with the coins.
+        db.execute(
+            "UPDATE character_np_stipends SET claimed_at=claimed_at-86460",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        assert!(run(&l, b"RequestReward(UID); UnknownCall(UID)").is_err());
+        let db = l.db.lock().unwrap();
+        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 1_700_000);
+        drop(db);
+        assert_eq!(
+            run(&l, b"assert(RequestReward(UID) == 1)").unwrap().coins,
+            2_400_000
+        );
     }
     #[test]
     fn supplied_default_npc_script_coverage_audit() {

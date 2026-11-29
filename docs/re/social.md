@@ -309,8 +309,45 @@ read grade/ranking after the name and006A03C8 passes them to KnightsInfoSet.
 The previous MYINFO grade/type labels were reversed. They now match original
 native consumption and supplied1453 User::SendMyInfo; player IN has no type byte.
 
-NP donation, rankings, symbols, clan banks, alliances, wars and siege ownership
-remain unimplemented. Do not infer these from basic knight promotion.
+NP donation, clan rankings, clan symbols, clan banks, alliances, wars and siege
+ownership remain unimplemented. Do not infer these from basic knight promotion.
+
+## National point rank symbols and knight stipends
+
+Known 1453 server behavior ranks each nation's ordinary players (staff
+excluded) by total NP and by monthly NP and reloads the tables every 15
+minutes. MYINFO sends `authority, totalRank, monthlyRank` (native stores at
+player `+0x931/+0x932`); player IN ends the fixed block with `beginner, king,
+totalRank, monthlyRank` before equipment (`+0x860/+0x861` on other players).
+`-1` (`0xFF`) means unranked; `0` would suppress the other symbol. There is no
+rank update packet: a player's own bytes load at login.
+
+Native drawing (`005B6EC0`, `005B6EF0` above names, `005B7170` in the
+character panel) needs one rank in 1..100 and picks the lower number, ties to
+total NP. Name symbols: total ranks 1, 2-4, 5-10, 11-40, 41-100 use
+`symbol_us` groups 20..24, monthly ranks groups 30..34. The panel uses tiers 1,
+2-4, 5-9, 10-25, 26-50, 51-100 (groups 20..25 and 30..35).
+
+RE-KO (`np_ranks.rs`) keeps the top 100 per nation and type in
+`character_np_ranks`. It skips admins and players with zero points of that
+type, and breaks ties by character name. It refreshes at startup and every
+five minutes. Owner rule: a top-100 total rank always wins, so the monthly
+byte is then sent as `0xFF`. Ranks load at character selection, so a changed
+symbol appears after the next login.
+
+Monthly NP resets once per server-local calendar month. The month is
+persisted in `world_np_monthly_reset`, and the first run on a save only
+records it. The reset and rank refresh share one transaction. Online players
+then get updated hub copies, a progress reload and the `2A 01` loyalty
+packet, as 1453 `ResetLoyaltyMonthly` does.
+
+The Knight Clerks (Delaga 21610 in Luferson Castle, Charel 11610 in El Morad
+Castle) pay a stipend from the scripts' `RequestReward` (total rank, menu 4156)
+and `RequestPersonalRankReward` (monthly rank, menu 4155) bindings: rank 1
+1,000,000 Noah, 2-4 700,000, 5-10 500,000, 11-40 300,000, 41-100 200,000. Each
+kind can be claimed again once more than 1440 minutes have passed
+(`character_np_stipends`), independent of the symbol precedence. The claim and
+coins commit with the script; a full purse refuses the claim.
 
 ## PvP and Clan-vs-Clan Arena challenges
 
