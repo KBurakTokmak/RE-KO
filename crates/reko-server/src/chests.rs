@@ -78,12 +78,15 @@ end
 "#,
         blue.item, green.item, blue.ask, green.ask, blue.ask, green.ask
     );
+    // The confirmation is a plain type-2 choice: the native type-4 quest
+    // dialog sends no reply without a valid quest flag, which left the Yes
+    // button dead in game.
     for c in &CHESTS {
         let (item, missing) = (c.item, c.missing);
         script.push_str(&format!(
             r#"if EVENT=={} then
     if HowmuchItem(UID,{item})<1 then SelectMsg(UID,2,-1,{missing},NPC,10,999)
-    else SelectMsg(UID,4,-1,{},NPC,4006,{},27,999) end
+    else SelectMsg(UID,2,-1,{},NPC,4006,{},27,999) end
 end
 if EVENT=={} then
     if HowmuchItem(UID,{item})<1 then SelectMsg(UID,2,-1,{missing},NPC,10,999)
