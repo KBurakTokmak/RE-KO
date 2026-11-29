@@ -1246,6 +1246,13 @@ async fn pvp_quest_credit_follows_zone_rules_and_counts_damage_over_time_kills()
     victim.player_id = h.s.player_id.wrapping_add(6000);
     victim.character.class = class_for(2, 1, false);
     victim.character.race = 12;
+    victim.character.name = "PvpVictim".into();
+    {
+        let mut db = h.db();
+        crate::characters::ensure_account(&db, "PvpVictim").unwrap();
+        crate::characters::set_nation(&db, "PvpVictim", 2).unwrap();
+        crate::characters::create(&mut db, "PvpVictim", &victim.character).unwrap();
+    }
     let count = |h: &Harness| crate::quests::counts(&h.db(), "test", 0, 438).unwrap()[0];
     for (zone, siege, credited) in [
         (71, false, true),
@@ -1264,7 +1271,7 @@ async fn pvp_quest_credit_follows_zone_rules_and_counts_damage_over_time_kills()
             });
         }
         let before = count(&h);
-        crate::pvp::credit_periodic_kill(&h.lobby, h.s.player_id, &victim);
+        crate::pvp::credit_periodic_kill(&h.lobby, h.s.player_id, "PvpVictim", &victim);
         assert_eq!(count(&h) > before, credited, "zone {zone} siege {siege}");
     }
 }

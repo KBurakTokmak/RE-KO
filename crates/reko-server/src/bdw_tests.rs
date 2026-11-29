@@ -118,8 +118,8 @@ fn fighting() -> (Controller, u16) {
         armor: 500,
         resistance: 100,
         level: 80,
-        karus: [60, 75],
-        elmorad: [205, 200],
+        karus: [44, 128],
+        elmorad: [212, 136],
     }));
     c.bdw_set_monuments(room, &[(30001, 1), (30002, 2)]);
     assert!(c.gates().bdw_fighting(room));
@@ -131,7 +131,8 @@ fn rule_rows_parse_and_reject_invalid_data() {
     let rule = rule();
     assert_eq!(rule.brackets.len(), 3);
     assert_eq!(rule.brackets[1].monument_hp, 80000);
-    assert_eq!(rule.karus_monument, [60, 75]);
+    assert_eq!(rule.karus_monument, [44, 128]);
+    assert_eq!(rule.elmorad_monument, [212, 136]);
     assert!(
         parse_rule("{}", [] as [&str; 0]).is_err(),
         "brackets required"
@@ -1079,8 +1080,8 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
             .nearby_spawns(
                 Position {
                     zone: BDW_ZONE,
-                    x: 2050,
-                    z: 2000,
+                    x: 2120,
+                    z: 1360,
                     y: 0,
                 },
                 1,
@@ -1092,8 +1093,8 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
         let strike = crate::monsters::Attack {
             position: Position {
                 zone: BDW_ZONE,
-                x: 2050,
-                z: 2000,
+                x: 2120,
+                z: 1360,
                 y: 0,
             },
             range: 5.0,

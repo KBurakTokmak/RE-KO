@@ -142,7 +142,9 @@ row 1 (timings, room size, rewards, monument places, `native_ui`) and
 `BDW_BRACKET` rows 1-3 (levels, monument HP/armor/resistance and winner NP per
 bracket, for the owner to tune). Migration `016-border-defence-owner-rules`
 applies the owner decisions to rows still at their 015 defaults (edited rows are
-kept) and adds schedule rows 6 and 7. `op event start bdw` also opens sign-up.
+kept) and adds schedule rows 6 and 7. Migration `017-border-defence-monuments`
+moves each monument still at its 015 place to the owner placement.
+`op event start bdw` also opens sign-up.
 
 - Sign-up (10 min, `signup_minutes`): each player types `bdw` (or the 1453
   `+bdw`) to join or leave; a server announcement repeats 5 minutes in
@@ -168,11 +170,13 @@ kept) and adds schedule rows 6 and 7. `op event start bdw` also opens sign-up.
   loading, anyone who did not arrive is out, both monuments spawn and the 20-minute
   fight starts (native timer `0x7B 05`).
 - Monuments are the client boundary stones (Karus 4060/look 14104, El Morad
-  4059/look 14103) at a documented local placement near each start, because no
-  reference places them. Destroying the enemy monument wins at once; a side cannot
+  4059/look 14103) at the owner placement (map x, z): Karus (44, 128), El Morad
+  (212, 136), because no reference places them. Destroying the enemy monument wins at once; a side cannot
   damage its own. Otherwise the side with more kills wins at time-out; equal kills
   is a draw. Kills count opposite-nation player kills in the room, including the
-  final damage-over-time tick and Mage Armor reflection.
+  final damage-over-time tick and Mage Armor reflection. Each kill also gives
+  +16 / -12 NP (owner rule: half of Ardream; party split as in
+  [PvP combat](skills-combat.md#pvp-combat-and-4-class-skill-behavior)).
 - Isolation: the session's `event_room` and each monument's room decide
   player visibility, NPC visibility and targeting, area skills (players and
   monuments), friendly skills,

@@ -123,45 +123,218 @@ fn record_bdw_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
     }
 }
 
-/// Quest credit for a death by damage over time: 1453 `OnDeath` credits the
-/// player whose effect dealt the final tick. The caller holds no locks.
-pub(crate) fn credit_periodic_kill(lobby: &Lobby, killer: u16, victim: &Session) {
-    let owner = {
-        let mut hub = lobby.social.lock().unwrap();
-        if let Some(source) = hub.players.get(&killer).map(|p| p.s.clone()) {
-            record_bdw_kill(&mut hub, &source, victim);
+/// Kill NP `(gain, loss)` in the killer's zone. Known 1453 defaults: Colony
+/// Zone (Ronark Land) +64/-50 and Ardream +32/-25. Owner rule: a Border
+/// Defence War room gives half of Ardream (+16/-12). A running war uses its
+/// own values.
+pub(crate) fn kill_np(
+    gates: &crate::events::Gates,
+    killer: &Session,
+    victim: &Session,
+) -> Option<(u32, u32)> {
+    match killer.position.zone {
+        ZONE_RONARK_LAND => Some((64, 50)),
+        ZONE_ARDREAM => Some((32, 25)),
+        crate::events::BDW_ZONE => {
+            (killer.event_room != 0 && killer.event_room == victim.event_room).then_some((16, 12))
         }
-        hub.players
-            .get(&killer)
-            .filter(|p| {
-                p.s.position.zone == victim.position.zone
-                    && quest_kill_counts(
-                        &hub.events.gates,
-                        victim.position.zone,
-                        p.s.character.nation(),
-                        victim.character.nation(),
-                    )
-            })
-            .map(|p| (p.account.clone(), p.s.character.slot))
-    };
-    let Some((account, slot)) = owner else {
-        return;
-    };
-    let packets = (|| -> anyhow::Result<Vec<Vec<u8>>> {
-        let db = lobby.db.lock().unwrap();
-        let tx = db.unchecked_transaction()?;
-        let packets = crate::quests::player_kill(&tx, &account, slot, victim.character.nation())?;
-        tx.commit()?;
-        Ok(packets)
-    })();
-    match packets {
-        Ok(packets) => {
-            let mut hub = lobby.social.lock().unwrap();
-            for packet in packets {
-                hub.send(killer, packet);
+        zone => gates.war_np(zone),
+    }
+}
+
+const ZONE_RONARK_LAND: u8 = 71;
+const ZONE_ARDREAM: u8 = 72;
+const MAX_PARTY_USERS: i64 = 8;
+
+/// Known 1453 party NP share: each living member gets
+/// `(3 * base - 2) / 8 + 2 * (8 - members) - 1`, where `members` counts every
+/// online party member; the victim still loses the full amount.
+pub(crate) fn party_share(base: u32, members: usize) -> u32 {
+    let mut share = (i64::from(base) * 3 - 2) / MAX_PARTY_USERS;
+    if share > 0 {
+        share += 2 * (MAX_PARTY_USERS - (members as i64).min(MAX_PARTY_USERS));
+    }
+    u32::try_from(share - 1).unwrap_or(0)
+}
+
+/// What a player kill changed outside the victim's own combat state.
+#[derive(Default)]
+pub(crate) struct KillCredit {
+    /// `(player, loyalty, monthly)` after each NP change.
+    loyalty: Vec<(u16, u32, u32)>,
+    quest_packets: Vec<Vec<u8>>,
+}
+
+fn save_totals(
+    tx: &rusqlite::Connection,
+    account: &str,
+    slot: u8,
+    t: &quest_rewards::Totals,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO character_quest_rewards VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,slot) DO UPDATE SET experience=excluded.experience,loyalty=excluded.loyalty,monthly=excluded.monthly",
+        params![account, slot, t.experience, t.loyalty, t.monthly],
+    )?;
+    Ok(())
+}
+
+/// Bookkeeping for a player killed by another player, shared by direct hits
+/// and deaths from a player's damage over time: war casualty count, Border
+/// Defence War kill score, kill NP (split across the killer's party as known
+/// 1453 `LoyaltyDivide` does) and "kill opponent country" quest credit. Runs
+/// inside the caller's transaction while it holds the hub.
+pub(crate) fn credit_kill_in(
+    tx: &rusqlite::Connection,
+    hub: &mut Hub,
+    killer_account: &str,
+    killer: &Session,
+    victim_account: &str,
+    victim: &Session,
+) -> anyhow::Result<KillCredit> {
+    let mut credit = KillCredit::default();
+    let enemy = killer.character.nation() != victim.character.nation();
+    if enemy
+        && hub.events.gates.war_np(killer.position.zone).is_some()
+        && let Some(index) = victim.character.nation().checked_sub(1)
+        && let Some(count) = hub.events.deaths.get_mut(usize::from(index))
+    {
+        // War casualty count for status notices and kill-based results.
+        *count += 1;
+    }
+    record_bdw_kill(hub, killer, victim);
+    if enemy && let Some((gain, loss)) = kill_np(&hub.events.gates, killer, victim) {
+        let mut victim_totals = quest_rewards::load(tx, victim_account, victim.character.slot)?;
+        // A victim without NP gives none (known 1453 rule).
+        if victim_totals.loyalty > 0 {
+            let recipients: Vec<(u16, String, u8, u32)> = match hub.party(killer.player_id) {
+                Some(key) => {
+                    let online: Vec<&crate::social::Player> = hub.parties[&key]
+                        .iter()
+                        .filter_map(|id| hub.players.get(id))
+                        .filter(|p| p.s.entered)
+                        .collect();
+                    let share = party_share(gain, online.len());
+                    online
+                        .into_iter()
+                        .filter(|p| p.s.player_id == killer.player_id || p.s.skills.hp > 0)
+                        .map(|p| {
+                            let (account, slot) = if p.s.player_id == killer.player_id {
+                                (killer_account.to_owned(), killer.character.slot)
+                            } else {
+                                (p.account.clone(), p.s.character.slot)
+                            };
+                            (p.s.player_id, account, slot, share)
+                        })
+                        .collect()
+                }
+                None => vec![(
+                    killer.player_id,
+                    killer_account.to_owned(),
+                    killer.character.slot,
+                    gain,
+                )],
+            };
+            for (id, account, slot, amount) in recipients {
+                if amount == 0 {
+                    continue;
+                }
+                let mut totals = quest_rewards::load(tx, &account, slot)?;
+                totals.loyalty = totals.loyalty.saturating_add(amount).min(2_100_000_000);
+                totals.monthly = totals.monthly.saturating_add(amount).min(2_100_000_000);
+                save_totals(tx, &account, slot, &totals)?;
+                credit.loyalty.push((id, totals.loyalty, totals.monthly));
+            }
+            victim_totals.loyalty = victim_totals.loyalty.saturating_sub(loss);
+            save_totals(tx, victim_account, victim.character.slot, &victim_totals)?;
+            credit.loyalty.push((
+                victim.player_id,
+                victim_totals.loyalty,
+                victim_totals.monthly,
+            ));
+        }
+    }
+    // Opposing-nation kills advance "kill opponent country" quests.
+    // A failed credit never undoes the kill.
+    if quest_kill_counts(
+        &hub.events.gates,
+        victim.position.zone,
+        killer.character.nation(),
+        victim.character.nation(),
+    ) {
+        // A savepoint keeps partial counter writes from committing with the kill.
+        tx.execute_batch("SAVEPOINT pvp_quest_credit")?;
+        match crate::quests::player_kill(
+            tx,
+            killer_account,
+            killer.character.slot,
+            victim.character.nation(),
+        ) {
+            Ok(packets) => {
+                tx.execute_batch("RELEASE pvp_quest_credit")?;
+                credit.quest_packets = packets;
+            }
+            Err(error) => {
+                tracing::error!(%error, "PvP quest progress could not be saved");
+                tx.execute_batch("ROLLBACK TO pvp_quest_credit; RELEASE pvp_quest_credit")?;
             }
         }
-        Err(error) => tracing::error!(%error, "PvP quest progress could not be saved"),
+    }
+    Ok(credit)
+}
+
+/// Sends a committed kill credit: loyalty packets to every changed player
+/// (their hub copies are updated and their own tasks reload progress) and
+/// quest progress to the killer.
+pub(crate) fn apply_kill_credit(hub: &mut Hub, killer: u16, credit: KillCredit) {
+    for (id, loyalty, monthly) in credit.loyalty {
+        if let Some(p) = hub.players.get_mut(&id) {
+            p.s.rewards.loyalty = loyalty;
+            p.s.rewards.monthly = monthly;
+        }
+        hub.progress_refresh.insert(id);
+        hub.send(id, loyalty_packet(loyalty, monthly));
+    }
+    for packet in credit.quest_packets {
+        hub.send(killer, packet);
+    }
+}
+
+/// A death by a player's damage over time is that player's kill (1453
+/// `OnDeath` credits whoever dealt the final tick): the same bookkeeping as a
+/// direct hit, while the killer is still online in the victim's zone. The
+/// caller holds no locks.
+pub(crate) fn credit_periodic_kill(
+    lobby: &Lobby,
+    killer: u16,
+    victim_account: &str,
+    victim: &Session,
+) {
+    let mut db = lobby.db.lock().unwrap();
+    let mut hub = lobby.social.lock().unwrap();
+    let Some(source) = hub
+        .players
+        .get(&killer)
+        .filter(|p| p.s.position.zone == victim.position.zone)
+        .cloned()
+    else {
+        return;
+    };
+    let result = (|| -> anyhow::Result<KillCredit> {
+        let tx = db.transaction()?;
+        let credit = credit_kill_in(
+            &tx,
+            &mut hub,
+            &source.account,
+            &source.s,
+            victim_account,
+            victim,
+        )?;
+        tx.commit()?;
+        Ok(credit)
+    })();
+    match result {
+        Ok(credit) => apply_kill_credit(&mut hub, killer, credit),
+        Err(error) => tracing::error!(%error, "PvP kill credit could not be saved"),
     }
 }
 
@@ -492,9 +665,7 @@ pub(crate) fn hit_player(
         periodic_key: Option<u32>,
         debuff_applied: Option<(u8, u32, u64)>,
         reflected: Option<ReflectOutcome>,
-        killer_np: Option<(u32, u32)>,
-        victim_np: Option<(u32, u32)>,
-        quest_packets: Vec<Vec<u8>>,
+        credit: KillCredit,
         experience: Option<Session>,
         armor_wear: Option<([crate::starter::Item; 14], Vec<Vec<u8>>)>,
     }
@@ -637,98 +808,24 @@ pub(crate) fn hit_player(
             &next,
         )?;
 
-        let mut killer_np = None;
-        let mut victim_np = None;
-        let war_np = hub.events.gates.war_np(caster.position.zone);
-        if dead
-            && war_np.is_some()
-            && caster.character.nation() != target_player.s.character.nation()
-            && let Some(index) = target_player.s.character.nation().checked_sub(1)
-            && let Some(count) = hub.events.deaths.get_mut(usize::from(index))
-        {
-            // War casualty count for status notices and kill-based results.
-            *count += 1;
-        }
-        if dead {
-            record_bdw_kill(&mut hub, caster, &target_player.s);
-        }
-        let np_rule = if matches!(caster.position.zone, 71 | 72) {
-            Some((50, 25))
-        } else {
-            war_np
-        };
-        if dead
-            && let Some((gain, loss)) = np_rule
-            && caster.character.nation() != target_player.s.character.nation()
-        {
-            let mut v_tot =
-                quest_rewards::load(&tx, &target_player.account, target_player.s.character.slot)?;
-            if v_tot.loyalty > 0 {
-                let mut k_tot = quest_rewards::load(&tx, attacker_account, caster.character.slot)?;
-                v_tot.loyalty = v_tot.loyalty.saturating_sub(loss);
-                k_tot.loyalty = k_tot.loyalty.saturating_add(gain).min(2_100_000_000);
-                k_tot.monthly = k_tot.monthly.saturating_add(gain).min(2_100_000_000);
-                tx.execute(
-                    "INSERT INTO character_quest_rewards VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,slot) DO UPDATE SET experience=excluded.experience,loyalty=excluded.loyalty,monthly=excluded.monthly",
-                    params![
-                        &target_player.account,
-                        target_player.s.character.slot,
-                        v_tot.experience,
-                        v_tot.loyalty,
-                        v_tot.monthly
-                    ],
-                )?;
-                tx.execute(
-                    "INSERT INTO character_quest_rewards VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,slot) DO UPDATE SET experience=excluded.experience,loyalty=excluded.loyalty,monthly=excluded.monthly",
-                    params![
-                        attacker_account,
-                        caster.character.slot,
-                        k_tot.experience,
-                        k_tot.loyalty,
-                        k_tot.monthly
-                    ],
-                )?;
-                killer_np = Some((k_tot.loyalty, k_tot.monthly));
-                victim_np = Some((v_tot.loyalty, v_tot.monthly));
-            }
-        }
-
-        // Opposing-nation kills advance "kill opponent country" quests.
-        // A failed credit never undoes the kill.
-        let quest_packets = if dead
-            && quest_kill_counts(
-                &hub.events.gates,
-                target_player.s.position.zone,
-                caster.character.nation(),
-                target_player.s.character.nation(),
-            ) {
-            // A savepoint keeps partial counter writes from committing with the kill.
-            tx.execute_batch("SAVEPOINT pvp_quest_credit")?;
-            match crate::quests::player_kill(
+        let credit = if dead {
+            credit_kill_in(
                 &tx,
+                &mut hub,
                 attacker_account,
-                caster.character.slot,
-                target_player.s.character.nation(),
-            ) {
-                Ok(packets) => {
-                    tx.execute_batch("RELEASE pvp_quest_credit")?;
-                    packets
-                }
-                Err(error) => {
-                    tracing::error!(%error, "PvP quest progress could not be saved");
-                    tx.execute_batch("ROLLBACK TO pvp_quest_credit; RELEASE pvp_quest_credit")?;
-                    Vec::new()
-                }
-            }
+                caster,
+                &target_player.account,
+                &target_player.s,
+            )?
         } else {
-            Vec::new()
+            KillCredit::default()
         };
 
         tx.commit()?;
         Ok(HitOutcome {
             experience,
             armor_wear,
-            quest_packets,
+            credit,
             next,
             actual,
             dead,
@@ -737,8 +834,6 @@ pub(crate) fn hit_player(
             periodic_key,
             debuff_applied,
             reflected,
-            killer_np,
-            victim_np,
         })
     })();
 
@@ -751,9 +846,7 @@ pub(crate) fn hit_player(
         periodic_key,
         debuff_applied,
         reflected,
-        killer_np,
-        victim_np,
-        quest_packets,
+        credit,
         experience,
         armor_wear,
     } = match result {
@@ -888,24 +981,7 @@ pub(crate) fn hit_player(
         hub.progress_refresh.insert(target_id);
         hub.send(target_id, crate::death::packet(level, &changed));
     }
-    for packet in quest_packets {
-        hub.send(caster.player_id, packet);
-    }
-
-    if let Some((loyalty, monthly)) = killer_np {
-        if let Some(p) = hub.players.get_mut(&caster.player_id) {
-            p.s.rewards.loyalty = loyalty;
-            p.s.rewards.monthly = monthly;
-        }
-        hub.send(caster.player_id, loyalty_packet(loyalty, monthly));
-    }
-    if let Some((loyalty, monthly)) = victim_np {
-        if let Some(p) = hub.players.get_mut(&target_id) {
-            p.s.rewards.loyalty = loyalty;
-            p.s.rewards.monthly = monthly;
-        }
-        hub.send(target_id, loyalty_packet(loyalty, monthly));
-    }
+    apply_kill_credit(&mut hub, caster.player_id, credit);
 
     Ok(Hit {
         damage: actual,
@@ -1287,6 +1363,94 @@ mod tests {
     }
 
     #[test]
+    fn party_np_share_follows_the_1453_divide_formula() {
+        assert_eq!(party_share(64, 2), 34);
+        assert_eq!(party_share(64, 8), 22);
+        assert_eq!(party_share(32, 2), 22);
+        assert_eq!(party_share(32, 8), 10);
+        assert_eq!(party_share(16, 3), 14);
+        assert_eq!(party_share(0, 2), 0);
+    }
+
+    fn loyalty(lobby: &Lobby, account: &str) -> u32 {
+        quest_rewards::load(&lobby.db.lock().unwrap(), account, 0)
+            .unwrap()
+            .loyalty
+    }
+
+    #[test]
+    fn periodic_kills_credit_zone_np_party_shares_and_bdw_like_direct_kills() {
+        let lobby = test_lobby();
+        // Ardream solo kill by damage over time: +32 / -25.
+        let k = spawn(&lobby, "ark", "ArKiller", 1, 72, 5000, 5000);
+        let v = spawn(&lobby, "arv", "ArVictim", 2, 72, 5010, 5000);
+        credit_periodic_kill(&lobby, k.player_id, "arv", &v);
+        assert_eq!((loyalty(&lobby, "ark"), loyalty(&lobby, "arv")), (332, 275));
+        {
+            let hub = lobby.social.lock().unwrap();
+            assert_eq!(hub.players[&k.player_id].s.rewards.loyalty, 332);
+            assert!(hub.progress_refresh.contains(&k.player_id));
+            assert!(hub.progress_refresh.contains(&v.player_id));
+        }
+        // A killer who left the victim's zone is no longer credited.
+        let mut gone = v.clone();
+        gone.position.zone = 71;
+        credit_periodic_kill(&lobby, k.player_id, "arv", &gone);
+        assert_eq!(loyalty(&lobby, "ark"), 332);
+
+        // Colony Zone party of three online members: each living member gets
+        // the 1453 share (base 64 -> 32), wherever they are; the dead one
+        // gets nothing and the victim loses the full 50.
+        let pk = spawn(&lobby, "pk", "PartyKiller", 1, 71, 5000, 5000);
+        let far = spawn(&lobby, "pfar", "PartyFar", 1, 21, 3000, 3000);
+        let mut dead = spawn(&lobby, "pdead", "PartyDead", 1, 71, 5000, 5000);
+        dead.skills.hp = 0;
+        social::synchronize(&lobby, "pdead", &mut dead);
+        let pv = spawn(&lobby, "pv", "PartyVictim", 2, 71, 5010, 5000);
+        lobby.social.lock().unwrap().parties.insert(
+            pk.player_id,
+            vec![pk.player_id, far.player_id, dead.player_id],
+        );
+        credit_periodic_kill(&lobby, pk.player_id, "pv", &pv);
+        assert_eq!(
+            ["pk", "pfar", "pdead", "pv"].map(|a| loyalty(&lobby, a)),
+            [332, 332, 300, 250]
+        );
+        assert!(
+            lobby
+                .social
+                .lock()
+                .unwrap()
+                .progress_refresh
+                .contains(&far.player_id)
+        );
+
+        // Border Defence War room: half of Ardream (+16 / -12) and the kill score.
+        let mut bk = spawn(&lobby, "bk", "BdwKiller", 1, 84, 100, 100);
+        let mut bv = spawn(&lobby, "bv", "BdwVictim", 2, 84, 110, 100);
+        bk.event_room = 3;
+        bv.event_room = 3;
+        social::synchronize(&lobby, "bk", &mut bk);
+        social::synchronize(&lobby, "bv", &mut bv);
+        credit_periodic_kill(&lobby, bk.player_id, "bv", &bv);
+        assert_eq!((loyalty(&lobby, "bk"), loyalty(&lobby, "bv")), (316, 288));
+        assert_eq!(lobby.social.lock().unwrap().events.bdw_kills, [(3, 1)]);
+
+        // A victim without NP gives none.
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE character_quest_rewards SET loyalty=0 WHERE account='bv'",
+                [],
+            )
+            .unwrap();
+        credit_periodic_kill(&lobby, bk.player_id, "bv", &bv);
+        assert_eq!((loyalty(&lobby, "bk"), loyalty(&lobby, "bv")), (316, 0));
+    }
+
+    #[test]
     fn arena_safety_blocks_pvp_while_arena_pits_and_cz_apply_damage_death_and_np() {
         let lobby = test_lobby();
         let mut k = spawn(&lobby, "k1", "KarusWar", 1, 48, 1300, 1150);
@@ -1385,7 +1549,7 @@ mod tests {
             [0; 4]
         );
 
-        // Colony Zone (71) kill awards +50 NP to killer and -25 NP to victim,
+        // Colony Zone (71) kill awards +64 NP to killer and -50 NP to victim,
         // clears ordinary buffs, and preserves item-backed scroll buffs.
         let cz_k = spawn(&lobby, "czk", "CzKiller", 1, 71, 5000, 5000);
         let cz_e = spawn(&lobby, "cze", "CzVictim", 2, 71, 5010, 5000);
@@ -1436,8 +1600,8 @@ mod tests {
         .unwrap();
         assert!(kill.dead);
         let db = lobby.db.lock().unwrap();
-        assert_eq!(quest_rewards::load(&db, "czk", 0).unwrap().loyalty, 350);
-        assert_eq!(quest_rewards::load(&db, "cze", 0).unwrap().loyalty, 275);
+        assert_eq!(quest_rewards::load(&db, "czk", 0).unwrap().loyalty, 364);
+        assert_eq!(quest_rewards::load(&db, "cze", 0).unwrap().loyalty, 250);
         assert_eq!(
             crate::quests::counts(&db, "czk", 0, 438).unwrap(),
             [1, 0, 0, 0]

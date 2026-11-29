@@ -84,8 +84,8 @@ impl Default for BdwRule {
             win_np: 200,
             win_item: 0,
             participation_np: 50,
-            karus_monument: [60, 75],
-            elmorad_monument: [205, 200],
+            karus_monument: [44, 128],
+            elmorad_monument: [212, 136],
             native_ui: true,
             brackets: Vec::new(),
         }

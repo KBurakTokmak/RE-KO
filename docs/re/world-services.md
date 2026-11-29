@@ -467,7 +467,9 @@ bind object (type7 behaves the same) within 10m saves it per character
 (`Belong` not 0 or the player's nation) answers `33 type 0`. Known 1453 `Regene`
 respawns at a saved bind of the current zone when the object is alive
 (`byLife` 1), never in Delos, otherwise at the town start. Any zone change clears
-the bind. Gate/Escape warps to the bind point remain separate work.
+the bind. Gate and Escape (MAGIC_TYPE8 warp type 1) send each recipient to
+their own saved bind point under the same rules, otherwise to the zone's town
+start (known 1453 behavior).
 
 `Repair-1453MageTravel.py` repairs bounded missing travel rules offline. Legacy
 Colony Zone destination201 is normalized to original1453 zone71 while keeping

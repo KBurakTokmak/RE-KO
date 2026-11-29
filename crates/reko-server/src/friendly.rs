@@ -73,29 +73,33 @@ fn apply(
         {
             return Err("Select a dead friendly player within range.");
         }
-        let need_stones = combat::integer(row, 3).max(0) as u16;
+        // MAGIC_TYPE5 NeedStone (1453 data: 4/10/30 for love/grace/favors).
+        // Owner rule: the priest pays them; known 1453 behavior took them from
+        // the dead player instead.
+        let need_stones = combat::integer(row, 3).clamp(1, 32767) as u16;
         let tx = db
             .unchecked_transaction()
             .map_err(|_| "Unable to start resurrection transaction.")?;
+        if spell.use_item != 0 {
+            let carried: u32 = crate::starter::inventory(&tx, account, s.character.slot)
+                .map_err(|_| "Unable to check your Stones of Life.")?
+                .iter()
+                .filter(|item| item.id == spell.use_item)
+                .map(|item| u32::from(item.count))
+                .sum();
+            if carried < u32::from(need_stones) {
+                return Err("You do not carry enough Stones of Life for this resurrection.");
+            }
+        }
         let paid = resources::commit_in(
             &tx,
             account,
             s.character.slot,
             spell,
-            1,
+            need_stones,
             lobby.combat.as_ref(),
             |_| Ok(()),
         )?;
-        if need_stones > 0 {
-            crate::inventory::consume(
-                &tx,
-                &dead_player.account,
-                dead_player.s.character.slot,
-                379_006_000,
-                need_stones,
-            )
-            .map_err(|_| "The dead player does not have enough Stones of Life.")?;
-        }
         let mut tstate = skills::load(&tx, &dead_player.account, dead_player.s.character.slot)
             .map_err(|_| "Unable to load dead target.")?;
         if tstate.hp != 0 {
@@ -137,9 +141,6 @@ fn apply(
         dead_player.s.combat = tstats;
         hub.synchronize(&dead_player.account, &dead_player.s);
         hub.skill_refresh.insert(target);
-        if need_stones > 0 {
-            hub.refresh.insert(target);
-        }
         if refund.is_some() {
             hub.progress_refresh.insert(target);
             hub.send(

@@ -1793,7 +1793,7 @@ async fn tick_character(
             }
             if died {
                 if let Some(source) = last_source {
-                    pvp::credit_periodic_kill(lobby, source, session);
+                    pvp::credit_periodic_kill(lobby, source, account, session);
                 }
                 // A monster damage-over-time death takes experience like a hit.
                 let killer = if player_dot {

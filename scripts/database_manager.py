@@ -449,6 +449,28 @@ def border_defence_owner(db, historical, template):
         db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('EVENT_SCHEDULE',?,?)", (key, json.dumps(value, sort_keys=True)))
 
 
+# Owner monument placement (map x, z). Each side is moved only while it still
+# holds the 015 placement, so an owner-edited position is kept.
+BDW_MONUMENTS_017 = dict(karus_monument=([60, 75], [44, 128]),
+                         elmorad_monument=([205, 200], [212, 136]))
+
+
+def border_defence_monuments(db, historical, template):
+    """Moves the BDW monuments to the owner placement."""
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1").fetchone()
+    if row is None:
+        return
+    rule = json.loads(row[0])
+    changed = False
+    for key, (shipped, placed) in BDW_MONUMENTS_017.items():
+        if rule.get(key) == shipped:
+            rule[key] = placed
+            changed = True
+    if changed:
+        db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_RULE' AND rule_id=1",
+                   (json.dumps(rule, sort_keys=True),))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -458,7 +480,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('011-world-events', world_events), ('012-quest-corrections', quest_corrections),
               ('013-siege-schedule', siege_schedule),
               ('014-quest-content', quest_content), ('015-border-defence-war', border_defence),
-              ('016-border-defence-owner-rules', border_defence_owner))
+              ('016-border-defence-owner-rules', border_defence_owner),
+              ('017-border-defence-monuments', border_defence_monuments))
 
 
 def migrate_content(db, historical, template=None):

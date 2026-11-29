@@ -494,7 +494,18 @@ character_privileges admin flag and clamps at1HP.
 
 Player-vs-player combat (`pvp.rs`) covers Arena 48 pits (excluding the safety
 lobby), Colony Zone / Ardream (71/72) and war zones (31, 61..69), enforcing
-hostility, party/clan safety, and CZ loyalty rewards (+50 / -25 NP). Physical
+hostility and party/clan safety. Kill NP is credited in one helper
+(`pvp::credit_kill_in`) for direct hits and for deaths from a player's damage
+over time (the last tick's caster, if still online in the zone): known 1453
+values Colony Zone +64 / -50 and Ardream +32 / -25, Border Defence War rooms
++16 / -12 (owner rule: half of Ardream), running wars their own values; a victim
+with 0 NP gives none. A killer in a party splits as known 1453 `LoyaltyDivide`:
+every online member counts (no range or zone check), each living member gets
+`(3 * base - 2) / 8 + 2 * (8 - members) - 1`, and the victim loses the full
+amount. The same helper counts war casualties, BDW kill score and
+kill-opponent quests. Dying to a player's DoT uses `Killer::Player` (only the
+1% enemy-homeland loss). Mana drains only take MP and cannot kill; HP drains are
+ordinary hits. Mage Armor reflection deaths still only score BDW kills. Physical
 PvP hits use `attack * 200 / (ac + 240)` and `/2` scaling, magic hits use `/3`
 scaling, and Master `Absoluteness` (-10%) / `Matchless` (-15%) apply in both
 PvE and PvP. Type 1 `AddDamage` comes from primary1453 `MAGIC_TYPE1` rules
@@ -534,7 +545,12 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   (boss-immune), `Sleep Wing` / `Sleep Carpet` (Type 7, monsters only), `Bless
   of God` (20m range), `Curse Refraction` (cat 30), `Elysian Web` (cat 27,
   moral 11, -30% magic damage), and `Resurrection` (Type 5 kind 3, moral 25)
-  are enforced.
+  are enforced. Resurrection needs the MAGIC_TYPE5 `NeedStone` count of Stones
+  of Life (379006000; 4 / 10 / 30 for love / grace / favors) in the priest's
+  bag and takes them from the priest (owner rule; known 1453 behavior took
+  them from the dead player and gave the priest half + 1). With fewer stones
+  the cast is refused and nothing is spent. Stone of Life has no
+  self-resurrection.
 - **Scroll persistence:** Item-backed Type 4 scrolls survive PvP death/respawn
   and are suspended (`category + 100`) under same-category debuffs, then
   automatically reinstated with remaining duration on expiry or cure.

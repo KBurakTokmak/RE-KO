@@ -115,6 +115,7 @@ fn resurrection_refunds_the_kept_death_loss_share_once() {
             [],
         )
         .unwrap();
+        // Only the dead player carries enough stones: the priest must pay.
         db.execute(
             "INSERT INTO character_inventory VALUES('Fallen',0,0,379006000,1,40)",
             [],
@@ -124,8 +125,36 @@ fn resurrection_refunds_the_kept_death_loss_share_once() {
     dead.rewards.experience = 1000;
     social::synchronize(&lobby, "Fallen", &mut dead);
     let resurrection = spell(&lobby, 111733);
-    supply(&lobby, &resurrection);
+    let stones = |name: &str| -> u32 {
+        crate::starter::inventory(&lobby.db.lock().unwrap(), name, 0)
+            .unwrap()
+            .iter()
+            .filter(|i| i.id == 379006000)
+            .map(|i| u32::from(i.count))
+            .sum()
+    };
+    let carry = |count: u16| {
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO character_inventory VALUES('test',0,0,379006000,1,?1)",
+                [count],
+            )
+            .unwrap();
+    };
+    // Resurrection of love needs 4 Stones of Life (MAGIC_TYPE5 NeedStone).
+    carry(3);
+    assert_eq!(
+        apply(&lobby, "test", &s, &resurrection, dead.player_id).err(),
+        Some("You do not carry enough Stones of Life for this resurrection.")
+    );
+    assert_eq!((stones("test"), stones("Fallen")), (3, 40));
+    assert_eq!(state(&lobby, "Fallen").hp, 0);
+    carry(5);
     assert!(apply(&lobby, "test", &s, &resurrection, dead.player_id).is_ok());
+    assert_eq!((stones("test"), stones("Fallen")), (1, 40));
     let db = lobby.db.lock().unwrap();
     // Resurrection of love returns 60% of the kept loss (client tooltip).
     assert_eq!(

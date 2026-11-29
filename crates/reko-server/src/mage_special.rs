@@ -159,6 +159,21 @@ fn blink_destination(
     best.ok_or("There is an obstacle in the way.")
 }
 
+/// Gate / Escape (MAGIC_TYPE8 warp type 1): known 1453 behavior sends each
+/// recipient to their own saved bind point in the current zone, else to the
+/// zone's town start.
+fn gate_destination(
+    db: &rusqlite::Connection,
+    account: &str,
+    s: &Session,
+) -> Result<Position, &'static str> {
+    match crate::bind::respawn_point(db, account, s) {
+        Ok(Some(position)) => Ok(position),
+        Ok(None) => crate::town::start_position(db, s),
+        Err(_) => Err("Bind point could not be loaded."),
+    }
+}
+
 fn transport(
     lobby: &Lobby,
     account: &str,
@@ -298,7 +313,7 @@ fn transport(
                 .ok_or("Invalid map bounds.")?;
             blink_destination(s, origin, radius, extent, bounds["source"].as_str())?
         } else {
-            crate::town::start_position(&db, s)?
+            gate_destination(&db, account, s)?
         };
         recipients.push((
             social::Player {
@@ -321,7 +336,10 @@ fn transport(
                     && !active(&player.s, 22)
                     && social::near(s.position, player.s.position, radius)
                 {
-                    recipients.push((player.clone(), crate::town::start_position(&db, &player.s)?));
+                    recipients.push((
+                        player.clone(),
+                        gate_destination(&db, &player.account, &player.s)?,
+                    ));
                 }
             }
         }
@@ -873,6 +891,51 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn gate_and_escape_use_each_recipients_bind_point_in_the_current_zone() {
+        let Some((lobby, s)) = setup(1) else {
+            return;
+        };
+        let mut member = social::tests::player(&lobby, "MageParty", 1, 50);
+        member.position = s.position;
+        member.skills.set_limits(1000, 1000);
+        skills::save(&lobby.db.lock().unwrap(), "MageParty", 0, &member.skills).unwrap();
+        social::synchronize(&lobby, "MageParty", &mut member);
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .parties
+            .insert(s.player_id, vec![s.player_id, member.player_id]);
+        {
+            let db = lobby.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO world_reference_rules VALUES('K_OBJECTPOS',2100005,'{\"Type\":0,\"Belong\":0,\"byLife\":1,\"PosX\":400,\"PosZ\":500}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO character_binds VALUES('MageFixture',0,21,5)",
+                [],
+            )
+            .unwrap();
+            // A bind saved in another zone is ignored.
+            db.execute("INSERT INTO character_binds VALUES('MageParty',0,1,5)", [])
+                .unwrap();
+        }
+        let prefix = u32::from(s.character.class) * 1000;
+        let catalog = lobby.skills.as_ref().unwrap();
+        let gate = &catalog.spells[&(prefix + 15)];
+        let (_, own) = transport(&lobby, "MageFixture", &s, gate, s.player_id).unwrap();
+        let own = own.unwrap();
+        assert_eq!((own.zone, own.x, own.z), (21, 4000, 5000));
+        let escape = &catalog.spells[&(prefix + 35)];
+        let (_, own) = transport(&lobby, "MageFixture", &s, escape, u16::MAX).unwrap();
+        assert_eq!(own.map(|p| (p.x, p.z)), Some((4000, 5000)));
+        let moved = crate::movement::load(&lobby.db.lock().unwrap(), "MageParty", 0).unwrap();
+        assert_eq!((moved.x, moved.z), (3060, 3520), "no bind here: town start");
     }
 
     #[test]
