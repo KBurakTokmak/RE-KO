@@ -691,9 +691,7 @@ fn exchange(
             (reward, number(&v, &format!("nExchangeItemCount{i}")) as u32)
         })
         .collect();
-    let mut seed = crate::skills::now_ms()
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(u64::from(id));
+    let mut seed = random_seed();
     if let (12, Some(selection)) = (kind, selection) {
         if preview && selection < 0 {
             let possible = rewards
@@ -748,23 +746,15 @@ fn exchange(
             }
         }
     } else {
-        seed ^= seed >> 29;
         let index = if kind == 101 {
             let sum: u32 = rewards.iter().map(|r| r.1).sum();
             anyhow::ensure!(sum <= 10000, "invalid exchange weights");
-            let roll = (seed % 10000) as u32;
-            let mut total = 0;
-            let mut selected = 0;
-            for (i, r) in rewards.iter().enumerate() {
-                total += r.1;
-                if roll < total {
-                    selected = i;
-                    break;
-                }
-            }
-            selected
+            weighted_slot(
+                rewards.iter().map(|r| r.1),
+                crate::loot::roll(&mut seed, 0, 9999),
+            )
         } else {
-            ((seed % ((kind as u64) * 1000 + 1)) / 1000).min(4) as usize
+            (crate::loot::roll(&mut seed, 0, kind as u32 * 1000) / 1000).min(4) as usize
         };
         let (id, count) = rewards[index];
         if id != 0 {
@@ -773,6 +763,27 @@ fn exchange(
     }
     Ok((next.bag, next.coins, next.rewards))
 }
+/// Fresh per-call seed for script dice and random exchanges.
+fn random_seed() -> u64 {
+    static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    crate::skills::now_ms()
+        ^ SEED.fetch_add(0x9e3779b97f4a7c15, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 1453 `bRandomFlag` 101: the reward slot whose cumulative weight (out of
+/// 10000) covers `roll` (0..=9999). Rolls past the summed weights fall back to
+/// slot 0, as the native table defaults unfilled entries to the first slot.
+fn weighted_slot(weights: impl IntoIterator<Item = u32>, roll: u32) -> usize {
+    let mut total = 0;
+    for (slot, weight) in weights.into_iter().enumerate() {
+        total += weight;
+        if roll < total {
+            return slot;
+        }
+    }
+    0
+}
+
 /// Supplementary Helena/Murka scripts check exchange 162, absent from the imported rules,
 /// before running the Water of Favors exchange 403 (1453 helper 4136).
 fn exchange_alias(file: &str, id: i64) -> u32 {
@@ -900,6 +911,7 @@ fn execute(
     });
     let party_items = RefCell::new(Vec::<(u16, Vec<(usize, starter::Item)>)>::new());
     let party_travel = RefCell::new(None::<crate::movement::Position>);
+    let dice = RefCell::new(random_seed());
     let mut context = context;
     let menu_reply = context.choices.iter().any(|e| *e >= 0);
     context.choices = [-1; 10];
@@ -1147,6 +1159,13 @@ fn execute(
             .filter(|i| i.id == 0)
             .count()
             >= *a.get(1).unwrap_or(&1) as usize));
+        // 1453 `RollDice(UID, n)` is `myrand(0, n)`, inclusive.
+        function!("RollDice", |_, a: Variadic<i64>| {
+            let max = u32::try_from(*a.get(1).unwrap_or(&0))
+                .map_err(|_| mlua::Error::runtime("invalid dice range"))?
+                .min(u32::from(u16::MAX));
+            Ok(crate::loot::roll(&mut dice.borrow_mut(), 0, max))
+        });
         function!("SearchQuest", |_, a: Variadic<i64>| {
             let npc = *a.get(1).unwrap_or(&0) as u16;
             let st = state.borrow();
@@ -1887,6 +1906,12 @@ pub(crate) async fn handle(
                 "Peddler service unavailable"
             );
             script
+        } else if let Some(script) = crate::chests::script(&context.file) {
+            anyhow::ensure!(
+                merchant.prototype == crate::chests::MOIRA,
+                "Treasure chest exchange unavailable"
+            );
+            script
         } else if let Some(script) = database_quest_script(&all, &context) {
             script
         } else {
@@ -2046,6 +2071,10 @@ mod abyss_tests;
 #[cfg(test)]
 #[path = "bifrost_tests.rs"]
 mod bifrost_tests;
+
+#[cfg(test)]
+#[path = "chests_tests.rs"]
+mod chests_tests;
 
 #[cfg(test)]
 mod tests {

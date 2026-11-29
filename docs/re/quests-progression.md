@@ -397,8 +397,9 @@ These need evidence or an owner decision before they can be implemented:
 - **NPCs absent from 1453 data:** 525 (13016), 537-545 and 555 (18017/18018;
   their scripts are absent too) and the Prisia chocolate event 574-578 (25000).
   2086 places 13016 and 25000 only at new-Moradon coordinates.
-- **Moira's treasure chests (402, 409, 448, 557):** the dropper Etaroth
-  4102/4152 is unspawned in 1453 and 2086, and `RollDice` is unbound.
+- **Moira's other trades (409 Jewel of the Abyss, 448 lottery):** not wired;
+  her Blue/Green/Red chest exchanges (402, 557) work, see
+  [world services](world-services.md#treasure-chests-operator-moira).
 - **Heppa crafting (130-134, 141-146):** rewards of 130, 141 and 146 are absent
   from 1453 ITEM; the others need levels above 80.
 - **Practice Dagger +4 (104):** no 1453 source.
