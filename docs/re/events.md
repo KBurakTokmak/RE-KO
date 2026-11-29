@@ -150,8 +150,10 @@ moves each monument still at its 015 place to the owner placement. Migration
 `018-border-defence-monument-hp` raises monument HP tenfold (owner rule: an
 8-player party destroyed the old monument in about 20 s) to 500000 / 800000 /
 1200000 for brackets 50-59 / 60-69 / 70-80, only where the HP still holds the
-shipped 50000 / 80000 / 120000. HP is a `u32` end to end (target HP packet
-included), so these values fit.
+shipped 50000 / 80000 / 120000. Tenfold proved too much, so
+`019-border-defence-monument-hp-4x` sets brackets still at those values to four
+times the original: 200000 / 320000 / 480000. HP is a `u32` end to end (target
+HP packet included).
 `op event start bdw` also opens sign-up.
 
 - Sign-up (10 min, `signup_minutes`): each player types `bdw` (or the 1453

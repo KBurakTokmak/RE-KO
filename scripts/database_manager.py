@@ -477,9 +477,9 @@ def border_defence_monuments(db, historical, template):
 BDW_MONUMENT_HP_018 = {1: (50000, 500000), 2: (80000, 800000), 3: (120000, 1200000)}
 
 
-def border_defence_monument_hp(db, historical, template):
-    """Raises the BDW monument HP of each bracket still at the shipped value."""
-    for key, (shipped, raised) in BDW_MONUMENT_HP_018.items():
+def set_monument_hp(db, changes):
+    """Sets each BDW bracket's monument HP while it still holds the expected value."""
+    for key, (shipped, raised) in changes.items():
         row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?",
                          (key,)).fetchone()
         if row is None:
@@ -489,6 +489,21 @@ def border_defence_monument_hp(db, historical, template):
             bracket['monument_hp'] = raised
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=?",
                        (json.dumps(bracket, sort_keys=True), key))
+
+
+def border_defence_monument_hp(db, historical, template):
+    """Raises the BDW monument HP of each bracket still at the shipped value."""
+    set_monument_hp(db, BDW_MONUMENT_HP_018)
+
+
+# Owner rule: tenfold was too much; monument HP is four times the original
+# (200000 / 320000 / 480000). Owner-tuned values are kept.
+BDW_MONUMENT_HP_019 = {key: (raised, shipped * 4) for key, (shipped, raised) in BDW_MONUMENT_HP_018.items()}
+
+
+def border_defence_monument_hp_4x(db, historical, template):
+    """Lowers the BDW monument HP from the 018 values to four times the original."""
+    set_monument_hp(db, BDW_MONUMENT_HP_019)
 
 
 # Append new revisions in order; never rename/replay an already shipped revision.
@@ -502,7 +517,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('014-quest-content', quest_content), ('015-border-defence-war', border_defence),
               ('016-border-defence-owner-rules', border_defence_owner),
               ('017-border-defence-monuments', border_defence_monuments),
-              ('018-border-defence-monument-hp', border_defence_monument_hp))
+              ('018-border-defence-monument-hp', border_defence_monument_hp),
+              ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x))
 
 
 def migrate_content(db, historical, template=None):

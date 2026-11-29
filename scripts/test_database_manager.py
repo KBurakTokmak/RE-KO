@@ -390,6 +390,10 @@ class DatabaseTests(unittest.TestCase):
             rows = {key: json.loads(db.execute(bracket, (key,)).fetchone()[0]) for key in (1, 2, 3)}
             self.assertEqual([rows[key]["monument_hp"] for key in (1, 2, 3)], [500000, 1234, 1200000])
             self.assertEqual((rows[1]["win_np"], rows[3]["monument_armor"]), (250, 500), "other fields are kept")
+            for _ in range(2):
+                manager.border_defence_monument_hp_4x(db, self.historical, None)
+            rows = {key: json.loads(db.execute(bracket, (key,)).fetchone()[0]) for key in (1, 2, 3)}
+            self.assertEqual([rows[key]["monument_hp"] for key in (1, 2, 3)], [200000, 1234, 480000])
             db.execute("DELETE FROM world_reference_rules WHERE table_name='BDW_BRACKET'")
             manager.border_defence_monument_hp(db, self.historical, None)
 

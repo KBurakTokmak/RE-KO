@@ -15,9 +15,9 @@ fn rule() -> BdwRule {
     parse_rule(
         r#"{"signup_minutes":5,"prepare_seconds":30,"fight_minutes":20,"result_seconds":20,"room_size":8,"win_np":200,"participation_np":50}"#,
         [
-            r#"{"level_min":50,"level_max":59,"monument_hp":500000,"monument_armor":300,"monument_resistance":100}"#,
-            r#"{"level_min":60,"level_max":69,"monument_hp":800000,"monument_armor":400,"monument_resistance":100}"#,
-            r#"{"level_min":70,"level_max":80,"monument_hp":1200000,"monument_armor":500,"monument_resistance":100}"#,
+            r#"{"level_min":50,"level_max":59,"monument_hp":200000,"monument_armor":300,"monument_resistance":100}"#,
+            r#"{"level_min":60,"level_max":69,"monument_hp":320000,"monument_armor":400,"monument_resistance":100}"#,
+            r#"{"level_min":70,"level_max":80,"monument_hp":480000,"monument_armor":500,"monument_resistance":100}"#,
         ],
     )
     .unwrap()
@@ -118,7 +118,7 @@ fn fighting() -> (Controller, u16) {
     );
     assert!(formed.contains(&Action::BdwSpawn {
         room,
-        hp: 1200000,
+        hp: 480000,
         armor: 500,
         resistance: 100,
         level: 80,
@@ -134,7 +134,7 @@ fn fighting() -> (Controller, u16) {
 fn rule_rows_parse_and_reject_invalid_data() {
     let rule = rule();
     assert_eq!(rule.brackets.len(), 3);
-    assert_eq!(rule.brackets[1].monument_hp, 800000);
+    assert_eq!(rule.brackets[1].monument_hp, 320000);
     assert_eq!(rule.karus_monument, [44, 128]);
     assert_eq!(rule.elmorad_monument, [212, 136]);
     assert!(
@@ -403,7 +403,7 @@ fn players_who_never_arrive_are_out_at_the_fight_start() {
     assert!(
         formed
             .iter()
-            .any(|a| matches!(a, Action::BdwSpawn { hp: 500000, .. }))
+            .any(|a| matches!(a, Action::BdwSpawn { hp: 200000, .. }))
     );
     // e2 is still elsewhere at the fight start; k2 never arrives either.
     c.bdw_observe(
