@@ -194,8 +194,9 @@ moves each monument still at its 015 place to the owner placement.
   queued like other event rewards, only for players still in the room at the
   end): each winner gets one Red Treasure Chest (379154000) and the bracket's NP
   (250 / 300 / 400); losers and both sides of a draw get 75 NP; leavers and
-  disconnects get nothing. A side that never arrived gives no victory (the
-  remaining players get the 75 NP); a stop pays nothing.
+  disconnects get nothing. A room where a side never arrived (for example a
+  client that failed to load the map) is cancelled with no winner and no
+  rewards; a stop pays nothing.
 
 ## Pending
 

@@ -624,7 +624,7 @@ fn level_changes_move_the_queue_bracket_until_sign_up_closes() {
 }
 
 #[test]
-fn a_side_that_never_arrived_gives_no_victory_bonus() {
+fn a_side_that_never_arrived_cancels_the_room() {
     let mut c = controller();
     c.start_bdw(at(0)).unwrap();
     join(&mut c, "k1", 1, 75);
@@ -633,12 +633,17 @@ fn a_side_that_never_arrived_gives_no_victory_bonus() {
     let room = rooms(&run(&mut c, 0, 300))[0].0;
     c.bdw_observe(&queued(&c, &[("k1", room), ("e1", 0)]), &[]);
     let actions = run(&mut c, 300, 330);
-    assert!(actions.contains(&Action::BdwResult {
-        room,
-        winner: Some(1),
-        native: true
-    }));
-    assert_eq!(rewards(&actions), vec![(vec!["k1".into()], 50)]);
+    // The room is cancelled: no winner, no result screen and no rewards.
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::BdwResult { .. }))
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::BdwRoomNotice { text, .. } if text.contains("cancelled")
+    )));
+    assert!(rewards(&actions).is_empty());
 }
 
 #[test]

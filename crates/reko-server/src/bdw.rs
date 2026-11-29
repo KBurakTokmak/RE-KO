@@ -517,10 +517,21 @@ impl Controller {
         let contested = [1, 2]
             .iter()
             .all(|n| r.members.iter().any(|m| m.nation == *n && m.arrived));
-        let winners = winner
-            .filter(|_| contested)
-            .map(|n| r.active_keys(Some(n)))
-            .unwrap_or_default();
+        // A room where a side never arrived (for example a client that failed
+        // to load the map) is cancelled: no winner, no rewards.
+        if !contested {
+            self.log.push(format!(
+                "Border Defence War room {room} cancelled ({reason}): a side never arrived"
+            ));
+            self.push(Action::BdwRoomNotice {
+                room,
+                text: "The Border Defence War was cancelled: the other side could not enter."
+                    .into(),
+            });
+            self.push(Action::BdwDespawnRoom { room });
+            return;
+        }
+        let winners = winner.map(|n| r.active_keys(Some(n))).unwrap_or_default();
         let others: Vec<String> = everyone
             .iter()
             .filter(|k| !winners.contains(k))
