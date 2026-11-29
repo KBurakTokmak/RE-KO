@@ -343,6 +343,32 @@ explicit review rather than silently replacing customized data.
 
 ## Travel and scripts
 
+### Treasure chests (Operator Moira)
+
+`[Operator] Moira` (16047, type 29) stands in Moradon at 318,430 (imported 1453
+spawn). Her greeting (helper 4040, event 240) opens the native quest list;
+helper 4041 (event 280) trades Blue/Green Treasure Chests and helper 9857
+(event 500) the Red (Crimson) one. Known 1453 behavior: the script rolls one of
+the chest's twenty `ITEM_EXCHANGE` rows uniformly (`RollDice(UID,19)` is
+inclusive), then `RunExchange` grants one prize by the row's `bRandomFlag` 101
+weights (out of 10000; unfilled weight falls to the first prize).
+
+| Chest | Item | Rows | Prize weights per row |
+| --- | --- | --- | --- |
+| Blue (FT 60-80) | 379156000 | 410-429 | 15/15/20/25/25 % |
+| Green (FT 45-59) | 379155000 | 430-449 | 25/25/20/25/5 % |
+| Red (BDW win) | 379154000 | 2200-2219 | 25/30/15/29/1 % |
+
+Each row lists two +1 weapons, two +1 pauldrons and a unique weapon (for
+example row 410: Mirage Dagger, Chitin Armor/Shell Pauldron, Shard, Dark Vane).
+Rows 426/446/2216 shift the weights slightly and list a Gold Bar (379068000)
+at weight 1/1/0. The menu script is built in
+(`chests.rs`); the later supplementary file's full-bag dialog 8898 is absent
+from the original client, so a full bag shows 1453 talk 4645 and keeps the
+chest. The chest check, consumption of exactly one chest, prize and bag
+refresh commit in one transaction. Moira's abyss-jewel and lottery entries
+(helpers 4133/4427) are not wired.
+
 ### Chaotic Generator and Hemes
 
 The imported Moradon603/type162 Chaotic Generator opens native5B/4 with its

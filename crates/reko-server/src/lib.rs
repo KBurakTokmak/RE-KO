@@ -21,6 +21,7 @@ mod challenge;
 mod chaotic;
 mod characters;
 mod chat;
+mod chests;
 mod clan_promotion;
 mod clans;
 mod combat;
