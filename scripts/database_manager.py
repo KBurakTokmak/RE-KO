@@ -506,6 +506,16 @@ def border_defence_monument_hp_4x(db, historical, template):
     set_monument_hp(db, BDW_MONUMENT_HP_019)
 
 
+# Owner rule: 4x was still too much; monument HP is twice the original
+# (100000 / 160000 / 240000). Owner-tuned values are kept.
+BDW_MONUMENT_HP_020 = {key: (lowered, lowered // 2) for key, (_, lowered) in BDW_MONUMENT_HP_019.items()}
+
+
+def border_defence_monument_hp_2x(db, historical, template):
+    """Lowers the BDW monument HP from the 019 values to twice the original."""
+    set_monument_hp(db, BDW_MONUMENT_HP_020)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -518,7 +528,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('016-border-defence-owner-rules', border_defence_owner),
               ('017-border-defence-monuments', border_defence_monuments),
               ('018-border-defence-monument-hp', border_defence_monument_hp),
-              ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x))
+              ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x),
+              ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x))
 
 
 def migrate_content(db, historical, template=None):

@@ -15,9 +15,9 @@ fn rule() -> BdwRule {
     parse_rule(
         r#"{"signup_minutes":5,"prepare_seconds":30,"fight_minutes":20,"result_seconds":20,"room_size":8,"win_np":200,"participation_np":50}"#,
         [
-            r#"{"level_min":50,"level_max":59,"monument_hp":200000,"monument_armor":300,"monument_resistance":100}"#,
-            r#"{"level_min":60,"level_max":69,"monument_hp":320000,"monument_armor":400,"monument_resistance":100}"#,
-            r#"{"level_min":70,"level_max":80,"monument_hp":480000,"monument_armor":500,"monument_resistance":100}"#,
+            r#"{"level_min":50,"level_max":59,"monument_hp":100000,"monument_armor":300,"monument_resistance":100}"#,
+            r#"{"level_min":60,"level_max":69,"monument_hp":160000,"monument_armor":400,"monument_resistance":100}"#,
+            r#"{"level_min":70,"level_max":80,"monument_hp":240000,"monument_armor":500,"monument_resistance":100}"#,
         ],
     )
     .unwrap()
@@ -118,7 +118,7 @@ fn fighting() -> (Controller, u16) {
     );
     assert!(formed.contains(&Action::BdwSpawn {
         room,
-        hp: 480000,
+        hp: 240000,
         armor: 500,
         resistance: 100,
         level: 80,
@@ -134,7 +134,7 @@ fn fighting() -> (Controller, u16) {
 fn rule_rows_parse_and_reject_invalid_data() {
     let rule = rule();
     assert_eq!(rule.brackets.len(), 3);
-    assert_eq!(rule.brackets[1].monument_hp, 320000);
+    assert_eq!(rule.brackets[1].monument_hp, 160000);
     assert_eq!(rule.karus_monument, [44, 128]);
     assert_eq!(rule.elmorad_monument, [212, 136]);
     assert!(
@@ -403,7 +403,7 @@ fn players_who_never_arrive_are_out_at_the_fight_start() {
     assert!(
         formed
             .iter()
-            .any(|a| matches!(a, Action::BdwSpawn { hp: 200000, .. }))
+            .any(|a| matches!(a, Action::BdwSpawn { hp: 100000, .. }))
     );
     // e2 is still elsewhere at the fight start; k2 never arrives either.
     c.bdw_observe(
@@ -969,6 +969,36 @@ fn monuments_are_per_room_and_immune_to_their_own_side() {
         .hit_owned(elmo_1, strike(), Some("monk"), || Ok(()))
         .unwrap();
     assert_eq!(hit.damage, 30);
+    // Owner rule: allies of the same room heal their own monument.
+    let near = (elmo.position, 20);
+    assert_eq!(world.heal_monument(elmo_1, near, 2, 1, 10), Some(80));
+    assert_eq!(
+        world.heal_monument(elmo_1, near, 2, 1, 500),
+        Some(100),
+        "capped at max HP"
+    );
+    assert_eq!(
+        world.heal_monument(elmo_1, near, 1, 1, 10),
+        None,
+        "enemies cannot heal it"
+    );
+    assert_eq!(
+        world.heal_monument(elmo_2, near, 2, 1, 10),
+        None,
+        "other rooms cannot heal it"
+    );
+    let far = crate::movement::Position {
+        x: elmo.position.x + 2000,
+        ..elmo.position
+    };
+    assert_eq!(
+        world.heal_monument(elmo_1, (far, 20), 2, 1, 10),
+        None,
+        "out of range"
+    );
+    world
+        .hit_owned(elmo_1, strike(), Some("monk"), || Ok(()))
+        .unwrap();
     assert!(
         world
             .hit_owned(elmo_2, strike(), Some("mone"), || Ok(()))

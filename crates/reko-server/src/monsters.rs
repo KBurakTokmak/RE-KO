@@ -1865,6 +1865,30 @@ impl World {
         }
     }
 
+    /// Owner rule: a Border Defence War monument is healed by players of its
+    /// own nation in its room. Returns the new HP, or `None` when `id` is not
+    /// a living allied monument there.
+    pub(crate) fn heal_monument(
+        &self,
+        id: u16,
+        (caster, range): (crate::movement::Position, u16),
+        nation: u8,
+        room: u16,
+        amount: u32,
+    ) -> Option<u32> {
+        let mut inner = self.inner.lock().unwrap();
+        let mob = inner.mobs.get_mut(&id)?;
+        let allied = matches!(
+            mob.event.restriction,
+            Some(Restriction::Room { nation: n, room: r }) if n == nation && r == room && room != 0
+        );
+        if !allied || mob.hp == 0 || !crate::social::near(caster, mob.position, range) {
+            return None;
+        }
+        mob.hp = mob.hp.saturating_add(amount).min(mob.max_hp);
+        Some(mob.hp)
+    }
+
     pub fn health(&self, id: u16, zone: u8) -> Option<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
         inner

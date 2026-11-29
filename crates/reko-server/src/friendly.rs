@@ -379,6 +379,9 @@ pub(crate) async fn handle(
     {
         return None;
     }
+    if matches!(spell.moral, 2 | 3) && !crate::pvp::is_player_id(target) && target != u16::MAX {
+        return Some(heal_monument(sock, peer, lobby, account, session, spell, target).await);
+    }
     Some(match apply(lobby, account, session, spell, target) {
         Err(reason) => Err(reason),
         Ok((paid, effects)) => {
@@ -402,6 +405,78 @@ pub(crate) async fn handle(
             Ok(())
         }
     })
+}
+
+/// Owner rule: an instant single-target HP heal on the caster's own Border
+/// Defence War monument restores the monument's HP.
+async fn heal_monument(
+    sock: &mut TcpStream,
+    peer: SocketAddr,
+    lobby: &Lobby,
+    account: &str,
+    session: &mut Session,
+    spell: &skills::Spell,
+    target: u16,
+) -> Result<(), &'static str> {
+    const REFUSED: &str = "Select a friendly player or your own monument.";
+    let (Some(catalog), Some(world)) = (&lobby.skills, &lobby.monsters) else {
+        return Err(REFUSED);
+    };
+    let row = &catalog.effects[&(spell.types[0], spell.id)];
+    let instant_heal = spell.types == [3, 0]
+        && matches!(spell.moral, 2 | 3)
+        && combat::integer(row, 2) == 1
+        && combat::integer(row, 3) > 0
+        && combat::integer(row, 5) < 2;
+    let room = session.event_room;
+    if !instant_heal
+        || session.position.zone != crate::events::BDW_ZONE
+        || room == 0
+        || session.skills.hp == 0
+    {
+        return Err(REFUSED);
+    }
+    let nation = session.character.nation();
+    let zone = session.position.zone;
+    let from = (session.position, spell.range);
+    // Check before paying; the heal itself is applied after the payment commits.
+    if world.heal_monument(target, from, nation, room, 0).is_none() {
+        return Err(REFUSED);
+    }
+    let paid = {
+        let db = lobby.db.lock().unwrap();
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|_| "Unable to start friendly skill transaction.")?;
+        let paid = resources::commit_in(
+            &tx,
+            account,
+            session.character.slot,
+            spell,
+            1,
+            lobby.combat.as_ref(),
+            |_| Ok(()),
+        )?;
+        tx.commit()
+            .map_err(|_| "Unable to commit friendly skill.")?;
+        paid
+    };
+    let amount = combat::integer(row, 3).clamp(0, 32767) as u32;
+    world.heal_monument(target, from, nation, room, amount);
+    resources::sync(sock, peer, lobby, account, session, paid).await;
+    let mut effect = skills::effect(spell.id, session.player_id);
+    effect[8..10].copy_from_slice(&target.to_le_bytes());
+    effect[12..14].copy_from_slice(&1u16.to_le_bytes());
+    lobby
+        .social
+        .lock()
+        .unwrap()
+        .broadcast_visual(session.player_id, None, None, &effect);
+    super::send_response(sock, peer, &None, &effect, "MONUMENT_HEAL").await;
+    if let Some(health) = world.health(target, zone) {
+        super::send_response(sock, peer, &None, &health, "MONUMENT_HEALTH").await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
