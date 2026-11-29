@@ -65,7 +65,10 @@ players inside closed event zones are moved out on their next tick.
   and delivery retries every minute, after relogs and after restarts. Nothing is
   lost (owner decision; 1453 drops it); Noah over the 2.1 billion cap also
   waits, with its notice sent once per login or new reward. A reward item missing from the client tables is logged and skipped
-  without blocking later rewards.
+  without blocking later rewards. Items are stored like any exchange or drop:
+  the Red/Green/Blue Treasure Chests are non-countable in the 1453 client
+  table (duration 1), so each takes its own slot as count 1 and the native bag
+  shows no count for them (expected, not a missing stack).
 - Temporary entity IDs (30000-32767) return to the pool 10 s after death or
   when the event despawns them, after an out packet. GM summons share the pool.
 - Static NPCs used by a war (keepers, warders, monuments) are armed as combat

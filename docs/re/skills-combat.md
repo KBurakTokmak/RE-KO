@@ -452,16 +452,20 @@ contribution0.8*staffDamage+trunc(staffDamage*level/60). Non-mages use reference
 magic power60. Do not claim these supplementary formulas prove untouched1453
 retail equivalence. The supplied server discards its weather damage adjustment. Full elemental equipment effects remain incomplete.
 
-Successful physical hits wear equipped non-shield weapons by
-trunc(sqrt(damage/10)), corroborated by Open-KO User::ItemWoreOut and2086.
-Misses, pure spells, drains and periodic ticks do not. Durability persists and
+Known 1453 `ItemWoreOut(ATTACK)` runs only for a landed basic attack (and
+mining): it wears equipped non-shield weapons by trunc(sqrt(damage/10)) against
+monsters and players alike. No skill wears the weapon: physical (Type 1),
+archery (Type 2), staff (for example Fire Blade) and elemental/area magic
+(Type 3) skills, drains and periodic ticks leave it untouched; Open-KO 1298
+also wears it on Type 1/2 skills against monsters, which 1453 drops. Misses do
+not wear. Durability persists and
 repair recalculates attributes. Broken equipment halves its item contribution
 following older Open-KO; exact1453 equivalence remains inferred.
 
 Known 1453 `ItemWoreOut(DEFENCE)` wears the victim's helmet, pauldron, pads,
 gauntlets and boots (not shields or accessories) by the same amount when a
 monster melee hit or a player's basic attack lands; monster spells and player
-skills do not. Broken items are skipped and durability stops at0. The wear
+skills (including elemental and area magic) do not. Broken items are skipped and durability stops at0. The wear
 commits in the hit's save transaction, sends native `38 slot durability` and
 refreshes attributes only when the stats change. Appearance thresholds and
 full killing-hit wear equivalence remain open.
@@ -500,12 +504,15 @@ over time (the last tick's caster, if still online in the zone): known 1453
 values Colony Zone +64 / -50 and Ardream +32 / -25, Border Defence War rooms
 +16 / -12 (owner rule: half of Ardream), running wars their own values; a victim
 with 0 NP gives none. A killer in a party splits as known 1453 `LoyaltyDivide`:
-every online member counts (no range or zone check), each living member gets
-`(3 * base - 2) / 8 + 2 * (8 - members) - 1`, and the victim loses the full
-amount. The same helper counts war casualties, BDW kill score and
-kill-opponent quests. Dying to a player's DoT uses `Killer::Player` (only the
-1% enemy-homeland loss). Mana drains only take MP and cannot kill; HP drains are
-ordinary hits. Mage Armor reflection deaths still only score BDW kills. Physical
+1453 counts every online member with no range or zone check; owner rule
+(exploit guard) counts and pays only online members in the killer's zone. Each
+living counted member gets `(3 * base - 2) / 8 + 2 * (8 - members) - 1`, and the
+victim loses the full amount. The same helper counts war casualties, BDW kill
+score and kill-opponent quests. Dying to a player's DoT uses `Killer::Player`
+(only the 1% enemy-homeland loss). Mana drains only take MP and cannot kill; HP
+drains are ordinary hits. An attacker killed by Mage Armor reflection is the
+armor owner's kill through the same helper (NP, war count, BDW score, quests)
+and takes the `Killer::Player` death loss. Physical
 PvP hits use `attack * 200 / (ac + 240)` and `/2` scaling, magic hits use `/3`
 scaling, and Master `Absoluteness` (-10%) / `Matchless` (-15%) apply in both
 PvE and PvP. Type 1 `AddDamage` comes from primary1453 `MAGIC_TYPE1` rules

@@ -933,17 +933,8 @@ pub(crate) async fn handle(
     match result {
         Ok((damage, dead)) => {
             resources::sync(sock, peer, lobby, account, session, paid.unwrap()).await;
-            if !drain {
-                crate::durability::attack(
-                    sock,
-                    peer,
-                    lobby,
-                    account,
-                    session,
-                    damage.min(32767) as u16,
-                )
-                .await;
-            }
+            // Known 1453 behavior: skills never wear the weapon; only basic
+            // attacks do.
             crate::item_drain::apply(sock, peer, lobby, account, session, &[(target, damage)])
                 .await;
             if !crate::pvp::is_player_id(target)

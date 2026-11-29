@@ -216,8 +216,8 @@ does a later player death. Priest resurrection returns the skill's
 experience-recovery share of it once, inside the resurrection transaction: the
 client tooltips say 60/70/80% for the three tiers, matching the loaded
 MAGIC_TYPE5 rule (the supplied 1453 database lists 10% for most tiers;
-treated as operator tuning). Deaths from PvP curses, mana drains and Mage Armor
-reflection take no loss yet.
+treated as operator tuning). Mage Armor reflection deaths take the player-kill
+loss; deaths from PvP curses and mana drains take none yet.
 
 Normal new characters receive20,000Noah,300NP,0monthlyNP and the configured
 original+1 starter gear. The300NP insertion trigger runs at creation and never
@@ -397,8 +397,8 @@ These need evidence or an owner decision before they can be implemented:
 - **NPCs absent from 1453 data:** 525 (13016), 537-545 and 555 (18017/18018;
   their scripts are absent too) and the Prisia chocolate event 574-578 (25000).
   2086 places 13016 and 25000 only at new-Moradon coordinates.
-- **Moira's other trades (409 Jewel of the Abyss, 448 lottery):** not wired;
-  her Blue/Green/Red chest exchanges (402, 557) work, see
+- **Moira's lottery trade (448):** not wired; her Blue/Green/Red chest and
+  Jewel of the Abyss exchanges (402, 557, 409) work, see
   [world services](world-services.md#treasure-chests-operator-moira).
 - **Heppa crafting (130-134, 141-146):** rewards of 130, 141 and 146 are absent
   from 1453 ITEM; the others need levels above 80.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::chests::{CHESTS, MOIRA, ROWS};
+use crate::chests::{ABYSS, CHESTS, MOIRA};
 
 /// First 1453 exchange row of each chest (Blue 410, Green 430, Red 2200): the
 /// same five prizes with chest-specific weights out of 10000.
@@ -60,6 +60,7 @@ fn setup() -> Option<(Lobby, Session)> {
             (4040, 0, 0, 1, 240, 0),
             (4041, 402, 4, 2, 280, 410),
             (9857, 557, 4, 1, 500, 2200),
+            (4133, 409, 4, 2, 300, 410),
         ] {
             db.execute(
                 "INSERT INTO world_reference_rules VALUES('QUEST_HELPER',?1,?2)",
@@ -75,8 +76,10 @@ fn setup() -> Option<(Lobby, Session)> {
             )
             .unwrap();
         }
-        for (chest, weights) in CHESTS.iter().zip(WEIGHTS) {
-            for row in chest.first..chest.first + ROWS {
+        // Abyss rows use the 1453 weights 10/50/500/2000/7440.
+        let abyss = [10, 50, 500, 2000, 7440];
+        for (chest, weights) in CHESTS.iter().zip(WEIGHTS).chain([(&ABYSS, abyss)]) {
+            for row in chest.first..chest.first + chest.rows {
                 let mut data = serde_json::json!({"nIndex":row.to_string(),"bRandomFlag":"101",
                     "nOriginItemNum1":chest.item.to_string(),"nOriginItemCount1":"1"});
                 for (i, (item, weight)) in PRIZES.iter().zip(weights).enumerate() {
@@ -221,4 +224,41 @@ fn missing_chest_and_full_bag_refuse_without_changes() {
         .is_err()
     );
     assert!(bag(&l).iter().all(|i| i.id == 0));
+}
+
+#[test]
+fn jewel_of_the_abyss_trades_one_gem_for_one_prize() {
+    let Some((l, s)) = setup() else {
+        return;
+    };
+    // Missing gem: the 1453 refusal talk, nothing changes.
+    let missing = run(&l, &s, 4133, ABYSS.ask).unwrap();
+    assert_eq!(talk(&missing), ABYSS.missing);
+    let refused = run(&l, &s, 4133, ABYSS.confirm).unwrap();
+    assert_eq!(talk(&refused), ABYSS.missing);
+    assert!(bag(&l).iter().all(|i| i.id == 0));
+
+    // Success: a type-2 question whose Yes leads to the confirmation event.
+    put(&l, 0, ABYSS.item, 3);
+    let question = run(&l, &s, 4133, ABYSS.ask).unwrap();
+    assert_eq!(talk(&question), ABYSS.talk);
+    let p = question.packets.iter().find(|p| p[0] == 0x55).unwrap();
+    assert_eq!(p[3], 2, "type-2 choice so the client replies");
+    assert!(question.context.choices.contains(&ABYSS.confirm));
+    let result = run(&l, &s, 4133, ABYSS.confirm).unwrap();
+    let after = bag(&l);
+    assert_eq!(after, result.bag);
+    assert_eq!((after[0].id, after[0].count), (ABYSS.item, 2));
+    let prizes: Vec<_> = after[1..].iter().filter(|i| i.id != 0).collect();
+    assert_eq!(prizes.len(), 1, "{prizes:?}");
+    assert!(PRIZES.contains(&prizes[0].id));
+
+    // Full bag: talk 4645, the gem stays.
+    for slot in 1..28 {
+        put(&l, slot, CHESTS[1].item, 1);
+    }
+    let before = bag(&l);
+    let full = run(&l, &s, 4133, ABYSS.confirm).unwrap();
+    assert_eq!(talk(&full), 4645);
+    assert_eq!(bag(&l), before);
 }

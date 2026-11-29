@@ -921,6 +921,66 @@ fn full_bag_chest_waits_in_the_save_and_arrives_after_relog_when_space_frees() {
     assert!(crate::event_runtime::pending_names(&db).unwrap().is_empty());
 }
 
+/// BDW and temple chests are non-countable in the 1453 client table (column 23
+/// is 0, duration 1): each reward takes its own slot as count 1 with the table
+/// durability, exactly as an exchange or drop stores the same item, so the
+/// native bag shows no count for them. NP arrives as loyalty, not a bag item.
+#[test]
+fn event_chests_arrive_as_single_non_countable_items_and_np_as_loyalty() {
+    let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+        return;
+    };
+    let catalog = lobby.combat.as_ref().unwrap();
+    let [red, green, blue] = [379154000u32, 379155000, 379156000];
+    for id in [red, green, blue] {
+        let Some((row, Some(ext))) = catalog.item(id) else {
+            return;
+        };
+        assert_eq!(crate::combat::integer(row, 23), 0, "{id} is not countable");
+        assert_eq!(
+            crate::combat::integer(row, 19) + crate::combat::integer(ext, 12),
+            1
+        );
+    }
+    let loyalty = crate::quest_rewards::load(&lobby.db.lock().unwrap(), "test", 0)
+        .unwrap()
+        .loyalty;
+    {
+        let db = lobby.db.lock().unwrap();
+        let me = [("test".to_string(), 0, s.character.name.clone())];
+        for _ in 0..2 {
+            crate::event_runtime::queue_rewards(
+                &db,
+                &me,
+                &[(red, 1), (bdw::NATIONAL_POINTS, 400)],
+                BDW_SOURCE,
+            )
+            .unwrap();
+        }
+        crate::event_runtime::queue_rewards(&db, &me, &[(blue, 1)], "forgotten-temple").unwrap();
+    }
+    let delivery = crate::event_runtime::deliver(&lobby, "test", &mut s).unwrap();
+    assert!(!delivery.remaining);
+    let bag = crate::starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
+    assert_eq!(bag, s.inventory);
+    let chests: Vec<_> = bag.iter().filter(|i| i.id != 0).copied().collect();
+    let one = |id| crate::starter::Item {
+        id,
+        durability: 1,
+        count: 1,
+    };
+    assert_eq!(chests, [one(red), one(red), one(blue)]);
+    assert_eq!(s.rewards.loyalty, loyalty + 800);
+    // The native bag update carries count 1 for each new chest.
+    let update = &delivery.packets[0];
+    assert_eq!(update[..3], [0x3d, 3, 0], "three changed slots");
+    for entry in 0..3 {
+        let at = 3 + entry * 21;
+        assert_eq!(update[at + 6..at + 10], 1u32.to_le_bytes());
+        assert_eq!(update[at + 11..at + 13], 1u16.to_le_bytes());
+    }
+}
+
 fn world_fixture(lobby: &crate::lobby::Lobby) -> Option<crate::monsters::World> {
     let game = reko_common::game_dir();
     if !game.join("Data/NPC_Looks.tbl").exists() {

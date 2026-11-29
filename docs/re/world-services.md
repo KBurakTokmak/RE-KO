@@ -366,8 +366,17 @@ at weight 1/1/0. The menu script is built in
 (`chests.rs`); the later supplementary file's full-bag dialog 8898 is absent
 from the original client, so a full bag shows 1453 talk 4645 and keeps the
 chest. The chest check, consumption of exactly one chest, prize and bag
-refresh commit in one transaction. Moira's abyss-jewel and lottery entries
-(helpers 4133/4427) are not wired.
+refresh commit in one transaction.
+
+The Jewel of the Abyss trade (helper 4133, event 300) takes one Abyss Gem
+(379106000) for a weighted prize of one of the sixty 1453 rows 2001-2060 (weights
+0.1/0.5/5/20/74.4 %: a +1 weapon, its other grade, two +1 pauldrons and a potion
+or scroll; rows ending in 9/0 swap the weapons for Gold/Silver Bars and upgrade
+scrolls). No 1453 script survives; events 300/301 and talks 4141 (question) and
+4142 (no gem) follow the later supplementary script, with the roll clamped to the
+rows 1453 has. Confirmations are type-2 choices (the native type-4 quest dialog
+sends no reply without a valid quest flag). The lottery entry (helper 4427) is
+not wired.
 
 ### Chaotic Generator and Hemes
 

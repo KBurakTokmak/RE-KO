@@ -147,8 +147,9 @@ const ZONE_ARDREAM: u8 = 72;
 const MAX_PARTY_USERS: i64 = 8;
 
 /// Known 1453 party NP share: each living member gets
-/// `(3 * base - 2) / 8 + 2 * (8 - members) - 1`, where `members` counts every
-/// online party member; the victim still loses the full amount.
+/// `(3 * base - 2) / 8 + 2 * (8 - members) - 1`; the victim still loses the
+/// full amount. Owner rule (exploit guard): `members` counts only online party
+/// members in the killer's zone, and only they receive a share.
 pub(crate) fn party_share(base: u32, members: usize) -> u32 {
     let mut share = (i64::from(base) * 3 - 2) / MAX_PARTY_USERS;
     if share > 0 {
@@ -211,7 +212,10 @@ pub(crate) fn credit_kill_in(
                     let online: Vec<&crate::social::Player> = hub.parties[&key]
                         .iter()
                         .filter_map(|id| hub.players.get(id))
-                        .filter(|p| p.s.entered)
+                        .filter(|p| {
+                            p.s.player_id == killer.player_id
+                                || (p.s.entered && p.s.position.zone == killer.position.zone)
+                        })
                         .collect();
                     let share = party_share(gain, online.len());
                     online
@@ -654,6 +658,8 @@ pub(crate) fn hit_player(
         caster_next: skills::State,
         damage: u32,
         dead: bool,
+        experience: Option<Session>,
+        credit: KillCredit,
     }
 
     struct HitOutcome {
@@ -692,7 +698,7 @@ pub(crate) fn hit_player(
         let mana_changed = next.mana != before_mana;
         let stealth_broken = actual > 0 && next.buffs.remove(&91).is_some();
 
-        let reflected = if actual > 0 && next.buffs.get(&25).is_some_and(|b| now < b.until) {
+        let mut reflected = if actual > 0 && next.buffs.get(&25).is_some_and(|b| now < b.until) {
             next.buffs.remove(&25);
             let mut caster_next = skills::load(&tx, attacker_account, caster.character.slot)?;
             if caster_next.hp > 0 {
@@ -702,14 +708,26 @@ pub(crate) fn hit_player(
                     u32::from(MAGE_ARMOR_FLAT_DAMAGE).min(u32::from(caster_next.hp));
                 caster_next.hp = caster_next.hp.saturating_sub(MAGE_ARMOR_FLAT_DAMAGE);
                 let caster_dead = caster_next.hp == 0;
+                let mut experience = None;
                 if caster_dead {
                     crate::travel::clear_zone_effects(&mut caster_next, lobby.skills.as_ref());
+                    // A reflection kill is the armor owner's player kill.
+                    experience = crate::death::on_death(
+                        &tx,
+                        lobby,
+                        attacker_account,
+                        caster,
+                        &mut caster_next,
+                        crate::death::Killer::Player,
+                    )?;
                 }
                 skills::save_in(&tx, attacker_account, caster.character.slot, &caster_next)?;
                 Some(ReflectOutcome {
                     caster_next,
                     damage: caster_actual,
                     dead: caster_dead,
+                    experience,
+                    credit: KillCredit::default(),
                 })
             } else {
                 None
@@ -820,6 +838,18 @@ pub(crate) fn hit_player(
         } else {
             KillCredit::default()
         };
+        // The same kill bookkeeping for an attacker killed by Mage Armor,
+        // credited to the armor owner.
+        if let Some(refl) = reflected.as_mut().filter(|r| r.dead) {
+            refl.credit = credit_kill_in(
+                &tx,
+                &mut hub,
+                &target_player.account,
+                &target_player.s,
+                attacker_account,
+                caster,
+            )?;
+        }
 
         tx.commit()?;
         Ok(HitOutcome {
@@ -953,8 +983,16 @@ pub(crate) fn hit_player(
         );
         if refl.dead {
             hub.player_died(caster.player_id);
-            record_bdw_kill(&mut hub, &target_player.s, caster);
         }
+        if let Some(changed) = refl.experience {
+            let level = changed.progress.level != caster.progress.level;
+            if let Some(p) = hub.players.get_mut(&caster.player_id) {
+                crate::death::adopt(&mut p.s, &changed);
+            }
+            hub.progress_refresh.insert(caster.player_id);
+            hub.send(caster.player_id, crate::death::packet(level, &changed));
+        }
+        apply_kill_credit(&mut hub, target_id, refl.credit);
     }
 
     // TargetHP bar & personal damage log for attacker; delta 0 for bystanders
@@ -1398,10 +1436,11 @@ mod tests {
         credit_periodic_kill(&lobby, k.player_id, "arv", &gone);
         assert_eq!(loyalty(&lobby, "ark"), 332);
 
-        // Colony Zone party of three online members: each living member gets
-        // the 1453 share (base 64 -> 32), wherever they are; the dead one
-        // gets nothing and the victim loses the full 50.
+        // Colony Zone party: the three members in the killer's zone count
+        // (base 64 -> 32 each); the dead one gets nothing, a member in another
+        // zone neither counts nor shares, and the victim loses the full 50.
         let pk = spawn(&lobby, "pk", "PartyKiller", 1, 71, 5000, 5000);
+        let near = spawn(&lobby, "pnear", "PartyNear", 1, 71, 4000, 4000);
         let far = spawn(&lobby, "pfar", "PartyFar", 1, 21, 3000, 3000);
         let mut dead = spawn(&lobby, "pdead", "PartyDead", 1, 71, 5000, 5000);
         dead.skills.hp = 0;
@@ -1409,21 +1448,18 @@ mod tests {
         let pv = spawn(&lobby, "pv", "PartyVictim", 2, 71, 5010, 5000);
         lobby.social.lock().unwrap().parties.insert(
             pk.player_id,
-            vec![pk.player_id, far.player_id, dead.player_id],
+            vec![pk.player_id, near.player_id, far.player_id, dead.player_id],
         );
         credit_periodic_kill(&lobby, pk.player_id, "pv", &pv);
         assert_eq!(
-            ["pk", "pfar", "pdead", "pv"].map(|a| loyalty(&lobby, a)),
-            [332, 332, 300, 250]
+            ["pk", "pnear", "pfar", "pdead", "pv"].map(|a| loyalty(&lobby, a)),
+            [332, 332, 300, 300, 250]
         );
-        assert!(
-            lobby
-                .social
-                .lock()
-                .unwrap()
-                .progress_refresh
-                .contains(&far.player_id)
-        );
+        {
+            let hub = lobby.social.lock().unwrap();
+            assert!(hub.progress_refresh.contains(&near.player_id));
+            assert!(!hub.progress_refresh.contains(&far.player_id));
+        }
 
         // Border Defence War room: half of Ardream (+16 / -12) and the kill score.
         let mut bk = spawn(&lobby, "bk", "BdwKiller", 1, 84, 100, 100);
@@ -1448,6 +1484,60 @@ mod tests {
             .unwrap();
         credit_periodic_kill(&lobby, bk.player_id, "bv", &bv);
         assert_eq!((loyalty(&lobby, "bk"), loyalty(&lobby, "bv")), (316, 0));
+    }
+
+    #[test]
+    fn mage_armor_reflection_kill_is_the_armor_owners_player_kill() {
+        let lobby = test_lobby();
+        let a = spawn(&lobby, "ratk", "ReflAttacker", 1, 71, 5000, 5000);
+        let b = spawn(&lobby, "rdef", "ReflDefender", 2, 71, 5010, 5000);
+        {
+            let db = lobby.db.lock().unwrap();
+            let mut def_state = skills::load(&db, "rdef", 0).unwrap();
+            def_state.max_hp = 30_000;
+            def_state.hp = 30_000;
+            def_state.buffs.insert(
+                25,
+                skills::Buff {
+                    skill: 110573,
+                    until: skills::now_ms() + 60_000,
+                },
+            );
+            skills::save(&db, "rdef", 0, &def_state).unwrap();
+        }
+        let poke = monsters::Attack {
+            position: a.position,
+            range: 20.0,
+            attack: 200,
+            percent: 100,
+            extra: 10,
+            skill: true,
+            drain_percent: 0,
+            arrow: true,
+            penetrate: false,
+            magic: None,
+        };
+        let hit = hit_player(
+            &lobby,
+            "ratk",
+            &a,
+            b.player_id,
+            poke,
+            false,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(hit.damage > 0 && !hit.dead);
+        let db = lobby.db.lock().unwrap();
+        assert_eq!(skills::load(&db, "ratk", 0).unwrap().hp, 0);
+        // Colony Zone kill NP goes to the armor owner, the attacker loses 50.
+        assert_eq!(quest_rewards::load(&db, "rdef", 0).unwrap().loyalty, 364);
+        assert_eq!(quest_rewards::load(&db, "ratk", 0).unwrap().loyalty, 250);
+        drop(db);
+        let hub = lobby.social.lock().unwrap();
+        assert_eq!(hub.players[&b.player_id].s.rewards.loyalty, 364);
+        assert!(hub.progress_refresh.contains(&a.player_id));
     }
 
     #[test]

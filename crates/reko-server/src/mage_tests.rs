@@ -156,7 +156,8 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
         Some(&mut session),
     )
     .await;
-    assert!(session.equipment[6].durability < 4000);
+    // Known 1453 behavior: a staff skill (Fire Blade) does not wear the staff.
+    assert_eq!(session.equipment[6].durability, 4000);
     assert_eq!(
         starter::equipment(&lobby.db.lock().unwrap(), "mage", 0).unwrap(),
         session.equipment

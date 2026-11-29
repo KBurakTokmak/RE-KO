@@ -269,15 +269,7 @@ pub(crate) async fn handle(
     match result {
         Ok(damage) => {
             packet[16..18].copy_from_slice(&0i16.to_le_bytes());
-            crate::durability::attack(
-                sock,
-                peer,
-                lobby,
-                account,
-                session,
-                damage.min(32767) as u16,
-            )
-            .await;
+            // Known 1453 behavior: archery skills never wear the bow.
             crate::item_drain::apply(sock, peer, lobby, account, session, &[(target, damage)])
                 .await;
             if !crate::pvp::is_player_id(target)

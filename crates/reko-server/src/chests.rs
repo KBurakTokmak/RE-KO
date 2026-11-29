@@ -8,17 +8,24 @@
 //! then picks one of that row's five prizes by its weight out of 10000. The
 //! prize data is the imported 1453 `ITEM_EXCHANGE` table in SQLite.
 //!
+//! Her Jewel of the Abyss trade (helper 4133, event 300) works the same way
+//! over the sixty 1453 rows 2001-2060, each taking one Abyss Gem (379106000);
+//! no 1453 script survives, so its events (300 question, 301 confirmation)
+//! and talks (4141, 4142) follow the later supplementary script, clamped to
+//! the rows the 1453 table has.
+//!
 //! The later supplementary script for this NPC shows dialog 8898 for a full
 //! bag, which the original client lacks; this script uses 1453 talk 4645.
 
 /// NPC prototype of `[Operator] Moira`.
 pub(crate) const MOIRA: u16 = 16047;
 
-/// A chest exchange: item, first exchange row, question event, confirmation
-/// event, question talk and missing-chest talk.
+/// A chest exchange: item, first exchange row, row count, question event,
+/// confirmation event, question talk and missing-chest talk.
 pub(crate) struct Chest {
     pub item: u32,
     pub first: u32,
+    pub rows: u32,
     pub ask: i32,
     pub confirm: i32,
     pub talk: i32,
@@ -30,6 +37,7 @@ pub(crate) const CHESTS: [Chest; 3] = [
     Chest {
         item: 379156000,
         first: 410,
+        rows: ROWS,
         ask: 285,
         confirm: 289,
         talk: 4034,
@@ -39,6 +47,7 @@ pub(crate) const CHESTS: [Chest; 3] = [
     Chest {
         item: 379155000,
         first: 430,
+        rows: ROWS,
         ask: 286,
         confirm: 290,
         talk: 4033,
@@ -48,6 +57,7 @@ pub(crate) const CHESTS: [Chest; 3] = [
     Chest {
         item: 379154000,
         first: 2200,
+        rows: ROWS,
         ask: 500,
         confirm: 584,
         talk: 4920,
@@ -57,6 +67,18 @@ pub(crate) const CHESTS: [Chest; 3] = [
 
 /// Exchange rows per chest.
 pub(crate) const ROWS: u32 = 20;
+
+/// Jewel of the Abyss trade: one Abyss Gem for a weighted prize of a random
+/// row of 2001-2060.
+pub(crate) const ABYSS: Chest = Chest {
+    item: 379106000,
+    first: 2001,
+    rows: 60,
+    ask: 300,
+    confirm: 301,
+    talk: 4141,
+    missing: 4142,
+};
 
 /// The built-in `16047_Moira.lua` chest script, or `None` for other files.
 pub(crate) fn script(file: &str) -> Option<Vec<u8>> {
@@ -81,7 +103,7 @@ end
     // The confirmation is a plain type-2 choice: the native type-4 quest
     // dialog sends no reply without a valid quest flag, which left the Yes
     // button dead in game.
-    for c in &CHESTS {
+    for c in CHESTS.iter().chain([&ABYSS]) {
         let (item, missing) = (c.item, c.missing);
         script.push_str(&format!(
             r#"if EVENT=={} then
@@ -99,9 +121,9 @@ end
             c.talk,
             c.confirm,
             c.confirm,
-            c.first + ROWS - 1,
+            c.first + c.rows - 1,
             c.first,
-            ROWS - 1
+            c.rows - 1
         ));
     }
     Some(script.into_bytes())

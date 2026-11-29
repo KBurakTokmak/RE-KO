@@ -500,19 +500,8 @@ async fn execute(
     }
     // Owner extension: equipment drains also apply to staff (magic) hits.
     crate::item_drain::apply(sock, peer, lobby, account, session, &hits).await;
-    if physical {
-        for &(_, damage) in &hits {
-            crate::durability::attack(
-                sock,
-                peer,
-                lobby,
-                account,
-                session,
-                damage.min(32767) as u16,
-            )
-            .await;
-        }
-    }
+    // Known 1453 behavior: only basic attacks wear the weapon; staff skills
+    // (physical or elemental) never do.
     let mut effect = payload.to_vec();
     effect[12..14].copy_from_slice(&1u16.to_le_bytes());
     super::send_response(sock, peer, &None, &effect, "MAGE_EFFECT").await;
