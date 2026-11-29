@@ -269,7 +269,17 @@ pub(crate) async fn handle(
     match result {
         Ok(damage) => {
             packet[16..18].copy_from_slice(&0i16.to_le_bytes());
-            // Known 1453 behavior: archery skills never wear the bow.
+            // Owner rule (beyond 1453): offensive skills wear the weapon once
+            // per cast, like a basic attack of the same damage.
+            crate::durability::attack(
+                sock,
+                peer,
+                lobby,
+                account,
+                session,
+                damage.min(32767) as u16,
+            )
+            .await;
             crate::item_drain::apply(sock, peer, lobby, account, session, &[(target, damage)])
                 .await;
             if !crate::pvp::is_player_id(target)

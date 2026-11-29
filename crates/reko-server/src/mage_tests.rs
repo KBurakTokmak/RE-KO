@@ -104,6 +104,11 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
     assert!(hp(10000) < 25000);
     assert_eq!(session.skills.mana, 9950);
     let after = hp(10000);
+    // Owner rule: a staff skill wears the staff once per cast.
+    let wear = |damage: u32| (f64::from(damage) / 10.0).sqrt() as u16;
+    let worn = 4000 - wear(25000 - after);
+    assert!(worn < 4000);
+    assert_eq!(session.equipment[6].durability, worn);
     magic::handle(
         &mut sock,
         peer,
@@ -114,7 +119,7 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
     )
     .await;
     assert_eq!(hp(10000), after);
-    assert_eq!(session.equipment[6].durability, 4000);
+    assert_eq!(session.equipment[6].durability, worn);
     session.position.x = 3250;
     for phase in [1, 3] {
         magic::handle(
@@ -129,6 +134,11 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
     }
     assert_eq!(session.skills.mana, 9750);
     assert!(hp(10001) < 25000 && hp(10002) < 25000);
+    // The nova hits several monsters but wears the staff once, by its
+    // strongest hit.
+    let hits = [after - hp(10000), 25000 - hp(10001), 25000 - hp(10002)];
+    let strongest = hits.into_iter().max().unwrap();
+    assert_eq!(session.equipment[6].durability, worn - wear(strongest));
     for phase in [1, 3] {
         magic::handle(
             &mut sock,
@@ -156,8 +166,8 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
         Some(&mut session),
     )
     .await;
-    // Known 1453 behavior: a staff skill (Fire Blade) does not wear the staff.
-    assert_eq!(session.equipment[6].durability, 4000);
+    // Fire Blade (a physical staff skill) wears the staff too.
+    assert!(session.equipment[6].durability < worn - wear(strongest));
     assert_eq!(
         starter::equipment(&lobby.db.lock().unwrap(), "mage", 0).unwrap(),
         session.equipment

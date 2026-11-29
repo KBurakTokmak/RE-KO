@@ -454,10 +454,11 @@ retail equivalence. The supplied server discards its weather damage adjustment. 
 
 Known 1453 `ItemWoreOut(ATTACK)` runs only for a landed basic attack (and
 mining): it wears equipped non-shield weapons by trunc(sqrt(damage/10)) against
-monsters and players alike. No skill wears the weapon: physical (Type 1),
-archery (Type 2), staff (for example Fire Blade) and elemental/area magic
-(Type 3) skills, drains and periodic ticks leave it untouched; Open-KO 1298
-also wears it on Type 1/2 skills against monsters, which 1453 drops. Misses do
+monsters and players alike. In 1453 no skill wears the weapon; Open-KO 1298
+also wears it on Type 1/2 skills against monsters. Owner rule (beyond 1453):
+offensive skills (physical, archery, staff and elemental/area magic) wear the
+weapon once per cast by the same formula using the strongest hit, so a nova over
+many monsters wears it once; drains and periodic ticks do not wear. Misses do
 not wear. Durability persists and
 repair recalculates attributes. Broken equipment halves its item contribution
 following older Open-KO; exact1453 equivalence remains inferred.

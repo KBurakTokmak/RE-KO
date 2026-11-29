@@ -500,8 +500,24 @@ async fn execute(
     }
     // Owner extension: equipment drains also apply to staff (magic) hits.
     crate::item_drain::apply(sock, peer, lobby, account, session, &hits).await;
-    // Known 1453 behavior: only basic attacks wear the weapon; staff skills
-    // (physical or elemental) never do.
+    // Owner rule (beyond 1453): a staff skill wears the weapon once per cast,
+    // sized by its strongest hit, so a nova over many monsters wears it once.
+    if let Some(damage) = hits
+        .iter()
+        .map(|&(_, damage)| damage)
+        .max()
+        .filter(|&d| d > 0)
+    {
+        crate::durability::attack(
+            sock,
+            peer,
+            lobby,
+            account,
+            session,
+            damage.min(32767) as u16,
+        )
+        .await;
+    }
     let mut effect = payload.to_vec();
     effect[12..14].copy_from_slice(&1u16.to_le_bytes());
     super::send_response(sock, peer, &None, &effect, "MAGE_EFFECT").await;

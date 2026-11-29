@@ -933,8 +933,19 @@ pub(crate) async fn handle(
     match result {
         Ok((damage, dead)) => {
             resources::sync(sock, peer, lobby, account, session, paid.unwrap()).await;
-            // Known 1453 behavior: skills never wear the weapon; only basic
-            // attacks do.
+            // Owner rule (beyond 1453): offensive skills wear the weapon once
+            // per cast; drains do not.
+            if !drain {
+                crate::durability::attack(
+                    sock,
+                    peer,
+                    lobby,
+                    account,
+                    session,
+                    damage.min(32767) as u16,
+                )
+                .await;
+            }
             crate::item_drain::apply(sock, peer, lobby, account, session, &[(target, damage)])
                 .await;
             if !crate::pvp::is_player_id(target)
