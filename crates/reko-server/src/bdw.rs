@@ -651,6 +651,18 @@ impl Controller {
                             bracket.level_min, bracket.level_max, rule.prepare_seconds
                         ),
                     });
+                    // Monuments stand from the room's start, so players see
+                    // them while walking out of their start area; they can
+                    // only be damaged once the fight runs (see `bdw_fighting`).
+                    pending.push(Action::BdwSpawn {
+                        room: id,
+                        hp: bracket.monument_hp,
+                        armor: bracket.monument_armor,
+                        resistance: bracket.monument_resistance,
+                        level: bracket.level_max,
+                        karus: rule.karus_monument,
+                        elmorad: rule.elmorad_monument,
+                    });
                     bdw.rooms.push(Room {
                         id,
                         bracket: index,
@@ -699,16 +711,6 @@ impl Controller {
                     room.phase = Phase::Fight {
                         end_at: now + Duration::minutes(rule.fight_minutes),
                     };
-                    let b = &rule.brackets[room.bracket];
-                    pending.push(Action::BdwSpawn {
-                        room: room.id,
-                        hp: b.monument_hp,
-                        armor: b.monument_armor,
-                        resistance: b.monument_resistance,
-                        level: b.level_max,
-                        karus: rule.karus_monument,
-                        elmorad: rule.elmorad_monument,
-                    });
                     pending.push(Action::BdwRoomNotice {
                         room: room.id,
                         text: format!(

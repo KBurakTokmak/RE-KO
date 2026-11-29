@@ -146,7 +146,12 @@ row 1 (timings, room size, rewards, monument places, `native_ui`) and
 bracket, for the owner to tune). Migration `016-border-defence-owner-rules`
 applies the owner decisions to rows still at their 015 defaults (edited rows are
 kept) and adds schedule rows 6 and 7. Migration `017-border-defence-monuments`
-moves each monument still at its 015 place to the owner placement.
+moves each monument still at its 015 place to the owner placement. Migration
+`018-border-defence-monument-hp` raises monument HP tenfold (owner rule: an
+8-player party destroyed the old monument in about 20 s) to 500000 / 800000 /
+1200000 for brackets 50-59 / 60-69 / 70-80, only where the HP still holds the
+shipped 50000 / 80000 / 120000. HP is a `u32` end to end (target HP packet
+included), so these values fit.
 `op event start bdw` also opens sign-up.
 
 - Sign-up (10 min, `signup_minutes`): each player types `bdw` (or the 1453
@@ -167,11 +172,15 @@ moves each monument still at its 015 place to the owner placement.
   and outside protected zones at the close are matched; the others are never
   pulled out of their activity and leave the queue with a notice. Several rooms
   run at once.
-- Players are moved to their nation's 1453 start area in zone 84 and leave any
-  party on entry (like a 1453 zone change), so party chat and member lists never
-  join two rooms or a room and the outside. After 30 s of
-  loading, anyone who did not arrive is out, both monuments spawn and the 20-minute
-  fight starts (native timer `0x7B 05`).
+- Players are moved to their nation's 1453 start area in zone 84. The native client opens map files without sharing, so two
+  clients started from one client folder that load zone 84 at the same moment
+  can fail with "Invalid Map Files"; the first client of each host (same remote
+  IP) enters at once and each further one waits 3 s more (at most 15 s). Players
+  leave any party on entry (like a 1453 zone change), so party chat and member lists never
+  join two rooms or a room and the outside. Both monuments spawn when the room
+  forms, so players see them on the way out of their start area, but take damage
+  only while the room fights. After 30 s of loading, anyone who did not arrive
+  is out and the 20-minute fight starts (native timer `0x7B 05`).
 - Monuments are the client boundary stones (Karus 4060/look 14104, El Morad
   4059/look 14103) at the owner placement (map x, z): Karus (44, 128), El Morad
   (212, 136), because no reference places them. Destroying the enemy monument wins at once; a side cannot

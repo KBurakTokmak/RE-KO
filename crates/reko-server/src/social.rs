@@ -80,6 +80,12 @@ impl Hub {
         self.notifier(id)
     }
 
+    /// Remote IP address of a connected player's game socket, if known.
+    pub fn peer_ip(&self, id: u16) -> Option<std::net::IpAddr> {
+        let address = self.disconnect_sockets.get(&id)?.peer_addr().ok()?;
+        Some(address.as_socket()?.ip())
+    }
+
     pub fn request_disconnect(&mut self, id: u16) -> std::io::Result<bool> {
         if self.disconnect_requests.contains(&id) {
             return Ok(false);

@@ -23,6 +23,8 @@ const MONUMENTS: [u16; 3] = [24527, 24528, 24529];
 const ARTIFACT: u16 = 541;
 const REWARD_RETRY: Duration = Duration::from_secs(5);
 const FULL_RETRY: Duration = Duration::from_secs(60);
+/// Delay between Border Defence War entries of clients on one host.
+const BDW_SAME_HOST_STAGGER: Duration = Duration::from_secs(3);
 
 /// Event state shared through the social hub (no extra lock order).
 #[derive(Default)]
@@ -41,6 +43,11 @@ pub(crate) struct Shared {
     /// Border Defence War room per lowercase name; the session tick moves a
     /// newly assigned player into zone 84 and out again once released.
     pub bdw_rooms: HashMap<String, u16>,
+    /// Earliest Border Defence War entry per lowercase name. Clients started
+    /// from one PC share one client folder, and the native client opens map
+    /// files without sharing, so their simultaneous zone-84 loads collide
+    /// ("Invalid Map Files"); each further client of one host waits a little.
+    pub bdw_entry_at: HashMap<String, Instant>,
     /// Opposite-nation player kills inside a room: (room, killer nation).
     pub bdw_kills: Vec<(u16, u8)>,
     /// Assigned players who disconnected or relogged (out of the match).
@@ -320,7 +327,24 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
             }
             Action::BdwAssign { room, names } => {
                 let mut hub = lobby.social.lock().unwrap();
+                // The first client of each host enters at once; further
+                // clients of the same host (one shared client folder) wait
+                // so their native map loads do not collide (at most 15 s, well
+                // inside the 30 s preparation).
+                let now = Instant::now();
+                let mut hosts: HashMap<std::net::IpAddr, u32> = HashMap::new();
                 for name in names {
+                    hub.events.bdw_entry_at.remove(&name);
+                    if let Some(ip) = hub.named(&name).and_then(|id| hub.peer_ip(id)) {
+                        let earlier = hosts.entry(ip).or_insert(0);
+                        if *earlier > 0 {
+                            hub.events.bdw_entry_at.insert(
+                                name.clone(),
+                                now + BDW_SAME_HOST_STAGGER * (*earlier).min(5),
+                            );
+                        }
+                        *earlier += 1;
+                    }
                     hub.events.bdw_rooms.insert(name, room);
                 }
                 Ok(())
@@ -329,6 +353,7 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
                 let mut hub = lobby.social.lock().unwrap();
                 for name in &names {
                     hub.events.bdw_rooms.remove(name);
+                    hub.events.bdw_entry_at.remove(name);
                 }
                 Ok(())
             }
@@ -1023,6 +1048,17 @@ pub(crate) fn session_tick(
     let (exit, moved, deliver_now, assigned) = {
         let mut hub = lobby.social.lock().unwrap();
         let assigned = hub.events.bdw_rooms.get(&name).copied();
+        // A staggered Border Defence War entry waits for its turn (see
+        // `bdw_entry_at`); nothing else happens meanwhile.
+        if assigned.is_some_and(|room| room != s.event_room)
+            && hub
+                .events
+                .bdw_entry_at
+                .get(&name)
+                .is_some_and(|at| Instant::now() < *at)
+        {
+            return Ok(Vec::new());
+        }
         let mut exit = hub
             .events
             .gates
@@ -1071,7 +1107,11 @@ pub(crate) fn session_tick(
         // Entering a room leaves any party, like a 1453 zone change, so party
         // chat and member lists never join two rooms or a room and outside
         // (travel::begin does this too, but only for a zone change).
-        crate::party::zone_leave(&mut lobby.social.lock().unwrap(), s.player_id);
+        {
+            let mut hub = lobby.social.lock().unwrap();
+            hub.events.bdw_entry_at.remove(&name);
+            crate::party::zone_leave(&mut hub, s.player_id);
+        }
         s.event_room = room;
         tracing::info!(character=%s.character.name, room, "Border Defence War entry");
         return Ok(vec![crate::travel::begin(lobby, s, destination)]);

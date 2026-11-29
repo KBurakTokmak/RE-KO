@@ -1534,7 +1534,9 @@ impl World {
     }
 
     /// Nation, clan and event room of a named attacker, only while restricted
-    /// entities exist.
+    /// entities exist. The room is 0 while that Border Defence War room is not
+    /// fighting, so its monuments (present from the room's start) cannot be
+    /// damaged during the preparation.
     fn attacker(&self, owner: Option<&str>) -> Option<Attacker> {
         if self.restricted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return None;
@@ -1542,7 +1544,12 @@ impl World {
         let hub = self.social.as_ref()?.lock().unwrap();
         let id = hub.named(owner?)?;
         let s = &hub.players[&id].s;
-        Some((s.character.nation(), s.clan.id, s.event_room))
+        let room = if hub.events.gates.bdw_fighting(s.event_room) {
+            s.event_room
+        } else {
+            0
+        };
+        Some((s.character.nation(), s.clan.id, room))
     }
 
     /// Turns static NPCs into one-life combat entities with their existing IDs.

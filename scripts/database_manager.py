@@ -471,6 +471,26 @@ def border_defence_monuments(db, historical, template):
                    (json.dumps(rule, sort_keys=True),))
 
 
+# Owner rule: monument HP x10 (an 8-player party destroyed the old monument in
+# about 20 s). A bracket is raised only while its HP still holds the shipped
+# value, so an owner-tuned HP is kept.
+BDW_MONUMENT_HP_018 = {1: (50000, 500000), 2: (80000, 800000), 3: (120000, 1200000)}
+
+
+def border_defence_monument_hp(db, historical, template):
+    """Raises the BDW monument HP of each bracket still at the shipped value."""
+    for key, (shipped, raised) in BDW_MONUMENT_HP_018.items():
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?",
+                         (key,)).fetchone()
+        if row is None:
+            continue
+        bracket = json.loads(row[0])
+        if bracket.get('monument_hp') == shipped:
+            bracket['monument_hp'] = raised
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=?",
+                       (json.dumps(bracket, sort_keys=True), key))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -481,7 +501,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('013-siege-schedule', siege_schedule),
               ('014-quest-content', quest_content), ('015-border-defence-war', border_defence),
               ('016-border-defence-owner-rules', border_defence_owner),
-              ('017-border-defence-monuments', border_defence_monuments))
+              ('017-border-defence-monuments', border_defence_monuments),
+              ('018-border-defence-monument-hp', border_defence_monument_hp))
 
 
 def migrate_content(db, historical, template=None):

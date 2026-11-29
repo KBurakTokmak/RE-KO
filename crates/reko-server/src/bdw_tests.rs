@@ -15,9 +15,9 @@ fn rule() -> BdwRule {
     parse_rule(
         r#"{"signup_minutes":5,"prepare_seconds":30,"fight_minutes":20,"result_seconds":20,"room_size":8,"win_np":200,"participation_np":50}"#,
         [
-            r#"{"level_min":50,"level_max":59,"monument_hp":50000,"monument_armor":300,"monument_resistance":100}"#,
-            r#"{"level_min":60,"level_max":69,"monument_hp":80000,"monument_armor":400,"monument_resistance":100}"#,
-            r#"{"level_min":70,"level_max":80,"monument_hp":120000,"monument_armor":500,"monument_resistance":100}"#,
+            r#"{"level_min":50,"level_max":59,"monument_hp":500000,"monument_armor":300,"monument_resistance":100}"#,
+            r#"{"level_min":60,"level_max":69,"monument_hp":800000,"monument_armor":400,"monument_resistance":100}"#,
+            r#"{"level_min":70,"level_max":80,"monument_hp":1200000,"monument_armor":500,"monument_resistance":100}"#,
         ],
     )
     .unwrap()
@@ -112,9 +112,13 @@ fn fighting() -> (Controller, u16) {
     let room = rooms(&formed)[0].0;
     c.bdw_observe(&queued(&c, &all.map(|n| (n, room))), &[]);
     let started = run(&mut c, 300, 330);
-    assert!(started.contains(&Action::BdwSpawn {
+    assert!(
+        !started.iter().any(|a| matches!(a, Action::BdwSpawn { .. })),
+        "monuments spawn once, when the room forms"
+    );
+    assert!(formed.contains(&Action::BdwSpawn {
         room,
-        hp: 120000,
+        hp: 1200000,
         armor: 500,
         resistance: 100,
         level: 80,
@@ -130,7 +134,7 @@ fn fighting() -> (Controller, u16) {
 fn rule_rows_parse_and_reject_invalid_data() {
     let rule = rule();
     assert_eq!(rule.brackets.len(), 3);
-    assert_eq!(rule.brackets[1].monument_hp, 80000);
+    assert_eq!(rule.brackets[1].monument_hp, 800000);
     assert_eq!(rule.karus_monument, [44, 128]);
     assert_eq!(rule.elmorad_monument, [212, 136]);
     assert!(
@@ -394,7 +398,13 @@ fn players_who_never_arrive_are_out_at_the_fight_start() {
         &queued(&c, &[("k1", 0), ("e1", 0), ("e2", 0), ("k2", 0)]),
         &[],
     );
-    let room = rooms(&run(&mut c, 0, 300))[0].0;
+    let formed = run(&mut c, 0, 300);
+    let room = rooms(&formed)[0].0;
+    assert!(
+        formed
+            .iter()
+            .any(|a| matches!(a, Action::BdwSpawn { hp: 500000, .. }))
+    );
     // e2 is still elsewhere at the fight start; k2 never arrives either.
     c.bdw_observe(
         &queued(&c, &[("k1", room), ("e1", room), ("e2", 0), ("k2", 0)]),
@@ -405,11 +415,6 @@ fn players_who_never_arrive_are_out_at_the_fight_start() {
         names: vec!["k2".into(), "e2".into()]
     }));
     assert!(c.gates().bdw_fighting(room));
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::BdwSpawn { hp: 50000, .. }))
-    );
 }
 
 #[test]
@@ -934,6 +939,17 @@ fn monuments_are_per_room_and_immune_to_their_own_side() {
         penetrate: false,
         magic: None,
     };
+    // Monuments stand from the room's start but take no damage before the fight.
+    assert!(
+        world
+            .hit_owned(elmo_1, strike(), Some("monk"), || Ok(()))
+            .is_err(),
+        "no monument damage during the preparation"
+    );
+    lobby.social.lock().unwrap().events.gates.bdw = Some(BdwGate {
+        signup: false,
+        fighting: vec![1, 2],
+    });
     assert!(
         world
             .hit_owned(elmo_2, strike(), Some("monk"), || Ok(()))

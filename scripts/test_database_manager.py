@@ -378,6 +378,21 @@ class DatabaseTests(unittest.TestCase):
             manager.border_defence_monuments(db, self.historical, None)
             self.assertEqual(db.execute(rule).fetchone()[0], '{}')
 
+    def test_border_defence_monument_hp_raises_only_shipped_values(self):
+        bracket = "SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?"
+        with manager.connect(self.save) as db:
+            manager.border_defence(db, self.historical, None)
+            manager.border_defence_owner(db, self.historical, None)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=2",
+                       (json.dumps(dict(manager.BDW_BRACKETS[2], monument_hp=1234, win_np=300), sort_keys=True),))
+            for _ in range(2):
+                manager.border_defence_monument_hp(db, self.historical, None)
+            rows = {key: json.loads(db.execute(bracket, (key,)).fetchone()[0]) for key in (1, 2, 3)}
+            self.assertEqual([rows[key]["monument_hp"] for key in (1, 2, 3)], [500000, 1234, 1200000])
+            self.assertEqual((rows[1]["win_np"], rows[3]["monument_armor"]), (250, 500), "other fields are kept")
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='BDW_BRACKET'")
+            manager.border_defence_monument_hp(db, self.historical, None)
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])
