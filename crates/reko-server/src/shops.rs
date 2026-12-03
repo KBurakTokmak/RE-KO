@@ -325,20 +325,24 @@ pub(crate) fn trade(
         let extension = extension.ok_or_else(|| anyhow::anyhow!("unknown item extension"))?;
         let stackable = combat::integer(row, 23) != 0;
         anyhow::ensure!(stackable || quantity == 1, "nonstackable item");
-        let price = u64::try_from(combat::integer(row, 20))?
+        let mut unit = u64::try_from(combat::integer(row, 20))?
             .checked_mul(u64::try_from(combat::integer(extension, 13))?)
-            .ok_or_else(|| anyhow::anyhow!("price overflow"))?
-            .checked_mul(u64::from(quantity))
             .ok_or_else(|| anyhow::anyhow!("price overflow"))?;
         let mut tax = 0;
-        let mut price = price;
         if kind == 1 && combat::integer(row, 21) != 1 {
-            // Native client price: the zone tariff applies to purchases.
-            (price, tax) = crate::castle_tax::adjust(
-                price,
+            // Native client price: the zone tariff applies to purchases,
+            // rounded per unit as the client shows it.
+            (unit, tax) = crate::castle_tax::adjust(
+                unit,
                 crate::castle_tax::zone_tariff(&tx, session.position.zone),
             );
+            tax = tax
+                .checked_mul(u64::from(quantity))
+                .ok_or_else(|| anyhow::anyhow!("price overflow"))?;
         }
+        let price = unit
+            .checked_mul(u64::from(quantity))
+            .ok_or_else(|| anyhow::anyhow!("price overflow"))?;
         if kind == 1 {
             anyhow::ensure!(
                 combat::integer(row, 35) as u32 == merchant.group / 1000
