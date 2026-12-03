@@ -292,7 +292,19 @@ pub(crate) async fn handle(
     session: &mut Session,
     payload: &[u8],
 ) {
-    for packet in process(lobby, account, session, payload) {
+    let packets = if payload.get(1) == Some(&3) {
+        use chrono::Datelike;
+        crate::siege_registration::process(
+            lobby,
+            account,
+            session,
+            payload,
+            chrono::Local::now().weekday(),
+        )
+    } else {
+        process(lobby, account, session, payload)
+    };
+    for packet in packets {
         super::send_response(sock, peer, &None, &packet, "CASTLE_TAX").await;
     }
 }

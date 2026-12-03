@@ -26,11 +26,16 @@ pub(crate) fn simulated_guard(s: &Spawn) -> bool {
 pub(crate) fn same_region_view(a: Position, b: Position) -> bool {
     a.zone == b.zone && (a.x / 480).abs_diff(b.x / 480) <= 1 && (a.z / 480).abs_diff(b.z / 480) <= 1
 }
-fn nearby_packets(lobby: &crate::lobby::Lobby, position: Position, room: u16) -> Vec<Vec<u8>> {
+fn nearby_packets(
+    lobby: &crate::lobby::Lobby,
+    position: Position,
+    room: u16,
+    clan: u16,
+) -> Vec<Vec<u8>> {
     let mut packets = lobby
         .monsters
         .as_ref()
-        .map_or_else(Vec::new, |w| w.nearby_spawns(position, room));
+        .map_or_else(Vec::new, |w| w.nearby_spawns_for(position, room, clan));
     // Static NPCs armed by an event are represented by their combat entity.
     let armed = lobby
         .monsters
@@ -67,7 +72,7 @@ pub(crate) async fn request(
         .iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
-    let packets = nearby_packets(lobby, s.position, s.event_room)
+    let packets = nearby_packets(lobby, s.position, s.event_room, s.clan.id)
         .into_iter()
         .filter(|p| requested.contains(&u16::from_le_bytes([p[2], p[3]])))
         .collect::<Vec<_>>();
@@ -95,7 +100,7 @@ pub(crate) async fn refresh(
     if session.entity_region == Some(region) {
         return;
     }
-    let packets = nearby_packets(lobby, session.position, session.event_room);
+    let packets = nearby_packets(lobby, session.position, session.event_room, session.clan.id);
     let current: HashSet<_> = packets
         .iter()
         .map(|p| u16::from_le_bytes([p[2], p[3]]))
@@ -156,7 +161,7 @@ pub(crate) fn event_packet(
             return lobby
                 .monsters
                 .as_ref()?
-                .nearby_spawns(s.position, s.event_room)
+                .nearby_spawns_for(s.position, s.event_room, s.clan.id)
                 .into_iter()
                 .find(|p| u16::from_le_bytes([p[2], p[3]]) == id);
         }
@@ -164,6 +169,9 @@ pub(crate) fn event_packet(
     }
     event_visible(event, lobby, s).then(|| {
         let mut packet = event.packet.clone();
+        if let Some(world) = lobby.monsters.as_ref() {
+            world.personalize_spawn(&mut packet, s.clan.id);
+        }
         // Damage is already authoritative. Avoid a second client-side smoothing
         // delay for nearby observers. Native TargetHP logs its delta as local
         // damage, so only the credited character receives their own delta.

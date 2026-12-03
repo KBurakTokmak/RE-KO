@@ -1076,6 +1076,71 @@ pub(crate) fn hit_player(
     })
 }
 
+/// Known 1453 server share of curses a Curse Refraction holder sends back.
+const CURSE_REFLECT_PERCENT: u32 = 25;
+
+enum CurseOutcome {
+    Applied(Box<(skills::State, combat::Stats, bool)>),
+    Blocked,
+    Reflect,
+}
+
+/// Writes one curse into `victim`'s save. Counter Curse blocks it; Curse
+/// Refraction blocks it too, but when `reflect_roll` (0-99) falls below the
+/// reflect share and reflection is allowed the caller must send it back.
+#[allow(clippy::too_many_arguments)]
+fn apply_curse(
+    lobby: &Lobby,
+    db: &mut rusqlite::Connection,
+    victim: &crate::social::Player,
+    category: u8,
+    skill_id: u32,
+    duration_ms: u64,
+    now: u64,
+    reflect_roll: Option<u32>,
+) -> anyhow::Result<CurseOutcome> {
+    let tx = db.transaction()?;
+    let mut next = skills::load(&tx, &victim.account, victim.s.character.slot)?;
+    if next.hp == 0 {
+        anyhow::bail!("The target is dead.");
+    }
+    if next.buffs.get(&30).is_some_and(|b| now < b.until)
+        && reflect_roll.is_some_and(|roll| roll < CURSE_REFLECT_PERCENT)
+    {
+        return Ok(CurseOutcome::Reflect);
+    }
+    if next.buffs.get(&29).is_some_and(|b| now < b.until)
+        || next.buffs.get(&30).is_some_and(|b| now < b.until)
+    {
+        return Ok(CurseOutcome::Blocked);
+    }
+    crate::travel::suspend_scroll_for_debuff(&mut next, category, now, lobby.skills.as_ref());
+    next.buffs.insert(
+        category,
+        skills::Buff {
+            skill: skill_id,
+            until: now + duration_ms,
+        },
+    );
+    let stealth_broken = category == 26 && next.buffs.remove(&91).is_some();
+    let stats = utility::effective(
+        &victim.s,
+        &next,
+        lobby.skills.as_ref(),
+        lobby.combat.as_ref(),
+    );
+    if matches!(category, 1 | 7) {
+        next.set_limits(stats.hp, stats.mp);
+    }
+    skills::save_in(&tx, &victim.account, victim.s.character.slot, &next)?;
+    tx.commit()?;
+    Ok(CurseOutcome::Applied(Box::new((
+        next,
+        stats,
+        stealth_broken,
+    ))))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn curse_player(
     lobby: &Lobby,
@@ -1086,6 +1151,39 @@ pub(crate) fn curse_player(
     category: u8,
     skill_id: u32,
     duration_ms: u64,
+    charge: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut seed = skills::now_ms() ^ (u64::from(target_id) << 32) ^ u64::from(caster.player_id);
+    let roll = next_rand(&mut seed, 99);
+    curse_player_roll(
+        lobby,
+        caster,
+        target_id,
+        origin,
+        range,
+        category,
+        skill_id,
+        duration_ms,
+        roll,
+        charge,
+    )
+}
+
+/// `reflect_roll` is the 0-99 Curse Refraction roll: known 1453 server
+/// behavior reflects the whole curse onto the caster 25% of the time and blocks
+/// it otherwise. A caster protected by Counter Curse or Curse Refraction blocks
+/// the reflected curse, so it is never reflected twice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn curse_player_roll(
+    lobby: &Lobby,
+    caster: &Session,
+    target_id: u16,
+    origin: Position,
+    range: f32,
+    category: u8,
+    skill_id: u32,
+    duration_ms: u64,
+    reflect_roll: u32,
     charge: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     if !is_player_id(target_id) {
@@ -1117,49 +1215,44 @@ pub(crate) fn curse_player(
     if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target_player.s) {
         return Err("You cannot curse this player here.");
     }
-    let result = (|| -> anyhow::Result<Option<(skills::State, combat::Stats, bool)>> {
-        let tx = db.transaction()?;
-        let mut next = skills::load(&tx, &target_player.account, target_player.s.character.slot)?;
-        if next.hp == 0 {
-            anyhow::bail!("The target is dead.");
-        }
-        if next.buffs.get(&29).is_some_and(|b| now < b.until)
-            || next.buffs.get(&30).is_some_and(|b| now < b.until)
-        {
-            return Ok(None);
-        }
-        crate::travel::suspend_scroll_for_debuff(&mut next, category, now, lobby.skills.as_ref());
-        next.buffs.insert(
+    let mut victim_id = target_id;
+    let mut victim = target_player;
+    let mut result = apply_curse(
+        lobby,
+        &mut db,
+        &victim,
+        category,
+        skill_id,
+        duration_ms,
+        now,
+        Some(reflect_roll),
+    );
+    if matches!(result, Ok(CurseOutcome::Reflect)) {
+        // The caster becomes the target; a protected caster just blocks it.
+        let Some(own) = hub.players.get(&caster.player_id).cloned() else {
+            return Ok(());
+        };
+        victim_id = caster.player_id;
+        victim = own;
+        result = apply_curse(
+            lobby,
+            &mut db,
+            &victim,
             category,
-            skills::Buff {
-                skill: skill_id,
-                until: now + duration_ms,
-            },
+            skill_id,
+            duration_ms,
+            now,
+            None,
         );
-        let stealth_broken = category == 26 && next.buffs.remove(&91).is_some();
-        let stats = utility::effective(
-            &target_player.s,
-            &next,
-            lobby.skills.as_ref(),
-            lobby.combat.as_ref(),
-        );
-        if matches!(category, 1 | 7) {
-            next.set_limits(stats.hp, stats.mp);
-        }
-        skills::save_in(
-            &tx,
-            &target_player.account,
-            target_player.s.character.slot,
-            &next,
-        )?;
-        tx.commit()?;
-        Ok(Some((next, stats, stealth_broken)))
-    })();
+    }
 
     let Ok(applied) = result else {
         return Err("Unable to apply curse.");
     };
-    if let Some((next, stats, stealth_broken)) = applied {
+    if let CurseOutcome::Applied(applied) = applied {
+        let (next, stats, stealth_broken) = *applied;
+        let target_id = victim_id;
+        let target_player = victim;
         hub.skill_refresh.insert(target_id);
         if let Some(p) = hub.players.get_mut(&target_id) {
             p.s.skills = next.clone();
@@ -1497,6 +1590,81 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn curse_refraction_reflects_a_quarter_of_curses_and_blocks_the_rest() {
+        let lobby = test_lobby();
+        let a = spawn(&lobby, "ca", "CurseCaster", 1, 71, 5000, 5000);
+        let b = spawn(&lobby, "cb", "CurseHolder", 2, 71, 5005, 5000);
+        let protect = |account: &str, id: u16, category: u8| {
+            let db = lobby.db.lock().unwrap();
+            let mut state = skills::load(&db, account, 0).unwrap();
+            state.buffs.insert(
+                category,
+                skills::Buff {
+                    skill: 112688,
+                    until: skills::now_ms() + 60_000,
+                },
+            );
+            skills::save(&db, account, 0, &state).unwrap();
+            lobby
+                .social
+                .lock()
+                .unwrap()
+                .players
+                .get_mut(&id)
+                .unwrap()
+                .s
+                .skills = state;
+        };
+        let has = |account: &str, category: u8| {
+            let db = lobby.db.lock().unwrap();
+            skills::load(&db, account, 0)
+                .unwrap()
+                .buffs
+                .contains_key(&category)
+        };
+        protect("cb", b.player_id, 30);
+        let cast = |roll: u32| {
+            curse_player_roll(
+                &lobby,
+                &a,
+                b.player_id,
+                a.position,
+                10.0,
+                2,
+                112703,
+                5000,
+                roll,
+                || Ok(()),
+            )
+            .unwrap();
+        };
+        // Roll 25-99: blocked, nothing lands on either side.
+        cast(25);
+        assert!(!has("cb", 2) && !has("ca", 2));
+        // Roll 0-24: the whole curse lands on the caster, not the holder.
+        cast(24);
+        assert!(has("ca", 2) && !has("cb", 2));
+        assert!(
+            lobby.social.lock().unwrap().players[&a.player_id]
+                .s
+                .skills
+                .buffs
+                .contains_key(&2)
+        );
+        // A caster holding Curse Refraction (or Counter Curse) blocks the
+        // reflected curse: never reflected twice.
+        {
+            let db = lobby.db.lock().unwrap();
+            let mut state = skills::load(&db, "ca", 0).unwrap();
+            state.buffs.clear();
+            skills::save(&db, "ca", 0, &state).unwrap();
+        }
+        protect("ca", a.player_id, 30);
+        cast(0);
+        assert!(!has("ca", 2) && !has("cb", 2));
     }
 
     #[test]

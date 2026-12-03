@@ -321,6 +321,13 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
             Action::DelosReposition { owner } => delos_reposition(lobby, owner),
             Action::DelosAbility { battle } => {
                 delos_ability(lobby, battle);
+                if !battle {
+                    // The siege is over: the next one needs fresh applications.
+                    crate::siege_registration::reset(&lobby.db.lock().unwrap());
+                    if let Some(world) = lobby.monsters.as_ref() {
+                        world.set_siege_registered(None);
+                    }
+                }
                 Ok(())
             }
             Action::Operator(text) => {
@@ -966,6 +973,10 @@ fn spawn_artifact(lobby: &Lobby, owner: u16) -> anyhow::Result<()> {
         move_type: 0,
         route: None,
     };
+    // Only registered clans (and nobody from the owner clan) may damage it.
+    world.set_siege_registered(Some(crate::siege_registration::registered(
+        &lobby.db.lock().unwrap(),
+    )));
     // The artifact is a Delos map object; NPC_Looks has no model for it.
     let id = world.summon_with(
         spawn,

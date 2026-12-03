@@ -169,15 +169,34 @@ Authority is re-checked in the database on every request; the keeper must be the
 open, nearby NPC. The dungeon fee is refused (RE-KO has no dungeon). Treasury
 funds stay with the castle across ownership changes, as in 1453.
 
-**Not implemented.** Registration: the native client has the Arendil menu, petition
-and schedule dialogs and fee/period texts, but the known 1453 server only serves
-read-only schedule/defender/challenger views and never handles an application, so
-the war runs on schedule for any clan. Artifact recapture: the 1453 artifact is a
+**Registration** (`siege_registration.rs`, table `castle_siege_registration`,
+decoded from the native client; the known 1453 server never answers these
+requests). Arendil (Moradon, type 44) opens the menu with `[6D,3,7]`. Requests:
+`[6D,3,2]` schedule, `[6D,3,3|4]` challenger list (the type 4 reply also opens
+the petition window), `[6D,3,5]` defenders, `[6D,3,1,1]` apply. Replies are
+`[6D,3,kind,code:i16,..]`; apply answers `[6D,3,1,code]` with 1, or -5 not in a
+clan, -4 closed or already listed or list full (20), -3 not the chief, -2 castle
+owner, -1 fewer than 1,000,000 Coins (native dialog text; paid and kept). Lists
+are `count:u8, (name_len, name, nation, members)..` plus, for challengers,
+`signed_up, chosen, fee:u32, start_day, hour, minute, end_day` (days Sunday=1;
+the client fixes the end at 24:00). Applications are open Monday to Saturday,
+the list resets when the siege ends or is stopped, and while it runs only
+registered clans other than the owner can damage the artifact (a GM-placed
+artifact has no list and is open to all clans). The menu's "Challenger" button
+only closes the menu in the native client and "Assault" sends `[6D,3,3]`; the
+schedule war-type byte (1 = Castle Siege War) is unconfirmed, and no cancel
+packet exists in the client. The 1453 "6 chosen by clan ranking" is not
+modelled.
+
+**Not implemented.** Artifact recapture: the 1453 artifact is a
 one-off map NPC with no respawn and the one-capture rule above is owner-confirmed;
 a respawn with the new owner restriction would enable it if the owner wants it.
-Artifact visibility: known 1453 behavior sends the artifact's nation per viewer (3
-for the owner clan or alliance, 0 for everyone else); RE-KO sends 3 to everyone and
-restricts damage server-side, so the native client's targeting of it is unverified.
+Artifact visibility follows known 1453 behavior: spawn records carry nation 3 for
+viewers in the owner clan and 0 for everyone else (alliances do not exist here),
+built per viewer for region, detail and broadcast spawns; damage stays
+restricted server-side. A viewer who changes clan keeps the old nation until the
+next region refresh. Whether the native client then targets it is an in-game
+check.
 
 ## Border Defence War (zone 84)
 

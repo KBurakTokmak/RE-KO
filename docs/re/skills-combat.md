@@ -12,7 +12,7 @@ are `magic.rs`, `archery.rs`, `mage.rs`, `priest.rs`, `utility.rs` and `skills.r
 | Rogue | Melee damage, percentage drains, Sprint/Swift/Light Feet, party Wolf, friendly buffs, stealth, multi-arrow volleys, poison/elemental arrows, healing/armor/AP/resistance/cures | Full detection/PvP effects, Illusion/Concentration and displacement effects |
 | Warrior | Physical skills, Blooding/periodic recovery, HP Booster, stat/AC/speed buffs, MP absorption, supported defense/master passives | Retail-only taunt/AI details beyond the known 1453 table damage |
 | Mage | Elemental/AoE/staff damage, NPC lightning stun, self/friendly buffs, transport, bounded player drains/control and NPC reactive armor | Full player damage, exact retail freeze/slow chances, bind points and terrain collision |
-| Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP/attack-power/attack-speed curses, player curses in PvP zones, Elysian Web, monster sleep, priest-paid resurrection | Curse Refraction reflection (block only), curse success rolls |
+| Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP/attack-power/attack-speed curses, player curses in PvP zones, Elysian Web, monster sleep, priest-paid resurrection | Monster-cast curse reflection (still blocked), curse success rolls (1453 rolls none) |
 
 Mage cast state and paid projectile tickets have separate lifetimes. After
 launch, another skill may cast and resolve while the older projectile travels.
@@ -607,9 +607,16 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   Confusion on a monster is accepted but has no effect: known 1453 behavior
   applies the stat buff to players only. Elysian Web (cat 27, moral 11) is an
   area friendly buff giving 70% of magic damage (ExpPct) in PvP and from monster
-  spells; it needs a Stone of Priest. Not done: Curse Refraction's 25% reflection
-  (it blocks like Counter Curse) and the 50% `SuccessRate` roll, which no other
-  RE-KO skill rolls. Sleep (Type 7) has no known 1453 player effect.
+  spells; it needs a Stone of Priest. Curse Refraction (cat 30) follows known
+  1453 server behavior for every hostile Type 4 curse on a player: 25% of
+  casts reflect the whole curse (same skill and duration) onto the caster, the
+  rest are blocked. A caster holding Counter Curse or Curse Refraction blocks
+  the reflected curse, so it is never reflected twice. The 1453 server's own
+  comment calls the 25% a guess. Not done: a monster's spell on a Curse
+  Refraction holder is blocked, never reflected onto the monster (monsters
+  have no matching modifiers for most player debuffs); curse `SuccessRate`
+  (the 1453 server rolls it only for lightning stuns, never for Type 4 curses,
+  so priest curses always land). Sleep (Type 7) has no known 1453 player effect.
 - **Scroll persistence:** Item-backed Type 4 scrolls survive PvP death/respawn
   and are suspended (`category + 100`) under same-category debuffs, then
   automatically reinstated with remaining duration on expiry or cure.

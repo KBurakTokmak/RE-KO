@@ -90,6 +90,7 @@ mod resources;
 #[cfg(test)]
 mod rogue_tests;
 mod shops;
+mod siege_registration;
 mod skills;
 mod social;
 mod starter;

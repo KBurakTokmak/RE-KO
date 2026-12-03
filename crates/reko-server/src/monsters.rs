@@ -87,9 +87,20 @@ const SUMMON_ID_REUSE_MS: u64 = 10_000;
 /// Nation, clan and event room of an online attacker.
 type Attacker = (u8, u16, u16);
 
-fn permits(restriction: Option<Restriction>, attacker: Option<Attacker>) -> bool {
+/// `registered` is the siege registration snapshot: when present, a clan
+/// restriction also needs the attacker's clan on it.
+fn permits(
+    restriction: Option<Restriction>,
+    attacker: Option<Attacker>,
+    registered: Option<&[u16]>,
+) -> bool {
     match restriction {
         None => true,
+        Some(Restriction::Clan { owner }) if registered.is_some() => {
+            attacker.is_some_and(|(_, clan, _)| {
+                clan != 0 && clan != owner && registered.is_some_and(|list| list.contains(&clan))
+            })
+        }
         Some(Restriction::Nation(nation)) => attacker.is_some_and(|(n, _, _)| n != nation),
         Some(Restriction::Clan { owner }) => {
             attacker.is_some_and(|(_, clan, _)| clan != 0 && clan != owner)
@@ -683,6 +694,7 @@ mod tests {
             event_deaths: Mutex::new(Vec::new()),
             armed: Mutex::new(std::collections::HashSet::new()),
             restricted: std::sync::atomic::AtomicUsize::new(0),
+            siege_registered: Mutex::new(None),
         };
         let attack = || Attack {
             position: Position {
@@ -1073,6 +1085,20 @@ impl Mob {
         p.push(definition.map_or(0, |s| s.direction));
         p
     }
+    /// Spawn record for one viewer. Known 1453 server behavior sends the siege
+    /// artifact's nation per viewer: 3 for the owner clan, 0 for everyone else.
+    fn spawn_for(&self, viewer_clan: u16) -> Vec<u8> {
+        let mut p = self.spawn();
+        if let Some(Restriction::Clan { owner }) = self.event.restriction {
+            let at = 18 + usize::from(p[17]);
+            p[at] = if viewer_clan != 0 && viewer_clan == owner {
+                3
+            } else {
+                0
+            };
+        }
+        p
+    }
     fn respawn_delay(&self) -> u64 {
         self.definition.as_ref().map_or(1000, |s| s.respawn_ms)
     }
@@ -1148,6 +1174,8 @@ pub(crate) struct World {
     armed: Mutex<std::collections::HashSet<u16>>,
     /// Count of restricted or capturable entities; zero skips attacker lookups.
     restricted: std::sync::atomic::AtomicUsize,
+    /// Clans registered for the running siege; `None` means no registration rule.
+    siege_registered: Mutex<Option<Vec<u16>>>,
 }
 
 #[derive(Debug)]
@@ -1303,7 +1331,11 @@ impl World {
         if mob.position.zone != position.zone || mob.hp == 0 || !self.affectable(mob, nation) {
             return Err("The target is unavailable.");
         }
-        if !permits(mob.event.restriction, attacker) {
+        if !permits(
+            mob.event.restriction,
+            attacker,
+            self.siege_registered.lock().unwrap().as_deref(),
+        ) {
             return Err("You cannot attack this target.");
         }
         if f32::from(mob.position.x.abs_diff(position.x))
@@ -1507,6 +1539,7 @@ impl World {
             event_deaths: Mutex::new(Vec::new()),
             armed: Mutex::new(std::collections::HashSet::new()),
             restricted: std::sync::atomic::AtomicUsize::new(0),
+            siege_registered: Mutex::new(None),
         })
     }
 
@@ -1845,7 +1878,12 @@ impl World {
 
     /// Living entities in view of `position`; Border Defence War entities
     /// only for viewers of their `room` (see [`crate::events::room_visible`]).
+    #[cfg(test)]
     pub fn nearby_spawns(&self, position: Position, room: u16) -> Vec<Vec<u8>> {
+        self.nearby_spawns_for(position, room, 0)
+    }
+    /// [`Self::nearby_spawns`] with per-viewer clan-restricted entity nations.
+    pub fn nearby_spawns_for(&self, position: Position, room: u16, clan: u16) -> Vec<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
         let mut mobs: Vec<_> = inner
             .mobs
@@ -1857,7 +1895,20 @@ impl World {
             })
             .collect();
         mobs.sort_by_key(|m| m.id);
-        mobs.into_iter().map(Mob::spawn).collect()
+        mobs.into_iter().map(|m| m.spawn_for(clan)).collect()
+    }
+    /// Rewrites a broadcast spawn record (`0x0A 01`) for one viewer.
+    pub(crate) fn personalize_spawn(&self, packet: &mut [u8], clan: u16) {
+        if packet.len() < 20 || packet[..2] != [0x0a, 1] {
+            return;
+        }
+        let id = u16::from_le_bytes([packet[2], packet[3]]);
+        if let Some(mob) = self.inner.lock().unwrap().mobs.get(&id) {
+            let personal = mob.spawn_for(clan);
+            if personal.len() == packet.len() {
+                packet.copy_from_slice(&personal);
+            }
+        }
     }
     pub fn visible_from(&self, id: u16, position: Position, room: u16) -> bool {
         self.inner.lock().unwrap().mobs.get(&id).is_some_and(|m| {
@@ -2087,7 +2138,11 @@ impl World {
         if mob.position.zone != position.zone || mob.hp == 0 || !self.affectable(mob, nation) {
             return Err("The target is unavailable.");
         }
-        if !permits(mob.event.restriction, attacker) {
+        if !permits(
+            mob.event.restriction,
+            attacker,
+            self.siege_registered.lock().unwrap().as_deref(),
+        ) {
             return Err("You cannot attack this target.");
         }
         if mob.event.tag.is_some()
@@ -2240,6 +2295,10 @@ impl World {
             dead,
             wear: amount,
         })
+    }
+    /// Sets the clans allowed to damage the siege artifact (`None` lifts the rule).
+    pub(crate) fn set_siege_registered(&self, clans: Option<Vec<u16>>) {
+        *self.siege_registered.lock().unwrap() = clans;
     }
     pub(crate) fn suppression_deadline(&self, zone: u8) -> Option<u64> {
         self.suppression.lock().unwrap().deadline(zone)

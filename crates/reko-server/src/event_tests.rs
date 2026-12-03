@@ -1167,6 +1167,19 @@ fn armed_war_npcs_respect_nation_and_monuments_change_hands() {
             false,
         )
         .unwrap();
+    // Per-viewer nation: 3 only for the owner clan, 0 for everyone else.
+    let nation_for = |clan: u16| {
+        let p = world
+            .nearby_spawns_for(spawn(0, 3, 64).position, 0, clan)
+            .into_iter()
+            .find(|p| u16::from_le_bytes([p[2], p[3]]) == id)
+            .unwrap();
+        let mut viewed = p.clone();
+        world.personalize_spawn(&mut viewed, clan);
+        assert_eq!(viewed, p, "broadcast spawns match the per-viewer record");
+        p[18 + usize::from(p[17])]
+    };
+    assert_eq!((nation_for(5), nation_for(6), nation_for(0)), (3, 0, 0));
     assert!(
         world
             .hit_owned(id, strike(), Some("keeperk"), || Ok(()))
@@ -1183,6 +1196,15 @@ fn armed_war_npcs_respect_nation_and_monuments_change_hands() {
     );
     elmo.clan.id = 6;
     lobby.social.lock().unwrap().synchronize("keepere", &elmo);
+    // With a registration list only the registered clans may damage it.
+    world.set_siege_registered(Some(vec![7]));
+    assert!(
+        world
+            .hit_owned(id, strike(), Some("keepere"), || Ok(()))
+            .is_err(),
+        "unregistered clan"
+    );
+    world.set_siege_registered(Some(vec![7, 6]));
     assert!(
         world
             .hit_owned(id, strike(), Some("keepere"), || Ok(()))

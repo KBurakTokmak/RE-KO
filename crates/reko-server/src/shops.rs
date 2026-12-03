@@ -463,6 +463,12 @@ pub(crate) async fn handle(
                 }
                 return;
             }
+            if merchant.kind == 44 && merchant.zone() == crate::events::MORADON {
+                if let Some(open) = crate::siege_registration::open(lobby, session, id) {
+                    super::send_response(sock, peer, &None, &open, "SIEGE_NPC_OPEN").await;
+                }
+                return;
+            }
             if matches!(merchant.kind, 21 | 22) {
                 session.merchant = Some(id);
                 let mut p = vec![if merchant.kind == 22 { 0x3a } else { 0x25 }];

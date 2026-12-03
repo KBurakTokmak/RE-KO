@@ -30,6 +30,7 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
     crate::quests::initialize(db)?;
     crate::event_runtime::initialize(db)?;
     crate::castle_tax::initialize(db)?;
+    crate::siege_registration::initialize(db)?;
     crate::death::initialize(db)?;
     crate::bind::initialize(db)?;
     crate::np_ranks::initialize(db)?;
