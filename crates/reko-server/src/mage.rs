@@ -370,7 +370,6 @@ async fn execute(
                     || Ok(()),
                 ) {
                     hits.push((id, drained));
-                    wear = wear.max(drained);
                 }
             } else if let Ok(hit) = crate::pvp::hit_player(
                 lobby,
@@ -403,7 +402,6 @@ async fn execute(
                 },
             )?;
             hits.push((target, drained));
-            wear = wear.max(drained);
         } else {
             let hit = crate::pvp::hit_player(
                 lobby,
