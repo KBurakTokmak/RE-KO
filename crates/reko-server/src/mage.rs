@@ -348,10 +348,11 @@ async fn execute(
             session.character.nation(),
             session.event_room,
         ) {
-            if let Ok(hit) = world.hit_owned(
+            if let Ok(hit) = world.hit_owned_elemental(
                 id,
                 make_attack(center, (radius - 2.0).max(0.0)),
                 Some(&session.character.name),
+                session.combat.elemental,
                 || Ok(()),
             ) {
                 hits.push((id, hit.damage));
@@ -422,10 +423,11 @@ async fn execute(
             wear = wear.max(hit.wear);
         }
     } else {
-        let hit = world.hit_owned(
+        let hit = world.hit_owned_elemental(
             target,
             make_attack(origin, f32::from(spell.range)),
             Some(&session.character.name),
+            session.combat.elemental,
             || {
                 if !launched {
                     paid = Some(pay(lobby, account, session, spell)?);

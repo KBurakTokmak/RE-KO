@@ -263,7 +263,13 @@ pub(crate) async fn handle(
         .map(|h| (h.damage, h.wear))
     } else {
         world
-            .hit_owned(target, attack, Some(&session.character.name), || Ok(()))
+            .hit_owned_elemental(
+                target,
+                attack,
+                Some(&session.character.name),
+                session.combat.elemental,
+                || Ok(()),
+            )
             .map(|h| (h.damage, h.wear))
     };
     match result {

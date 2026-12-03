@@ -450,7 +450,7 @@ Supplementary2086 magic damage at00940640 uses charisma/186,
 230/(resistance+250),0.85base+0.30random, the charisma-above86 bonus and staff
 contribution0.8*staffDamage+trunc(staffDamage*level/60). Non-mages use reference
 magic power60. Do not claim these supplementary formulas prove untouched1453
-retail equivalence. The supplied server discards its weather damage adjustment. Full elemental equipment effects remain incomplete.
+retail equivalence. The supplied server discards its weather damage adjustment.
 
 Known 1453 `ItemWoreOut(ATTACK)` runs only for a landed basic attack (and
 mining): it wears equipped non-shield weapons by trunc(sqrt(damage/10)) against
@@ -487,6 +487,26 @@ a bucket. Monster melee, PvP basic hits, weapon wear, Armor Break rolls, Magic
 Hammer and (owner rule; 1453 sends nothing here) NPC repair all broadcast the
 change, so repair restores the normal look. The owner's client already reads
 its own durability from `0x38`.
+
+### Equipment elemental and mirror bonuses
+
+Known 1453 `SetSlotItemValue` stores each equipped item's FireDamage,
+IceDamage, LightningDamage, PoisonDamage and MirrorDamage; client Item_Ext
+zero-based columns 21..24 and 28 match the item table (checked against
+Dagger(+1) variants and a shield). `GetMagicDamage` adds each element as
+`amount - amount * min(resistance, 200) / 200` to the hit, using the target's
+matching resistance (fire, cold, lightning, poison). RE-KO sums the equipped
+values in `combat::Stats` (`elemental`, `mirror`) and adds the bonus to landed
+physical hits, archery and staff (non-raw) skill hits on monsters
+(`monsters.rs`) and players (`pvp.rs`; before the PvP halving). The supplied
+server also adds it on a missed basic hit; RE-KO does not. Mirror returns that
+percent of the damage taken to the attacker: player attackers (added to the
+Mage Armor reflection; a reflection kill uses the same kill credit as Mage
+Armor) and monsters via `World::reflect_flat`. The supplied server applies the
+mirror to the wearer's own hits (an apparent bug); RE-KO follows the item
+description. Item tables have no XP bonus column: 1453 XP bonuses come only
+from set items (`SET_ITEM`, not modelled here) and buffs; Valkyrie costumes
+keep their own monster EXP bonus.
 
 ## Recovery
 

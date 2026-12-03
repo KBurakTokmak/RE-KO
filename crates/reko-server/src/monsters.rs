@@ -389,6 +389,38 @@ mod tests {
     }
 
     #[test]
+    fn equipped_elemental_bonus_adds_to_monster_hits() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        let world = World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let p = world.inner.lock().unwrap().mobs[&12000].position;
+        let attack = Attack {
+            position: p,
+            range: 5.0,
+            attack: 1,
+            percent: 100,
+            extra: 0,
+            skill: true,
+            drain_percent: 0,
+            arrow: false,
+            penetrate: false,
+            magic: None,
+        };
+        let hp = world.inner.lock().unwrap().mobs[&12000].hp;
+        let hit = world
+            .hit_owned_elemental(12000, attack, Some("Elem"), [40, 0, 0, 0], || Ok(()))
+            .unwrap();
+        let resist = world.inner.lock().unwrap().mobs[&12000].resistance(1);
+        let bonus = crate::combat::elemental_bonus([40, 0, 0, 0], [resist, 0, 0, 0]);
+        assert!(hit.damage >= bonus.min(hp), "{} {bonus}", hit.damage);
+    }
+
+    #[test]
     fn natural_boss_melee_and_dot_death_use_one_timer_and_manual_summons_do_not() {
         let game = reko_common::game_dir();
         if !game.join("Data/NPC_Looks.tbl").exists() {
@@ -1828,6 +1860,17 @@ impl World {
         };
         let reflected = ((230 * u32::from(amount) / (u32::from(resistance) + 250)) / 100 * 25)
             .min(32767) as u16;
+        self.reflect_flat(id, position, reflected, owner)
+    }
+
+    /// Unreduced reflected damage (equipment mirror) from player `owner`.
+    pub(crate) fn reflect_flat(
+        &self,
+        id: u16,
+        position: Position,
+        reflected: u16,
+        owner: &str,
+    ) -> Result<Hit, &'static str> {
         self.hit_owned(
             id,
             Attack {
@@ -1917,7 +1960,18 @@ impl World {
         owner: Option<&str>,
         pay: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Hit, &'static str> {
-        self.hit_with_body(id, attack, owner, pay, None, None)
+        self.hit_with_body(id, attack, owner, pay, None, None, [0; 4])
+    }
+    /// Like `hit_owned`, adding the attacker's equipped elemental bonus damage.
+    pub(crate) fn hit_owned_elemental(
+        &self,
+        id: u16,
+        attack: Attack,
+        owner: Option<&str>,
+        elemental: [u16; 4],
+        pay: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<Hit, &'static str> {
+        self.hit_with_body(id, attack, owner, pay, None, None, elemental)
     }
     #[cfg(test)]
     pub(crate) fn hit_basic_owned(
@@ -1928,7 +1982,7 @@ impl World {
         race: u8,
         pay: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Hit, &'static str> {
-        self.hit_with_body(id, attack, owner, pay, Some((race, None)), None)
+        self.hit_with_body(id, attack, owner, pay, Some((race, None)), None, [0; 4])
     }
     pub(crate) fn hit_session_owned(
         &self,
@@ -1949,8 +2003,10 @@ impl World {
                 None
             },
             Some(&s.movement),
+            s.combat.elemental,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn hit_with_body(
         &self,
         id: u16,
@@ -1959,6 +2015,7 @@ impl World {
         pay: impl FnOnce() -> Result<(), &'static str>,
         race: Option<(u8, Option<u32>)>,
         motion: Option<&crate::movement::Validator>,
+        elemental: [u16; 4],
     ) -> Result<Hit, &'static str> {
         let Attack {
             position,
@@ -2056,6 +2113,23 @@ impl World {
             }
         });
         let amount = amount.saturating_add(u32::from(magic_damage));
+        // Known 1453 equipment elemental bonus, reduced by the monster's
+        // matching resistance; physical hits and staff (non-raw) magic only.
+        let amount = if drain_percent == 0
+            && (attack > 0 || magic.is_some_and(|m| !m.raw_first && m.first > 0))
+        {
+            amount.saturating_add(crate::combat::elemental_bonus(
+                elemental,
+                [
+                    mob.resistance(1),
+                    mob.resistance(2),
+                    mob.resistance(3),
+                    mob.resistance(6),
+                ],
+            ))
+        } else {
+            amount
+        };
         let damage = if drain_percent > 0 {
             amount
         } else {

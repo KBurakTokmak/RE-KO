@@ -149,6 +149,58 @@ mod tests {
     }
 
     #[test]
+    fn equipped_elemental_and_mirror_columns_match_the_item_table() {
+        let game = reko_common::game_dir();
+        let rules = Path::new("../../logs/reference-coefficients.csv");
+        let alternative = Path::new("logs/reference-coefficients.csv");
+        let rules = if rules.exists() { rules } else { alternative };
+        if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+            return;
+        }
+        let catalog = Catalog::load(&game, rules).unwrap();
+        let character = Character {
+            slot: 1,
+            name: "Elemental".into(),
+            race: 2,
+            class: 108,
+            face: 0,
+            hair: 0,
+            stats: [60, 150, 255, 50, 50],
+        };
+        let progress = Progress {
+            level: 80,
+            points: [0; 9],
+        };
+        // Dagger(+1) fire 8 / ice 8 / lightning 8 / poison 10; shield mirror 10.
+        for (id, expected, mirror) in [
+            (110110161, [8, 0, 0, 0], 0),
+            (110110171, [0, 8, 0, 0], 0),
+            (110110181, [0, 0, 8, 0], 0),
+            (110110041, [0, 0, 0, 10], 0),
+            (170110041, [0, 0, 0, 0], 10),
+        ] {
+            let mut gear = [Item::default(); 14];
+            gear[if id / 1000000 == 170 { 8 } else { 6 }] = Item {
+                id,
+                durability: 100,
+                count: 1,
+            };
+            let stats = catalog.calculate(&character, &progress, &gear).unwrap();
+            assert_eq!((stats.elemental, stats.mirror), (expected, mirror), "{id}");
+        }
+    }
+
+    #[test]
+    fn elemental_bonus_is_reduced_by_matching_resistance() {
+        assert_eq!(elemental_bonus([8, 0, 0, 10], [0; 4]), 18);
+        assert_eq!(elemental_bonus([100, 0, 0, 0], [50, 0, 0, 0]), 75);
+        assert_eq!(elemental_bonus([100, 0, 0, 0], [400, 0, 0, 0]), 0);
+        assert_eq!(elemental_bonus([0, 100, 0, 0], [200, 0, 0, 0]), 100);
+        assert_eq!(mirror_share(1000, 10), 100);
+        assert_eq!(mirror_share(1000, 300), 1000);
+    }
+
+    #[test]
     fn master_rogue_attributes_use_original_daggers_and_reference_coefficients() {
         let game = reko_common::game_dir();
         let rules = Path::new("../../logs/reference-coefficients.csv");
@@ -272,6 +324,10 @@ pub(crate) struct Stats {
     pub weapon_kind: u8,
     pub resistance: [u16; 6],
     pub bonus_stats: [u16; 5],
+    /// Equipped fire, ice, lightning and poison bonus damage per hit.
+    pub elemental: [u16; 4],
+    /// Equipped mirror (reflect) percent of damage taken.
+    pub mirror: u16,
 }
 
 impl Default for Stats {
@@ -290,8 +346,30 @@ impl Default for Stats {
             weapon_kind: 0,
             resistance: [0; 6],
             bonus_stats: [0; 5],
+            elemental: [0; 4],
+            mirror: 0,
         }
     }
+}
+
+/// Known 1453 `GetMagicDamage` item bonus: each equipped elemental amount
+/// is reduced by the target's matching resistance (capped at 200, halved).
+/// `resistance` is ordered fire, ice, lightning, poison.
+pub(crate) fn elemental_bonus(elemental: [u16; 4], resistance: [u16; 4]) -> u32 {
+    elemental
+        .iter()
+        .zip(resistance)
+        .map(|(&amount, resist)| {
+            let amount = u32::from(amount);
+            amount - amount * u32::from(resist).min(200) / 200
+        })
+        .sum()
+}
+
+/// Mirror share of `damage` returned to the attacker (known 1453: percent of
+/// the calculated damage).
+pub(crate) fn mirror_share(damage: u32, percent: u16) -> u16 {
+    (u64::from(damage) * u64::from(percent.min(100)) / 100).min(u64::from(u16::MAX)) as u16
 }
 
 #[derive(Clone, Copy, Default)]
@@ -565,6 +643,8 @@ impl Catalog {
         let mut item_hp = 0u32;
         let mut item_mp = 0u32;
         let mut resistance = [0u16; 6];
+        let mut elemental = [0u16; 4];
+        let mut mirror = 0u16;
         let mut accuracy = 100u32;
         let mut evasion = 100u32;
         for item in gear.iter().filter(|item| item.id != 0) {
@@ -579,6 +659,12 @@ impl Catalog {
                 item_mp += integer(extension, 36).max(0) as u32;
                 accuracy += integer(extension, 10).max(0) as u32;
                 evasion += integer(extension, 11).max(0) as u32;
+                // Item_Ext columns 21..24 are fire/ice/lightning/poison damage
+                // and 28 is mirror damage (known 1453 item-table order).
+                for (value, column) in elemental.iter_mut().zip(21..25) {
+                    *value = value.saturating_add(integer(extension, column).max(0) as u16);
+                }
+                mirror = mirror.saturating_add(integer(extension, 28).max(0) as u16);
                 // Wire order ends in curse/poison; Item_Ext ends in poison/curse.
                 for (value, column) in resistance.iter_mut().zip([37, 38, 39, 40, 42, 41]) {
                     *value = value.saturating_add(integer(extension, column).max(0) as u16);
@@ -677,6 +763,8 @@ impl Catalog {
             weapon_kind: kind,
             resistance,
             bonus_stats: bonuses,
+            elemental,
+            mirror,
         })
     }
 }

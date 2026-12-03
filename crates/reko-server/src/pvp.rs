@@ -469,6 +469,13 @@ fn compute_damage(
     }
     let now = skills::now_ms();
     let mut total = 0u32;
+    // Known 1453 equipment elemental bonus, reduced by the target's matching
+    // resistance (fire, ice, lightning, poison).
+    let resist = target.combat.resistance;
+    let elemental = crate::combat::elemental_bonus(
+        caster.combat.elemental,
+        [resist[0], resist[1], resist[2], resist[5]],
+    );
 
     if attack.attack > 0 {
         let ac = u32::from(target.combat.defence);
@@ -520,7 +527,8 @@ fn compute_damage(
                 };
             // Unit::GetDamage halves physical damage before ExecuteType1 adds its flat bonus.
             total = total
-                .saturating_add((phys / 2).max(1))
+                // The elemental bonus joins before the halving.
+                .saturating_add((phys.saturating_add(elemental) / 2).max(1))
                 .saturating_add(extra);
         }
     }
@@ -542,6 +550,7 @@ fn compute_damage(
             let mut raw = (0.85 * base as f32 + 0.30 * rand as f32) as u32;
             raw = raw.saturating_add(u32::from(magic.charisma.saturating_sub(86)));
             raw = raw.saturating_add(u32::from(magic.bonus));
+            raw = raw.saturating_add(elemental);
             // 1453 MagicInstance.cpp:2743-2744: PvP magic damage is divided by 3.
             (raw / 3).max(1)
         };
@@ -661,6 +670,7 @@ pub(crate) fn hit_player(
 
     struct ReflectOutcome {
         caster_next: skills::State,
+        armor: bool,
         damage: u32,
         dead: bool,
         experience: Option<Session>,
@@ -704,15 +714,24 @@ pub(crate) fn hit_player(
         let mana_changed = next.mana != before_mana;
         let stealth_broken = actual > 0 && next.buffs.remove(&91).is_some();
 
-        let mut reflected = if actual > 0 && next.buffs.get(&25).is_some_and(|b| now < b.until) {
+        // Equipment mirror returns a share of the damage taken; Mage Armor adds its flat hit.
+        let mirror = if actual > 0 {
+            crate::combat::mirror_share(actual, target_player.s.combat.mirror)
+        } else {
+            0
+        };
+        let armor = actual > 0 && next.buffs.get(&25).is_some_and(|b| now < b.until);
+        if armor {
             next.buffs.remove(&25);
+        }
+        let mut reflected = if armor || mirror > 0 {
             let mut caster_next = skills::load(&tx, attacker_account, caster.character.slot)?;
             if caster_next.hp > 0 {
                 // Owner requirement: Mage 75 Armor reflects flat unreduced 2000 damage in PvP.
                 const MAGE_ARMOR_FLAT_DAMAGE: u16 = 2000;
-                let caster_actual =
-                    u32::from(MAGE_ARMOR_FLAT_DAMAGE).min(u32::from(caster_next.hp));
-                caster_next.hp = caster_next.hp.saturating_sub(MAGE_ARMOR_FLAT_DAMAGE);
+                let reflect = if armor { MAGE_ARMOR_FLAT_DAMAGE } else { 0 }.saturating_add(mirror);
+                let caster_actual = u32::from(reflect).min(u32::from(caster_next.hp));
+                caster_next.hp = caster_next.hp.saturating_sub(reflect);
                 let caster_dead = caster_next.hp == 0;
                 let mut experience = None;
                 if caster_dead {
@@ -730,6 +749,7 @@ pub(crate) fn hit_player(
                 skills::save_in(&tx, attacker_account, caster.character.slot, &caster_next)?;
                 Some(ReflectOutcome {
                     caster_next,
+                    armor,
                     damage: caster_actual,
                     dead: caster_dead,
                     experience,
@@ -976,7 +996,9 @@ pub(crate) fn hit_player(
         crate::magic::visibility(lobby, &target_player.s, false);
     }
     if let Some(refl) = reflected {
-        hub.send(target_id, vec![0x31, 5, 25]);
+        if refl.armor {
+            hub.send(target_id, vec![0x31, 5, 25]);
+        }
         hub.skill_refresh.insert(caster.player_id);
         if let Some(p) = hub.players.get_mut(&caster.player_id) {
             p.s.skills = refl.caster_next.clone();
@@ -1577,6 +1599,107 @@ mod tests {
             .unwrap();
         credit_periodic_kill(&lobby, bk.player_id, "bv", &bv);
         assert_eq!((loyalty(&lobby, "bk"), loyalty(&lobby, "bv")), (316, 0));
+    }
+
+    fn poke(position: Position) -> monsters::Attack {
+        monsters::Attack {
+            position,
+            range: 20.0,
+            attack: 200,
+            percent: 100,
+            extra: 0,
+            skill: true,
+            drain_percent: 0,
+            arrow: true,
+            penetrate: false,
+            magic: None,
+        }
+    }
+
+    #[test]
+    fn equipment_mirror_reflects_a_share_and_a_reflection_kill_is_credited() {
+        let lobby = test_lobby();
+        let a = spawn(&lobby, "mratk", "MirrAttacker", 1, 71, 5000, 5000);
+        let b = spawn(&lobby, "mrdef", "MirrDefender", 2, 71, 5010, 5000);
+        {
+            let db = lobby.db.lock().unwrap();
+            let mut def_state = skills::load(&db, "mrdef", 0).unwrap();
+            def_state.max_hp = 30_000;
+            def_state.hp = 30_000;
+            skills::save(&db, "mrdef", 0, &def_state).unwrap();
+        }
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .players
+            .get_mut(&b.player_id)
+            .unwrap()
+            .s
+            .combat
+            .mirror = 10;
+        let hit = hit_player(
+            &lobby,
+            "mratk",
+            &a,
+            b.player_id,
+            poke(a.position),
+            false,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(hit.damage > 20 && !hit.dead);
+        let share = (hit.damage * 10 / 100) as u16;
+        assert_eq!(
+            skills::load(&lobby.db.lock().unwrap(), "mratk", 0)
+                .unwrap()
+                .hp,
+            500 - share
+        );
+        // A reflection kill is the mirror wearer's player kill.
+        {
+            let db = lobby.db.lock().unwrap();
+            let mut st = skills::load(&db, "mratk", 0).unwrap();
+            st.hp = 1;
+            skills::save(&db, "mratk", 0, &st).unwrap();
+        }
+        let hit = hit_player(
+            &lobby,
+            "mratk",
+            &a,
+            b.player_id,
+            poke(a.position),
+            false,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(hit.damage > 0);
+        let db = lobby.db.lock().unwrap();
+        assert_eq!(skills::load(&db, "mratk", 0).unwrap().hp, 0);
+        assert_eq!(quest_rewards::load(&db, "mrdef", 0).unwrap().loyalty, 364);
+    }
+
+    #[test]
+    fn equipment_elemental_bonus_is_resisted_and_halved_in_pvp() {
+        let lobby = test_lobby();
+        let mut a = spawn(&lobby, "elatk", "ElAttacker", 1, 71, 5000, 5000);
+        let mut b = spawn(&lobby, "eldef", "ElDefender", 2, 71, 5010, 5000);
+        let attack = poke(a.position);
+        let base = compute_damage(&a, &b, 500, &attack, &mut 7);
+        a.combat.elemental = [100, 0, 0, 40];
+        // 100 fire + 40 poison, halved with the physical hit.
+        let full = compute_damage(&a, &b, 500, &attack, &mut 7);
+        assert!(full.abs_diff(base + 70) <= 1, "{base} {full}");
+        // Fire resistance 100 halves the fire share: 50 + 40, halved.
+        b.combat.resistance = [100, 0, 0, 0, 0, 0];
+        let resisted = compute_damage(&a, &b, 500, &attack, &mut 7);
+        assert!(resisted.abs_diff(base + 45) <= 1, "{base} {resisted}");
+        // Poison resistance sits in the last wire slot.
+        b.combat.resistance = [0, 0, 0, 0, 0, 200];
+        let poisoned = compute_damage(&a, &b, 500, &attack, &mut 7);
+        assert!(poisoned.abs_diff(base + 50) <= 1, "{base} {poisoned}");
     }
 
     #[test]
