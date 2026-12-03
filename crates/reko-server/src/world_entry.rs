@@ -158,22 +158,10 @@ impl Session {
     /// `siege_battle` selects the Delos siege ability while the battle runs.
     pub fn zone_ability(&self, siege_battle: bool) -> [u8; 7] {
         // The client retains these flags until the server explicitly replaces them.
-        let [trade, hostility, talk, tariff] = match self.position.zone {
-            21 => [1, 0, 1, 10], // Moradon
-            30 => [
-                1,
-                crate::event_runtime::delos_hostility(siege_battle),
-                1,
-                10,
-            ], // Delos
-            31 | 87 | 92 => [0, 8, 0, 10], // PvP with neutral NPCs
-            32..=34 | 75 | 93 | 94 => [0, 8, 1, 10], // Abyss and neutral-NPC war zones
-            48 => [0, 0, 1, 10], // Arena
-            51..=53 | 55 => [1, 0, 1, 10], // Neutral arenas and Forgotten Temple
-            54 => [0, 7, 1, 10], // Caitharos Arena
-            _ => [0, 1, 0, 10],
-        };
-        [0x5e, 1, trade, hostility, talk, tariff, 0]
+        let zone = self.position.zone;
+        let ability = (zone == crate::events::DELOS)
+            .then(|| crate::event_runtime::delos_hostility(siege_battle));
+        crate::zone_rules::rule(zone).ability_packet(ability, 10)
     }
 
     pub fn my_info(&self, bootstrap: &Bootstrap) -> Vec<u8> {

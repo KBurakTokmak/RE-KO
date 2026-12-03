@@ -36,6 +36,9 @@ fn next_rand(seed: &mut u64, max: u32) -> u32 {
 
 pub(crate) fn in_safety_area(pos: Position, nation: u8) -> bool {
     let (x, z) = (pos.x, pos.z);
+    if !crate::zone_rules::rule(pos.zone).safe_areas {
+        return false;
+    }
     match pos.zone {
         challenge::ZONE_ARENA => challenge::in_arena_safety_area(pos),
         31 => {
@@ -70,29 +73,33 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
     {
         return false;
     }
-    match caster.position.zone {
-        challenge::ZONE_ARENA => {
+    use crate::zone_rules::Pvp;
+    match crate::zone_rules::rule(caster.position.zone).pvp {
+        Pvp::None => false,
+        Pvp::Everyone => {
             let same_party = hub
                 .party(caster.player_id)
                 .is_some_and(|p| hub.party(target.player_id) == Some(p));
             let same_clan = caster.clan.id != 0 && caster.clan.id == target.clan.id;
             !same_party && !same_clan
         }
-        31 | 61..=69 | 71 | 72 => caster.character.nation() != target.character.nation(),
-        // Invaded homeland after a lost nation war.
-        1 | 2 if hub.events.gates.invasion == Some(caster.position.zone) => {
-            caster.character.nation() != target.character.nation()
-        }
-        // Castle Siege battle: members of different clans fight in Delos.
-        crate::events::DELOS if hub.events.gates.siege_battle() => {
-            caster.clan.id != 0 && target.clan.id != 0 && caster.clan.id != target.clan.id
-        }
-        // Border Defence War: the other nation inside the same fighting room.
-        crate::events::BDW_ZONE => {
-            hub.events.gates.bdw_fighting(caster.event_room)
+        Pvp::OtherNation => caster.character.nation() != target.character.nation(),
+        Pvp::OtherNationInvasion => {
+            hub.events.gates.invasion == Some(caster.position.zone)
                 && caster.character.nation() != target.character.nation()
         }
-        _ => false,
+        Pvp::Runtime => match caster.position.zone {
+            // Castle Siege battle: members of different clans fight in Delos.
+            crate::events::DELOS if hub.events.gates.siege_battle() => {
+                caster.clan.id != 0 && target.clan.id != 0 && caster.clan.id != target.clan.id
+            }
+            // Border Defence War: the other nation inside the same fighting room.
+            crate::events::BDW_ZONE => {
+                hub.events.gates.bdw_fighting(caster.event_room)
+                    && caster.character.nation() != target.character.nation()
+            }
+            _ => false,
+        },
     }
 }
 
@@ -135,20 +142,20 @@ pub(crate) fn kill_np(
     killer: &Session,
     victim: &Session,
 ) -> Option<(u32, u32)> {
-    match killer.position.zone {
-        // Known 1453 server: Arena kills (duels, clan challenges) never move NP.
-        challenge::ZONE_ARENA => None,
-        ZONE_RONARK_LAND => Some((64, 50)),
-        ZONE_ARDREAM => Some((32, 25)),
-        crate::events::BDW_ZONE => {
-            (killer.event_room != 0 && killer.event_room == victim.event_room).then_some((16, 12))
-        }
-        zone => gates.war_np(zone),
+    let zone = killer.position.zone;
+    match zone {
+        // Border Defence War: half of Ardream, only inside one fighting room.
+        crate::events::BDW_ZONE => (killer.event_room != 0
+            && killer.event_room == victim.event_room)
+            .then(|| crate::zone_rules::rule(zone).np_kill)
+            .flatten(),
+        // Known 1453 server: Arena kills never move NP (no table value).
+        _ => crate::zone_rules::rule(zone)
+            .np_kill
+            .or_else(|| gates.war_np(zone)),
     }
 }
 
-const ZONE_RONARK_LAND: u8 = 71;
-const ZONE_ARDREAM: u8 = 72;
 const MAX_PARTY_USERS: i64 = 8;
 
 /// Known 1453 party NP share: each living member gets

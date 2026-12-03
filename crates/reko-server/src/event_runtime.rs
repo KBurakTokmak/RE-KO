@@ -455,7 +455,9 @@ pub(crate) fn zone_ability(lobby: &Lobby, s: &Session) -> [u8; 7] {
 
 fn delos_ability(lobby: &Lobby, battle: bool) {
     let tariff = crate::castle_tax::zone_tariff(&lobby.db.lock().unwrap(), events::DELOS) as u8;
-    let packet = vec![0x5e, 1, 1, delos_hostility(battle), 1, tariff, 0];
+    let packet = crate::zone_rules::rule(events::DELOS)
+        .ability_packet(Some(delos_hostility(battle)), tariff)
+        .to_vec();
     let mut hub = lobby.social.lock().unwrap();
     let ids: Vec<u16> = hub
         .players

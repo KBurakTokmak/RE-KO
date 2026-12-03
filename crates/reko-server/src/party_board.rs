@@ -135,7 +135,7 @@ fn list(h: &mut Hub, id: u16, args: &[u8]) {
             let leader = h.party(other) == Some(other);
             let nation_ok = s.character.nation() == viewer.character.nation()
                 || (s.position.zone == viewer.position.zone
-                    && matches!(viewer.position.zone, 21 | 55));
+                    && crate::zone_rules::rule(viewer.position.zone).party_other_nation);
             let listed_kind = if leader { 3 } else { 2 };
             (other == id
                 || (h.can_see(id, other)

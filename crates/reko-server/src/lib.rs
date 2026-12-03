@@ -110,6 +110,7 @@ mod warrior_tests;
 mod world_entry;
 #[cfg(test)]
 mod world_service_tests;
+mod zone_rules;
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 

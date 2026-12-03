@@ -36,10 +36,7 @@ pub(crate) fn monster(kind: Option<u8>) -> Killer {
 /// battle zones, Snow War, Krowaz, Border Defence War, Chaos Dungeon, Juraid
 /// and the PvP arenas), the Forgotten Temple, Delos and the Moradon arena.
 pub(crate) fn exempt_zone(zone: u8) -> bool {
-    matches!(
-        zone,
-        30 | 31 | 48 | 55 | 61..=66 | 69 | 75 | 84 | 85 | 87 | 93 | 94
-    )
+    !crate::zone_rules::rule(zone).death_xp_loss
 }
 
 pub(crate) fn amount(level: u8, max_exp: u32, zone: u8, nation: u8, killer: Killer) -> u32 {

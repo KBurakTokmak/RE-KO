@@ -48,7 +48,9 @@ fn entries(db: &rusqlite::Connection, s: &Session, gate: &Gate) -> anyhow::Resul
         if w.id / 10 == gate.group
             && configured
             && (w.nation == 0 || w.nation == s.character.nation())
-            && (w.zone > 2 || w.zone == s.character.nation())
+            && crate::zone_rules::rule(w.zone)
+                .home_nation()
+                .is_none_or(|home| home == s.character.nation())
         {
             out.push(w);
         }
@@ -165,20 +167,16 @@ fn select(
     {
         anyhow::bail!("This zone is closed during the war.");
     }
-    if !s.is_admin && matches!(w.zone, 71 | 72) {
-        anyhow::ensure!(
-            s.progress.level >= 35,
-            "You must be level 35 or higher to enter this zone."
-        );
-        anyhow::ensure!(
-            w.zone != 72 || s.progress.level <= 59,
-            "Ardream is restricted to levels 35-59."
-        );
-        anyhow::ensure!(
-            s.rewards.loyalty > 0,
-            "You need National Points to enter this zone."
-        );
-    }
+    let invaded = lobby.social.lock().unwrap().events.gates.invasion == Some(w.zone);
+    crate::zone_rules::check_entry(
+        w.zone,
+        s.character.nation(),
+        s.progress.level,
+        s.rewards.loyalty,
+        invaded,
+        s.is_admin,
+    )
+    .map_err(|denied| anyhow::anyhow!(denied.message()))?;
     let mut seed = crate::skills::now_ms()
         .wrapping_mul(6364136223846793005)
         .wrapping_add(u64::from(s.player_id));
@@ -467,11 +465,6 @@ fn movement_destination(
         if n("Type") != 1 {
             continue;
         }
-        let nation = match zone {
-            1 | 11 => 1,
-            2 | 12 => 2,
-            _ => 0,
-        };
         {
             // War zones open only with their war; enemy homelands only on invasion.
             let hub = lobby.social.lock().unwrap();
@@ -492,14 +485,18 @@ fn movement_destination(
                     continue;
                 }
             }
-            if nation != 0
-                && nation != s.character.nation()
-                && (hub.events.gates.invasion != Some(zone) || zone > 2)
-            {
-                continue;
-            }
         }
-        if matches!(zone, 11 | 12) && s.progress.level < 60 {
+        let invaded = lobby.social.lock().unwrap().events.gates.invasion == Some(zone);
+        if crate::zone_rules::check_entry(
+            zone,
+            s.character.nation(),
+            s.progress.level,
+            s.rewards.loyalty,
+            invaded,
+            s.is_admin,
+        )
+        .is_err()
+        {
             continue;
         }
         let configured: bool = db.query_row(

@@ -132,7 +132,7 @@ pub(crate) fn invite(h: &mut Hub, id: u16, target: u16, sub: u8, now: u64, board
         || actor.position.zone != other.position.zone
         || !crate::events::same_room(actor, other)
         || (actor.character.nation() != other.character.nation()
-            && !matches!(actor.position.zone, 21 | 55))
+            && !crate::zone_rules::rule(actor.position.zone).party_other_nation)
     {
         fail(h, id, -3);
         return;

@@ -521,6 +521,41 @@ with existing coin prices and atomic shop transactions. No cash balance, unlimit
 item grant, new price list or external purchase flow is added. The NPC's imported
 appearance/location remain intact; only its runtime service kind/group is adapted.
 
+### Zone rule table
+
+`crates/reko-server/src/zone_rules.rs` is the single static rule table (known 1453
+server zone attributes; Open-KO agrees). Travel (`travel.rs` gates and map
+events), PvP hostility/safe areas/kill NP, death XP loss, trade and party
+across nations, the town scroll, login relocation and the native `0x5e` zone
+ability packet all read it. Event runtime gates (BDW, Lunar War, Forgotten
+Temple, Castle Siege) stay authoritative; war and event zones skip the static
+level check. Unlisted zones get the 1453 default (PvP ability, no flags).
+
+| Zone | PvP | Trade/talk other nation | Level | Entry | Notes |
+| --- | --- | --- | --- | --- | --- |
+| 1, 2 | other nation only while invaded | no/no | 30+ | own nation, or invaded | safe areas; relog gated |
+| 11, 12 | other nation | no/no | 60+ | own nation | |
+| 21 | none | yes/yes | any | open | cross-nation party |
+| 30 Delos | siege: other clans (runtime) | yes/yes | 30+ | open (siege gate) | no XP loss; ability follows siege state |
+| 31 | other nation | no/no | 35+ | open | no XP loss, safe areas |
+| 32-34 | other nation | no/yes | 30+ | open | no NP |
+| 48 | everyone but party/clan | no/yes | any | arena controller | no NP, no XP loss, safe areas |
+| 51-53 | none | yes/yes | any | open | no town scroll |
+| 54 | other nation | no/yes | any | open | no NP, no town scroll |
+| 55 | none | yes/yes | any | temple | cross-nation party, relog home, no XP loss |
+| 61-66, 69 | other nation | no/no | war (63: 35-59) | war gate | no XP loss |
+| 71 | other nation | no/no | 35+, NP>0 | open | kill NP +64/-50 |
+| 72 | other nation | no/no | 35-59, NP>0 | open | kill NP +32/-25 |
+| 75, 87, 93, 94 | other nation | no/yes (87 no) | 70+ for 75/87 | event | not in the 1453 client list |
+| 81-83, 91 | none | no/no | any | event | |
+| 84 BDW | same fighting room, other nation | no/no | 70+ | BDW controller | kill NP +16/-12, relog home, no town scroll |
+| 85 | runtime | no/no | any | event | no XP loss |
+| 92 | other nation | no/no | any | event | |
+
+Open differences: war-open refusals for 71/72 are the war `lockout` list; talk
+flags are enforced by the client from the ability packet (the server relays
+chat in the zone regardless).
+
 ### Town and zone gates
 
 Login and cross-zone loading send the destination's native zone ability

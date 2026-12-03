@@ -486,7 +486,9 @@ impl Gates {
         match zone {
             // Known 1453 behavior: relogging inside the temple or the Border
             // Defence War returns home (a disconnect leaves the match).
-            TEMPLE_ZONE | BDW_ZONE => Some(Exit::Home),
+            _ if crate::zone_rules::rule(zone).relog == crate::zone_rules::Relog::Home => {
+                Some(Exit::Home)
+            }
             61..=64 => self.exit(zone, nation, false).or_else(|| {
                 let war = self.war.as_ref()?;
                 (level < war.level_min

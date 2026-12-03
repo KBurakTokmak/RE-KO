@@ -18,8 +18,7 @@ fn destination(
     }
     // Border Defence War deaths respawn at the side's start inside the room.
     let bdw_respawn = respawning && session.position.zone == crate::events::BDW_ZONE;
-    if !bdw_respawn && (session.position.zone / 10 == 5 || matches!(session.position.zone, 84 | 85))
-    {
+    if !bdw_respawn && !crate::zone_rules::rule(session.position.zone).town_scroll {
         return Err("Town teleport is unavailable in this event zone.");
     }
     if session

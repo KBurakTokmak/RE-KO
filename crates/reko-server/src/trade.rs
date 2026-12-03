@@ -64,7 +64,7 @@ fn available(h: &Hub, ids: [u16; 2]) -> bool {
             .all(|s| s.entered && !s.zone_loading && s.skills.hp > 0)
             && crate::social::near(a.s.position, b.s.position, 10)
             && (a.s.character.nation() == b.s.character.nation()
-                || matches!(a.s.position.zone, 21 | 55))
+                || crate::zone_rules::rule(a.s.position.zone).trade_other_nation)
             && h.can_see(ids[0], ids[1])
             && h.can_see(ids[1], ids[0])
     })
