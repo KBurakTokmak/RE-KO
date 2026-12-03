@@ -76,8 +76,10 @@ Monster melee reach includes at most half a coordinate cell diagonally
 step stops just outside the nominal range, as observed with Apes at 2.138 m
 from a 2.10 m target.
 
-Movement1/2 performs bounded idle roaming;0/4 do not. Terrain pathfinding
-and movement3 patrol remain incomplete.
+Movement1/2 performs bounded idle roaming;0/4 do not. Movement3 patrol
+remains incomplete. Monsters move in straight lines through walls, as in the
+original game; the owner keeps that (no terrain pathfinding) so they cannot be
+lured into obscure places or clipped.
 
 Family and boss assistance (`Brain::recruit`): act types3/4 are group
 monsters. When one engages a player (new target or fresh damage) it calls
