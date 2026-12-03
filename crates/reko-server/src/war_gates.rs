@@ -147,6 +147,7 @@ mod tests {
             respawn_ms: 1000,
             regen_type: 0,
             move_type: 0,
+            route: None,
         })
     }
     fn policy(loser: u8) -> Gates {

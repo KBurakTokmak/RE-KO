@@ -262,6 +262,8 @@ pub(crate) struct Spawn {
     pub respawn_ms: u64,
     pub regen_type: u8,
     pub move_type: u8,
+    /// Movement type 3 patrol points (position units), when the route is intact.
+    pub route: Option<std::sync::Arc<[(u16, u16)]>>,
 }
 
 pub(crate) fn coordinate(a: u16, b: u16, random: u64) -> u16 {
@@ -282,7 +284,7 @@ pub(crate) fn load(db: &Connection, game: &Path) -> anyhow::Result<Vec<Spawn>> {
             _ => None,
         })
         .collect();
-    let mut query = db.prepare("SELECT id,monster,zone,prototype,appearance,name,kind,selling_group,nation,level,size,weapon1,weapon2,direction,x0,z0,x1,z1,hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r,respawn_ms,regen_type,move_type FROM world_spawns WHERE id NOT IN (SELECT entity_id FROM world_spawn_conditions WHERE enabled=0) ORDER BY id")?;
+    let mut query = db.prepare("SELECT id,monster,zone,prototype,appearance,name,kind,selling_group,nation,level,size,weapon1,weapon2,direction,x0,z0,x1,z1,hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r,respawn_ms,regen_type,move_type,path FROM world_spawns WHERE id NOT IN (SELECT entity_id FROM world_spawn_conditions WHERE enabled=0) ORDER BY id")?;
     let rows = query
         .query_map([], |r| {
             let bounds = [r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?];
@@ -323,6 +325,11 @@ pub(crate) fn load(db: &Connection, game: &Path) -> anyhow::Result<Vec<Spawn>> {
                 respawn_ms: r.get(26)?,
                 regen_type: r.get(27)?,
                 move_type: r.get(28)?,
+                route: if r.get::<_, u8>(28)? == 3 {
+                    crate::patrol::parse(&r.get::<_, String>(29)?)
+                } else {
+                    None
+                },
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

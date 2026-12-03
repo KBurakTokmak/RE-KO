@@ -231,6 +231,7 @@ pub(crate) fn template_spawn(
         respawn_ms: 1000,
         regen_type: 1,
         move_type: 1,
+        route: None,
     })
 }
 

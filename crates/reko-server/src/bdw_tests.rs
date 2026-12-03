@@ -884,6 +884,7 @@ fn monuments_are_per_room_and_immune_to_their_own_side() {
             respawn_ms: 1000,
             regen_type: 1,
             move_type: 0,
+            route: None,
         };
         world
             .summon_in_room(

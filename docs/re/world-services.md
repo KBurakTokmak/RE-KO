@@ -76,8 +76,21 @@ Monster melee reach includes at most half a coordinate cell diagonally
 step stops just outside the nominal range, as observed with Apes at 2.138 m
 from a 2.10 m target.
 
-Movement1/2 performs bounded idle roaming;0/4 do not. Movement3 patrol
-remains incomplete. Monsters move in straight lines through walls, as in the
+Movement1/2 performs bounded idle roaming;0/4 do not. Movement3 patrols
+(`patrol.rs`, monsters and guards) follow known1453 server behavior: spawn
+route points (4+4 digits of game coordinates per point) are walked once in
+order with the normal stand pause, then the creature stands still (no looping
+or back-and-forth). A point within 41 m counts as next; after combat or a
+leash return a creature farther than that resumes from the nearer of its last
+and next point if within 100 m, else steps 40 m toward the first point, and a
+leg over 100 m is dropped. A guard back from a fight restarts its route; a
+respawn restarts any route. Movement2 only roams (its path is unused) and a
+type 2/3 spawn without points roams as type 1 in the source. The supplied
+1453 data stores most routes mangled by a numeric import (scientific
+notation, e.g. town guards and judges); those cannot be recovered, give no
+route and stay stationary, so only intact rows patrol (zone63 hosts, one
+point each). Facing from a two-point route and the per-NPC formation offset
+(zero for single-NPC rows) are not applied. Monsters move in straight lines through walls, as in the
 original game; the owner keeps that (no terrain pathfinding) so they cannot be
 lured into obscure places or clipped.
 
@@ -95,13 +108,14 @@ neighbourhood; RE-KO checks distance in the same zone. Note: the supplied
 1453 `FindFriend` returns early once the caller holds a target, so the shipped
 call is effectively inert; RE-KO follows the evident intent (and Open-KO's
 working gate). Remaining: healer assistance (WORLD-03), monster-versus-NPC
-fights and war-zone guards (no known1453 evidence of monsters attacking NPCs).
+fights (known1453 monsters only search players; only guards search NPCs, so none exist). War-zone guards
+(61-64 during events, towers and guards in 71/72) are covered above.
 
 ### Town guards
 
 Guards (`byType`11 spawns) in zones1, 2, 11, 12, 21 and72, and Guard Towers
 (`byType`62) in zones1, 2, 11, 12, 71 and72, are simulated world entities (`Role::Guard` in `monsters.rs`, logic in `npc_ai.rs`). Their spawn
-packet is unchanged from the former static NPC. War-zone guards (61-64) stay
+packet is unchanged from the former static NPC. Outside their events, war-zone guards (61-64) stay
 static. Combat stats come from the imported 1453 NPC table (`OBJECT_NPC`).
 - Search: the nearest living hostile monster within14m (`GUARD_AGGRO_M`),
   passive monsters included. Hostility follows known1453 server behavior: guards
@@ -144,7 +158,7 @@ static. Combat stats come from the imported 1453 NPC table (`OBJECT_NPC`).
   stunned or sleeping guard stops moving and striking; a provoked guard targets
   the enemy caster within its leash. A killed guard grants no XP, NP, loot or
   quest credit, forgets its target, respawns on its normal timer and keeps
-  fighting back. War zones 61-64 have no guard entities.
+  fighting back. War zones 61-64 have guard entities only while their event runs.
   Supplied 1453 data flags Moradon guards friendly to monsters;
   RE-KO follows Open-KO and the owner requirement instead.
 - Live checks pending: native guard attack animation on a monster, the death

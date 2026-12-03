@@ -22,6 +22,7 @@ fn keeper(position: Position) -> shops::Merchant {
         respawn_ms: 0,
         regen_type: 0,
         move_type: 0,
+        route: None,
     })
 }
 

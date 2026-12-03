@@ -74,6 +74,7 @@ mod npc_scripts;
 mod operator_chat;
 mod party;
 mod party_board;
+mod patrol;
 mod population;
 mod priest;
 #[cfg(test)]

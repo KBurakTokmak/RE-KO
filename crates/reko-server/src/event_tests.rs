@@ -1019,6 +1019,7 @@ fn spawn(id: u16, nation: u8, zone: u8) -> crate::population::Spawn {
         respawn_ms: 1000,
         regen_type: 1,
         move_type: 0,
+        route: None,
     }
 }
 

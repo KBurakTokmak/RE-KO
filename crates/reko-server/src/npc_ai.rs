@@ -1,5 +1,6 @@
 //! Data-driven pursuit, physical attacks and monster spells; owned by the world simulation.
 use super::{Event, Mob, Role};
+use crate::patrol::{Leg, Patrol};
 use crate::{combat, movement::Position, npc_magic, skills, world_entry::Session};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -187,6 +188,7 @@ struct Agent {
     roam: Option<Position>,
     next_roam: u64,
     pattern: i8,
+    patrol: Patrol,
     moving: bool,
     cast: Option<Cast>,
     /// Player a family or boss call recruited this monster against; counts as
@@ -235,6 +237,7 @@ struct GuardAgent {
     roam: Option<Position>,
     next_roam: u64,
     pattern: i8,
+    patrol: Patrol,
     moving: bool,
 }
 /// A living monster guards may engage, captured at the start of a tick.
@@ -744,6 +747,7 @@ impl Brain {
             return;
         };
         let (nation, move_type, size) = (s.nation, s.move_type, s.size);
+        let route = s.route.clone();
         let tower = s.kind == crate::population::TOWER_KIND;
         let pvp = nation != 0 && self.guards_hostile_to_players(mob.position.zone);
         let Some(rule) = self.guard_rules.get(&s.prototype) else {
@@ -765,6 +769,7 @@ impl Brain {
                 agent.returning = false;
                 agent.roam = None;
                 agent.moving = false;
+                agent.patrol.reset();
             }
             return;
         }
@@ -780,10 +785,15 @@ impl Brain {
             roam: None,
             next_roam: now.saturating_add(rule.stand),
             pattern: 0,
+            patrol: Patrol::default(),
             moving: false,
         });
         let elapsed = now.saturating_sub(agent.last).min(500) as f32 / 1000.0;
         agent.last = now;
+        if agent.target.is_some() {
+            // A guard back from a fight walks its route again from the start.
+            agent.patrol.done = false;
+        }
         if now < mob.stunned_until {
             // Stunned or asleep (player skills): no movement or swings.
             if agent.moving {
@@ -982,14 +992,24 @@ impl Brain {
             } else if let Some(e) = move_toward(mob, agent.post, speed * elapsed, speed, 0.0) {
                 events.push(e);
             }
-        } else if matches!(move_type, 1 | 2)
+        } else if (matches!(move_type, 1 | 2)
+            || (move_type == 3 && route.is_some() && !agent.patrol.done))
             && self.players.values().any(|p| {
                 p.position.zone == mob.position.zone && distance(p.position, mob.position) < 100.0
             })
         {
             if agent.roam.is_none() && now >= agent.next_roam {
-                let destination =
-                    roam_destination(&mut agent.pattern, agent.post, mob.position, &mut self.rng);
+                let destination = if move_type == 3 {
+                    match agent
+                        .patrol
+                        .next_leg(route.as_deref().unwrap_or(&[]), mob.position)
+                    {
+                        Leg::Go(d) => d,
+                        Leg::Wait | Leg::Done => mob.position,
+                    }
+                } else {
+                    roam_destination(&mut agent.pattern, agent.post, mob.position, &mut self.rng)
+                };
                 if distance(mob.position, destination) >= 0.2 {
                     agent.roam = Some(destination);
                 } else {
@@ -1106,6 +1126,7 @@ impl Brain {
                 roam: None,
                 next_roam: now.saturating_add(rule.stand),
                 pattern: 0,
+                patrol: Patrol::default(),
                 moving: false,
                 cast: None,
                 assisting: None,
@@ -1132,6 +1153,7 @@ impl Brain {
                 agent.chase_start = mob.position;
                 agent.next_attack = now;
                 agent.alive = true;
+                agent.patrol.reset();
                 agent.pattern = 0;
                 agent.roam = None;
                 agent.next_roam = now.saturating_add(rule.stand);
@@ -1425,7 +1447,8 @@ impl Brain {
                 } else if let Some(e) = move_toward(mob, agent.home, speed * elapsed, speed, 0.0) {
                     events.push(e);
                 }
-            } else if matches!(s.move_type, 1 | 2)
+            } else if (matches!(s.move_type, 1 | 2)
+                || (s.move_type == 3 && s.route.is_some() && !agent.patrol.done))
                 && rule.search > 0.0
                 && self.players.values().any(|p| {
                     p.position.zone == mob.position.zone
@@ -1433,13 +1456,24 @@ impl Brain {
                 })
             {
                 if agent.roam.is_none() && now >= agent.next_roam {
-                    let destination = roam_destination(
-                        &mut agent.pattern,
-                        agent.home,
-                        mob.position,
-                        &mut self.rng,
-                    );
-                    let in_bounds = s.kind != 4
+                    let destination = if s.move_type == 3 {
+                        match agent
+                            .patrol
+                            .next_leg(s.route.as_deref().unwrap_or(&[]), mob.position)
+                        {
+                            Leg::Go(d) => d,
+                            Leg::Wait | Leg::Done => mob.position,
+                        }
+                    } else {
+                        roam_destination(
+                            &mut agent.pattern,
+                            agent.home,
+                            mob.position,
+                            &mut self.rng,
+                        )
+                    };
+                    let in_bounds = s.move_type == 3
+                        || s.kind != 4
                         || (s.bounds[0].min(s.bounds[2])..=s.bounds[0].max(s.bounds[2]))
                             .contains(&destination.x)
                             && (s.bounds[1].min(s.bounds[3])..=s.bounds[1].max(s.bounds[3]))
@@ -1840,6 +1874,19 @@ mod tests {
             assert!(brain.tick(mobs, 5250).is_empty());
             assert_eq!(mobs[&12000].position, here);
         }
+        // Movement 3 walks its route in a straight line; without a route it stays.
+        let definition = mobs.get_mut(&12000).unwrap().definition.as_mut().unwrap();
+        definition.move_type = 3;
+        assert!(brain.tick(mobs, 5500).is_empty());
+        mobs.get_mut(&12000)
+            .unwrap()
+            .definition
+            .as_mut()
+            .unwrap()
+            .route = Some(std::sync::Arc::from(vec![(here.x + 300, here.z)]));
+        assert!(!brain.tick(mobs, 5750).is_empty());
+        assert!(mobs[&12000].position.x > here.x);
+        assert_eq!(mobs[&12000].position.z, here.z);
     }
     #[test]
     fn monster_spells_cast_land_interrupt_and_apply_area_dot_and_debuffs() {

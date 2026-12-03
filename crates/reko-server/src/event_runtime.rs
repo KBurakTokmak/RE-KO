@@ -624,6 +624,7 @@ fn spawn_monuments(
             respawn_ms: 1000,
             regen_type: 1,
             move_type: 0,
+            route: None,
         };
         // The crystal look exists in NPC_Looks; its model radius is not
         // imported, so the model check is skipped like map objects.
@@ -864,6 +865,7 @@ fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
                     respawn_ms: r.get(20)?,
                     regen_type: r.get(21)?,
                     move_type: r.get(22)?,
+                    route: None,
                 })
             })?;
             spawns.push(spawn);
@@ -962,6 +964,7 @@ fn spawn_artifact(lobby: &Lobby, owner: u16) -> anyhow::Result<()> {
         respawn_ms: 1000,
         regen_type: 1,
         move_type: 0,
+        route: None,
     };
     // The artifact is a Delos map object; NPC_Looks has no model for it.
     let id = world.summon_with(
