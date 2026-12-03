@@ -468,8 +468,25 @@ gauntlets and boots (not shields or accessories) by the same amount when a
 monster melee hit or a player's basic attack lands; monster spells and player
 skills (including elemental and area magic) do not. Broken items are skipped and durability stops at0. The wear
 commits in the hit's save transaction, sends native `38 slot durability` and
-refreshes attributes only when the stats change. Appearance thresholds and
-full killing-hit wear equivalence remain open.
+refreshes attributes only when the stats change.
+
+Wear amounts use the calculated damage before absorption and the
+remaining-HP clamp, as known 1453 behavior passes the computed damage to
+`ItemWoreOut`; a killing blow therefore wears as much as any other hit.
+Admin one-shot basic attacks on monsters still wear only by the HP removed.
+
+Damaged looks: the native client (Open-KO `CPlayerBase::DurabilitySet`, same
+constants in the 1453 executable) draws soft dust when
+`durability*100/max` (integer, max = base + extension durability) is at most
+70 and hard dust at most 30. Known 1453 servers send `WIZ_USERLOOK_CHANGE`
+(`2D id:u16 slot:u8 item:u32 durability:u16`) to the region, excluding the
+owner, when wear enters the 65-69% or 25-29% 5%-bucket. RE-KO instead sends it
+whenever a visible slot (helmet, pauldron, pads, gauntlets, boots, both hands)
+changes client tier, which covers those transitions without missing jumps over
+a bucket. Monster melee, PvP basic hits, weapon wear, Armor Break rolls, Magic
+Hammer and (owner rule; 1453 sends nothing here) NPC repair all broadcast the
+change, so repair restores the normal look. The owner's client already reads
+its own durability from `0x38`.
 
 ## Recovery
 

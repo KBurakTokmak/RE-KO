@@ -487,6 +487,17 @@ pub(crate) async fn handle(
         };
         let success = match result {
             Ok((gear, bag, coins, cost)) => {
+                // Owner rule (known 1453 NPC repair sends no look change):
+                // repairing worn gear restores its normal look for others.
+                if let Some(catalog) = lobby.combat.as_ref() {
+                    let looks = crate::durability::look_changes(catalog, &session.equipment, &gear);
+                    crate::durability::broadcast_looks(
+                        &mut lobby.social.lock().unwrap(),
+                        session.player_id,
+                        &gear,
+                        &looks,
+                    );
+                }
                 session.equipment = gear;
                 session.inventory = bag;
                 session.coins = coins;

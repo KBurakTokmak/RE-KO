@@ -2138,12 +2138,13 @@ mod tests {
             200_000 - loss
         );
         assert_eq!(crate::death::pending(&db, "test", 0).unwrap(), loss);
-        // floor(sqrt(50 / 10)) = 2 durability from the melee hit.
+        // Known 1453 behavior wears by the calculated damage, not the 50 HP
+        // left: floor(sqrt(1000 / 10)) = 10 durability from the killing hit.
         assert_eq!(
             crate::starter::equipment(&db, "test", 0).unwrap()[4].durability,
-            3998
+            3990
         );
-        assert_eq!(s.equipment[4].durability, 3998);
+        assert_eq!(s.equipment[4].durability, 3990);
     }
 
     #[tokio::test]

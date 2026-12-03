@@ -1107,6 +1107,9 @@ pub(crate) struct World {
 pub(crate) struct Hit {
     pub damage: u32,
     pub dead: bool,
+    /// Calculated damage before the remaining-HP clamp; known 1453 behavior
+    /// sizes weapon wear by it, so killing hits wear fully.
+    pub wear: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -2114,7 +2117,11 @@ impl World {
         for event in deaths {
             let _ = self.events.send(event);
         }
-        Ok(Hit { damage, dead })
+        Ok(Hit {
+            damage,
+            dead,
+            wear: amount,
+        })
     }
     pub(crate) fn suppression_deadline(&self, zone: u8) -> Option<u64> {
         self.suppression.lock().unwrap().deadline(zone)

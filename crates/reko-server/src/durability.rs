@@ -7,13 +7,78 @@ use rusqlite::params;
 use std::net::SocketAddr;
 use tokio::net::TcpStream;
 
-type Worn = ([starter::Item; 14], Vec<Vec<u8>>);
+/// Committed wear: the updated equipment, the owner's native `0x38` packets
+/// and the slots whose damaged look changed for other players.
+pub(crate) struct Worn {
+    pub gear: [starter::Item; 14],
+    pub packets: Vec<Vec<u8>>,
+    pub looks: Vec<u8>,
+}
 
 /// Weapon slots worn by the attacker's hits.
 const WEAPONS: [usize; 2] = [6, 8];
 /// Armour worn on defence in known 1453 behavior: helmet, pauldron, pads,
 /// gauntlets and boots (not shields or accessories).
 const ARMOUR: [usize; 5] = [1, 4, 10, 12, 13];
+/// Slots other players render: the armour above plus both hands.
+const VISIBLE: [usize; 7] = [1, 4, 6, 8, 10, 12, 13];
+
+/// Maximum durability of `item_id` (base plus extension), as the native
+/// client and repair use it.
+pub(crate) fn maximum(catalog: &combat::Catalog, item_id: u32) -> Option<u16> {
+    let (base, extension) = catalog.item(item_id)?;
+    let total = combat::integer(base, 19) + extension.map_or(0, |e| combat::integer(e, 12));
+    u16::try_from(total).ok().filter(|&m| m > 0)
+}
+
+/// Native client damaged-look tier: `durability * 100 / maximum` (integer)
+/// at or below 30 draws hard dust (2), at or below 70 soft dust (1), above
+/// 70 the normal look (0).
+pub(crate) fn look_tier(durability: u16, maximum: u16) -> u8 {
+    match u32::from(durability) * 100 / u32::from(maximum.max(1)) {
+        0..=30 => 2,
+        31..=70 => 1,
+        _ => 0,
+    }
+}
+
+/// Visible slots holding the same item before and after whose damaged-look
+/// tier changed, so other players must be sent a look change.
+pub(crate) fn look_changes(
+    catalog: &combat::Catalog,
+    before: &[starter::Item; 14],
+    after: &[starter::Item; 14],
+) -> Vec<u8> {
+    VISIBLE
+        .into_iter()
+        .filter(|&pos| {
+            let (old, new) = (before[pos], after[pos]);
+            old.id != 0
+                && old.id == new.id
+                && old.durability != new.durability
+                && maximum(catalog, new.id).is_some_and(|max| {
+                    look_tier(old.durability, max) != look_tier(new.durability, max)
+                })
+        })
+        .map(|pos| pos as u8)
+        .collect()
+}
+
+/// Sends `WIZ_USERLOOK_CHANGE` for each changed slot to the players who can
+/// see `player_id`; the native client ignores its own id, so the owner is
+/// excluded like known 1453 behavior's region send.
+pub(crate) fn broadcast_looks(
+    hub: &mut crate::social::Hub,
+    player_id: u16,
+    gear: &[starter::Item; 14],
+    looks: &[u8],
+) {
+    for &slot in looks {
+        let item = gear[usize::from(slot)];
+        let packet = crate::pvp::user_look_change(player_id, slot, item.id, item.durability);
+        hub.broadcast_visual(player_id, None, None, &packet);
+    }
+}
 
 /// Wears `positions` by floor(sqrt(damage / 10)) inside the caller's
 /// transaction; broken (0) items and items flagged non-wearing are skipped.
@@ -30,7 +95,8 @@ fn wear_in(
     if amount == 0 {
         return Ok(None);
     }
-    let mut gear = starter::equipment(db, account, slot)?;
+    let before = starter::equipment(db, account, slot)?;
+    let mut gear = before;
     let mut packets = Vec::new();
     for &pos in positions {
         let item = &mut gear[pos];
@@ -51,7 +117,12 @@ fn wear_in(
         p.extend(item.durability.to_le_bytes());
         packets.push(p);
     }
-    Ok((!packets.is_empty()).then_some((gear, packets)))
+    let looks = look_changes(catalog, &before, &gear);
+    Ok((!packets.is_empty()).then_some(Worn {
+        gear,
+        packets,
+        looks,
+    }))
 }
 
 fn wear(
@@ -66,7 +137,11 @@ fn wear(
     tx.commit()?;
     Ok(match worn {
         Some(worn) => worn,
-        None => (starter::equipment(db, account, slot)?, Vec::new()),
+        None => Worn {
+            gear: starter::equipment(db, account, slot)?,
+            packets: Vec::new(),
+            looks: Vec::new(),
+        },
     })
 }
 
@@ -81,21 +156,34 @@ pub(crate) fn defence_in(
     wear_in(db, account, slot, catalog, damage, &ARMOUR)
 }
 
-/// Applies committed wear to the live session: durability packets, and the
-/// attribute refresh only when an item broke and the stats changed.
+/// Applies committed wear to the live session: durability packets, look
+/// changes for nearby players, and the attribute refresh only when an item
+/// broke and the stats changed.
 pub(crate) async fn apply_wear(
     sock: &mut TcpStream,
     peer: SocketAddr,
     lobby: &Lobby,
     session: &mut Session,
-    gear: [starter::Item; 14],
-    packets: Vec<Vec<u8>>,
+    worn: Worn,
 ) {
     let Some(catalog) = lobby.combat.as_ref() else {
         return;
     };
+    let Worn {
+        gear,
+        packets,
+        looks,
+    } = worn;
     let before = (session.combat.attack, session.combat.defence);
     session.equipment = gear;
+    if !looks.is_empty() {
+        broadcast_looks(
+            &mut lobby.social.lock().unwrap(),
+            session.player_id,
+            &gear,
+            &looks,
+        );
+    }
     for p in packets {
         super::send_response(sock, peer, &None, &p, "ITEM_DURABILITY").await;
     }
@@ -124,7 +212,7 @@ pub(crate) async fn attack(
         damage,
     );
     match result {
-        Ok((gear, packets)) => apply_wear(sock, peer, lobby, session, gear, packets).await,
+        Ok(worn) => apply_wear(sock, peer, lobby, session, worn).await,
         Err(error) => tracing::error!(%peer,%error,"weapon wear persistence failed"),
     }
 }
@@ -158,6 +246,7 @@ pub(crate) async fn hammer(
         let paid = resources::commit_in(&tx, account, slot, spell, 1, Some(catalog), |_| Ok(()))?;
         let mut gear =
             starter::equipment(&tx, account, slot).map_err(|_| "Unable to load equipped items.")?;
+        let before = gear;
         let mut repaired = Vec::new();
         for (position, item) in gear.iter_mut().enumerate() {
             let Some((base, Some(extension))) = catalog.item(item.id) else {
@@ -183,13 +272,21 @@ pub(crate) async fn hammer(
         }
         tx.commit()
             .map_err(|_| "Unable to commit Magic Hammer repair.")?;
-        Ok((paid, gear, repaired))
+        let looks = look_changes(catalog, &before, &gear);
+        Ok((paid, gear, repaired, looks))
     })();
-    let (paid, gear, repaired) = match result {
+    let (paid, gear, repaired, looks) = match result {
         Ok(result) => result,
         Err(reason) => return Some(Err(reason)),
     };
     session.equipment = gear;
+    // Known 1453 Magic Hammer repair restores the normal look for others.
+    broadcast_looks(
+        &mut lobby.social.lock().unwrap(),
+        session.player_id,
+        &gear,
+        &looks,
+    );
     resources::sync(sock, peer, lobby, account, session, paid).await;
     for (position, maximum) in repaired {
         let mut packet = vec![0x38, position];
@@ -266,13 +363,23 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(wear(&db, "test", 0, &catalog, 9).unwrap().1.is_empty());
-        let (gear, packets) = wear(&db, "test", 0, &catalog, 100).unwrap();
+        assert!(
+            wear(&db, "test", 0, &catalog, 9)
+                .unwrap()
+                .packets
+                .is_empty()
+        );
+        let Worn { gear, packets, .. } = wear(&db, "test", 0, &catalog, 100).unwrap();
         assert_eq!(gear[6].durability, 0);
         assert_eq!(gear[8].durability, 100);
         assert_eq!(packets, vec![vec![0x38, 6, 0, 0]]);
         assert_eq!(starter::equipment(&db, "test", 0).unwrap(), gear);
-        assert!(wear(&db, "test", 0, &catalog, 100).unwrap().1.is_empty());
+        assert!(
+            wear(&db, "test", 0, &catalog, 100)
+                .unwrap()
+                .packets
+                .is_empty()
+        );
     }
 
     #[test]
@@ -306,7 +413,7 @@ mod tests {
         let db = lobby.db.lock().unwrap();
         // Hits under 10 damage wear nothing (floor(sqrt(damage / 10)) == 0).
         assert!(defence_in(&db, "test", 0, catalog, 9).unwrap().is_none());
-        let (gear, packets) = defence_in(&db, "test", 0, catalog, 100).unwrap().unwrap();
+        let Worn { gear, packets, .. } = defence_in(&db, "test", 0, catalog, 100).unwrap().unwrap();
         assert_eq!(
             [1, 4, 10, 12, 13, 6, 8].map(|p| gear[p].durability),
             [3997, 0, 3997, 0, 3997, 3000, 3000]
@@ -327,5 +434,62 @@ mod tests {
         s.equipment = gear;
         refresh(&mut s, catalog, None);
         assert!(s.combat.defence < defence, "broken pauldron lowers defence");
+    }
+
+    #[test]
+    fn look_tier_matches_native_client_thresholds() {
+        // durability * 100 / maximum: >70 normal, 31..=70 soft, <=30 hard.
+        assert_eq!(look_tier(1000, 1000), 0);
+        assert_eq!(look_tier(710, 1000), 0);
+        assert_eq!(look_tier(709, 1000), 1);
+        assert_eq!(look_tier(700, 1000), 1);
+        assert_eq!(look_tier(310, 1000), 1);
+        assert_eq!(look_tier(309, 1000), 2);
+        assert_eq!(look_tier(0, 1000), 2);
+    }
+
+    #[test]
+    fn armour_wear_reports_look_changes_only_when_crossing_thresholds() {
+        let Some((lobby, _)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let (cap, boots) = (201003001, 201005001);
+        let max = maximum(catalog, cap).unwrap();
+        let boots_max = maximum(catalog, boots).unwrap();
+        // The lowest durability still drawn normally; one more point of wear
+        // switches to the soft-dust look.
+        let normal = (u32::from(max) * 71).div_ceil(100) as u16;
+        let db = lobby.db.lock().unwrap();
+        for (pos, id, durability) in [(1, cap, normal), (13, boots, boots_max)] {
+            db.execute(
+                "INSERT INTO character_equipment VALUES ('test',0,?1,?2,?3)",
+                params![pos, id, durability],
+            )
+            .unwrap();
+        }
+        // floor(sqrt(10 / 10)) == 1 point of wear on every armour piece.
+        let worn = defence_in(&db, "test", 0, catalog, 10).unwrap().unwrap();
+        assert_eq!(worn.gear[1].durability, normal - 1);
+        assert_eq!(worn.gear[13].durability, boots_max - 1);
+        assert_eq!(worn.looks, vec![1], "only the cap crossed 71% -> 70%");
+        // Staying inside the soft tier sends no further look change.
+        let again = defence_in(&db, "test", 0, catalog, 10).unwrap().unwrap();
+        assert!(again.looks.is_empty());
+        // Crossing 31% -> 30% switches to the hard-dust look.
+        let soft = (u32::from(max) * 31).div_ceil(100) as u16;
+        db.execute(
+            "UPDATE character_equipment SET durability=?1 WHERE equipment_slot=1",
+            [soft],
+        )
+        .unwrap();
+        let hard = defence_in(&db, "test", 0, catalog, 10).unwrap().unwrap();
+        assert_eq!(look_tier(hard.gear[1].durability, max), 2);
+        assert_eq!(hard.looks, vec![1]);
+        // Repair to maximum restores the normal look; unchanged slots stay quiet.
+        let mut repaired = hard.gear;
+        repaired[1].durability = max;
+        assert_eq!(look_changes(catalog, &hard.gear, &repaired), vec![1]);
+        assert!(look_changes(catalog, &repaired, &repaired).is_empty());
     }
 }

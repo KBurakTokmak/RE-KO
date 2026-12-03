@@ -19,6 +19,9 @@ pub(crate) const fn is_player_id(id: u16) -> bool {
 pub(crate) struct Hit {
     pub damage: u32,
     pub dead: bool,
+    /// Calculated damage before absorption and the remaining-HP clamp; known
+    /// 1453 behavior sizes equipment wear by it, so killing hits wear fully.
+    pub wear: u32,
 }
 
 fn next_rand(seed: &mut u64, max: u32) -> u32 {
@@ -673,7 +676,8 @@ pub(crate) fn hit_player(
         reflected: Option<ReflectOutcome>,
         credit: KillCredit,
         experience: Option<Session>,
-        armor_wear: Option<([crate::starter::Item; 14], Vec<Vec<u8>>)>,
+        armor_wear: Option<crate::durability::Worn>,
+        raw_damage: u32,
     }
 
     let result = (|| -> anyhow::Result<HitOutcome> {
@@ -806,15 +810,16 @@ pub(crate) fn hit_player(
         } else {
             None
         };
-        // Known 1453 behavior: basic attacks (not skills) wear the victim's armour.
+        // Known 1453 behavior: basic attacks (not skills) wear the victim's
+        // armour by the calculated damage, not the HP actually removed.
         let armor_wear = match lobby.combat.as_ref() {
-            Some(catalog) if actual > 0 && !attack.skill && attack.magic.is_none() => {
+            Some(catalog) if raw_damage > 0 && !attack.skill && attack.magic.is_none() => {
                 crate::durability::defence_in(
                     &tx,
                     &target_player.account,
                     target_player.s.character.slot,
                     catalog,
-                    actual.min(65535) as u16,
+                    raw_damage.min(65535) as u16,
                 )?
             }
             _ => None,
@@ -855,6 +860,7 @@ pub(crate) fn hit_player(
         Ok(HitOutcome {
             experience,
             armor_wear,
+            raw_damage,
             credit,
             next,
             actual,
@@ -879,6 +885,7 @@ pub(crate) fn hit_player(
         credit,
         experience,
         armor_wear,
+        raw_damage,
     } = match result {
         Ok(ok) => ok,
         Err(_) => return Err("The target is unavailable."),
@@ -891,10 +898,16 @@ pub(crate) fn hit_player(
 
     // Victim HP (and MP if Mana Shield absorbed damage)
     hub.send(target_id, next.hp_packet_from(caster.player_id));
-    if let Some((gear, packets)) = armor_wear {
+    if let Some(crate::durability::Worn {
+        gear,
+        packets,
+        looks,
+    }) = armor_wear
+    {
         for packet in packets {
             hub.send(target_id, packet);
         }
+        crate::durability::broadcast_looks(&mut hub, target_id, &gear, &looks);
         if let Some(catalog) = lobby.combat.as_ref() {
             let mut worn = target_player.s.clone();
             worn.equipment = gear;
@@ -1024,6 +1037,7 @@ pub(crate) fn hit_player(
     Ok(Hit {
         damage: actual,
         dead,
+        wear: raw_damage,
     })
 }
 
@@ -1247,7 +1261,12 @@ fn break_armor_on_roll(lobby: &Lobby, target_id: u16, amount: u16, roll: u64) {
             .is_ok_and(|rows| rows == 1)
         && tx.commit().is_ok()
     {
+        let before = gear;
         gear[slot].durability = next_dur;
+        if let Some(items) = lobby.combat.as_ref() {
+            let looks = crate::durability::look_changes(items, &before, &gear);
+            crate::durability::broadcast_looks(&mut hub, target_id, &gear, &looks);
+        }
         let attr_pkt = hub.players.get_mut(&target_id).map(|p| {
             p.s.equipment = gear;
             if let Some(items) = lobby.combat.as_ref()
@@ -1335,6 +1354,78 @@ mod tests {
         skills::save(&lobby.db.lock().unwrap(), account, 0, &s.skills).unwrap();
         social::synchronize(lobby, account, &mut s);
         s
+    }
+
+    #[test]
+    fn killing_basic_hit_wears_armour_by_calculated_damage_and_shows_damaged_look() {
+        let game = reko_common::game_dir();
+        let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
+        if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+            return;
+        }
+        let mut lobby = Lobby::new(
+            Connection::open_in_memory().unwrap(),
+            CreationRules::fixture(),
+            Bootstrap { next_level_exp: 50 },
+        )
+        .unwrap();
+        lobby.combat = Some(crate::combat::Catalog::load(&game, rules).unwrap());
+        let a = spawn(&lobby, "wa", "WearAttacker", 1, 71, 5000, 5000);
+        let b = spawn(&lobby, "wd", "WearDefender", 2, 71, 5010, 5000);
+        let catalog = lobby.combat.as_ref().unwrap();
+        let cap = 201003001;
+        let max = crate::durability::maximum(catalog, cap).unwrap();
+        // Lowest durability still drawn normally: any wear shows soft dust.
+        let normal = (u32::from(max) * 71).div_ceil(100) as u16;
+        {
+            let db = lobby.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO character_equipment VALUES ('wd',0,1,?1,?2)",
+                params![cap, normal],
+            )
+            .unwrap();
+            let mut state = skills::load(&db, "wd", 0).unwrap();
+            state.hp = 1;
+            skills::save(&db, "wd", 0, &state).unwrap();
+        }
+        let _ = lobby.social.lock().unwrap().take_queue(a.player_id);
+        let attack = monsters::Attack {
+            position: a.position,
+            range: 20.0,
+            attack: 1000,
+            percent: 100,
+            extra: 0,
+            skill: false,
+            drain_percent: 0,
+            arrow: false,
+            penetrate: false,
+            magic: None,
+        };
+        let hit = hit_player(&lobby, "wa", &a, b.player_id, attack, true, None, || Ok(())).unwrap();
+        assert!(
+            hit.dead && hit.damage == 1,
+            "the killing hit removes the last HP"
+        );
+        // Known 1453 behavior: wear uses the calculated damage, not the 1 HP removed.
+        let worn = (f64::from(hit.wear) / 10.0).sqrt() as u16;
+        assert!(
+            worn >= 1,
+            "calculated damage {} must wear the armour",
+            hit.wear
+        );
+        let gear = crate::starter::equipment(&lobby.db.lock().unwrap(), "wd", 0).unwrap();
+        assert_eq!(gear[1].durability, normal - worn);
+        let durability = gear[1].durability;
+        let aq = lobby.social.lock().unwrap().take_queue(a.player_id);
+        assert!(
+            aq.contains(&user_look_change(b.player_id, 1, cap, durability)),
+            "nearby players see the damaged helmet"
+        );
+        let bq = lobby.social.lock().unwrap().take_queue(b.player_id);
+        assert!(
+            !bq.iter().any(|p| p.first() == Some(&0x2d)),
+            "the native client ignores its own look change; it is not sent"
+        );
     }
 
     #[test]

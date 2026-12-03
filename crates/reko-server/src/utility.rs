@@ -331,14 +331,21 @@ pub(crate) async fn npc_strikes(
                 crate::travel::clear_zone_effects(&mut next, lobby.skills.as_ref());
                 experience = crate::death::on_death(&tx, lobby, account, s, &mut next, killer)?;
             }
-            // Known 1453 behavior: monster melee hits wear the victim's armour.
+            // Known 1453 behavior: monster melee hits wear the victim's armour
+            // by the calculated damage, before absorption and the remaining-HP
+            // clamp, so a killing hit wears as much as any other.
             if spell.is_none()
-                && amount > 0
+                && strike.amount > 0
                 && let Some(catalog) = lobby.combat.as_ref()
             {
-                armor_wear =
-                    crate::durability::defence_in(&tx, account, s.character.slot, catalog, amount)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                armor_wear = crate::durability::defence_in(
+                    &tx,
+                    account,
+                    s.character.slot,
+                    catalog,
+                    strike.amount,
+                )
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
             }
             skills::save_in(&tx, account, s.character.slot, &next)?;
             tx.commit()?;
@@ -371,8 +378,8 @@ pub(crate) async fn npc_strikes(
             crate::death::adopt(s, changed);
         }
         s.skills = next;
-        if let Some((gear, packets)) = armor_wear.take() {
-            crate::durability::apply_wear(sock, peer, lobby, s, gear, packets).await;
+        if let Some(worn) = armor_wear.take() {
+            crate::durability::apply_wear(sock, peer, lobby, s, worn).await;
         }
         if stealth_broken {
             crate::magic::visibility(lobby, s, false);

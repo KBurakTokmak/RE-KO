@@ -914,7 +914,7 @@ pub(crate) async fn handle(
                 Ok(())
             },
         )
-        .map(|h| (h.damage, h.dead))
+        .map(|h| (h.damage, h.dead, h.wear))
     } else {
         monsters
             .hit_session_owned(target, attack, session, false, || {
@@ -928,13 +928,13 @@ pub(crate) async fn handle(
                 )?);
                 Ok(())
             })
-            .map(|h| (h.damage, h.dead))
+            .map(|h| (h.damage, h.dead, h.wear))
     };
     match result {
-        Ok((damage, dead)) => {
+        Ok((damage, dead, wear)) => {
             resources::sync(sock, peer, lobby, account, session, paid.unwrap()).await;
             // Owner rule (beyond 1453): offensive skills wear the weapon once
-            // per cast; drains do not.
+            // per cast by the calculated damage; drains do not.
             if !drain {
                 crate::durability::attack(
                     sock,
@@ -942,7 +942,7 @@ pub(crate) async fn handle(
                     lobby,
                     account,
                     session,
-                    damage.min(32767) as u16,
+                    wear.min(32767) as u16,
                 )
                 .await;
             }

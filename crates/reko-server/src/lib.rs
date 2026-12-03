@@ -1019,21 +1019,29 @@ async fn handle_game_payload_inner(
                         pvp::hit_player(lobby, account, session, target, attack, true, None, || {
                             Ok(())
                         })
-                        .map(|h| (h.damage, h.dead))
+                        .map(|h| (h.damage, h.dead, h.wear))
                     } else {
                         Err("Unauthenticated attacker.")
                     }
                 } else if let Some(monsters) = lobby.monsters.as_ref() {
                     monsters
                         .hit_session_owned(target, attack, session, true, || Ok(()))
-                        .map(|h| (h.damage, h.dead))
+                        .map(|h| (h.damage, h.dead, h.wear))
                 } else {
                     Err("Combat targets unavailable.")
                 };
                 match hit_outcome {
-                    Ok((damage, dead)) => {
+                    Ok((damage, dead, wear)) => {
                         result = if dead { 2 } else { 1 };
                         session.next_attack = now + session.combat.delay_ms;
+                        // Known 1453 behavior: wear by the calculated damage, so
+                        // a killing blow wears fully. Admin one-shot damage keeps
+                        // wearing only by the HP it removed.
+                        let wear = if session.is_admin && !pvp::is_player_id(target) {
+                            damage
+                        } else {
+                            wear
+                        };
                         if let Some(account) = account {
                             durability::attack(
                                 sock,
@@ -1041,7 +1049,7 @@ async fn handle_game_payload_inner(
                                 lobby,
                                 account,
                                 session,
-                                damage.min(32767) as u16,
+                                wear.min(32767) as u16,
                             )
                             .await;
                             item_drain::apply(

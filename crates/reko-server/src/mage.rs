@@ -336,6 +336,8 @@ async fn execute(
     };
     let mut paid = None;
     let mut hits: Vec<(u16, u32)> = Vec::new();
+    // Strongest calculated (pre-HP-clamp) damage of the cast, for weapon wear.
+    let mut wear = 0u32;
     if let Some(center) = area {
         if !launched {
             paid = Some(pay(lobby, account, session, spell)?);
@@ -353,6 +355,7 @@ async fn execute(
                 || Ok(()),
             ) {
                 hits.push((id, hit.damage));
+                wear = wear.max(hit.wear);
             }
         }
         for id in crate::pvp::area_targets(lobby, session, center, radius) {
@@ -367,6 +370,7 @@ async fn execute(
                     || Ok(()),
                 ) {
                     hits.push((id, drained));
+                    wear = wear.max(drained);
                 }
             } else if let Ok(hit) = crate::pvp::hit_player(
                 lobby,
@@ -379,6 +383,7 @@ async fn execute(
                 || Ok(()),
             ) {
                 hits.push((id, hit.damage));
+                wear = wear.max(hit.wear);
             }
         }
     } else if crate::pvp::is_player_id(target) {
@@ -398,6 +403,7 @@ async fn execute(
                 },
             )?;
             hits.push((target, drained));
+            wear = wear.max(drained);
         } else {
             let hit = crate::pvp::hit_player(
                 lobby,
@@ -415,6 +421,7 @@ async fn execute(
                 },
             )?;
             hits.push((target, hit.damage));
+            wear = wear.max(hit.wear);
         }
     } else {
         let hit = world.hit_owned(
@@ -429,6 +436,7 @@ async fn execute(
             },
         )?;
         hits.push((target, hit.damage));
+        wear = wear.max(hit.wear);
     }
     // A paid projectile belongs to an earlier completed cast. Its impact must
     // not erase the next spell being cast while that projectile travels.
@@ -502,21 +510,9 @@ async fn execute(
     crate::item_drain::apply(sock, peer, lobby, account, session, &hits).await;
     // Owner rule (beyond 1453): a staff skill wears the weapon once per cast,
     // sized by its strongest hit, so a nova over many monsters wears it once.
-    if let Some(damage) = hits
-        .iter()
-        .map(|&(_, damage)| damage)
-        .max()
-        .filter(|&d| d > 0)
-    {
-        crate::durability::attack(
-            sock,
-            peer,
-            lobby,
-            account,
-            session,
-            damage.min(32767) as u16,
-        )
-        .await;
+    if wear > 0 {
+        crate::durability::attack(sock, peer, lobby, account, session, wear.min(32767) as u16)
+            .await;
     }
     let mut effect = payload.to_vec();
     effect[12..14].copy_from_slice(&1u16.to_le_bytes());
