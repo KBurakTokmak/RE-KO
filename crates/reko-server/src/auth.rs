@@ -96,7 +96,7 @@ pub(crate) async fn game_login(lobby: Arc<Lobby>, payload: &[u8]) -> Option<Stri
         );
         return None;
     };
-    let permit = lobby.login_slots.clone().try_acquire_owned().ok()?;
+    let permit = login_slot(&lobby).await?;
     let work = lobby.clone();
     let name = account.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -173,7 +173,7 @@ pub(crate) async fn login_account(
     let Some((account, password)) = credentials(payload) else {
         return (3, None);
     };
-    let Ok(permit) = lobby.login_slots.clone().try_acquire_owned() else {
+    let Some(permit) = login_slot(&lobby).await else {
         return (6, None);
     };
     let work = lobby.clone();
@@ -210,6 +210,18 @@ pub(crate) async fn login_account(
             (6, None)
         }
     }
+}
+
+/// Waits briefly for one of the bounded password-hashing slots, so several
+/// clients starting together on one PC queue instead of failing.
+async fn login_slot(lobby: &Lobby) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        lobby.login_slots.clone().acquire_owned(),
+    )
+    .await
+    .ok()?
+    .ok()
 }
 
 #[cfg(test)]
