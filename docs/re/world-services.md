@@ -76,8 +76,24 @@ Monster melee reach includes at most half a coordinate cell diagonally
 step stops just outside the nominal range, as observed with Apes at 2.138 m
 from a 2.10 m target.
 
-Movement1/2 performs bounded idle roaming;0/4 do not. Terrain pathfinding,
-movement3 patrol and family assistance remain incomplete.
+Movement1/2 performs bounded idle roaming;0/4 do not. Terrain pathfinding
+and movement3 patrol remain incomplete.
+
+Family and boss assistance (`Brain::recruit`): act types3/4 are group
+monsters. When one engages a player (new target or fresh damage) it calls
+help; idle same-family group monsters (act3/4) within its tracing range join
+against the same player, bypassing their own search radius (they count the
+target as an attacker for pursuit range). A boss (`byType`3) calls any
+simulated monster in range regardless of family. Monsters already holding a
+target, casting, stunned or dead ignore the call; passive act1/2 monsters
+never answer a family call, preserving neutral rules; guards, towers and
+event/static types are excluded. Calls resolve once per tick from collected
+requests, so idle ticks cost nothing. Known1453 servers search the3x3 region
+neighbourhood; RE-KO checks distance in the same zone. Note: the supplied
+1453 `FindFriend` returns early once the caller holds a target, so the shipped
+call is effectively inert; RE-KO follows the evident intent (and Open-KO's
+working gate). Remaining: healer assistance (WORLD-03), monster-versus-NPC
+fights and war-zone guards (no known1453 evidence of monsters attacking NPCs).
 
 ### Town guards
 

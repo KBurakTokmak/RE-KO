@@ -25,6 +25,7 @@ struct Rule {
     direct: u8,
     magic: u32,
     mode: u8,
+    family: u8,
 }
 #[derive(Clone)]
 struct Player {
@@ -188,6 +189,21 @@ struct Agent {
     pattern: i8,
     moving: bool,
     cast: Option<Cast>,
+    /// Player a family or boss call recruited this monster against; counts as
+    /// an attacker for pursuit range until the target is lost.
+    assisting: Option<u16>,
+    /// Target this monster last called help for.
+    shouted: Option<u16>,
+}
+/// A call for help from an engaged group monster or boss.
+struct Shout {
+    from: u16,
+    zone: u8,
+    position: Position,
+    family: u8,
+    boss: bool,
+    target: u16,
+    range: f32,
 }
 #[derive(Clone, Copy)]
 struct Cast {
@@ -549,7 +565,7 @@ impl Brain {
         catalog: Option<&skills::Catalog>,
     ) -> anyhow::Result<()> {
         let modes = npc_magic::modes(db)?;
-        let mut q=db.prepare("SELECT prototype,act_type,damage,hit_rate,attack_delay,run_speed,attack_range,search_range,tracing_range,bulk,direct_attack,walk_speed,stand_ms,magic1 FROM world_monster_ai")?;
+        let mut q=db.prepare("SELECT prototype,act_type,damage,hit_rate,attack_delay,run_speed,attack_range,search_range,tracing_range,bulk,direct_attack,walk_speed,stand_ms,magic1,family FROM world_monster_ai")?;
         for r in q.query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -568,6 +584,7 @@ impl Brain {
                     stand: r.get(12)?,
                     magic: r.get(13)?,
                     mode: 0,
+                    family: r.get(14)?,
                 },
             ))
         })? {
@@ -639,6 +656,7 @@ impl Brain {
                     direct: 0,
                     magic: n(11)?.min(u64::from(u32::MAX)) as u32,
                     mode: 0,
+                    family: 0,
                 },
             ))
         })?;
@@ -1051,6 +1069,7 @@ impl Brain {
         self.players.retain(|_, p| now.saturating_sub(p.at) < 2000);
         let mut events = Vec::new();
         let prey = self.prey(mobs);
+        let mut shouts: Vec<Shout> = Vec::new();
         for mob in mobs.values_mut() {
             if mob.role == Role::Guard {
                 self.guard_tick(mob, &prey, now, &mut events);
@@ -1081,6 +1100,8 @@ impl Brain {
                 pattern: 0,
                 moving: false,
                 cast: None,
+                assisting: None,
+                shouted: None,
             });
             let elapsed = now.saturating_sub(agent.last).min(500) as f32 / 1000.0;
             agent.last = now;
@@ -1094,6 +1115,8 @@ impl Brain {
                 agent.last_damage_by.clear();
                 agent.moving = false;
                 agent.cast = None;
+                agent.assisting = None;
+                agent.shouted = None;
                 continue;
             }
             if !agent.alive {
@@ -1132,9 +1155,11 @@ impl Brain {
                     .unwrap_or(0)
                     .saturating_sub(agent.damage_floor.get(&p.name).copied().unwrap_or(0))
             };
+            let assisting = agent.assisting;
             let attacked = |p: &Player| threat(p) > 0;
             if let Some(id) = agent.target {
                 let keep = self.players.get(&id).is_some_and(|p| {
+                    let attacked = |p: &Player| attacked(p) || assisting == Some(id);
                     let range = if attacked(p) {
                         rule.trace
                     } else {
@@ -1152,6 +1177,8 @@ impl Brain {
                 });
                 if !keep {
                     agent.target = None;
+                    agent.assisting = None;
+                    agent.shouted = None;
                     agent.returning = true;
                     agent.roam = None;
                     agent.damage_floor = mob.damage_by.clone();
@@ -1234,6 +1261,23 @@ impl Brain {
                     agent.chase_start = mob.position;
                     agent.roam = None;
                 }
+            }
+            if let Some(target) = agent.target
+                && (rule.friends() || s.kind == 3)
+                && (new_damage_detected || agent.shouted != Some(target))
+            {
+                // Known 1453 server behavior: an engaged group monster or boss
+                // calls help from its surroundings (CNpc::FindFriend).
+                agent.shouted = Some(target);
+                shouts.push(Shout {
+                    from: mob.id,
+                    zone: mob.position.zone,
+                    position: mob.position,
+                    family: rule.family,
+                    boss: s.kind == 3,
+                    target,
+                    range: rule.trace,
+                });
             }
             let speed = rule.run * f32::from(mob.speed_percent) / 100.0;
             let event_start = events.len();
@@ -1417,7 +1461,57 @@ impl Brain {
                 agent.moving = false;
             }
         }
+        self.recruit(mobs, &shouts, now);
         events
+    }
+    /// Applies help calls: idle monsters in range join against the caller's
+    /// target. A family call reaches only group monsters (act 3/4) of the same
+    /// family; a boss call reaches any simulated monster. Monsters already
+    /// fighting are left alone. Runs only when a call was made.
+    fn recruit(&mut self, mobs: &HashMap<u16, Mob>, shouts: &[Shout], now: u64) {
+        if shouts.is_empty() {
+            return;
+        }
+        for mob in mobs.values() {
+            if mob.role == Role::Guard || mob.hp == 0 || now < mob.stunned_until {
+                continue;
+            }
+            let (Some(s), Some(agent)) = (mob.definition.as_ref(), self.agents.get_mut(&mob.id))
+            else {
+                continue;
+            };
+            let Some(rule) = self.rules.get(&s.prototype) else {
+                continue;
+            };
+            if !agent.alive
+                || agent.target.is_some()
+                || agent.cast.is_some()
+                || rule.damage == 0
+                || matches!(s.kind, 50..=55 | 60 | 61 | 65..=68 | 171)
+            {
+                continue;
+            }
+            let call = shouts.iter().find(|c| {
+                c.from != mob.id
+                    && c.zone == mob.position.zone
+                    && (c.boss || (rule.friends() && rule.family == c.family))
+                    && distance(c.position, mob.position) <= c.range
+                    && self.players.contains_key(&c.target)
+            });
+            if let Some(call) = call {
+                agent.target = Some(call.target);
+                agent.assisting = Some(call.target);
+                agent.chase_start = mob.position;
+                agent.returning = false;
+                agent.roam = None;
+            }
+        }
+    }
+}
+impl Rule {
+    /// Act types 3 and 4 fight in family groups (known 1453 server behavior).
+    fn friends(&self) -> bool {
+        matches!(self.act, 3 | 4)
     }
 }
 
@@ -2477,6 +2571,93 @@ mod tests {
         assert!(!brain.players.contains_key(&1));
     }
     #[test]
+    fn engaged_group_monsters_call_same_family_idle_monsters_only() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        db.execute_batch(include_str!("npc_ai.sql")).unwrap();
+        for id in 12001..=12003 {
+            db.execute_batch(&format!("CREATE TEMP TABLE t AS SELECT * FROM world_spawns WHERE id=12000; UPDATE t SET id={id}, source_row={id}; INSERT INTO world_spawns SELECT * FROM t; DROP TABLE t;")).unwrap();
+        }
+        for (id, act, family) in [(100, 3, 7), (101, 3, 9), (102, 1, 7)] {
+            db.execute("INSERT INTO world_monster_ai VALUES(?1,?2,100,100,1000,1,4,5,20,30,100,0,0,0,0,?3,1000)", rusqlite::params![id, act, family]).unwrap();
+        }
+        let world = super::super::World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let mut brain = Brain::default();
+        brain.load(&db, None).unwrap();
+        let mut mobs = world.inner.lock().unwrap();
+        let ids: Vec<u16> = mobs
+            .mobs
+            .values()
+            .filter(|m| m.definition.as_ref().is_some_and(|d| d.prototype == 100))
+            .map(|m| m.id)
+            .collect();
+        assert!(ids.len() >= 4, "fixture spawns");
+        let base = mobs.mobs[&ids[0]].position;
+        let near = |dx: u16| Position {
+            x: base.x + dx,
+            ..base
+        };
+        // ids[0] caller, [1] same family, [2] other family, [3] same family but passive.
+        for (i, proto) in [(1, 100u16), (2, 101), (3, 102)] {
+            let m = mobs.mobs.get_mut(&ids[i]).unwrap();
+            m.position = near(50 * i as u16);
+            m.definition.as_mut().unwrap().prototype = proto;
+        }
+        let player = Player {
+            name: "Helper".into(),
+            nation: 1,
+            position: Position {
+                x: base.x - 250,
+                ..base
+            },
+            hp: 100,
+            invisible: false,
+            disguised: false,
+            is_admin: false,
+            stats: combat::Stats::default(),
+            at: 1000,
+        };
+        brain.players.insert(1, player);
+        mobs.mobs
+            .get_mut(&ids[0])
+            .unwrap()
+            .damage_by
+            .insert("Helper".into(), 5);
+        brain.tick(&mut mobs.mobs, 1000);
+        brain.players.get_mut(&1).unwrap().at = 1250;
+        brain.tick(&mut mobs.mobs, 1250);
+        assert_eq!(brain.agents[&ids[0]].target, Some(1));
+        assert_eq!(brain.agents[&ids[1]].target, Some(1), "same family joins");
+        assert_eq!(brain.agents[&ids[1]].assisting, Some(1));
+        assert_eq!(brain.agents[&ids[2]].target, None, "other family stays");
+        assert_eq!(brain.agents[&ids[3]].target, None, "passive stays");
+        // A boss calls any monster in range regardless of family.
+        mobs.mobs
+            .get_mut(&ids[0])
+            .unwrap()
+            .definition
+            .as_mut()
+            .unwrap()
+            .kind = 3;
+        brain.agents.get_mut(&ids[0]).unwrap().shouted = None;
+        brain.players.get_mut(&1).unwrap().at = 1500;
+        brain.tick(&mut mobs.mobs, 1500);
+        assert_eq!(brain.agents[&ids[2]].target, Some(1));
+        assert_eq!(brain.agents[&ids[3]].target, Some(1));
+        // Out-of-range monsters never hear the call.
+        brain.players.get_mut(&1).unwrap().at = 1750;
+        mobs.mobs.get_mut(&ids[2]).unwrap().position = near(900);
+        brain.agents.get_mut(&ids[2]).unwrap().target = None;
+        brain.agents.get_mut(&ids[0]).unwrap().shouted = None;
+        brain.tick(&mut mobs.mobs, 1750);
+        assert_eq!(brain.agents[&ids[2]].target, None);
+    }
+    #[test]
     fn original_physical_formula_respects_armor_hit_rate_and_damage_cap() {
         let rule = Rule {
             act: 3,
@@ -2493,6 +2674,7 @@ mod tests {
             direct: 0,
             magic: 0,
             mode: 0,
+            family: 0,
         };
         let mut p = Player {
             name: "test".into(),
@@ -2771,6 +2953,7 @@ mod tests {
             direct: 0,
             magic: 0,
             mode: 0,
+            family: 0,
         };
         let mut seed = 3;
         let mut misses = 0;
