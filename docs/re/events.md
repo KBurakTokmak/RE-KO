@@ -192,7 +192,8 @@ modelled.
 one-off map NPC with no respawn and the one-capture rule above is owner-confirmed;
 a respawn with the new owner restriction would enable it if the owner wants it.
 Artifact visibility follows known 1453 behavior: spawn records carry nation 3 for
-viewers in the owner clan and 0 for everyone else (alliances do not exist here),
+viewers in the owner clan or whose alliance id is the owner clan's id (they also
+cannot damage it or register) and 0 for everyone else,
 built per viewer for region, detail and broadcast spawns; damage stays
 restricted server-side. A viewer who changes clan keeps the old nation until the
 next region refresh. Whether the native client then targets it is an in-game
