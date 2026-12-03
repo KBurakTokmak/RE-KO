@@ -104,7 +104,10 @@ normal slot is unverified in-game.
 ## Remaining reverse branches
 
 The 1453 table holds Reverse Scroll 379256000 rows (10000, 0 or 240000 Noah) and
-Rebirth Upgrade Scroll 379257000 rows (2000) only for the groups the shared
-matcher already serves (generic, unique/rebirth and +7..+10 conversions). No
-separate recipe kind was found; a per-item audit of every origin against the
-native client item table has not been done.
+Rebirth Upgrade Scroll 379257000 rows (2000). Known 1453 server behavior applies
+the reverse scrolls to any item class up to 4, including class 0. An audit of
+origin IDs against item metadata found class 0 origins with item extensions
+3, 9, 10, 17 and 23 that have reverse rows and existing results, but the
+matcher only accepts class 0 with extension 4 (Reverse Scroll) or 11/12
+(rebirth). Those branches are still refused; widening needs an in-game check
+that they are not plain non-upgradeable items.
