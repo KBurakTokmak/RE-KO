@@ -402,6 +402,23 @@ weapons for a Gold Bar at 0.01 % or a Silver Bar and blessed scrolls). Events
 supplementary script, whose own exchange rows are replaced by the 1453 ones;
 all talks exist in the 1453 client.
 
+### Item exchange inventory
+
+Every `ITEM_EXCHANGE` row in the 1453 table is reached through one of these
+paths; all reachable ones are implemented.
+
+| Path | Rows | Status |
+| --- | --- | --- |
+| Quest/NPC Lua `RunExchange`, `RunCountExchange`, `RunSelectExchange`, `RunQuestExchange` (flags 0, 10, 11, 12) | quests, Heppa class crafting 601-620, holy water, Water of Favors | Done in `npc_scripts.rs`; rows are validated and committed with the bag, Noah and quest state |
+| Chaotic Generator fragments, native 5B/4-5 (flag 101) | 1000000001-1000000357 | Done (`chaotic.rs`) |
+| Moira chests, Abyss Gem, lottery (flag 101) | 410-449, 2001-2060, 2070-2089, 2200-2219 | Done (`chests.rs`) |
+| Hemes Valkyrie costumes and name services | 1060/1061 and Peddler menu | Done (`hemes.rs`) |
+| Generic special exchange, native 5B/0B (flag 102) | none | Not reachable: the 1453 table has no flag-102 row and the native client has no sender for subcode 11 (it sends 5B/1, 2, 3, 5, 6, 7, 8). Forged requests are refused without changes (regression test) |
+| 5B/6 | - | Sent by the pet quest window, not an exchange; refused |
+| Pet egg/Kaul levelling 10000-10029 | 30 | Pet system, no NPC; not an exchange window |
+| Character Seal Scroll 11001 | 1 | Tracked by ITEM-06 |
+| Christmas ornaments 1062-1079, Valentine chocolate 2325-2331, 2100-2119, 2300-2319, talisman duplicates 101-107 | 80+ | No 1453 NPC, script or talk text reaches them; several origin or reward items are absent from the 1453 item table |
+
 ### Chaotic Generator and Hemes
 
 The imported Moradon603/type162 Chaotic Generator opens native5B/4 with its

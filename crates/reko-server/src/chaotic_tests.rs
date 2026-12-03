@@ -454,3 +454,65 @@ async fn kc_hemes_uses_existing_sundries_stock_and_normal_coin_transactions() {
     assert_eq!(s.inventory[0].id, 381001000);
     assert!(s.coins < 1000000);
 }
+
+/// Known 1453 `ITEM_SPECIAL_EXCHANGE` (5B/0B) reads `bRandomFlag` 102 rows, but
+/// the primary table has none and the native client has no sender for that
+/// subcode (it sends 5B/1, 2, 3, 5, 6, 7, 8). Pet-window 5B/6 is not an exchange.
+/// A forged request must therefore be refused without touching either bag copy.
+#[tokio::test]
+async fn special_item_exchange_has_no_1453_data_and_forged_requests_change_nothing() {
+    let Some((lobby, mut s)) = setup() else {
+        return;
+    };
+    let reference =
+        Connection::open_with_flags("../../reko.db", OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let rows: i64 = reference
+        .query_row(
+            "SELECT COUNT(*) FROM world_reference_rules WHERE table_name='ITEM_EXCHANGE' AND CAST(json_extract(data,'$.bRandomFlag') AS INTEGER)>=102",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    let npc = at(&lobby, &mut s, 603);
+    {
+        let db = lobby.db.lock().unwrap();
+        db.execute(
+            "DELETE FROM character_inventory WHERE account='test' AND slot=0",
+            [],
+        )
+        .unwrap();
+        for slot in 0..5 {
+            db.execute(
+                "INSERT INTO character_inventory VALUES('test',0,?1,389160000,1,5)",
+                [slot],
+            )
+            .unwrap();
+        }
+        s.inventory = starter::inventory(&db, "test", 0).unwrap();
+    }
+    let before = s.inventory;
+    let mut special = vec![0x5b, 11];
+    special.extend(npc.to_le_bytes());
+    special.extend(0u32.to_le_bytes());
+    special.extend([0, 4, 0, 1, 2, 3, 0]);
+    for _ in 0..4 {
+        special.extend(b"389160000001");
+    }
+    let mut pet = vec![0x5b, 6];
+    pet.extend(npc.to_le_bytes());
+    pet.extend(389160000u32.to_le_bytes());
+    pet.extend([0, 1, 0]);
+    let (mut sock, mut client, peer) = socket().await;
+    for packet in [special, pet] {
+        crate::upgrading::handle(&mut sock, peer, &lobby, "test", &mut s, &packet).await;
+        let reply = read(&mut client).await;
+        assert_eq!(&reply[..2], &[0x5b, 2]);
+        assert_ne!(reply[3], 0);
+        assert_eq!(s.inventory, before);
+        assert_eq!(
+            starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap(),
+            before
+        );
+    }
+}
