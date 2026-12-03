@@ -257,7 +257,7 @@ async fn cross_zone_loading_only_restores_scroll_buffs_with_their_original_deadl
     crate::travel::handle(&mut sock, peer, &lobby, "test", &mut s, &[0x27, 2]).await;
     let packets = drain(&mut client).await;
     assert!(s.entered && !s.zone_loading);
-    assert_eq!(packets[0], [0x5e, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(packets[0], [0x5e, 1, 0, 1, 0, 10, 0]);
     assert!(!s.skills.buffs.contains_key(&4) && s.skills.periodic.is_empty());
     assert!(
         !packets

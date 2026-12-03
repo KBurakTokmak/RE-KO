@@ -135,7 +135,35 @@ known 1453 behavior, everyone in Delos is then re-placed: the owner clan at the
 castle (455/555, 790 by nation) and everyone else at the Delos start position,
 on each player's next tick. The artifact is captured once per siege
 (owner-confirmed); the battle continues to its end, which names the owner.
-Registration follows 1453 (none).
+**Tariff and treasury** (`castle_tax.rs`, table `castle_treasury`). The native
+client prices a purchase as `price + trunc(price * (tariff - 10) * 0.01)` from
+the zone-ability tariff, so 10 is neutral (now sent for every zone; it was 0 in
+most) and the rate dialog offers 0-20. Moradon and Delos each have a rate (default
+10). Purchases at any shop there (items not flagged full-price) pay the adjusted
+price, and the surcharge is credited to the treasury in the buyer's transaction;
+a discount rate credits nothing. Known 1453 server behavior limits this to
+selling group 253000 and uses a different formula; RE-KO follows the client so the
+displayed and charged prices agree. The Delos keeper (Captain Hugor, type 27)
+opens `[6D,4,1,collectable,moradon,delos]` only for the owner clan chief. Client
+requests are `[6D,4,2]` collect, `[6D,4,3]` rates, `[6D,4,4|5,rate:u16]` set
+Moradon/Delos, `[6D,4,6,fee:u32]` dungeon fee. Replies are
+`[6D,4,2,1:i16,coins:u32,collected:u32]`, `[6D,4,3,1,moradon:u16,delos:u16,fee:u32]`
+and, for a rate change, `[6D,4,4|5,1:i16,rate:i16,zone:u8]` queued to every player
+(the client applies it only in that zone). Failures are `[6D,4,kind,code:i16]`: -3
+no authority, -5 refused (rate above 20, Noah cap 2.1 billion, dungeon fee).
+Authority is re-checked in the database on every request; the keeper must be the
+open, nearby NPC. The dungeon fee is refused (RE-KO has no dungeon). Treasury
+funds stay with the castle across ownership changes, as in 1453.
+
+**Not implemented.** Registration: the native client has the Arendil menu, petition
+and schedule dialogs and fee/period texts, but the known 1453 server only serves
+read-only schedule/defender/challenger views and never handles an application, so
+the war runs on schedule for any clan. Artifact recapture: the 1453 artifact is a
+one-off map NPC with no respawn and the one-capture rule above is owner-confirmed;
+a respawn with the new owner restriction would enable it if the owner wants it.
+Artifact visibility: known 1453 behavior sends the artifact's nation per viewer (3
+for the owner clan or alliance, 0 for everyone else); RE-KO sends 3 to everyone and
+restricts damage server-side, so the native client's targeting of it is unverified.
 
 ## Border Defence War (zone 84)
 

@@ -330,6 +330,15 @@ pub(crate) fn trade(
             .ok_or_else(|| anyhow::anyhow!("price overflow"))?
             .checked_mul(u64::from(quantity))
             .ok_or_else(|| anyhow::anyhow!("price overflow"))?;
+        let mut tax = 0;
+        let mut price = price;
+        if kind == 1 && combat::integer(row, 21) != 1 {
+            // Native client price: the zone tariff applies to purchases.
+            (price, tax) = crate::castle_tax::adjust(
+                price,
+                crate::castle_tax::zone_tariff(&tx, session.position.zone),
+            );
+        }
         if kind == 1 {
             anyhow::ensure!(
                 combat::integer(row, 35) as u32 == merchant.group / 1000
@@ -348,6 +357,7 @@ pub(crate) fn trade(
             anyhow::ensure!(price <= u64::from(coins), "insufficient coins");
             coins -= price as u32;
             transferred = price as u32;
+            crate::castle_tax::credit(&tx, session.position.zone, tax)?;
             bag[pos] = starter::Item {
                 id,
                 durability: u16::try_from(
@@ -427,6 +437,12 @@ pub(crate) async fn handle(
             .iter()
             .find(|m| m.id == id && m.nearby(session))
         {
+            if crate::castle_tax::is_keeper(merchant) {
+                if let Some(open) = crate::castle_tax::open(lobby, account, session, id) {
+                    super::send_response(sock, peer, &None, &open, "CASTLE_KEEPER_OPEN").await;
+                }
+                return;
+            }
             if matches!(merchant.kind, 21 | 22) {
                 session.merchant = Some(id);
                 let mut p = vec![if merchant.kind == 22 { 0x3a } else { 0x25 }];
@@ -922,5 +938,89 @@ mod tests {
         s.position.zone = 1;
         assert!(repair(&db, &tinker, &catalog, "test", &s, &request).is_err());
         assert!(trade(&db, &tinker, &catalog, "test", &s, &buy(389014000, 1)).is_err());
+    }
+
+    #[test]
+    fn tariff_surcharge_is_paid_to_the_castle_treasury_in_the_buyers_transaction() {
+        let game = reko_common::game_dir();
+        let rules = Path::new("../../logs/reference-coefficients.csv");
+        if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+            return;
+        }
+        let catalog = combat::Catalog::load(&game, rules).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        crate::characters::initialize(&db).unwrap();
+        crate::castle_tax::initialize(&db).unwrap();
+        crate::characters::ensure_account(&db, "test").unwrap();
+        crate::characters::set_nation(&db, "test", 1).unwrap();
+        let c = crate::characters::Character {
+            slot: 0,
+            name: "Buyer".into(),
+            race: 1,
+            class: 106,
+            face: 0,
+            hair: 0,
+            stats: [65, 65, 60, 50, 50],
+        };
+        db.execute(
+            "INSERT INTO lobby_characters VALUES ('test',0,'Buyer',1,106,0,0,?1)",
+            [c.stats.as_slice()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO character_wallets VALUES ('test',0,100000)", [])
+            .unwrap();
+        let mut s = Session::new(c).unwrap();
+        s.entered = true;
+        s.progress.level = 80;
+        s.combat.max_weight = 7000;
+        s.position.zone = 21;
+        let merchant = Merchant {
+            id: 11000,
+            prototype: 506,
+            appearance: 2040,
+            name: "Test".into(),
+            group: 253000,
+            nation: 3,
+            level: 50,
+            kind: 21,
+            position: s.position,
+            size: 100,
+            weapons: [0; 2],
+            direction: 0,
+            object: false,
+            object_status: 0,
+        };
+        let mut buy = vec![0x21, 1];
+        buy.extend(253000u32.to_le_bytes());
+        buy.extend(11000u16.to_le_bytes());
+        buy.extend(389014000u32.to_le_bytes());
+        buy.push(0);
+        buy.extend(10u16.to_le_bytes());
+        let tax = |db: &Connection| -> i64 {
+            db.query_row("SELECT moradon_tax FROM castle_treasury", [], |r| r.get(0))
+                .unwrap()
+        };
+        // Neutral tariff: base price, no tax.
+        let (_, coins, _, spent) = trade(&db, &merchant, &catalog, "test", &s, &buy).unwrap();
+        assert_eq!((spent, coins, tax(&db)), (70000, 30000, 0));
+        db.execute("UPDATE castle_treasury SET moradon_tariff=20", [])
+            .unwrap();
+        db.execute("UPDATE character_wallets SET coins=100000", [])
+            .unwrap();
+        db.execute("DELETE FROM character_inventory", []).unwrap();
+        let (_, coins, _, spent) = trade(&db, &merchant, &catalog, "test", &s, &buy).unwrap();
+        assert_eq!((spent, coins, tax(&db)), (77000, 23000, 7000));
+        // A failed purchase (insufficient coins) leaves wallet and treasury untouched.
+        db.execute("UPDATE character_wallets SET coins=75000", [])
+            .unwrap();
+        db.execute("DELETE FROM character_inventory", []).unwrap();
+        assert!(trade(&db, &merchant, &catalog, "test", &s, &buy).is_err());
+        assert_eq!(tax(&db), 7000);
+        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 75000);
+        // Discount rate: cheaper, treasury unchanged.
+        db.execute("UPDATE castle_treasury SET moradon_tariff=5", [])
+            .unwrap();
+        let (_, _, _, spent) = trade(&db, &merchant, &catalog, "test", &s, &buy).unwrap();
+        assert_eq!((spent, tax(&db)), (66500, 7000));
     }
 }

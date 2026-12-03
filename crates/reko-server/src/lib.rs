@@ -18,6 +18,9 @@ mod bans;
 mod bifrost;
 mod bind;
 mod bosses;
+mod castle_tax;
+#[cfg(test)]
+mod castle_tax_tests;
 mod challenge;
 mod chaotic;
 mod characters;
@@ -1249,6 +1252,11 @@ async fn handle_game_payload_inner(
         0x20 | 0x21 | 0x3b => {
             if let (Some(session), Some(account)) = (world.as_mut(), account) {
                 shops::handle(sock, peer, lobby, account, session, payload).await;
+            }
+        }
+        0x6d => {
+            if let (Some(session), Some(account)) = (world.as_mut(), account) {
+                castle_tax::handle(sock, peer, lobby, account, session, payload).await;
             }
         }
         0x28 => {

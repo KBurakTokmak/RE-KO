@@ -443,12 +443,17 @@ pub(crate) fn delos_hostility(battle: bool) -> u8 {
 
 /// The native zone ability packet for the session's zone and event state.
 pub(crate) fn zone_ability(lobby: &Lobby, s: &Session) -> [u8; 7] {
+    // Native tariff: 10 is neutral; Moradon and Delos use the castle rates.
+    let tariff = crate::castle_tax::zone_tariff(&lobby.db.lock().unwrap(), s.position.zone);
     let battle = lobby.social.lock().unwrap().events.gates.siege_battle();
-    s.zone_ability(battle)
+    let mut packet = s.zone_ability(battle);
+    packet[5] = tariff as u8;
+    packet
 }
 
 fn delos_ability(lobby: &Lobby, battle: bool) {
-    let packet = vec![0x5e, 1, 1, delos_hostility(battle), 1, 0, 0];
+    let tariff = crate::castle_tax::zone_tariff(&lobby.db.lock().unwrap(), events::DELOS) as u8;
+    let packet = vec![0x5e, 1, 1, delos_hostility(battle), 1, tariff, 0];
     let mut hub = lobby.social.lock().unwrap();
     let ids: Vec<u16> = hub
         .players
