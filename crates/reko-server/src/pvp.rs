@@ -1457,6 +1457,42 @@ mod tests {
     }
 
     #[test]
+    fn binding_deals_raw_table_damage_to_hostile_players_only() {
+        let lobby = test_lobby();
+        let a = spawn(&lobby, "ba", "BindAttacker", 1, 71, 5000, 5000);
+        let b = spawn(&lobby, "bd", "BindDefender", 2, 71, 5005, 5000);
+        let c = spawn(&lobby, "bf", "BindFriend", 1, 71, 5005, 5001);
+        let attack = crate::magic::provoke_damage(a.position, 22.0);
+        let hit = hit_player(
+            &lobby,
+            "ba",
+            &a,
+            b.player_id,
+            attack,
+            false,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(hit.damage, 10);
+        assert!(!hit.dead);
+        let attack = crate::magic::provoke_damage(a.position, 22.0);
+        assert!(
+            hit_player(
+                &lobby,
+                "ba",
+                &a,
+                c.player_id,
+                attack,
+                false,
+                None,
+                || Ok(())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn exceed_break_roll_updates_the_persisted_armor_and_native_durability_packet() {
         let lobby = test_lobby();
         let defender = spawn(&lobby, "armor", "ArmorTarget", 2, 48, 1900, 1900);

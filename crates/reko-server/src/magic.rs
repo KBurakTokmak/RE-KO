@@ -82,6 +82,31 @@ pub(crate) async fn refused(
     tracing::info!(%peer,id,reason,"skill refused");
 }
 
+/// Known 1453 Binding/Provoke table damage (`MAGIC_TYPE7.shDamage`), applied raw.
+pub(crate) fn provoke_damage(position: crate::movement::Position, range: f32) -> monsters::Attack {
+    monsters::Attack {
+        position,
+        range,
+        attack: 0,
+        percent: 0,
+        extra: 0,
+        skill: true,
+        drain_percent: 0,
+        arrow: false,
+        penetrate: false,
+        magic: Some(monsters::MagicDamage {
+            element: 0,
+            first: 10,
+            over_time: 0,
+            duration: 0,
+            charisma: 60,
+            bonus: 0,
+            raw_over_time: false,
+            raw_first: true,
+        }),
+    }
+}
+
 pub(crate) async fn handle(
     sock: &mut TcpStream,
     peer: SocketAddr,
@@ -735,6 +760,42 @@ pub(crate) async fn handle(
             return true;
         }
         let radius = effect.map_or(0, |r| combat::integer(r, 1).max(0)) as f32;
+        if is_warrior && spell.moral == 7 && crate::pvp::is_player_id(target) {
+            // Known 1453 behavior: the server's Type 7 handler only subtracts the
+            // table damage (10 HP) from the target; it has no hold or taunt
+            // effect on players. Binding applies that damage to hostile players.
+            let mut paid = None;
+            let hit = crate::pvp::hit_player(
+                lobby,
+                account,
+                session,
+                target,
+                provoke_damage(session.position, f32::from(spell.range)),
+                false,
+                None,
+                || {
+                    paid = Some(resources::commit(
+                        lobby,
+                        account,
+                        session.character.slot,
+                        spell,
+                        1,
+                        |_| Ok(()),
+                    )?);
+                    Ok(())
+                },
+            );
+            match hit {
+                Ok(_) => {
+                    resources::sync(sock, peer, lobby, account, session, paid.unwrap()).await;
+                    let mut packet = skills::effect(id, caster);
+                    packet[8..10].copy_from_slice(&target.to_le_bytes());
+                    super::send_response(sock, peer, &None, &packet, "TYPE7_EFFECT").await;
+                }
+                Err(reason) => refused(sock, peer, session, id, reason).await,
+            }
+            return true;
+        }
         if spell.moral == 7 && crate::pvp::is_player_id(target) {
             refused(
                 sock,
@@ -775,8 +836,32 @@ pub(crate) async fn handle(
             }
             vec![target]
         };
+        // Provoke (moral 10) also reaches hostile players in the area, as the
+        // known 1453 Type 7 handler hits every valid unit in range.
+        let player_ids = if is_warrior && spell.moral == 10 {
+            crate::pvp::area_targets(
+                lobby,
+                session,
+                session.position,
+                radius.max(f32::from(spell.range)),
+            )
+        } else {
+            Vec::new()
+        };
         match resources::commit(lobby, account, session.character.slot, spell, 1, |_| Ok(())) {
             Ok(paid) => {
+                for player in player_ids {
+                    let _ = crate::pvp::hit_player(
+                        lobby,
+                        account,
+                        session,
+                        player,
+                        provoke_damage(session.position, f32::from(spell.range).max(radius)),
+                        false,
+                        None,
+                        || Ok(()),
+                    );
+                }
                 for mob_id in ids {
                     if is_warrior {
                         monsters.provoke(mob_id, session.player_id, session.character.nation());

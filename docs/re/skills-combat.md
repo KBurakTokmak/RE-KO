@@ -10,7 +10,7 @@ are `magic.rs`, `archery.rs`, `mage.rs`, `priest.rs`, `utility.rs` and `skills.r
 | Class | Working paths | Important remaining gaps |
 | --- | --- | --- |
 | Rogue | Melee damage, percentage drains, Sprint/Swift/Light Feet, party Wolf, friendly buffs, stealth, multi-arrow volleys, poison/elemental arrows, healing/armor/AP/resistance/cures | Full detection/PvP effects, Illusion/Concentration and displacement effects |
-| Warrior | Physical skills, Blooding/periodic recovery, HP Booster, stat/AC/speed buffs, MP absorption, supported defense/master passives | Party movement/sacrifice, provoke/binding, full stun/AI effects |
+| Warrior | Physical skills, Blooding/periodic recovery, HP Booster, stat/AC/speed buffs, MP absorption, supported defense/master passives | Retail-only taunt/AI details beyond the known 1453 table damage |
 | Mage | Elemental/AoE/staff damage, NPC lightning stun, self/friendly buffs, transport, bounded player drains/control and NPC reactive armor | Full player damage, exact retail freeze/slow chances, bind points and terrain collision |
 | Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP/attack-power/attack-speed curses, player curses in PvP zones, Elysian Web, monster sleep, priest-paid resurrection | Curse Refraction reflection (block only), curse success rolls |
 
@@ -579,7 +579,7 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   47); `Freezing Distance` echoes `31 02 FLYING` to preserve client cooldown;
   `Vampiric Fire` syncs victim MP and `Minor Resist` refreshes victim combat
   resistances immediately.
-- **Warrior:** `Binding` / `Provoke` (Type 7, monsters only), `Descent`
+- **Warrior:** `Binding` / `Provoke` (Type 7: aggro on monsters; on hostile players only the known 1453 table damage of 10 raw HP, no hold or taunt, Provoke hitting every hostile player in range), `Descent`
   (`WarpType 25`), `Sacrifice` (`hp >= 10000`, self-lethal party heal), `Exceed
   Break` (`direct=13`, 50% chance -1000 armor durability in PvP), `Shock Stun`
   (3s PvP/PvE stun), and `Leg Cutting` / `Scream` slows (not overwritable by
