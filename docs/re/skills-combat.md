@@ -12,7 +12,7 @@ are `magic.rs`, `archery.rs`, `mage.rs`, `priest.rs`, `utility.rs` and `skills.r
 | Rogue | Melee damage, percentage drains, Sprint/Swift/Light Feet, party Wolf, friendly buffs, stealth, multi-arrow volleys, poison/elemental arrows, healing/armor/AP/resistance/cures | Full detection/PvP effects, Illusion/Concentration and displacement effects |
 | Warrior | Physical skills, Blooding/periodic recovery, HP Booster, stat/AC/speed buffs, MP absorption, supported defense/master passives | Party movement/sacrifice, provoke/binding, full stun/AI effects |
 | Mage | Elemental/AoE/staff damage, NPC lightning stun, self/friendly buffs, transport, bounded player drains/control and NPC reactive armor | Full player damage, exact retail freeze/slow chances, bind points and terrain collision |
-| Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP curses, monster sleep, priest-paid resurrection | Player curses, Confusion/Slow/Massive NPC modifiers and Elysian Web |
+| Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP/attack-power/attack-speed curses, player curses in PvP zones, Elysian Web, monster sleep, priest-paid resurrection | Curse Refraction reflection (block only), curse success rolls |
 
 Mage cast state and paid projectile tickets have separate lifetimes. After
 launch, another skill may cast and resolve while the older projectile travels.
@@ -596,6 +596,20 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   them from the dead player and gave the priest half + 1). With fewer stones
   the cast is refused and nothing is spent. Stone of Life has no
   self-resurrection.
+- **Priest curses (hostile Type 4, moral 7/10):** Malice/Torment (cat 2 AC),
+  Confusion (cat 7 stat), Slow (cat 5 attack speed 70%), Massive/Subside (cat 4
+  attack 80%), Reverse Life/Parasite/Superior Parasite (cat 1 max HP) are
+  stored as expiring player buffs in hostile PvP zones and feed
+  `utility::effective`; `travel::clear_zone_effects` removes them on death or
+  zone change. On monsters, cat 1/2 change max HP/armor, cat 4 scales physical
+  and spell damage (`Mob::damage_percent`), cat 5 stretches the attack interval
+  (`Mob::attack_delay`) for monsters, guards and towers, all until expiry.
+  Confusion on a monster is accepted but has no effect: known 1453 behavior
+  applies the stat buff to players only. Elysian Web (cat 27, moral 11) is an
+  area friendly buff giving 70% of magic damage (ExpPct) in PvP and from monster
+  spells; it needs a Stone of Priest. Not done: Curse Refraction's 25% reflection
+  (it blocks like Counter Curse) and the 50% `SuccessRate` roll, which no other
+  RE-KO skill rolls. Sleep (Type 7) has no known 1453 player effect.
 - **Scroll persistence:** Item-backed Type 4 scrolls survive PvP death/respawn
   and are suspended (`category + 100`) under same-category debuffs, then
   automatically reinstated with remaining duration on expiry or cure.

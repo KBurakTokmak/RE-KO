@@ -381,6 +381,9 @@ fn cast_effect(
             9 if spell.first != 0 => hit.drain_percent = spell.first.unsigned_abs().min(100) as u8,
             _ => {}
         }
+        // Massive / Subside: a cursed caster deals reduced spell damage.
+        let weaken = u32::from(mob.damage_percent(skills::now_ms()));
+        amount = (u32::from(amount) * weaken / 100) as u16;
         if spell.duration_s > 0 && spell.over_time < 0 {
             let total = if spell.element == 4 {
                 spell.over_time.unsigned_abs()
@@ -388,7 +391,8 @@ fn cast_effect(
                 npc_magic::damage(spell.over_time, resist, |max| random(rng, max))
             };
             let ticks = (spell.duration_s / 2).max(1);
-            let per_tick = (total / ticks).clamp(1, 32767) as i16;
+            let per_tick =
+                (u32::from(total) * weaken / 100 / u32::from(ticks)).clamp(1, 32767) as i16;
             hit.dot = Some((-per_tick, u64::from(spell.duration_s) * 1000, spell.element));
         }
         let mut result = 1i16;
@@ -846,7 +850,7 @@ impl Brain {
                     events.push(e);
                 }
             } else if now >= agent.next_attack {
-                agent.next_attack = now.saturating_add(rule.delay.max(1));
+                agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
                 if let Some(spell) = tower_spell {
                     events.extend(cast_effect(
                         players,
@@ -858,7 +862,7 @@ impl Brain {
                         false,
                     ));
                 } else if rule.damage > 0 {
-                    let amount = physical(rule, target, 100, &mut self.rng);
+                    let amount = physical(rule, target, mob.damage_percent(now), &mut self.rng);
                     let queue = self.strikes.entry(id).or_default();
                     if queue.len() < 32 {
                         queue.push_back(Strike {
@@ -928,13 +932,14 @@ impl Brain {
                     events.push(e);
                 }
             } else if now >= agent.next_attack {
-                agent.next_attack = now.saturating_add(rule.delay.max(1));
+                agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
                 let amount = npc_physical(
                     rule,
                     target.defence,
                     target.evade.unwrap_or(rule.hit),
                     &mut self.rng,
-                );
+                ) * u32::from(mob.damage_percent(now))
+                    / 100;
                 self.guard_strikes.push(GuardStrike {
                     guard: mob.id,
                     target: target.id,
@@ -1301,7 +1306,7 @@ impl Brain {
                                 || dist > melee + std::f32::consts::FRAC_1_SQRT_2 / 10.0)
                     })
                 {
-                    agent.next_attack = now.saturating_add(rule.delay.max(1));
+                    agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
                     if spell.cast_ms > 0 {
                         let mut casting = skills::effect(spell.id, mob.id);
                         casting[1] = 1;
@@ -1327,7 +1332,7 @@ impl Brain {
                         ));
                     }
                 } else if in_reach && now >= agent.next_attack {
-                    agent.next_attack = now.saturating_add(rule.delay.max(1));
+                    agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
                     // byMagicAttack 2/4/5: about 10% of melee swings become an instant spell.
                     let instant = spell.filter(|_| {
                         matches!(rule.mode, 2 | 4 | 5) && random(&mut self.rng, 9999) < 999
@@ -1346,11 +1351,7 @@ impl Brain {
                             matches!(rule.mode, 4 | 5),
                         ));
                     } else {
-                        let percent = mob
-                            .modifiers
-                            .get(&9)
-                            .filter(|m| now < m.until)
-                            .map_or(100, |m| m.percent);
+                        let percent = mob.damage_percent(now);
                         let amount = physical(rule, target, percent, &mut self.rng);
                         let queue = self.strikes.entry(id).or_default();
                         if queue.len() < 32 {
@@ -1997,6 +1998,106 @@ mod tests {
         brain.players.get_mut(&1).unwrap().at = until + 250;
         brain.tick(&mut inner.mobs, until + 250);
         assert!(inner.mobs[&12000].position.x > position.x);
+    }
+
+    #[test]
+    fn slow_and_massive_curses_change_monster_attacks_then_expire() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        db.execute_batch(include_str!("npc_ai.sql")).unwrap();
+        db.execute(
+            "INSERT INTO world_monster_ai VALUES(100,3,100,100,1500,3,4,5,35,35,100,0,0,0,0,1,1500)",
+            [],
+        )
+        .unwrap();
+        let world = super::super::World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let now = skills::now_ms();
+        let home = world.inner.lock().unwrap().mobs[&12000].position;
+        // Runs 12 seconds of melee against one adjacent player.
+        let run = |slow: Option<u16>, massive: Option<u16>| -> (usize, u32) {
+            let mut brain = Brain::default();
+            brain.load(&db, None).unwrap();
+            brain.rng = 12345;
+            brain.players.insert(
+                1,
+                Player {
+                    name: "CurseTest".into(),
+                    nation: 1,
+                    position: Position {
+                        x: home.x + 10,
+                        ..home
+                    },
+                    hp: 100,
+                    invisible: false,
+                    disguised: false,
+                    is_admin: false,
+                    stats: combat::Stats::default(),
+                    at: now,
+                },
+            );
+            let mut inner = world.inner.lock().unwrap();
+            let mob = inner.mobs.get_mut(&12000).unwrap();
+            mob.modifiers.clear();
+            for (category, percent) in [(5, slow), (4, massive)] {
+                if let Some(percent) = percent {
+                    mob.modifiers.insert(
+                        category,
+                        super::super::Modifier {
+                            percent,
+                            until: now + 1_000_000,
+                        },
+                    );
+                }
+            }
+            let (mut count, mut total) = (0, 0);
+            for step in 0..48 {
+                let at = now + step * 250;
+                brain.players.get_mut(&1).unwrap().at = at;
+                brain.tick(&mut inner.mobs, at);
+                for hit in brain.take(1) {
+                    count += 1;
+                    total += u32::from(hit.amount);
+                }
+            }
+            (count, total)
+        };
+        let (normal_count, normal_total) = run(None, None);
+        assert!(
+            normal_count >= 6,
+            "normal monster must attack ({normal_count})"
+        );
+        let (slow_count, _) = run(Some(70), None);
+        assert!(
+            slow_count < normal_count,
+            "Slow must lengthen the attack interval ({slow_count} vs {normal_count})"
+        );
+        let (massive_count, massive_total) = run(None, Some(80));
+        assert_eq!(massive_count, normal_count);
+        assert!(
+            massive_total < normal_total,
+            "Massive must reduce attack power ({massive_total} vs {normal_total})"
+        );
+        // Expired curses stop affecting the monster.
+        let mut inner = world.inner.lock().unwrap();
+        let mob = inner.mobs.get_mut(&12000).unwrap();
+        for (category, percent) in [(5, 70), (4, 80)] {
+            mob.modifiers.insert(
+                category,
+                super::super::Modifier {
+                    percent,
+                    until: now + 1_000_000,
+                },
+            );
+        }
+        assert_eq!(mob.attack_delay(1000, now), 1000 * 100 / 70);
+        assert_eq!(mob.damage_percent(now), 80);
+        assert_eq!(mob.attack_delay(1000, now + 2_000_000), 1000);
+        assert_eq!(mob.damage_percent(now + 2_000_000), 100);
     }
 
     #[tokio::test]

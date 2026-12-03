@@ -56,10 +56,7 @@ async fn execute(
         duration_ms: combat::integer(row, 3).max(0) as u64 * 1000,
     };
     let target = u16::from_le_bytes([payload[8], payload[9]]);
-    let world = lobby
-        .monsters
-        .as_ref()
-        .ok_or("Combat targets unavailable.")?;
+    let world = lobby.monsters.as_ref();
     let mut paid = None;
     if spell.moral == 10 {
         if target != u16::MAX {
@@ -96,13 +93,15 @@ async fn execute(
             1,
             |_| Ok(()),
         )?);
-        for id in world.area_targets(
-            center,
-            radius,
-            session.character.nation(),
-            session.event_room,
-        ) {
-            let _ = world.curse(
+        for id in world.into_iter().flat_map(|world| {
+            world.area_targets(
+                center,
+                radius,
+                session.character.nation(),
+                session.event_room,
+            )
+        }) {
+            let _ = world.unwrap().curse(
                 id,
                 center,
                 (radius - 2.0).max(0.0),
@@ -147,7 +146,7 @@ async fn execute(
             },
         )?;
     } else {
-        world.curse(
+        world.ok_or("Combat targets unavailable.")?.curse(
             target,
             session.position,
             f32::from(spell.range),

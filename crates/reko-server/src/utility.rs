@@ -236,6 +236,20 @@ pub(crate) fn effective(
     result
 }
 
+/// Elysian Web (category 27): share of magic damage still received (ExpPct
+/// column, 70 for the known 1453 skill); 100 without the buff.
+pub(crate) fn magic_received_percent(
+    state: &skills::State,
+    catalog: Option<&skills::Catalog>,
+) -> u32 {
+    state
+        .buffs
+        .get(&27)
+        .filter(|b| skills::now_ms() < b.until)
+        .and_then(|b| catalog.and_then(|c| c.effects.get(&(4, b.skill))))
+        .map_or(100, |row| combat::integer(row, 25).clamp(1, 100) as u32)
+}
+
 pub(crate) fn damage_received(amount: u16, session: &Session) -> u16 {
     let mastered = matches!(session.character.class % 100, 6 | 8 | 10 | 12);
     let percent = if mastered && session.progress.points[8] >= 10 {
@@ -279,11 +293,15 @@ pub(crate) async fn npc_strikes(
             let db = lobby.db.lock().unwrap();
             let tx = db.unchecked_transaction()?;
             let mut next = skills::load(&tx, account, s.character.slot)?;
-            let mut amount = damage_received(
-                absorb_damage(&mut next, strike.amount, lobby.skills.as_ref()),
-                s,
-            )
-            .min(next.hp);
+            let incoming = if spell.is_some() {
+                (u32::from(strike.amount) * magic_received_percent(&next, lobby.skills.as_ref())
+                    / 100) as u16
+            } else {
+                strike.amount
+            };
+            let mut amount =
+                damage_received(absorb_damage(&mut next, incoming, lobby.skills.as_ref()), s)
+                    .min(next.hp);
             if let Some(hit) = &spell
                 && hit.drain_percent > 0
             {

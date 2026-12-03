@@ -1027,6 +1027,21 @@ impl Mob {
                 (self.max_hp * u32::from(m.percent) / 100).max(1)
             })
     }
+    /// Active curse percentage for a category (100 when absent or expired).
+    fn curse_percent(&self, category: u8, now: u64) -> u16 {
+        self.modifiers
+            .get(&category)
+            .filter(|m| now < m.until)
+            .map_or(100, |m| m.percent)
+    }
+    /// Massive / Subside (category 4): share of normal attack power.
+    pub(crate) fn damage_percent(&self, now: u64) -> u16 {
+        self.curse_percent(4, now)
+    }
+    /// Slow (category 5, attack speed 70%): stretches the attack interval.
+    pub(crate) fn attack_delay(&self, delay: u64, now: u64) -> u64 {
+        (delay * 100 / u64::from(self.curse_percent(5, now).max(1))).max(1)
+    }
     fn defence(&self) -> u32 {
         self.modifiers
             .get(&2)
@@ -1297,7 +1312,7 @@ impl World {
         {
             return Err("The target is too far away.");
         }
-        if !matches!(curse.category, 1 | 2 | 4 | 5) || !(1..=100).contains(&curse.percent) {
+        if !matches!(curse.category, 1 | 2 | 4 | 5 | 7) || !(1..=100).contains(&curse.percent) {
             return Err("Unsupported NPC curse.");
         }
         // Superior Parasite (30% HP reduction) does not apply to unique/boss monsters.
@@ -1328,6 +1343,19 @@ impl World {
         drop(inner);
         let _ = self.events.send(event);
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn curse_state(&self, id: u16) -> Vec<(u8, u16)> {
+        let now = skills::now_ms();
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<_> = inner.mobs[&id]
+            .modifiers
+            .iter()
+            .filter(|(_, m)| now < m.until)
+            .map(|(c, m)| (*c, m.percent))
+            .collect();
+        out.sort_unstable();
+        out
     }
     pub fn stun(&self, id: u16, duration_ms: u64, nation: u8) {
         let mut inner = self.inner.lock().unwrap();
