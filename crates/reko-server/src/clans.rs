@@ -13,16 +13,34 @@ pub(crate) struct Info {
     pub grade: u8,
     pub rank: u8,
     pub cape: u16,
+    /// Alliance id (the main clan's id), 0 when not allied.
+    pub alliance: u16,
+    /// Top-five clan ranking symbol (1..=5), 0 when unranked.
+    pub ranking: u8,
+}
+impl Info {
+    /// Same clan or same alliance (known 1453 `CheckAlliance`).
+    pub(crate) fn allied_with(&self, other: &Info) -> bool {
+        self.id != 0
+            && (self.id == other.id || (self.alliance != 0 && self.alliance == other.alliance))
+    }
 }
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("clans.sql"))
 }
 pub(crate) fn load(db: &Connection, account: &str, slot: u8) -> rusqlite::Result<Info> {
-    Ok(db.query_row("SELECT c.id,c.name,m.fame,COALESCE(p.rank,1),COALESCE(p.cape,65535),
+    Ok(db.query_row("SELECT c.id,c.name,m.fame,COALESCE(p.rank,1),COALESCE(ap.cape,p.cape,65535),
         (SELECT COALESCE(SUM(COALESCE(r.loyalty,300)),0) FROM clan_members members
-         LEFT JOIN character_quest_rewards r USING(account,slot) WHERE members.clan_id=c.id)
+         LEFT JOIN character_quest_rewards r USING(account,slot) WHERE members.clan_id=c.id),
+        COALESCE(am.alliance_id,0),COALESCE(k.position,0)
         FROM clan_members m JOIN clans c ON c.id=m.clan_id LEFT JOIN clan_progress p ON p.clan_id=c.id
-        WHERE m.account=?1 AND m.slot=?2",params![account,slot],|r|Ok(Info{id:r.get(0)?,name:r.get(1)?,fame:r.get(2)?,rank:r.get(3)?,cape:r.get(4)?,grade:grade(r.get(5)?)})).optional()?.unwrap_or_default())
+        LEFT JOIN clan_alliance_members am ON am.clan_id=c.id
+        LEFT JOIN clan_progress ap ON ap.clan_id=am.alliance_id
+        LEFT JOIN clan_ranks k ON k.clan_id=c.id
+        WHERE m.account=?1 AND m.slot=?2",params![account,slot],|r|Ok(Info{id:r.get(0)?,name:r.get(1)?,fame:r.get(2)?,rank:r.get(3)?,cape:r.get(4)?,grade:grade(r.get(5)?),alliance:r.get(6)?,ranking:r.get(7)?})).optional()?.unwrap_or_default())
+}
+pub(crate) fn grade_of(points: u64) -> u8 {
+    grade(points)
 }
 fn grade(points: u64) -> u8 {
     match points {
@@ -186,6 +204,8 @@ fn apply(
                 grade: 5,
                 rank: 1,
                 cape: u16::MAX,
+                alliance: 0,
+                ranking: 0,
             };
             let mut p = vec![0x3c, 1, 1];
             p.extend(s.player_id.to_le_bytes());
@@ -274,8 +294,12 @@ fn apply(
             tx.commit().map_err(|_| 0)?;
             s.clan = Info { fame: 4, ..info };
             let mut p = role_packet(2, s.player_id, clan, 4);
+            p.extend([s.clan.rank]);
+            for v in [s.clan.alliance, s.clan.cape, 0] {
+                p.extend(v.to_le_bytes());
+            }
             string(&mut p, &s.clan.name);
-            p.extend([s.clan.grade, 0]);
+            p.extend([s.clan.grade, s.clan.ranking]);
             changed(h, s, p);
         }
         3 if args.is_empty() => {
@@ -371,6 +395,7 @@ fn apply(
                 h.send(s.player_id, p);
             }
         }
+        0x1c..=0x20 | 0x22 => return crate::clan_alliance::handle(db, h, s, sub, args),
         _ => return Err(6),
     }
     Ok(())
@@ -381,12 +406,18 @@ fn disband(db: &Connection, h: &mut Hub, account: &str, s: &mut Session) -> Resu
     }
     let tx = db.unchecked_transaction().map_err(|_| 0)?;
     let ids = members(h, s.clan.id);
+    let detached = crate::clan_alliance::detach(&tx, s.clan.id).map_err(|_| 0u8)?;
     tx.execute("DELETE FROM clan_members WHERE clan_id=?1", [s.clan.id])
         .map_err(|_| 0)?;
     tx.execute("DELETE FROM clans WHERE id=?1", [s.clan.id])
         .map_err(|_| 0)?;
     tx.commit().map_err(|_| 0)?;
     h.clan_invites.retain(|_, (_, clan, _)| *clan != s.clan.id);
+    h.alliance_invites
+        .retain(|_, (_, alliance, _)| *alliance != s.clan.id);
+    if let Some(d) = &detached {
+        crate::clan_alliance::announce(h, d, 0x1f, s.character.nation(), &[]);
+    }
     for id in ids {
         let other = h.players[&id].s.clone();
         changed(h, &other, role_packet(3, id, 0, 0));
@@ -404,9 +435,11 @@ pub(crate) fn process(lobby: &Lobby, account: &str, s: &mut Session, p: &[u8]) {
     h.clan_invites
         .retain(|_, (_, _, until)| crate::skills::now_ms() < *until);
     if let Err(code) = apply(&db, &mut h, account, s, sub, args) {
-        h.send(
-            s.player_id,
-            vec![0x3c, if sub == 0x11 { 2 } else { sub }, code],
-        );
+        let packet = match sub {
+            0x11 | 0x1e => vec![0x3c, 2, code],
+            0x1c => vec![0x3c, 0x1c, 0],
+            _ => vec![0x3c, sub, code],
+        };
+        h.send(s.player_id, packet);
     }
 }

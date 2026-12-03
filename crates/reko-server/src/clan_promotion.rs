@@ -455,7 +455,13 @@ fn purchase(lobby: &Lobby, account: &str, s: &mut Session, p: &[u8]) -> Result<V
     let db = lobby.db.lock().unwrap();
     let tx = db.unchecked_transaction().map_err(|_| -2i16)?;
     let info = clans::load(&tx, account, s.character.slot).map_err(|_| -2i16)?;
-    if info.id == 0 || info.fame != 1 || info.rank != 2 {
+    // Known 1453 server: an allied clan's cape is the main clan's, so only the
+    // main clan's leader may change it.
+    if info.id == 0
+        || info.fame != 1
+        || info.rank != 2
+        || (info.alliance != 0 && info.alliance != info.id)
+    {
         return Err(-1);
     }
     let required = combat::integer(row, 4);
@@ -473,10 +479,29 @@ fn purchase(lobby: &Lobby, account: &str, s: &mut Session, p: &[u8]) -> Result<V
     tx.commit().map_err(|_| -2i16)?;
     s.coins = old - cost;
     s.clan = clans::Info { cape, ..info };
+    let allies = crate::clan_alliance::clans_of(&db, s.clan.id).unwrap_or_default();
+    let mut updates = vec![s.clan.clone()];
+    for ally in allies.into_iter().filter(|a| *a != s.clan.id) {
+        let rank = db
+            .query_row(
+                "SELECT rank FROM clan_progress WHERE clan_id=?1",
+                [ally],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        updates.push(clans::Info {
+            id: ally,
+            rank,
+            cape,
+            ..clans::Info::default()
+        });
+    }
     drop(db);
-    publish(lobby, &s.clan);
+    for u in &updates {
+        publish(lobby, u);
+    }
     let mut response = vec![0x70];
-    for n in [1, 0, s.clan.id, cape] {
+    for n in [1, s.clan.alliance, s.clan.id, cape] {
         response.extend(n.to_le_bytes());
     }
     let mut packets = vec![response];

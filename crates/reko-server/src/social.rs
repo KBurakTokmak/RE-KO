@@ -22,6 +22,8 @@ pub(crate) struct Hub {
     pub party_invites: HashMap<u16, (u16, u64)>,
     pub party_board: crate::party_board::Board,
     pub clan_invites: HashMap<u16, (u16, u16, u64)>,
+    /// Invited chief -> (inviting chief, alliance id, expiry ms).
+    pub alliance_invites: HashMap<u16, (u16, u16, u64)>,
     pub chat_mutes: HashMap<String, std::time::Instant>,
     whisper_targets: HashMap<u16, u16>,
     whisper_blocked: HashSet<u16>,
@@ -331,6 +333,8 @@ impl Hub {
             .retain(|target, (leader, _)| *target != id && *leader != id);
         self.clan_invites
             .retain(|target, (leader, _, _)| *target != id && *leader != id);
+        self.alliance_invites
+            .retain(|target, (leader, _, _)| *target != id && *leader != id);
         self.players.remove(&id);
         self.queues.remove(&id);
         self.visible.remove(&id);
@@ -513,10 +517,10 @@ impl Hub {
         p.push(s.character.nation());
         p.extend(s.clan.id.to_le_bytes());
         p.push(s.clan.fame);
-        p.extend(0u16.to_le_bytes());
+        p.extend(s.clan.alliance.to_le_bytes());
         p.push(s.clan.name.len() as u8);
         p.extend(s.clan.name.as_bytes());
-        p.extend([s.clan.grade, 0]);
+        p.extend([s.clan.grade, s.clan.ranking]);
         p.extend(0u16.to_le_bytes());
         p.extend(s.clan.cape.to_le_bytes());
         p.extend([s.progress.level, s.character.race]);
@@ -620,7 +624,16 @@ impl Hub {
 
     pub fn chat(&mut self, id: u16, channel: u8, text: &[u8]) -> bool {
         let s = &self.players[&id].s;
-        let members = if channel == 3 {
+        let members = if channel == 15 {
+            if s.clan.alliance == 0 {
+                return false;
+            }
+            self.players
+                .iter()
+                .filter(|(_, p)| p.s.clan.alliance == s.clan.alliance)
+                .map(|(&id, _)| id)
+                .collect()
+        } else if channel == 3 {
             let Some(key) = self.party(id) else {
                 return false;
             };
@@ -1025,3 +1038,7 @@ impl Hub {
 #[cfg(test)]
 #[path = "social_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "clan_alliance_tests.rs"]
+mod alliance_tests;

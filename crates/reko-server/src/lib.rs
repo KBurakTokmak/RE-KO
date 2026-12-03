@@ -26,7 +26,9 @@ mod chaotic;
 mod characters;
 mod chat;
 mod chests;
+mod clan_alliance;
 mod clan_promotion;
+mod clan_ranking;
 mod clans;
 mod combat;
 #[cfg(test)]
@@ -1470,7 +1472,7 @@ async fn handle_game_payload_inner(
                 }
                 return;
             }
-            if matches!(channel, 3 | 6)
+            if matches!(channel, 3 | 6 | 15)
                 && lobby
                     .social
                     .lock()
@@ -1479,7 +1481,7 @@ async fn handle_game_payload_inner(
             {
                 return;
             }
-            if matches!(channel, 3 | 6 | 13) {
+            if matches!(channel, 3 | 6 | 15) {
                 let text = match channel {
                     3 => b"You are not in a party.".as_slice(),
                     6 => b"You are not in a clan.".as_slice(),
@@ -2739,7 +2741,7 @@ mod tests {
         assert!(party.ends_with(b"You are not in a party."));
         for (channel, message) in [
             (6, b"You are not in a clan.".as_slice()),
-            (13, b"You are not in an alliance.".as_slice()),
+            (15, b"You are not in an alliance.".as_slice()),
         ] {
             let notice = exchange(&mut client, &[0x10, channel, 1, 0, b'x']).await;
             assert_eq!(notice[1], 7);

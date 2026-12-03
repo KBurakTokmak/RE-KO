@@ -357,7 +357,7 @@ fn friendly(hub: &social::Hub, caster: &Session, target: &Session) -> bool {
         61..=69 | 71 | 72 => same_nation,
         zone @ (1 | 2) if gates.invasion == Some(zone) => same_nation,
         crate::events::DELOS if gates.siege_battle() => {
-            caster.clan.id == 0 || target.clan.id == 0 || caster.clan.id == target.clan.id
+            caster.clan.id == 0 || target.clan.id == 0 || caster.clan.allied_with(&target.clan)
         }
         crate::events::BDW_ZONE => same_nation && crate::events::same_room(caster, target),
         _ => true,

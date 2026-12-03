@@ -28,7 +28,7 @@ impl Message {
 pub(crate) fn parse(payload: &[u8]) -> Option<(u8, &[u8])> {
     if payload.len() < 4
         || payload[0] != 0x10
-        || !matches!(payload[1], 1 | 2 | 3 | 5 | 6 | 13 | MERCHANT_CHANNEL)
+        || !matches!(payload[1], 1 | 2 | 3 | 5 | 6 | 15 | MERCHANT_CHANNEL)
     {
         return None;
     }

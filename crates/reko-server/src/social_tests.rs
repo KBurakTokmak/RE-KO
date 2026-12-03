@@ -1178,7 +1178,7 @@ async fn operator_chat_broadcasts_across_zones_and_mutes_before_chat_or_shout_co
         &mut gm,
     )
     .await;
-    for channel in [1, 2, 3, 5, 6, 13] {
+    for channel in [1, 2, 3, 5, 6, 15] {
         crate::handle_game_payload(
             &mut socket,
             peer,

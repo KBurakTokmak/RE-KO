@@ -251,10 +251,20 @@ pub(crate) fn tick(
     let db = lobby.db.lock().unwrap();
     let tx = db.unchecked_transaction()?;
     let reset = reset_monthly_if_due(&tx, &month_key(now))?;
+    let mut clans = Vec::new();
     if reset || recompute {
         refresh(&tx)?;
+        clans = crate::clan_ranking::refresh(&tx)?;
     }
     tx.commit()?;
+    if !clans.is_empty() {
+        // Lock order: database, then social hub.
+        let mut hub = lobby.social.lock().unwrap();
+        let everyone: Vec<u16> = hub.players.keys().copied().collect();
+        for chunk in clans.chunks(200) {
+            hub.send_many(&everyone, &crate::clan_ranking::packet(chunk));
+        }
+    }
     if reset {
         tracing::info!(month = %month_key(now), "monthly national points reset");
         // Lock order: database, then social hub.

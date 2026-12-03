@@ -91,7 +91,7 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
         Pvp::Runtime => match caster.position.zone {
             // Castle Siege battle: members of different clans fight in Delos.
             crate::events::DELOS if hub.events.gates.siege_battle() => {
-                caster.clan.id != 0 && target.clan.id != 0 && caster.clan.id != target.clan.id
+                caster.clan.id != 0 && target.clan.id != 0 && !caster.clan.allied_with(&target.clan)
             }
             // Border Defence War: the other nation inside the same fighting room.
             crate::events::BDW_ZONE => {

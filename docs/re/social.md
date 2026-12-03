@@ -148,9 +148,8 @@ polls sub 2 on its own timer, so login, logout and party changes appear on the
 next poll), and keeps names only. RE-KO stores `character_friends` per
 (account, slot), so character deletion removes it. Duplicates, self and offline
 or hidden-GM targets are refused with result 1; opposite nations may be added.
-Alliance chat: 1453 uses chat type 15 and requires a clan alliance; RE-KO has no
-alliances (the existing channel 13 "not in an alliance" notice is a placeholder,
-13 is command chat in the known server) and the client path is unverified.
+Alliance chat is chat type 15 (see Clan alliances); type 13 is command chat in the
+known server and is no longer accepted.
 
 ## Logos's Shout and helmet visibility
 
@@ -397,8 +396,40 @@ read grade/ranking after the name and006A03C8 passes them to KnightsInfoSet.
 The previous MYINFO grade/type labels were reversed. They now match original
 native consumption and supplied1453 User::SendMyInfo; player IN has no type byte.
 
-NP donation, clan rankings, clan symbols, clan banks, alliances, wars and siege
-ownership remain unimplemented. Do not infer these from basic knight promotion.
+## Clan alliances and rankings
+
+Alliances (`clan_alliance.rs`) follow the native client's `0x3C` subcodes. An
+alliance is its main clan (alliance id = main clan id) plus up to three more
+clans; tables `clan_alliances`/`clan_alliance_members` cascade on clan deletion.
+Client to server: `1C [target:u16]` create, `1E [target:u16]` invite, `1D
+[accept:u8]` answer (the client sends no inviter id; the server keeps a
+60-second pending invite per invitee), `1F` leave, `20 [clan:u16]` expel, `22
+[x:u8]` list; 0x21 is never sent. Only a promoted clan's chief creates or
+invites; the target must be a same-nation chief of an unallied clan outside
+Delos, arena, war, Border Defence and Chaos zones; a leaving main chief or a
+disbanding main clan dissolves the alliance. No fee exists in the known server.
+Server replies: `1C 01 clan:u16` (or `1C 00`), `1D 01 len:u8 name` to the invitee,
+`1E/1F/20 01 alliance:u16 clan:u16 cape:u16` to every online member of the
+affected clans, `22 count:u8 (clan:u16 len:u8 name 01)*`, and failures as
+`02 code` (2 absent, 3 dead, 4 nation/zone, 5 not a chief, 6 not authorised, 8
+full). Members wear the main clan's cape (only the main chief buys capes; cape
+`0x24` updates go to all allied clans); RE-KO restores a leaving clan's own cape
+where the known server sends -1. MYINFO and player IN carry the alliance id
+after the fame byte. The alliance notices (texts 164-166) are chat type 15.
+Allied clans are not hostile in the Castle Siege battle (known `CheckAlliance`);
+the known server uses the owner clan only for Delos placement, so alliance
+members are not owner allies. The per-viewer artifact nation stays open.
+
+Clan ranking (`clan_ranking.rs`): points are the members' total NP; each nation's
+top five clans get ranking symbol 1..5 (the known server ranks both nations in
+one list; per-nation is an owner choice). It is carried in MYINFO/player IN after
+the grade, stored in `clan_ranks`, recomputed on the NP rank cadence and pushed
+as `0C count:u16 (clan:u16 grade:u8 ranking:u8)*`. The member-join broadcast
+`02` now carries the native `type, alliance, cape, mark version` fields. The
+native client has no clan NP donation UI or packet (no `0x3B..0x40` traffic) and
+no sender for the clan list page `0C [page]`, whose server reply layout cannot be
+parsed by the client's `0C` receiver; neither is implemented. Clan banks, wars and
+symbols remain unimplemented.
 
 ## National point rank symbols and knight stipends
 

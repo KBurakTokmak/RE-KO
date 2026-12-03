@@ -20,3 +20,22 @@ CREATE TRIGGER IF NOT EXISTS clan_member_nation BEFORE INSERT ON clan_members
 WHEN (SELECT nation FROM clans WHERE id=NEW.clan_id) !=
  (SELECT CASE WHEN race<10 THEN 1 ELSE 2 END FROM lobby_characters WHERE account=NEW.account AND slot=NEW.slot)
 BEGIN SELECT RAISE(ABORT,'clan nation mismatch'); END;
+CREATE TABLE IF NOT EXISTS clan_alliances (
+ main_clan INTEGER PRIMARY KEY REFERENCES clans(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS clan_alliance_members (
+ clan_id INTEGER PRIMARY KEY REFERENCES clans(id) ON DELETE CASCADE,
+ alliance_id INTEGER NOT NULL REFERENCES clan_alliances(main_clan) ON DELETE CASCADE,
+ slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 3),
+ UNIQUE(alliance_id,slot)
+);
+CREATE TRIGGER IF NOT EXISTS clan_alliance_nation BEFORE INSERT ON clan_alliance_members
+WHEN (SELECT nation FROM clans WHERE id=NEW.clan_id) !=
+ (SELECT nation FROM clans WHERE id=NEW.alliance_id)
+BEGIN SELECT RAISE(ABORT,'alliance nation mismatch'); END;
+CREATE TABLE IF NOT EXISTS clan_ranks (
+ clan_id INTEGER PRIMARY KEY REFERENCES clans(id) ON DELETE CASCADE,
+ position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 5),
+ grade INTEGER NOT NULL CHECK(grade BETWEEN 1 AND 5),
+ points INTEGER NOT NULL
+);

@@ -197,10 +197,10 @@ impl Session {
         packet.push(0);
         put_u16(&mut packet, self.clan.id);
         packet.push(self.clan.fame);
-        put_u16(&mut packet, 0);
+        put_u16(&mut packet, self.clan.alliance);
         packet.extend_from_slice(&[self.clan.rank, self.clan.name.len() as u8]);
         packet.extend_from_slice(self.clan.name.as_bytes());
-        packet.extend_from_slice(&[self.clan.grade, 0]);
+        packet.extend_from_slice(&[self.clan.grade, self.clan.ranking]);
         put_u16(&mut packet, 0);
         put_u16(&mut packet, self.clan.cape);
         for value in [
@@ -398,6 +398,8 @@ mod tests {
             grade: 3,
             rank: 2,
             cape: 4,
+            alliance: 0,
+            ranking: 0,
         };
         let p = s.my_info(&Bootstrap { next_level_exp: 50 });
         assert_eq!(
