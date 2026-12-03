@@ -401,6 +401,24 @@ class DatabaseTests(unittest.TestCase):
             db.execute("DELETE FROM world_reference_rules WHERE table_name='BDW_BRACKET'")
             manager.border_defence_monument_hp(db, self.historical, None)
 
+    def test_patrol_routes_fill_only_matched_unreadable_routes_and_are_idempotent(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_spawns(id INTEGER PRIMARY KEY,monster INTEGER,zone INTEGER,prototype INTEGER,"
+                       "direction INTEGER,x0 INTEGER,z0 INTEGER,x1 INTEGER,z1 INTEGER,move_type INTEGER,path TEXT)")
+            (zone, proto, x0, z0, x1, z1, direction), route = next(iter(manager.PATROL_FALLBACK_021.items()))
+            base = (0, zone, proto, direction, x0, z0, x1, z1, 3)
+            db.executemany("INSERT INTO world_spawns VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                (1, *base, '5,2806E+14'),                       # matched and unreadable: filled
+                (2, *base, '0999099909990999'),                 # readable (customised): kept
+                (3, 0, zone, proto, direction + 1, x0, z0, x1, z1, 3, '5,2806E+14'),  # other facing: kept
+                (4, 0, 21, proto, direction, x0, z0, x1, z1, 3, '5,2806E+14'),        # Moradon map: kept
+                (5, 0, zone, proto, direction, x0, z0, x1, z1, 1, '5,2806E+14'),      # roaming type: kept
+            ])
+            for _ in range(2):
+                manager.patrol_routes(db, self.historical, None)
+            paths = dict(db.execute("SELECT id,path FROM world_spawns"))
+            self.assertEqual(paths, {1: route, 2: '0999099909990999', 3: '5,2806E+14', 4: '5,2806E+14', 5: '5,2806E+14'})
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])

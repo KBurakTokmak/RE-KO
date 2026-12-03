@@ -516,6 +516,29 @@ def border_defence_monument_hp_2x(db, historical, template):
     set_monument_hp(db, BDW_MONUMENT_HP_020)
 
 
+# The supplied 1453 K_NPCPOS stores most patrol routes mangled by a numeric
+# import (scientific notation) and Open-KO ships no spawn data, so 2086 routes
+# are the fallback. A route is taken only where the 1453 spawn is movement 3
+# with an unreadable path and a 2086 row of the same zone and NPC has the same
+# facing, a start point inside the 1453 spawn box (+2 tiles) and a digit prefix
+# equal (relative 2e-4) to the surviving 1453 mantissa. Only the first
+# dot-count points are kept (the count follows from the exponent).
+# Key: (zone, prototype, x0, z0, x1, z1, direction) -> 8 digits per point.
+PATROL_FALLBACK_021 = {
+    (11, 21011, 5270, 5960, 5300, 5910, 180): '0528059305430589',
+    (11, 21011, 5270, 5200, 5310, 5140, 91): '0528051705240525',
+    (12, 11011, 5270, 5960, 5300, 5910, 180): '0528059305430589',
+    (12, 11011, 5270, 5200, 5310, 5140, 91): '0528051705240525',
+}
+
+
+def patrol_routes(db, historical, template):
+    """Replaces unreadable movement-3 routes with the matched 2086 fallback."""
+    for key, path in PATROL_FALLBACK_021.items():
+        db.execute("UPDATE world_spawns SET path=? WHERE monster=0 AND move_type=3 AND path LIKE '%E+%' AND "
+                   "zone=? AND prototype=? AND x0=? AND z0=? AND x1=? AND z1=? AND direction=?", (path, *key))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -529,7 +552,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('017-border-defence-monuments', border_defence_monuments),
               ('018-border-defence-monument-hp', border_defence_monument_hp),
               ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x),
-              ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x))
+              ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x),
+              ('021-patrol-routes', patrol_routes))
 
 
 def migrate_content(db, historical, template=None):

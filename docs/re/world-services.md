@@ -88,8 +88,13 @@ respawn restarts any route. Movement2 only roams (its path is unused) and a
 type 2/3 spawn without points roams as type 1 in the source. The supplied
 1453 data stores most routes mangled by a numeric import (scientific
 notation, e.g. town guards and judges); those cannot be recovered, give no
-route and stay stationary, so only intact rows patrol (zone63 hosts, one
-point each). Facing from a two-point route and the per-NPC formation offset
+route and stay stationary. Open-KO ships no spawn data; migration
+`021-patrol-routes` fills four Moradon-area guards (zones 11/12) from the 2086
+routes where the facing, start point (inside the spawn box +2 tiles) and the
+surviving mantissa digits match, keeping the first two points. Other 2086
+rows differ from 1453 and are not used; Moradon (21) is a different map. So
+only intact rows patrol: those four guards and the zone63 hosts (static NPCs,
+one point each). Facing from a two-point route and the per-NPC formation offset
 (zero for single-NPC rows) are not applied. Monsters move in straight lines through walls, as in the
 original game; the owner keeps that (no terrain pathfinding) so they cannot be
 lured into obscure places or clipped.
