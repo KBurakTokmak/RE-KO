@@ -80,3 +80,15 @@ slot (inventory, equipment, skills, buffs, quests, wallet, skillbar, rewards,
 binds, grant markers) and the clan membership. Success answers `03 01 slot`
 and the client clears that slot; every refusal answers `03 00 FF`. The account
 nation stays locked.
+
+## Appearance change (not reachable)
+
+Known 1453 server behavior defines `WIZ_CHANGE_HAIR` (`0x89`: sub-opcode u8,
+name u16+bytes, face u8, hair u8) as a select-screen update of face and hair,
+but the native 1453 client cannot use it. No procedure dispatches `0x89`: the
+base handler (`0075DE20`) covers 01/04/2B/46/72/FE, the select/create handler
+(`006E5412`) 02/03/0C/42/53/65/6E, the game handler (`0069BC50`) only 06..81,
+and the login, nation and remaining procedures use F2..F6, 05, 10/35/62. No
+code writes `0x89` as a packet opcode, the client UI has hair/face buttons only
+in the creation screens, and the 1453 item table has no appearance voucher.
+RE-KO therefore implements no `0x89` handler; unknown opcodes stay ignored.
