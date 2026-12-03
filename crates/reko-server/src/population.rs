@@ -30,7 +30,7 @@ fn nearby_packets(
     lobby: &crate::lobby::Lobby,
     position: Position,
     room: u16,
-    clan: u16,
+    clan: (u16, u16),
 ) -> Vec<Vec<u8>> {
     let mut packets = lobby
         .monsters
@@ -72,10 +72,15 @@ pub(crate) async fn request(
         .iter()
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
-    let packets = nearby_packets(lobby, s.position, s.event_room, s.clan.id)
-        .into_iter()
-        .filter(|p| requested.contains(&u16::from_le_bytes([p[2], p[3]])))
-        .collect::<Vec<_>>();
+    let packets = nearby_packets(
+        lobby,
+        s.position,
+        s.event_room,
+        (s.clan.id, s.clan.alliance),
+    )
+    .into_iter()
+    .filter(|p| requested.contains(&u16::from_le_bytes([p[2], p[3]])))
+    .collect::<Vec<_>>();
     let mut reply = vec![0x1d];
     reply.extend((packets.len() as u16).to_le_bytes());
     for packet in packets {
@@ -100,7 +105,12 @@ pub(crate) async fn refresh(
     if session.entity_region == Some(region) {
         return;
     }
-    let packets = nearby_packets(lobby, session.position, session.event_room, session.clan.id);
+    let packets = nearby_packets(
+        lobby,
+        session.position,
+        session.event_room,
+        (session.clan.id, session.clan.alliance),
+    );
     let current: HashSet<_> = packets
         .iter()
         .map(|p| u16::from_le_bytes([p[2], p[3]]))
@@ -161,7 +171,7 @@ pub(crate) fn event_packet(
             return lobby
                 .monsters
                 .as_ref()?
-                .nearby_spawns_for(s.position, s.event_room, s.clan.id)
+                .nearby_spawns_for(s.position, s.event_room, (s.clan.id, s.clan.alliance))
                 .into_iter()
                 .find(|p| u16::from_le_bytes([p[2], p[3]]) == id);
         }
@@ -170,7 +180,7 @@ pub(crate) fn event_packet(
     event_visible(event, lobby, s).then(|| {
         let mut packet = event.packet.clone();
         if let Some(world) = lobby.monsters.as_ref() {
-            world.personalize_spawn(&mut packet, s.clan.id);
+            world.personalize_spawn(&mut packet, (s.clan.id, s.clan.alliance));
         }
         // Damage is already authoritative. Avoid a second client-side smoothing
         // delay for nearby observers. Native TargetHP logs its delta as local

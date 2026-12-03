@@ -300,3 +300,92 @@ fn clan_ranking_is_per_nation_top_five_and_reports_changes() {
     drop(db);
     a.clan = clans::Info::default();
 }
+
+#[test]
+fn other_online_members_are_refreshed_on_join_expel_dissolve_and_disband() {
+    let lobby = lobby();
+    let mut a = make_clan(&lobby, "RefMain", 1, "RefMainClan");
+    let mut b = make_clan(&lobby, "RefSub", 1, "RefSubClan");
+    let mut mate = player(&lobby, "RefMate", 1, 80);
+    mate.position.zone = 1;
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO clan_members VALUES('RefMate',0,?1,4)",
+            [b.clan.id],
+        )
+        .unwrap();
+    synchronize(&lobby, "RefMate", &mut mate);
+    assert_eq!(mate.clan.id, b.clan.id);
+    let hub_alliance = |id: u16| lobby.social.lock().unwrap().players[&id].s.clan.alliance;
+    let settle = |mate: &mut Session| {
+        assert!(
+            lobby
+                .social
+                .lock()
+                .unwrap()
+                .refresh
+                .contains(&mate.player_id)
+        );
+        synchronize(&lobby, "RefMate", mate);
+        assert!(
+            !lobby
+                .social
+                .lock()
+                .unwrap()
+                .refresh
+                .contains(&mate.player_id)
+        );
+    };
+
+    invite(&lobby, &mut a, "RefMain", &mut b, "RefSub");
+    settle(&mut mate);
+    assert_eq!(mate.clan.alliance, a.clan.id);
+    assert_eq!(hub_alliance(mate.player_id), a.clan.id);
+
+    // Expel.
+    let mut p = vec![0x3c, 0x20];
+    p.extend(b.clan.id.to_le_bytes());
+    clans::process(&lobby, "RefMain", &mut a, &p);
+    settle(&mut mate);
+    assert_eq!(mate.clan.alliance, 0);
+    assert_eq!(hub_alliance(mate.player_id), 0);
+
+    // Dissolve by the main clan leaving.
+    invite(&lobby, &mut a, "RefMain", &mut b, "RefSub");
+    settle(&mut mate);
+    assert_eq!(mate.clan.alliance, a.clan.id);
+    clans::process(&lobby, "RefMain", &mut a, &[0x3c, 0x1f]);
+    settle(&mut mate);
+    assert_eq!(mate.clan.alliance, 0);
+
+    // The main clan disbanding dissolves the alliance for member clans too.
+    synchronize(&lobby, "RefMain", &mut a);
+    invite(&lobby, &mut a, "RefMain", &mut b, "RefSub");
+    settle(&mut mate);
+    clans::process(&lobby, "RefMain", &mut a, &[0x3c, 5]);
+    assert_eq!(a.clan.id, 0, "main clan disbanded");
+    settle(&mut mate);
+    assert_eq!(mate.clan.alliance, 0);
+    assert_eq!(hub_alliance(mate.player_id), 0);
+}
+
+#[test]
+fn clan_ranking_changes_flag_online_members_for_refresh() {
+    let lobby = lobby();
+    let mut a = make_clan(&lobby, "RankFlag", 1, "RankFlagClan");
+    lobby.social.lock().unwrap().refresh.clear();
+    crate::np_ranks::tick(&lobby, chrono::Local::now().naive_local(), true).unwrap();
+    assert!(lobby.social.lock().unwrap().refresh.contains(&a.player_id));
+    synchronize(&lobby, "RankFlag", &mut a);
+    assert_eq!(a.clan.ranking, 1);
+    assert_eq!(
+        lobby.social.lock().unwrap().players[&a.player_id]
+            .s
+            .clan
+            .ranking,
+        1
+    );
+}

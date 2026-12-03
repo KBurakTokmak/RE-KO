@@ -43,7 +43,7 @@ pub(crate) enum EventTag {
 pub(crate) enum Restriction {
     /// Players of this nation cannot damage it (own war NPCs and monuments).
     Nation(u8),
-    /// Only clan members outside the owning clan may damage it.
+    /// Only clan members outside the owning clan and its alliance may damage it.
     Clan { owner: u16 },
     /// Border Defence War monument: only players of the other nation inside
     /// the same event room may damage it.
@@ -85,7 +85,17 @@ struct EventMark {
 const SUMMON_ID_REUSE_MS: u64 = 10_000;
 
 /// Nation, clan and event room of an online attacker.
-type Attacker = (u8, u16, u16);
+/// The last field is the attacker clan's alliance id (0 when none).
+type Attacker = (u8, u16, u16, u16);
+
+/// Viewer clan and alliance ids.
+pub type Viewer = (u16, u16);
+
+/// Known 1453 `CheckAlliance` against the castle owner: the owner clan itself
+/// or a clan whose alliance id is the owner clan's id.
+pub(crate) fn owner_side(owner: u16, (clan, alliance): Viewer) -> bool {
+    clan != 0 && (clan == owner || alliance == owner)
+}
 
 /// `registered` is the siege registration snapshot: when present, a clan
 /// restriction also needs the attacker's clan on it.
@@ -97,16 +107,17 @@ fn permits(
     match restriction {
         None => true,
         Some(Restriction::Clan { owner }) if registered.is_some() => {
-            attacker.is_some_and(|(_, clan, _)| {
-                clan != 0 && clan != owner && registered.is_some_and(|list| list.contains(&clan))
+            attacker.is_some_and(|(_, clan, _, alliance)| {
+                !owner_side(owner, (clan, alliance))
+                    && registered.is_some_and(|list| list.contains(&clan))
             })
         }
-        Some(Restriction::Nation(nation)) => attacker.is_some_and(|(n, _, _)| n != nation),
-        Some(Restriction::Clan { owner }) => {
-            attacker.is_some_and(|(_, clan, _)| clan != 0 && clan != owner)
-        }
+        Some(Restriction::Nation(nation)) => attacker.is_some_and(|(n, ..)| n != nation),
+        Some(Restriction::Clan { owner }) => attacker.is_some_and(|(_, clan, _, alliance)| {
+            clan != 0 && !owner_side(owner, (clan, alliance))
+        }),
         Some(Restriction::Room { nation, room }) => {
-            attacker.is_some_and(|(n, _, r)| n != nation && r == room)
+            attacker.is_some_and(|(n, _, r, _)| n != nation && r == room)
         }
     }
 }
@@ -1086,16 +1097,12 @@ impl Mob {
         p
     }
     /// Spawn record for one viewer. Known 1453 server behavior sends the siege
-    /// artifact's nation per viewer: 3 for the owner clan, 0 for everyone else.
-    fn spawn_for(&self, viewer_clan: u16) -> Vec<u8> {
+    /// artifact's nation per viewer: 3 for the owner clan and its alliance, 0 for everyone else.
+    fn spawn_for(&self, viewer: Viewer) -> Vec<u8> {
         let mut p = self.spawn();
         if let Some(Restriction::Clan { owner }) = self.event.restriction {
             let at = 18 + usize::from(p[17]);
-            p[at] = if viewer_clan != 0 && viewer_clan == owner {
-                3
-            } else {
-                0
-            };
+            p[at] = if owner_side(owner, viewer) { 3 } else { 0 };
         }
         p
     }
@@ -1645,7 +1652,7 @@ impl World {
         } else {
             0
         };
-        Some((s.character.nation(), s.clan.id, room))
+        Some((s.character.nation(), s.clan.id, room, s.clan.alliance))
     }
 
     /// Turns static NPCs into one-life combat entities with their existing IDs.
@@ -1880,10 +1887,10 @@ impl World {
     /// only for viewers of their `room` (see [`crate::events::room_visible`]).
     #[cfg(test)]
     pub fn nearby_spawns(&self, position: Position, room: u16) -> Vec<Vec<u8>> {
-        self.nearby_spawns_for(position, room, 0)
+        self.nearby_spawns_for(position, room, (0, 0))
     }
     /// [`Self::nearby_spawns`] with per-viewer clan-restricted entity nations.
-    pub fn nearby_spawns_for(&self, position: Position, room: u16, clan: u16) -> Vec<Vec<u8>> {
+    pub fn nearby_spawns_for(&self, position: Position, room: u16, clan: Viewer) -> Vec<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
         let mut mobs: Vec<_> = inner
             .mobs
@@ -1898,7 +1905,7 @@ impl World {
         mobs.into_iter().map(|m| m.spawn_for(clan)).collect()
     }
     /// Rewrites a broadcast spawn record (`0x0A 01`) for one viewer.
-    pub(crate) fn personalize_spawn(&self, packet: &mut [u8], clan: u16) {
+    pub(crate) fn personalize_spawn(&self, packet: &mut [u8], clan: Viewer) {
         if packet.len() < 20 || packet[..2] != [0x0a, 1] {
             return;
         }
@@ -2146,7 +2153,7 @@ impl World {
             return Err("You cannot attack this target.");
         }
         if mob.event.tag.is_some()
-            && let Some((nation, clan, _)) = attacker
+            && let Some((nation, clan, ..)) = attacker
         {
             mob.event.last_attacker = Some((nation, clan));
         }

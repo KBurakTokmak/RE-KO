@@ -1168,18 +1168,23 @@ fn armed_war_npcs_respect_nation_and_monuments_change_hands() {
         )
         .unwrap();
     // Per-viewer nation: 3 only for the owner clan, 0 for everyone else.
-    let nation_for = |clan: u16| {
+    let nation_for = |clan: u16, alliance: u16| {
         let p = world
-            .nearby_spawns_for(spawn(0, 3, 64).position, 0, clan)
+            .nearby_spawns_for(spawn(0, 3, 64).position, 0, (clan, alliance))
             .into_iter()
             .find(|p| u16::from_le_bytes([p[2], p[3]]) == id)
             .unwrap();
         let mut viewed = p.clone();
-        world.personalize_spawn(&mut viewed, clan);
+        world.personalize_spawn(&mut viewed, (clan, alliance));
         assert_eq!(viewed, p, "broadcast spawns match the per-viewer record");
         p[18 + usize::from(p[17])]
     };
-    assert_eq!((nation_for(5), nation_for(6), nation_for(0)), (3, 0, 0));
+    assert_eq!(
+        (nation_for(5, 0), nation_for(6, 0), nation_for(0, 0)),
+        (3, 0, 0)
+    );
+    assert_eq!(nation_for(8, 5), 3, "a clan allied with the owner");
+    assert_eq!(nation_for(8, 9), 0, "another alliance");
     assert!(
         world
             .hit_owned(id, strike(), Some("keeperk"), || Ok(()))
@@ -1194,6 +1199,23 @@ fn armed_war_npcs_respect_nation_and_monuments_change_hands() {
             .is_err(),
         "owner clan"
     );
+    karus.clan.id = 8;
+    karus.clan.alliance = 5;
+    lobby.social.lock().unwrap().synchronize("keeperk", &karus);
+    assert!(
+        world
+            .hit_owned(id, strike(), Some("keeperk"), || Ok(()))
+            .is_err(),
+        "owner's alliance"
+    );
+    world.set_siege_registered(Some(vec![8]));
+    assert!(
+        world
+            .hit_owned(id, strike(), Some("keeperk"), || Ok(()))
+            .is_err(),
+        "owner's alliance even when listed"
+    );
+    world.set_siege_registered(None);
     elmo.clan.id = 6;
     lobby.social.lock().unwrap().synchronize("keepere", &elmo);
     // With a registration list only the registered clans may damage it.

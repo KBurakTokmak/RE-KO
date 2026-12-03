@@ -418,6 +418,7 @@ fn disband(db: &Connection, h: &mut Hub, account: &str, s: &mut Session) -> Resu
     if let Some(d) = &detached {
         crate::clan_alliance::announce(h, d, 0x1f, s.character.nation(), &[]);
     }
+    crate::clan_alliance::flag_refresh(h, &ids, &[s.player_id]);
     for id in ids {
         let other = h.players[&id].s.clone();
         changed(h, &other, role_packet(3, id, 0, 0));

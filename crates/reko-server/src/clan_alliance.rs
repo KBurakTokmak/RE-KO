@@ -95,6 +95,13 @@ fn online(h: &Hub, clans: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+/// Flags `ids` (except `skip`) so their own tasks reload clan, alliance and
+/// cape from the database; the acting session is updated directly.
+pub(crate) fn flag_refresh(h: &mut Hub, ids: &[u16], skip: &[u16]) {
+    h.refresh
+        .extend(ids.iter().copied().filter(|id| !skip.contains(id)));
+}
+
 fn alliance_notice(h: &mut Hub, ids: &[u16], nation: u8, text: &str) {
     let p = crate::chat::packet(15, nation, u16::MAX, "", text.as_bytes());
     h.send_many(ids, &p);
@@ -156,6 +163,7 @@ pub(crate) fn announce(h: &mut Hub, d: &Detached, sub: u8, nation: u8, extra: &[
     let mut every = d.others.clone();
     every.push(d.clan);
     let mut ids = online(h, &every);
+    flag_refresh(h, &ids, extra);
     for e in extra {
         if !ids.contains(e) {
             ids.push(*e);
@@ -307,6 +315,7 @@ pub(crate) fn handle(
             if !ids.contains(&s.player_id) {
                 ids.push(s.player_id);
             }
+            flag_refresh(h, &ids, &[s.player_id]);
             h.send_many(&ids, &change_packet(0x1e, alliance, s.clan.id, s.clan.cape));
             alliance_notice(
                 h,

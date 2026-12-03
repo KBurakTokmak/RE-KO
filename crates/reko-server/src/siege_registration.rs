@@ -8,7 +8,7 @@
 //! with `1` as success and `-5..-1` selecting texts 10210-10213 and 1702
 //! (no clan, closed, not chief, castle owner, too few Coins). A type 4 reply
 //! also opens the petition window, so the menu's second button (`[6D,3,3]`)
-//! answers with it. Only registered clans (and the owner) may damage the
+//! answers with it. Only registered clans (not the owner or its alliance) may damage the
 //! Center Artifact; the list resets when the siege ends.
 
 use crate::{events, lobby::Lobby, world_entry::Session};
@@ -162,7 +162,8 @@ fn apply(lobby: &Lobby, account: &str, s: &mut Session, weekday: Weekday) -> (i1
     }
     let owner = tx
         .query_row(
-            "SELECT 1 FROM castle_siege_owner WHERE castle=1 AND clan_id=?1",
+            "SELECT 1 FROM castle_siege_owner o WHERE o.castle=1 AND (o.clan_id=?1
+             OR o.clan_id IN (SELECT alliance_id FROM clan_alliance_members WHERE clan_id=?1))",
             [clan],
             |_| Ok(()),
         )
@@ -387,6 +388,35 @@ mod tests {
         // Malformed requests are ignored.
         assert!(process(&lobby, "Chief", &mut chief, &[0x6d, 3, 1, 0], Weekday::Tue).is_empty());
         assert!(process(&lobby, "Chief", &mut chief, &[0x6d, 3, 1], Weekday::Tue).is_empty());
+    }
+
+    #[test]
+    fn a_clan_allied_with_the_castle_owner_may_not_apply() {
+        let (lobby, mut chief) = setup();
+        open(&lobby, &mut chief, 12208).unwrap();
+        give(&lobby, &mut chief, FEE);
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO castle_siege_owner VALUES(1,4,'t');
+                 INSERT INTO clan_alliances VALUES(4);
+                 INSERT INTO clan_alliance_members VALUES(4,4,0),(5,4,1);",
+            )
+            .unwrap();
+        let reply = process(&lobby, "Chief", &mut chief, &[0x6d, 3, 1, 1], Weekday::Tue);
+        assert_eq!(code(&reply), (-2i16).to_le_bytes());
+        assert_eq!(chief.coins, FEE);
+        assert!(registered(&lobby.db.lock().unwrap()).is_empty());
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM clan_alliance_members WHERE clan_id=5", [])
+            .unwrap();
+        let reply = process(&lobby, "Chief", &mut chief, &[0x6d, 3, 1, 1], Weekday::Tue);
+        assert_eq!(code(&reply), 1i16.to_le_bytes());
     }
 
     #[test]
