@@ -371,6 +371,19 @@ pub(crate) fn delete(
             params![account, slot],
         )?;
     }
+    // Other characters' friend lists drop the deleted name, so a later
+    // character reusing it does not inherit their friendships.
+    let friends: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_friends')",
+        [],
+        |r| r.get(0),
+    )?;
+    if friends {
+        tx.execute(
+            "DELETE FROM character_friends WHERE friend=?1 COLLATE NOCASE",
+            params![name],
+        )?;
+    }
     tx.execute(
         "DELETE FROM lobby_characters WHERE account=?1 AND slot=?2",
         params![account, slot],

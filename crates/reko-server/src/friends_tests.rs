@@ -79,6 +79,9 @@ fn list_is_capped_and_deleted_with_the_character() {
     assert_eq!(go(&req(3, "CapExtra"))[0][2], 2);
     let db = lobby.db.lock().unwrap();
     assert_eq!(list(&db, "CapOwner", 0).unwrap().len(), MAX_FRIENDS);
+    // Deleting a friend's character drops it from other lists too.
+    crate::characters::delete(&db, "Cap0", 0, "Cap0").unwrap();
+    assert_eq!(list(&db, "CapOwner", 0).unwrap().len(), MAX_FRIENDS - 1);
     crate::characters::delete(&db, "CapOwner", 0, "CapOwner").unwrap();
     assert!(list(&db, "CapOwner", 0).unwrap().is_empty());
 }

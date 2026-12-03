@@ -550,7 +550,11 @@ fn compute_damage(
             let mut raw = (0.85 * base as f32 + 0.30 * rand as f32) as u32;
             raw = raw.saturating_add(u32::from(magic.charisma.saturating_sub(86)));
             raw = raw.saturating_add(u32::from(magic.bonus));
-            raw = raw.saturating_add(elemental);
+            // The equipment elemental bonus joins a hit once: on its physical
+            // part when there is one, otherwise here.
+            if attack.attack == 0 {
+                raw = raw.saturating_add(elemental);
+            }
             // 1453 MagicInstance.cpp:2743-2744: PvP magic damage is divided by 3.
             (raw / 3).max(1)
         };
