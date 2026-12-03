@@ -147,8 +147,12 @@ is owned. The request is refused (`6E 02`) for empty, over-long or non-alphanume
 names (the client also rejects `_`) and for names already used by any character
 (case-insensitive); `6E 04` when in a clan. Success renames the character,
 repoints friend-list entries, consumes one scroll in one SQLite transaction,
-sends the new count, `6E 03`, and re-announces the player to observers. There is
-no king system yet, so the known king refusal is not applied.
+sends the new count, `6E 03`, re-announces the player to observers and then
+closes the session: monster credit, loot ownership and event state are keyed by
+the live name and rebuild on the next login. Renaming is allowed only in
+Moradon or a home town, while no Border Defence War runs, and with no event
+reward waiting. There is no king system yet, so the known king refusal is not
+applied.
 
 Nation transfer, gender change and job change have no native client path; the
 permanent server faction stays locked and no handler is implemented. Job change

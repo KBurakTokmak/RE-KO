@@ -232,12 +232,18 @@ impl Lobby {
             };
             tickets.remove(at);
         }
+        self.request_disconnect(&account);
+        true
+    }
+
+    /// Asks the account's live game connection to save and close.
+    pub fn request_disconnect(&self, account: &str) {
+        let account = account.to_ascii_lowercase();
         if let Some(signal) = self.active_accounts.lock().unwrap().get(&account) {
             signal.requested.store(true, Ordering::SeqCst);
             // notify_one stores a permit, so a kick during a busy tick is kept.
             signal.notify.notify_one();
         }
-        true
     }
 
     pub fn clear_login(&self, ip: IpAddr) {

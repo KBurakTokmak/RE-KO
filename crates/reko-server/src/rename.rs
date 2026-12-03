@@ -22,6 +22,23 @@ fn owns_scroll(session: &Session) -> bool {
         .any(|item| item.id == SCROLL_OF_IDENTITY && item.count > 0)
 }
 
+/// Live event state, monster credit and loot ownership are keyed by the
+/// character name, so renaming is limited to towns outside events and the
+/// session closes afterwards to rebuild them under the new name.
+fn blocked(lobby: &Lobby, session: &Session) -> bool {
+    if !session.entered || session.zone_loading || session.skills.hp == 0 {
+        return true;
+    }
+    if !matches!(session.position.zone, 1 | 2 | 21) {
+        return true;
+    }
+    let name = session.character.name.to_ascii_lowercase();
+    let hub = lobby.social.lock().unwrap();
+    hub.events.gates.bdw.is_some()
+        || hub.events.bdw_rooms.contains_key(&name)
+        || hub.events.pending.contains(&name)
+}
+
 /// `/rename`: opens the native dialog when a scroll is owned and no clan blocks it.
 pub(crate) async fn command(
     sock: &mut TcpStream,
@@ -30,9 +47,11 @@ pub(crate) async fn command(
     account: &str,
     session: &mut Session,
 ) {
-    let _ = (lobby, account);
-    let reply: Vec<u8> = if !session.entered || session.skills.hp == 0 {
-        operator_chat::notice(b"You cannot change your name right now.")
+    let _ = account;
+    let reply: Vec<u8> = if blocked(lobby, session) {
+        operator_chat::notice(
+            b"You can change your name only in a town, outside events and with no event rewards waiting.",
+        )
     } else if !owns_scroll(session) {
         operator_chat::notice(b"You need a Name Change Scroll.")
     } else if session.clan.id != 0 {
@@ -52,7 +71,7 @@ pub(crate) async fn handle(
     session: &mut Session,
     payload: &[u8],
 ) {
-    if payload.len() < 4 || payload[1] != 0 || !session.entered || session.skills.hp == 0 {
+    if payload.len() < 4 || payload[1] != 0 || blocked(lobby, session) {
         return;
     }
     let len = usize::from(u16::from_le_bytes([payload[2], payload[3]]));
@@ -103,6 +122,9 @@ pub(crate) async fn handle(
             crate::send_response(sock, peer, &None, &[0x6e, SUCCESS], "NAME_CHANGED").await;
             lobby.social.lock().unwrap().synchronize(account, session);
             tracing::info!(%peer, name = %new_name, "character renamed");
+            // Close the session so name-keyed monster credit, loot ownership
+            // and the client's own nameplate rebuild on the next login.
+            lobby.request_disconnect(account);
         }
         Err(error) => {
             if !matches!(error, rusqlite::Error::InvalidQuery) {
