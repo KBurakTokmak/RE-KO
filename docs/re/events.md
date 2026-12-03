@@ -119,6 +119,16 @@ Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). S
   until the war closes. The Dark Lunar War closes on its result.
 - Close at 120 min (notice 133); 60 s later all war zones and invaders clear.
 
+War gates (NPC type 50) and their levers (type 55) are loaded for zones 61-63
+and answer `WIZ_OBJECT_EVENT` as described in
+[object events](world-services.md#object-events-gates-levers-warps): only the
+lever's nation (neutral levers: both) may pull it while that war runs. While no
+war runs in the zone every door and lever returns to its table state, so each war
+starts from the same doors. Forgotten Temple (55) and the Border Defence War
+(84) have no map objects in the 1453 data; their entrances (Iris, room moves)
+and spawns (waves, monuments) are already event-driven and need no room/family
+state machine.
+
 Prison gates (NPC type 52) are loaded from the existing map-object rules at
 original positions. During their war they start open for 30 seconds, then repeat
 180 seconds closed / 30 seconds open (known 1453 behavior). Closing the war
@@ -137,6 +147,11 @@ The 1453 result code looks up a hard-coded online character before kicking and
 invading; RE-KO does not depend on any character.
 
 ## Castle Siege War (Delos, zone 30)
+
+The three castle gates (type 50, "OutSide Gate", "Inside Gate1/2") and their
+levers are loaded; only the chief of the owning clan may pull them during the
+battle, and they return to their table state when the siege ends or stops. The
+three "Safety Zone" gates (type 52) are static.
 
 Countdown 10 min (from 19:50) with notices at 10/3/2/1 min while Delos is
 closed. The battle runs 20:00-21:00 (owner decision): the Center Artifact (541)

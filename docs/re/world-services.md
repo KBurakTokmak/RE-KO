@@ -603,6 +603,36 @@ the bind. Gate and Escape (MAGIC_TYPE8 warp type 1) send each recipient to
 their own saved bind point under the same rules, otherwise to the zone's town
 start (known 1453 behavior).
 
+### Object events (gates, levers, warps)
+
+The native client sends `WIZ_OBJECT_EVENT` `[0x33, index:u16, npc:u16]` for any
+clickable map object; `index` is the `K_OBJECTPOS` index. Replies and state:
+
+| Type | Object | Status |
+| --- | --- | --- |
+| 0, 7 | Bind stone / remove bind | Works: `33 type 1\|0` (see above). |
+| 1 | Gate NPC (type 50) and prison gate (52) | Loaded for Delos, Bifrost and war zones 61-63; a click replays `33 01 01 npc open`. Prison gates cycle in war ([events](events.md#lunar-war-and-dark-lunar-war-zones-61-64)). |
+| 3 | Lever NPC (type 55) | `object_events.rs`: flips itself and its control gate, broadcasts `33 03 01 npc state` (lever) and `33 01 01 npc state` (gate) to everyone who sees them. |
+| 5 | Warp gate | `travel.rs`; destinations exist only where warp data does (Moradon, Eslant, Delos, Colony/Ardream); war-zone warp objects (61-64, 69, 81-83) have none and answer `33 05 00`. |
+| 6 | Barricade | Never an NPC in the known 1453 server; not loaded. |
+| 8 | Anvil | `upgrading.rs`. |
+| 9 | Delos artifact | Siege code ([events](events.md#castle-siege-war-delos-zone-30)). |
+| 2, 4 | Gate2, flag lever | No such object in the 1453 object data; not implemented. |
+
+Gate and lever state is a `u8` (1 open, 0 closed). Initial state is the table
+`Status` (1 for every gate in these zones, so doors start open); spawn packets and
+late joiners carry the current state. The client reads past the end of a short
+object reply, so a refused lever click only gets a type-7 notice. Lever rules
+(known 1453 server): the lever's `Belong` nation (0 neutral) must match the
+player; in Delos only the chief of the castle-owning clan, during the siege.
+Zones 61-64 also need their war running. Not copied: the 1453 server requires
+the war commander fame and refuses neutral levers outside Delos; RE-KO has no
+commander rank, so any player of the lever's nation may pull it and neutral
+levers serve both nations. Administrators may pull any lever. Zone 81 gates
+(Status 0, no lever) and Snow War zone 69 objects are not loaded. The older
+`K_OBJECTEVENT` table (a flag lever in zone 1) is not part of the imported
+object data.
+
 `Repair-1453MageTravel.py` repairs bounded missing travel rules offline. Legacy
 Colony Zone destination201 is normalized to original1453 zone71 while keeping
 the historical name, fee and coordinates. Missing Delos30 groups301..305 come

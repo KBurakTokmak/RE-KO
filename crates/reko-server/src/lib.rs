@@ -73,6 +73,7 @@ mod np_ranks;
 mod np_ranks_tests;
 mod npc_magic;
 mod npc_scripts;
+mod object_events;
 mod operator_chat;
 mod party;
 mod party_board;

@@ -80,7 +80,7 @@ pub(crate) fn credit(db: &Connection, zone: u8, tax: u64) -> anyhow::Result<()> 
 }
 
 /// Only the chief of the clan that owns the castle may use the keeper.
-fn authorized(db: &Connection, account: &str, slot: u8) -> bool {
+pub(crate) fn authorized(db: &Connection, account: &str, slot: u8) -> bool {
     db.query_row(
         "SELECT 1 FROM castle_siege_owner o JOIN clan_members m ON m.clan_id=o.clan_id
          WHERE o.castle=1 AND m.account=?1 AND m.slot=?2 AND m.fame=1",

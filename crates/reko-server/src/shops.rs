@@ -25,6 +25,8 @@ pub(crate) struct Merchant {
     direction: u8,
     object: bool,
     object_status: AtomicU32,
+    /// Initial `K_OBJECTPOS` status (1 = open); events restore it when they end.
+    pub(crate) home_status: u32,
 }
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -57,6 +59,7 @@ pub(crate) fn load(db: &Connection, game: &Path) -> anyhow::Result<Vec<Merchant>
                 direction: 0,
                 object: false,
                 object_status: AtomicU32::new(0),
+                home_status: 0,
                 position: Position {
                     zone: r.get(8)?,
                     x: r.get(9)?,
@@ -115,11 +118,14 @@ pub(crate) fn merchant(s: crate::population::Spawn) -> Merchant {
         direction: s.direction,
         object: false,
         object_status: AtomicU32::new(0),
+        home_status: 0,
     }
 }
 
 pub(crate) fn load_objects(db: &Connection) -> anyhow::Result<Vec<Merchant>> {
-    let mut q = db.prepare("SELECT o.data,n.data FROM world_reference_rules o JOIN world_reference_rules n ON n.table_name='OBJECT_NPC' AND n.rule_id=CAST(json_extract(o.data,'$.sIndex') AS INTEGER) WHERE o.table_name='K_OBJECTPOS' AND (CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 OR (CAST(json_extract(o.data,'$.ZoneID') AS INTEGER) BETWEEN 61 AND 63 AND CAST(json_extract(n.data,'$.byType') AS INTEGER)=52)) ORDER BY CASE WHEN CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 THEN 0 ELSE 1 END,o.rule_id")?;
+    // Anvils, then the timed prison doors (stable native IDs), then the plain
+    // gates and levers of the event zones and Bifrost (`object_events`).
+    let mut q = db.prepare("SELECT o.data,n.data FROM world_reference_rules o JOIN world_reference_rules n ON n.table_name='OBJECT_NPC' AND n.rule_id=CAST(json_extract(o.data,'$.sIndex') AS INTEGER) WHERE o.table_name='K_OBJECTPOS' AND (CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 OR (CAST(json_extract(o.data,'$.ZoneID') AS INTEGER) BETWEEN 61 AND 63 AND CAST(json_extract(n.data,'$.byType') AS INTEGER)=52) OR (CAST(json_extract(o.data,'$.ZoneID') AS INTEGER) IN (30,31,61,62,63,64) AND ((CAST(json_extract(o.data,'$.Type') AS INTEGER)=1 AND CAST(json_extract(n.data,'$.byType') AS INTEGER) IN (50,52)) OR (CAST(json_extract(o.data,'$.Type') AS INTEGER)=3 AND CAST(json_extract(n.data,'$.byType') AS INTEGER)=55)))) ORDER BY CASE WHEN CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 THEN 0 WHEN CAST(json_extract(o.data,'$.ZoneID') AS INTEGER) BETWEEN 61 AND 63 AND CAST(json_extract(n.data,'$.byType') AS INTEGER)=52 THEN 1 ELSE 2 END,o.rule_id")?;
     let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut objects = Vec::new();
     for (index, row) in rows.enumerate() {
@@ -148,6 +154,7 @@ pub(crate) fn load_objects(db: &Connection) -> anyhow::Result<Vec<Merchant>> {
             direction: 0,
             object: true,
             object_status: AtomicU32::new(number(&o, "Status")? as u32),
+            home_status: number(&o, "Status")? as u32,
             position: Position {
                 zone: number(&o, "ZoneID")? as u8,
                 x: (number(&o, "PosX")? * 10.0).round() as u16,
@@ -160,16 +167,34 @@ pub(crate) fn load_objects(db: &Connection) -> anyhow::Result<Vec<Merchant>> {
 }
 
 impl Merchant {
-    /// Native WIZ_OBJECT_EVENT gate flag; the spawn carries the same current state.
+    /// Native WIZ_OBJECT_EVENT `[0x33, type, 1, id:u16, open]` for an object
+    /// (type 3 for a lever, 1 for a gate); the spawn carries the same state.
     pub(crate) fn set_gate_open(&self, open: bool) -> Option<Vec<u8>> {
         let state = u32::from(open);
         if self.object_status.swap(state, Ordering::Relaxed) == state {
             return None;
         }
-        let mut packet = vec![0x33, 1, 1];
+        Some(self.gate_packet(open))
+    }
+
+    pub(crate) fn gate_packet(&self, open: bool) -> Vec<u8> {
+        let mut packet = vec![0x33, if self.kind == 55 { 3 } else { 1 }, 1];
         packet.extend(self.id.to_le_bytes());
         packet.push(u8::from(open));
-        Some(packet)
+        packet
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        self.object
+    }
+
+    pub(crate) fn gate_is_open(&self) -> bool {
+        self.object_status.load(Ordering::Relaxed) != 0
+    }
+
+    /// Flips the state atomically and returns the new one.
+    pub(crate) fn toggle_gate(&self) -> bool {
+        self.object_status.fetch_xor(1, Ordering::Relaxed) == 0
     }
 
     pub fn spawn(&self) -> Vec<u8> {
@@ -678,6 +703,7 @@ mod tests {
             direction: 0,
             object: false,
             object_status: AtomicU32::new(0),
+            home_status: 0,
         };
         let mut total_spent = 0;
         for (slot, rule) in rules["items"].as_array().unwrap().iter().enumerate() {
@@ -790,6 +816,7 @@ mod tests {
             direction: 0,
             object: false,
             object_status: AtomicU32::new(0),
+            home_status: 0,
         });
         s.merchant = Some(11000);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -889,6 +916,7 @@ mod tests {
             direction: 0,
             object: false,
             object_status: AtomicU32::new(0),
+            home_status: 0,
         };
         let buy = |id: u32, count: u16| {
             let mut p = vec![0x21, 1];
@@ -1019,6 +1047,7 @@ mod tests {
             direction: 0,
             object: false,
             object_status: AtomicU32::new(0),
+            home_status: 0,
         };
         let mut buy = vec![0x21, 1];
         buy.extend(253000u32.to_le_bytes());

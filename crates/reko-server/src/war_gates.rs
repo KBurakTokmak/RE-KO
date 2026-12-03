@@ -4,29 +4,48 @@ use crate::{
 };
 use chrono::NaiveDateTime;
 
+/// Sends an object packet to every loaded player who sees the object.
+pub(crate) fn broadcast(lobby: &Lobby, npc: &Merchant, packet: &[u8]) {
+    let mut hub = lobby.social.lock().unwrap();
+    let recipients: Vec<_> = hub
+        .players
+        .iter()
+        .filter(|(_, p)| p.s.entered && !p.s.zone_loading && npc.visible_from(p.s.position))
+        .map(|(&id, _)| id)
+        .collect();
+    hub.send_many(&recipients, packet);
+}
+
+/// Gates and levers of an event zone follow their event: outside it they sit at
+/// their table state, so every war and siege starts from the same doors.
+fn event_idle(gates: &crate::events::Gates, zone: u8) -> bool {
+    match zone {
+        61..=64 => gates.war.as_ref().is_none_or(|w| w.zone != zone),
+        30 => !gates.siege_battle(),
+        _ => false,
+    }
+}
+
 pub(crate) fn sync(lobby: &Lobby, controller: &Controller, now: NaiveDateTime) {
     let gates = controller.gates();
     for npc in &lobby.merchants {
-        if !(61..=64).contains(&npc.zone()) || !matches!(npc.kind, 52 | 53) {
-            continue;
-        }
-        let open = if npc.kind == 52 {
-            controller.prison_open(npc.zone(), now)
-        } else {
-            gates
-                .war
-                .as_ref()
-                .is_some_and(|w| w.entry_open && w.zone == npc.zone() && gates.invasion.is_some())
+        let zone = npc.zone();
+        let open = match npc.kind {
+            52 | 53 if (61..=64).contains(&zone) => {
+                if npc.kind == 52 {
+                    controller.prison_open(zone, now)
+                } else {
+                    gates
+                        .war
+                        .as_ref()
+                        .is_some_and(|w| w.entry_open && w.zone == zone && gates.invasion.is_some())
+                }
+            }
+            50 | 55 if npc.is_object() && event_idle(&gates, zone) => npc.home_status != 0,
+            _ => continue,
         };
         if let Some(packet) = npc.set_gate_open(open) {
-            let mut hub = lobby.social.lock().unwrap();
-            let recipients: Vec<_> = hub
-                .players
-                .iter()
-                .filter(|(_, p)| p.s.entered && !p.s.zone_loading && npc.visible_from(p.s.position))
-                .map(|(&id, _)| id)
-                .collect();
-            hub.send_many(&recipients, &packet);
+            broadcast(lobby, npc, &packet);
         }
     }
 }

@@ -180,12 +180,12 @@ pub(crate) fn reserved_ids(db: &Connection) -> anyhow::Result<HashSet<u16>> {
         .prepare("SELECT id FROM world_spawns UNION SELECT id FROM world_merchants")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    // Prison doors share the temporary native entity range with GM/event summons.
+    // Anvils, gates and levers share the temporary native entity range with GM/event summons.
     // The siege artifact keeps its existing shared static/combat identity.
     ids.extend(
         crate::shops::load_objects(db)?
             .into_iter()
-            .filter(|npc| npc.kind == 52)
+            .filter(|npc| matches!(npc.kind, 24 | 50 | 52 | 55))
             .map(|npc| npc.id),
     );
     Ok(ids)

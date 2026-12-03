@@ -389,6 +389,27 @@ pub(crate) async fn handle(
                 };
                 super::send_response(sock, peer, &None, &reply, "OBJECT_BIND").await;
             }
+            Ok((3, position)) => {
+                let refused = if in_range(s.position, position) {
+                    crate::object_events::lever(lobby, account, s, index, npc).err()
+                } else {
+                    Some("The lever is out of reach.")
+                };
+                if let Some(text) = refused {
+                    let notice =
+                        crate::chat::packet(7, s.character.nation(), u16::MAX, "", text.as_bytes());
+                    super::send_response(sock, peer, &None, &notice, "OBJECT_LEVER_REFUSED").await;
+                }
+            }
+            Ok((1 | 2, position)) => {
+                // Gate and lever object packets are longer than `[0x33, type, 0]`;
+                // answer with the current state or stay silent.
+                if in_range(s.position, position)
+                    && let Some(state) = crate::object_events::gate_state(lobby, s, index, npc)
+                {
+                    super::send_response(sock, peer, &None, &state, "OBJECT_GATE_STATE").await;
+                }
+            }
             Ok((kind, _)) => {
                 super::send_response(sock, peer, &None, &[0x33, kind, 0], "OBJECT_UNAVAILABLE")
                     .await
