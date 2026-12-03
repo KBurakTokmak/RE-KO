@@ -264,7 +264,7 @@ pub(super) struct Brain {
 }
 
 /// Zones where guards and towers always attack enemy-nation players.
-const GUARD_PVP_ZONES: [u8; 2] = [71, 72];
+const GUARD_PVP_ZONES: [u8; 6] = [61, 62, 63, 64, 71, 72];
 fn distance(a: Position, b: Position) -> f32 {
     f32::from(a.x.abs_diff(b.x)).hypot(f32::from(a.z.abs_diff(b.z))) / 10.0
 }
@@ -748,6 +748,14 @@ impl Brain {
         let pvp = nation != 0 && self.guards_hostile_to_players(mob.position.zone);
         let Some(rule) = self.guard_rules.get(&s.prototype) else {
             return;
+        };
+        let mut war_rule;
+        let rule = if mob.event.tag == Some(super::EventTag::War) {
+            war_rule = rule.clone();
+            war_rule.damage = (u32::from(war_rule.damage) * 3 / 10) as u16;
+            &war_rule
+        } else {
+            rule
         };
         if mob.hp == 0 {
             // A killed guard (enemy players may kill guards) respawns without

@@ -175,10 +175,20 @@ fn plan(
 }
 
 /// IDs owned by imported spawns and merchants, never used for temporary entities.
-pub(crate) fn reserved_ids(db: &Connection) -> rusqlite::Result<HashSet<u16>> {
-    db.prepare("SELECT id FROM world_spawns UNION SELECT id FROM world_merchants")?
+pub(crate) fn reserved_ids(db: &Connection) -> anyhow::Result<HashSet<u16>> {
+    let mut ids: HashSet<u16> = db
+        .prepare("SELECT id FROM world_spawns UNION SELECT id FROM world_merchants")?
         .query_map([], |r| r.get(0))?
-        .collect()
+        .collect::<rusqlite::Result<_>>()?;
+    // Prison doors share the temporary native entity range with GM/event summons.
+    // The siege artifact keeps its existing shared static/combat identity.
+    ids.extend(
+        crate::shops::load_objects(db)?
+            .into_iter()
+            .filter(|npc| npc.kind == 52)
+            .map(|npc| npc.id),
+    );
+    Ok(ids)
 }
 
 /// One-life spawn of an imported 1453 monster prototype with AI data.

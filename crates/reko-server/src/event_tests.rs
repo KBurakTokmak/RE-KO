@@ -1518,3 +1518,87 @@ fn artifact_capture_moves_delos_players_by_clan_on_their_next_tick() {
             .is_empty()
     );
 }
+
+#[test]
+fn war_prison_doors_follow_cycle_and_open_on_stop() {
+    let mut c = controller();
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let Rule::War(rule) = c.schedule[2].rule.clone() else {
+        panic!("war rule");
+    };
+    c.start_war(Kind::Lunar, rule, 61, start).unwrap();
+    for (seconds, open) in [
+        (0, true),
+        (29, true),
+        (30, false),
+        (209, false),
+        (210, true),
+        (239, true),
+        (240, false),
+        (630, true),
+    ] {
+        assert_eq!(
+            c.prison_open(61, start + Duration::seconds(seconds)),
+            open,
+            "at {seconds}"
+        );
+        assert!(
+            c.prison_open(62, start + Duration::seconds(seconds)),
+            "inactive map"
+        );
+    }
+    c.close_war(start + Duration::seconds(50));
+    assert!(
+        c.prison_open(61, start + Duration::seconds(51)),
+        "release while closing"
+    );
+}
+
+#[test]
+fn war_recons_reject_friendly_damage_without_deciding_war() {
+    let lobby = crate::social::tests::lobby();
+    let Some(world) = world_fixture(&lobby) else {
+        return;
+    };
+    for (name, nation) in [("reconk", 1), ("recone", 2)] {
+        let mut player = crate::social::tests::player(&lobby, name, nation, 80);
+        player.position.zone = 61;
+        crate::social::synchronize(&lobby, name, &mut player);
+    }
+    let mut recon = spawn(12550, 2, 61);
+    recon.monster = false;
+    recon.prototype = 11044;
+    recon.regen_type = 0;
+    world.arm_guards(vec![recon]);
+    let hit = || {
+        let mut attack = strike();
+        attack.position.zone = 61;
+        attack
+    };
+    assert!(
+        world
+            .hit_owned(12550, hit(), Some("recone"), || Ok(()))
+            .is_err()
+    );
+    assert!(
+        world
+            .hit_owned(12550, hit(), Some("reconk"), || Ok(()))
+            .unwrap()
+            .dead
+    );
+    let deaths = world.take_event_deaths();
+    assert_eq!(deaths.len(), 1);
+    let mut c = controller();
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let Rule::War(rule) = c.schedule[2].rule.clone() else {
+        panic!("war rule");
+    };
+    c.start_war(Kind::Lunar, rule, 61, start).unwrap();
+    for death in deaths {
+        c.war_npc_killed(death.nation, death.prototype, "reconk", "", start);
+    }
+    assert_eq!(c.war.as_ref().unwrap().killed, [0, 0]);
+    assert!(c.gates().invasion.is_none());
+    assert_eq!(world.despawn_event(EventTag::War), 1);
+    assert!(!world.armed_ids().contains(&12550));
+}

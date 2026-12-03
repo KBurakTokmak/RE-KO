@@ -99,8 +99,8 @@ Moradon (revived, no XP loss). Pre-start announcements (198) run 10, 5 and 1 min
 
 Entry is through the homeland Lunar Gate tiles while the war is open, at levels
 35-83 (Dark Lunar 35-59), at most 150 per nation; the losing nation cannot
-enter. Opening arms the zone's keepers and warders (half HP, a fifth of armor)
-or the seven Nereid monuments in zone 64, and evicts Ardream (and, for the
+enter. Opening arms the zone's keepers, warders and nation guards/recons (half HP, a fifth of armor in zones 61-63),
+or the seven Nereid monuments and nation guards in zone 64, and evicts Ardream (and, for the
 Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). Status notices run every 5 min (2.5 min in zone 64).
 
 - Zones 61-63: killing three enemy keepers/warders wins at once; kills are
@@ -115,9 +115,23 @@ Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). S
   5,000 XP, to online winners standing in their own homeland (owner-confirmed;
   also for Dark Lunar). Monument, half-time, operator and draw results pay
   nothing. The Lunar War then opens the loser's homeland: winners may enter by
-  the war-zone exits, homeland PvP and guards turn hostile (`set_guard_invaded`)
+  clicking a nearby Victory Gate (NPC type 53), homeland PvP and guards turn hostile (`set_guard_invaded`)
   until the war closes. The Dark Lunar War closes on its result.
 - Close at 120 min (notice 133); 60 s later all war zones and invaders clear.
+
+Prison gates (NPC type 52) are loaded from the existing map-object rules at
+original positions. During their war they start open for 30 seconds, then repeat
+180 seconds closed / 30 seconds open (known 1453 behavior). Closing the war
+releases them. Native `33 01 01 npc:u16 open:u8` updates animate the door and
+its collision; region details and relogs carry its current state as well.
+Recons and ordinary military guards are armed only for the active war, retain
+the imported respawn rule, fight at 50% HP/resists, 20% armor and 30% physical
+damage, reject friendly damage, and do not count toward the
+three keeper/warder victory condition. Service NPCs remain services.
+Victory Gate clicks require a living, loaded nearby winner in the active war
+zone and an open invasion. Karus enters El Morad at (222,1846); El Morad enters
+Karus at (1865,168), matching known 1453 gate behavior. Losing nations, draws,
+closed wars and Dark Lunar results never grant entry.
 
 The 1453 result code looks up a hard-coded online character before kicking and
 invading; RE-KO does not depend on any character.

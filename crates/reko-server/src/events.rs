@@ -654,6 +654,18 @@ impl Controller {
         }
     }
 
+    /// Special prison gates begin open, then repeat 180 s closed / 30 s open.
+    pub(crate) fn prison_open(&self, zone: u8, now: NaiveDateTime) -> bool {
+        let Some(war) = self
+            .war
+            .as_ref()
+            .filter(|w| w.zone == zone && w.closing.is_none())
+        else {
+            return true;
+        };
+        (now - war.start).num_seconds().max(0) % 210 < 30
+    }
+
     pub fn gates(&self) -> Gates {
         Gates {
             temple: self.temple.as_ref().map(|t| TempleGate {

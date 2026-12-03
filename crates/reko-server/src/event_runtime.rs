@@ -253,6 +253,7 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
     }
     publish(lobby, gates);
     apply(lobby, &mut c, actions);
+    crate::war_gates::sync(lobby, &c, now);
 }
 
 /// Runs an operator command and applies its actions immediately.
@@ -263,6 +264,7 @@ pub(crate) fn command(lobby: &Lobby, text: &str) -> Vec<String> {
     let actions = c.take_actions();
     publish(lobby, c.gates());
     apply(lobby, &mut c, actions);
+    crate::war_gates::sync(lobby, &c, now);
     lines
 }
 
@@ -823,18 +825,18 @@ fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
     let positions: HashMap<u16, Position> = lobby
         .merchants
         .iter()
-        .filter(|m| m.position.zone == zone && wanted.contains(&m.prototype))
+        .filter(|m| m.position.zone == zone && (wanted.contains(&m.prototype) || m.kind == 11))
         .map(|m| (m.id, m.position))
         .collect();
     let mut spawns = Vec::new();
     {
         let db = lobby.db.lock().unwrap();
-        let mut q = db.prepare("SELECT id,prototype,appearance,name,kind,selling_group,nation,level,size,weapon1,weapon2,direction,hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r FROM world_spawns WHERE id=?1")?;
+        let mut q = db.prepare("SELECT id,prototype,appearance,name,kind,selling_group,nation,level,size,weapon1,weapon2,direction,hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r,respawn_ms,regen_type,move_type FROM world_spawns WHERE id=?1")?;
         for (&id, &position) in &positions {
             let spawn = q.query_row([id], |r| {
                 Ok(crate::population::Spawn {
                     id: r.get(0)?,
-                    monster: true,
+                    monster: wanted.contains(&r.get::<_, u16>(1)?),
                     position,
                     prototype: r.get(1)?,
                     appearance: r.get(2)?,
@@ -857,22 +859,29 @@ fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
                         r.get(18)?,
                         r.get(19)?,
                     ],
-                    respawn_ms: 1000,
-                    regen_type: 1,
-                    move_type: 0,
+                    respawn_ms: r.get(20)?,
+                    regen_type: r.get(21)?,
+                    move_type: r.get(22)?,
                 })
             })?;
             spawns.push(spawn);
         }
     }
-    if !monuments {
-        // Known 1453 behavior: war NPCs fight with half HP and a fifth of their armor.
-        for s in &mut spawns {
+    {
+        // Known 1453 battle scaling; keep existing monument/objective rules.
+        for s in spawns.iter_mut().filter(|s| !monuments || s.kind == 11) {
             s.hp = (s.hp / 2).max(1);
             s.armor /= 5;
+            if !wanted.contains(&s.prototype) {
+                s.resistance.iter_mut().for_each(|r| *r /= 2);
+            }
         }
     }
-    let armed = world.arm(spawns, EventTag::War, monuments);
+    let (objectives, guards): (Vec<_>, Vec<_>) = spawns
+        .into_iter()
+        .partition(|s| wanted.contains(&s.prototype));
+    world.arm_guards(guards);
+    let armed = world.arm(objectives, EventTag::War, monuments);
     tracing::info!(zone, armed = armed.len(), "war entities armed");
     if monuments {
         c.set_monuments(&armed);

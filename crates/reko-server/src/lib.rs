@@ -101,6 +101,7 @@ mod upgrading;
 mod utility;
 mod visuals;
 mod wallet;
+mod war_gates;
 #[cfg(test)]
 mod warrior_tests;
 mod world_entry;

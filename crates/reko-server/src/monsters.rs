@@ -1623,6 +1623,20 @@ impl World {
         tag: EventTag,
         capture: bool,
     ) -> Vec<(u16, u8)> {
+        self.arm_entities(spawns, tag, capture, Role::Monster)
+    }
+
+    pub(crate) fn arm_guards(&self, spawns: Vec<crate::population::Spawn>) {
+        self.arm_entities(spawns, EventTag::War, false, Role::Guard);
+    }
+
+    fn arm_entities(
+        &self,
+        spawns: Vec<crate::population::Spawn>,
+        tag: EventTag,
+        capture: bool,
+        role: Role,
+    ) -> Vec<(u16, u8)> {
         let mut inner = self.inner.lock().unwrap();
         let mut armed = self.armed.lock().unwrap();
         let mut result = Vec::new();
@@ -1630,9 +1644,11 @@ impl World {
             if inner.mobs.contains_key(&s.id) {
                 continue;
             }
-            s.regen_type = 1;
+            if role == Role::Monster {
+                s.regen_type = 1;
+            }
             let nation = s.nation;
-            let mut mob = Mob::from_spawn(s, Role::Monster);
+            let mut mob = Mob::from_spawn(s, role);
             mob.event = EventMark {
                 tag: Some(tag),
                 restriction: matches!(nation, 1 | 2).then_some(Restriction::Nation(nation)),

@@ -3,7 +3,11 @@
 use crate::{combat, lobby::Lobby, movement::Position, starter, world_entry::Session};
 use reko_assets::{CellValue, Table};
 use rusqlite::{Connection, params};
-use std::{net::SocketAddr, path::Path};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use tokio::net::TcpStream;
 
 pub(crate) struct Merchant {
@@ -20,7 +24,7 @@ pub(crate) struct Merchant {
     weapons: [u32; 2],
     direction: u8,
     object: bool,
-    object_status: u32,
+    object_status: AtomicU32,
 }
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -52,7 +56,7 @@ pub(crate) fn load(db: &Connection, game: &Path) -> anyhow::Result<Vec<Merchant>
                 weapons: [0; 2],
                 direction: 0,
                 object: false,
-                object_status: 0,
+                object_status: AtomicU32::new(0),
                 position: Position {
                     zone: r.get(8)?,
                     x: r.get(9)?,
@@ -110,12 +114,12 @@ pub(crate) fn merchant(s: crate::population::Spawn) -> Merchant {
         weapons: s.weapons,
         direction: s.direction,
         object: false,
-        object_status: 0,
+        object_status: AtomicU32::new(0),
     }
 }
 
 pub(crate) fn load_objects(db: &Connection) -> anyhow::Result<Vec<Merchant>> {
-    let mut q = db.prepare("SELECT o.data,n.data FROM world_reference_rules o JOIN world_reference_rules n ON n.table_name='OBJECT_NPC' AND n.rule_id=CAST(json_extract(o.data,'$.sIndex') AS INTEGER) WHERE o.table_name='K_OBJECTPOS' AND CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 ORDER BY o.rule_id")?;
+    let mut q = db.prepare("SELECT o.data,n.data FROM world_reference_rules o JOIN world_reference_rules n ON n.table_name='OBJECT_NPC' AND n.rule_id=CAST(json_extract(o.data,'$.sIndex') AS INTEGER) WHERE o.table_name='K_OBJECTPOS' AND (CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 OR (CAST(json_extract(o.data,'$.ZoneID') AS INTEGER) BETWEEN 61 AND 63 AND CAST(json_extract(n.data,'$.byType') AS INTEGER)=52)) ORDER BY CASE WHEN CAST(json_extract(o.data,'$.Type') AS INTEGER)=8 THEN 0 ELSE 1 END,o.rule_id")?;
     let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut objects = Vec::new();
     for (index, row) in rows.enumerate() {
@@ -143,7 +147,7 @@ pub(crate) fn load_objects(db: &Connection) -> anyhow::Result<Vec<Merchant>> {
             weapons: [0; 2],
             direction: 0,
             object: true,
-            object_status: number(&o, "Status")? as u32,
+            object_status: AtomicU32::new(number(&o, "Status")? as u32),
             position: Position {
                 zone: number(&o, "ZoneID")? as u8,
                 x: (number(&o, "PosX")? * 10.0).round() as u16,
@@ -156,6 +160,18 @@ pub(crate) fn load_objects(db: &Connection) -> anyhow::Result<Vec<Merchant>> {
 }
 
 impl Merchant {
+    /// Native WIZ_OBJECT_EVENT gate flag; the spawn carries the same current state.
+    pub(crate) fn set_gate_open(&self, open: bool) -> Option<Vec<u8>> {
+        let state = u32::from(open);
+        if self.object_status.swap(state, Ordering::Relaxed) == state {
+            return None;
+        }
+        let mut packet = vec![0x33, 1, 1];
+        packet.extend(self.id.to_le_bytes());
+        packet.push(u8::from(open));
+        Some(packet)
+    }
+
     pub fn spawn(&self) -> Vec<u8> {
         let mut p = vec![0x0a, 1];
         p.extend(self.id.to_le_bytes());
@@ -172,7 +188,7 @@ impl Merchant {
         p.extend(self.position.x.to_le_bytes());
         p.extend(self.position.z.to_le_bytes());
         p.extend(self.position.y.to_le_bytes());
-        p.extend(self.object_status.to_le_bytes());
+        p.extend(self.object_status.load(Ordering::Relaxed).to_le_bytes());
         p.push(u8::from(self.object));
         p.extend([0; 4]);
         p.push(self.direction);
@@ -475,6 +491,10 @@ pub(crate) async fn handle(
                     super::send_response(sock, peer, &None, &reply, "CHAOTIC_GENERATOR_OPEN").await;
                     return;
                 }
+                if merchant.kind == 53 {
+                    crate::war_gates::enter(sock, peer, lobby, account, session, merchant).await;
+                    return;
+                }
                 if merchant.kind == 31 {
                     session.merchant = Some(id);
                     super::send_response(sock, peer, &None, &[0x45, 0x10], "WAREHOUSE_REQUEST")
@@ -651,7 +671,7 @@ mod tests {
             weapons: [0; 2],
             direction: 0,
             object: false,
-            object_status: 0,
+            object_status: AtomicU32::new(0),
         };
         let mut total_spent = 0;
         for (slot, rule) in rules["items"].as_array().unwrap().iter().enumerate() {
@@ -763,7 +783,7 @@ mod tests {
             weapons: [0; 2],
             direction: 0,
             object: false,
-            object_status: 0,
+            object_status: AtomicU32::new(0),
         });
         s.merchant = Some(11000);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -862,7 +882,7 @@ mod tests {
             weapons: [0; 2],
             direction: 0,
             object: false,
-            object_status: 0,
+            object_status: AtomicU32::new(0),
         };
         let buy = |id: u32, count: u16| {
             let mut p = vec![0x21, 1];
@@ -992,7 +1012,7 @@ mod tests {
             weapons: [0; 2],
             direction: 0,
             object: false,
-            object_status: 0,
+            object_status: AtomicU32::new(0),
         };
         let mut buy = vec![0x21, 1];
         buy.extend(253000u32.to_le_bytes());
