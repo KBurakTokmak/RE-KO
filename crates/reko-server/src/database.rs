@@ -31,6 +31,7 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
     crate::death::initialize(db)?;
     crate::bind::initialize(db)?;
     crate::np_ranks::initialize(db)?;
+    crate::friends::initialize(db)?;
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }

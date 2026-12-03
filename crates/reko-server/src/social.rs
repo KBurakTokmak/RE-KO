@@ -198,7 +198,7 @@ impl Hub {
                 })
     }
     /// Operator invisibility only (whispers reach other event rooms).
-    fn identity_visible(&self, viewer: u16, target: u16) -> bool {
+    pub(crate) fn identity_visible(&self, viewer: u16, target: u16) -> bool {
         self.players
             .get(&viewer)
             .zip(self.players.get(&target))

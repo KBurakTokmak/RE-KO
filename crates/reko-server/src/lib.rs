@@ -38,6 +38,7 @@ mod event_runtime;
 mod events;
 mod framing;
 mod friendly;
+mod friends;
 mod gm_spawn;
 mod gm_teleport;
 mod gm_zone;
@@ -1295,6 +1296,13 @@ async fn handle_game_payload_inner(
                 && let (Some(session), Some(account)) = (world.as_mut(), account)
             {
                 town::handle(sock, peer, lobby, account, session).await;
+            }
+        }
+        0x49 => {
+            if let (Some(session), Some(account)) = (world.as_ref(), account) {
+                for reply in friends::process(lobby, account, session, payload) {
+                    send_response(sock, peer, &None, &reply, "FRIEND_PROCESS").await;
+                }
             }
         }
         0x35 => {

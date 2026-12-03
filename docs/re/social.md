@@ -121,6 +121,27 @@ name. Supplied 1453 `ChatHandler.cpp` defines success 1 and blocked -1,
 and Open-KO's chat and target senders corroborate selection and channel 2.
 Unavailable selections use status 0 and an empty name.
 
+## Friends list
+
+Native `WIZ_FRIEND_PROCESS` (`0x49`, `friends.rs`) is dispatched at `0069BC50`
+to receivers `005A5480/005A56F0/005A58D0/005A5BE0` (sub 1..4); senders are in the
+friends page at `005A4F90..005A53DB`. Names use a 16-bit length. Client to server:
+`[49,1]` request list; `[49,2,count:u16,name*]` status poll; `[49,3,name]` add
+(only a named online player); `[49,4,name]` remove. Server replies: sub 2
+`count:u16, (name, sid:i16, status:u8)*` (status bit0 online, bit1 in party,
+`sid -1` offline; the client adds unknown names, so this also answers sub 1);
+sub 3 `result:u8` then, on 0, `name, sid, status` (1 error text 10400, 2 full
+10401); sub 4 `result:u8` then name (1 error 10402, 2 not found 10403).
+
+Known 1453 server behavior caps the list at 24, never pushes presence (the client
+polls sub 2 on its own timer, so login, logout and party changes appear on the
+next poll), and keeps names only. RE-KO stores `character_friends` per
+(account, slot), so character deletion removes it. Duplicates, self and offline
+or hidden-GM targets are refused with result 1; opposite nations may be added.
+Alliance chat: 1453 uses chat type 15 and requires a clan alliance; RE-KO has no
+alliances (the existing channel 13 "not in an alliance" notice is a placeholder,
+13 is command chat in the known server) and the client path is unverified.
+
 ## Player trading
 
 Native0x30 supports request1, consent2, add3/other-add4, confirm5/other-confirm6,
