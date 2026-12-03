@@ -129,6 +129,12 @@ impl Lobby {
             }
         }
         drop(pending);
+        // A ban issued after LS_LOGIN, or a direct WIZ_LOGIN, still gets the
+        // existing game login failure (`01 FF`).
+        if super::bans::is_banned(&self.db.lock().unwrap(), &account) {
+            tracing::info!(%account, "banned account game login refused");
+            return None;
+        }
         if !self.active_accounts.lock().unwrap().insert(account.clone()) {
             tracing::info!(%account, "duplicate game login refused");
             return None;

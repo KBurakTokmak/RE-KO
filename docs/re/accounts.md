@@ -21,6 +21,22 @@ Login and game credential packets are excluded from hex captures. Username
 association is issued only after successful verification, and a failed/new
 login attempt clears stale pending association for that IP.
 
+## Account bans
+
+`account_bans` holds operator bans (`op ban`, see
+[chat commands](admin-commands.md)), each permanent or with an expiry.
+Known 1453 server behavior marks a banned account with authority 255; its login
+server answers `LS_LOGIN` with result 4 (`AUTH_BANNED`) and its game server
+disconnects a banned account at character selection. RE-KO sends
+`F3 04` only after the password verifies, so the reply does not reveal a ban
+to someone without the password. The native 1453 client handles result 4 like
+Open-KO's 1298 client: a "Connection failed." box with text 2916 ("Server is
+undergoing maintenance"); it never shows text 2907 ("Your account is currently
+blocked") for a login result. A ban issued after `LS_LOGIN`, or a direct
+`WIZ_LOGIN` (`0x01`), gets the usual game login failure `01 FF`. A session that
+was on the selection screen when banned gets the refusal `04 00`. A ban lookup
+error refuses the login.
+
 ## Nation selection
 
 `account_server_nations` keys the choice by account/server ID, with Karus 1 or

@@ -1,4 +1,4 @@
-use crate::{admin, chat, lobby::Lobby, social::Hub, world_entry::Session};
+use crate::{admin, bans, chat, lobby::Lobby, social::Hub, world_entry::Session};
 use std::time::{Duration, Instant};
 
 const MAX_MUTE_MINUTES: u64 = 60;
@@ -73,6 +73,21 @@ pub(crate) fn command(
             hub.send(actor.player_id, notice(line.as_bytes()));
         }
         return Some(notice(last.as_bytes()));
+    }
+    if command.eq_ignore_ascii_case(b"ban") {
+        return Some(notice(&ban(lobby, account, actor, args)));
+    }
+    if command.eq_ignore_ascii_case(b"unban") {
+        return Some(notice(&unban(lobby, actor, args)));
+    }
+    if command.eq_ignore_ascii_case(b"bans") {
+        let lines = bans(lobby, args);
+        let mut hub = lobby.social.lock().unwrap();
+        let (last, rest) = lines.split_last()?;
+        for line in rest {
+            hub.send(actor.player_id, notice(line));
+        }
+        return Some(notice(last));
     }
     let mut hub = lobby.social.lock().unwrap();
     if command.eq_ignore_ascii_case(b"players") {
@@ -171,7 +186,181 @@ pub(crate) fn command(
 }
 
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op weather clear|rain|snow <0-100>, or op event list|status|start|stop|advance|result.")
+    notice(b"Use op players [page], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, or op event list|status|start|stop|advance|result.")
+}
+
+const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";
+
+/// Resolves `@account` or a character name (online or offline) to its account.
+fn ban_target(db: &rusqlite::Connection, target: &str) -> rusqlite::Result<Option<String>> {
+    match target.strip_prefix('@') {
+        Some(account) => bans::account(db, account),
+        None => bans::character_account(db, target),
+    }
+}
+
+fn valid_target(target: &str) -> bool {
+    let name = target.strip_prefix('@').unwrap_or(target);
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// `op ban <character|@account> [duration] [reason]`: persist an account ban,
+/// then disconnect the account's online character.
+fn ban(lobby: &Lobby, actor_account: &str, actor: &Session, args: &[u8]) -> Vec<u8> {
+    let mut parts = args.splitn(2, |b| *b == b' ');
+    let Some(target) = parts
+        .next()
+        .and_then(|target| std::str::from_utf8(target).ok())
+        .filter(|target| valid_target(target))
+    else {
+        return BAN_USAGE.to_vec();
+    };
+    let mut rest = parts.next().unwrap_or_default().trim_ascii();
+    let mut seconds = None;
+    let first = rest.split(|b| *b == b' ').next().unwrap_or_default();
+    if let Some(parsed) = std::str::from_utf8(first).ok().and_then(bans::duration) {
+        seconds = parsed;
+        rest = rest[first.len()..].trim_ascii();
+    }
+    let mut reason = String::from_utf8_lossy(rest).into_owned();
+    if reason.len() > bans::MAX_REASON {
+        let mut end = bans::MAX_REASON;
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        reason.truncate(end);
+    }
+    let now = bans::now();
+    let until = seconds.map(|seconds| now + seconds);
+    let account = {
+        let db = lobby.db.lock().unwrap();
+        let result = ban_target(&db, target).and_then(|account| {
+            let Some(account) = account else {
+                return Ok(Err(&b"No character or account has that name."[..]));
+            };
+            if account.eq_ignore_ascii_case(actor_account) {
+                return Ok(Err(&b"You cannot ban your own account."[..]));
+            }
+            if bans::has_admin(&db, &account)? {
+                return Ok(Err(&b"Administrator accounts cannot be banned."[..]));
+            }
+            bans::ban(&db, &account, until, &reason, &actor.character.name)?;
+            Ok(Ok(account))
+        });
+        match result {
+            Ok(Ok(account)) => account,
+            Ok(Err(message)) => return message.to_vec(),
+            Err(error) => {
+                tracing::error!(%error, %target, "account ban failed");
+                return b"The server could not save that ban.".to_vec();
+            }
+        }
+    };
+    // The ban is saved; now close any game connection of that account.
+    let mut hub = lobby.social.lock().unwrap();
+    let online: Vec<u16> = hub
+        .players
+        .iter()
+        .filter(|(_, player)| player.account.eq_ignore_ascii_case(&account))
+        .map(|(&id, _)| id)
+        .collect();
+    let mut disconnected = 0;
+    for id in online {
+        match hub.request_disconnect(id) {
+            Ok(true) => disconnected += 1,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, %account, "banned session disconnect failed"),
+        }
+    }
+    tracing::info!(operator=%actor.character.name, %account, ?until, %reason, disconnected, "operator account ban");
+    let length = match until {
+        Some(_) => format!(
+            "for {}",
+            bans::remaining(until, now).trim_end_matches(" left")
+        ),
+        None => "permanently".into(),
+    };
+    let mut reply = format!("Banned account {account} {length}.");
+    if disconnected > 0 {
+        reply.push_str(" Disconnect requested.");
+    }
+    reply.into_bytes()
+}
+
+/// `op unban <character|@account>`.
+fn unban(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
+    let Some(target) = std::str::from_utf8(args)
+        .ok()
+        .filter(|target| valid_target(target))
+    else {
+        return BAN_USAGE.to_vec();
+    };
+    let db = lobby.db.lock().unwrap();
+    let result = ban_target(&db, target).and_then(|account| match account {
+        Some(account) => bans::unban(&db, &account).map(|lifted| Some((account, lifted))),
+        None => Ok(None),
+    });
+    match result {
+        Ok(Some((account, true))) => {
+            tracing::info!(operator=%actor.character.name, %account, "operator account unban");
+            format!("Unbanned account {account}.").into_bytes()
+        }
+        Ok(Some(_)) => b"That account is not banned.".to_vec(),
+        Ok(None) => b"No character or account has that name.".to_vec(),
+        Err(error) => {
+            tracing::error!(%error, %target, "account unban failed");
+            b"The server could not remove that ban.".to_vec()
+        }
+    }
+}
+
+/// `op bans [page]`: a header and one line per active ban, five per page.
+fn bans(lobby: &Lobby, args: &[u8]) -> Vec<Vec<u8>> {
+    let page = if args.is_empty() {
+        Some(1)
+    } else {
+        std::str::from_utf8(args)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+    };
+    let now = bans::now();
+    let list = match bans::list(&lobby.db.lock().unwrap(), now) {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::error!(%error, "account ban listing failed");
+            return vec![b"The server could not read the ban list.".to_vec()];
+        }
+    };
+    let pages = list.len().div_ceil(PLAYERS_PER_PAGE).max(1);
+    let Some(page) = page.filter(|number| (1..=pages).contains(number)) else {
+        return vec![format!("Use op bans <page> from 1 to {pages}.").into_bytes()];
+    };
+    if list.is_empty() {
+        return vec![b"No accounts are banned.".to_vec()];
+    }
+    let mut lines =
+        vec![format!("Banned accounts {} (page {page}/{pages}):", list.len()).into_bytes()];
+    for ban in list
+        .iter()
+        .skip((page - 1) * PLAYERS_PER_PAGE)
+        .take(PLAYERS_PER_PAGE)
+    {
+        let mut line = format!(
+            "{} - {} by {}",
+            ban.account,
+            bans::remaining(ban.until, now),
+            ban.banned_by
+        );
+        if !ban.reason.is_empty() {
+            line.push_str(": ");
+            line.push_str(&ban.reason);
+        }
+        lines.push(line.into_bytes());
+    }
+    lines
 }
 
 fn players(hub: &Hub, args: &[u8]) -> Vec<u8> {
@@ -251,6 +440,79 @@ fn invade(lobby: &Lobby, args: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(reply: Option<Vec<u8>>) -> String {
+        String::from_utf8_lossy(&reply.unwrap()).into_owned()
+    }
+
+    #[test]
+    fn bans_resolve_characters_or_accounts_and_protect_administrators() {
+        let lobby = crate::social::tests::lobby();
+        let gm = crate::social::tests::player(&lobby, "Gm", 1, 80);
+        crate::social::tests::player(&lobby, "OtherGm", 1, 80);
+        let target = crate::social::tests::player(&lobby, "Target", 2, 80);
+        crate::social::tests::player(&lobby, "Offline", 1, 80);
+        lobby.social.lock().unwrap().disconnect(target.player_id);
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO character_privileges VALUES ('Gm',0,1),('OtherGm',0,1);
+                UPDATE lobby_characters SET name='Alias' WHERE account='Offline';",
+            )
+            .unwrap();
+        let run = |command: &str| text(command_for(&lobby, "gm", &gm, command));
+        assert!(
+            text(command_for(&lobby, "target", &target, "op ban Gm")).contains("administrator")
+        );
+        assert!(run("op ban").starts_with_usage());
+        assert!(run("op ban bad'name").starts_with_usage());
+        assert!(run("op ban Nobody").ends_with("No character or account has that name."));
+        assert!(run("op ban gm 1d").ends_with("You cannot ban your own account."));
+        assert!(run("op ban @OTHERGM").ends_with("Administrator accounts cannot be banned."));
+        assert!(run("op ban OtherGm").ends_with("Administrator accounts cannot be banned."));
+        let banned = |account: &str| crate::bans::is_banned(&lobby.db.lock().unwrap(), account);
+        // Offline character name resolves to its account; reason keeps spaces.
+        assert!(
+            run("op ban alias 2h spamming the market").ends_with("Banned account Offline for 2h.")
+        );
+        assert!(banned("offline"));
+        let stored = crate::bans::active(&lobby.db.lock().unwrap(), "offline", crate::bans::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.reason, "spamming the market");
+        assert_eq!(stored.banned_by, "Gm");
+        assert!(stored.until.is_some());
+        // No duration token: permanent, and the first word stays in the reason.
+        assert!(run("op ban @target 3 strikes").ends_with("Banned account Target permanently."));
+        let stored = crate::bans::active(&lobby.db.lock().unwrap(), "target", crate::bans::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.until, stored.reason.as_str()), (None, "3 strikes"));
+        assert!(run("op bans").ends_with("Target - permanent by Gm: 3 strikes"));
+        assert!(run("op bans 2").ends_with("from 1 to 1."));
+        assert!(run("op unban Alias").ends_with("Unbanned account Offline."));
+        assert!(run("op unban @offline").ends_with("That account is not banned."));
+        assert!(run("op unban").starts_with_usage());
+        assert!(!banned("offline"));
+        assert!(banned("target"));
+        assert!(run("op unban Target").ends_with("Unbanned account Target."));
+        assert!(run("op bans").ends_with("No accounts are banned."));
+    }
+
+    fn command_for(lobby: &Lobby, account: &str, actor: &Session, text: &str) -> Option<Vec<u8>> {
+        command(lobby, account, actor, text.as_bytes())
+    }
+
+    trait Usage {
+        fn starts_with_usage(&self) -> bool;
+    }
+    impl Usage for String {
+        fn starts_with_usage(&self) -> bool {
+            self.contains("Use op ban <character|@account>")
+        }
+    }
 
     #[test]
     fn roster_pages_are_bounded_and_loading_characters_have_no_stale_zone() {

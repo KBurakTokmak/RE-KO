@@ -181,6 +181,12 @@ pub(crate) async fn login_account(
     })
     .await;
     match result {
+        // Credentials are checked first, so the ban result never reveals an
+        // account to someone without its password.
+        Ok(Ok(true)) if crate::bans::is_banned(&lobby.db.lock().unwrap(), &account) => {
+            tracing::info!(%account, "banned account login refused");
+            (crate::bans::LOGIN_BANNED, None)
+        }
         Ok(Ok(true)) => match lobby.record_login(ip, &account) {
             Ok(()) => (1, Some(account)),
             Err(error) => {
@@ -312,6 +318,32 @@ mod tests {
         let hash = stored(&l.db.lock().unwrap(), "newuser").unwrap().unwrap();
         assert_eq!(verify(&hash, b"One").unwrap(), first == 1);
         assert_eq!(verify(&hash, b"Two").unwrap(), second == 1);
+    }
+
+    #[tokio::test]
+    async fn banned_accounts_get_native_result_4_only_with_the_right_password() {
+        let l = lobby(Connection::open_in_memory().unwrap());
+        let ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(login(l.clone(), ip, &packet("Banned", b"secret")).await, 1);
+        l.claim_login(ip);
+        crate::bans::ban(&l.db.lock().unwrap(), "banned", None, "", "Gm").unwrap();
+        assert_eq!(login(l.clone(), ip, &packet("BANNED", b"wrong")).await, 3);
+        assert_eq!(
+            login(l.clone(), ip, &packet("banned", b"secret")).await,
+            crate::bans::LOGIN_BANNED
+        );
+        assert!(l.claim_login(ip).is_none());
+        // A ban issued after LS_LOGIN still blocks the game-port lease.
+        crate::bans::unban(&l.db.lock().unwrap(), "banned").unwrap();
+        assert_eq!(login(l.clone(), ip, &packet("banned", b"secret")).await, 1);
+        crate::bans::ban(&l.db.lock().unwrap(), "banned", None, "", "Gm").unwrap();
+        assert!(l.claim_game_login(ip).is_none());
+        assert!(l.lease_account(ip, "Banned").is_none());
+        // An expired ban no longer applies.
+        let past = crate::bans::now() - 1;
+        crate::bans::ban(&l.db.lock().unwrap(), "banned", Some(past), "", "Gm").unwrap();
+        assert_eq!(login(l.clone(), ip, &packet("banned", b"secret")).await, 1);
+        assert!(l.claim_game_login(ip).is_some());
     }
 
     #[tokio::test]

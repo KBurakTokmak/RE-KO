@@ -209,6 +209,10 @@ op kick CharacterName
 op announce Server maintenance in five minutes.
 op mute CharacterName 10
 op unmute CharacterName
+op ban CharacterName 7d botting in Moradon
+op ban @accountname
+op bans
+op unban CharacterName
 ```
 
 The roster is private to the operator. It shows the number of online characters
@@ -230,3 +234,14 @@ clan and alliance chat before any shout mana is spent. Server commands still
 work. Mutes persist across reconnects and character switches until they expire,
 an administrator removes them, or the server restarts. These are local operator
 policies using the existing chat and privilege systems.
+
+`op ban` stores an account ban in `account_bans` (SQLite, kept across
+restarts). The target is a character name, online or offline, or `@account`.
+An optional `<n>m`, `<n>h` or `<n>d` duration (up to 3650 days) or `perm` comes
+next; without one the ban is permanent and the remaining text is the reason
+(100 bytes). Re-banning replaces the earlier ban. The operator's own account and
+any account with an administrator character are refused. An online character
+of the banned account is disconnected through the `op kick` path. Login, game
+login and character selection then refuse the account; see
+[accounts](accounts.md#account-bans). `op bans` lists active bans (expired rows
+are removed) and `op unban` lifts one.

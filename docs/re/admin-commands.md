@@ -15,6 +15,9 @@ the same text is sent as ordinary chat. Details and evidence are in
 | `op announce` | `op announce <text>` | Server announcement (`WIZ_CHAT` type 8, `#### NOTICE : text ####`, top of the screen) to every player in all zones |
 | `op mute` | `op mute <name> <1-60>` | Mute the character's account for N minutes |
 | `op unmute` | `op unmute <name>` | Remove a mute |
+| `op ban` | `op ban <name\|@account> [30m\|12h\|7d\|perm] [reason]` | Persistently ban the character's (or `@`-named) account, permanent without a duration; disconnects it if online. Own and administrator accounts are refused |
+| `op unban` | `op unban <name\|@account>` | Lift an account ban |
+| `op bans` | `op bans [page]` | Active bans, five per page, with time left, operator and reason |
 | `op invade` | `op invade <zone> on\|off` | Make a zone's guards and towers attack enemy-nation players |
 | `op weather` | `op weather clear\|rain\|snow <0-100>` | Set world weather until the next hour |
 | `op event list` | `op event list` | Configured event schedule rows |

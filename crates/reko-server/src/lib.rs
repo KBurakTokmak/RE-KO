@@ -14,6 +14,7 @@ mod accessory;
 mod admin;
 mod archery;
 mod auth;
+mod bans;
 mod bifrost;
 mod bind;
 mod bosses;
@@ -634,6 +635,11 @@ async fn handle_game_payload_inner(
                 }
                 _ => None,
             };
+            // Known 1453 server behavior refuses character selection for an
+            // account banned while it waited on the selection screen.
+            let character = character.filter(|_| {
+                account.is_some_and(|a| !bans::is_banned(&lobby.db.lock().unwrap(), a))
+            });
             let character = character.filter(|_| {
                 !lobby.social.lock().unwrap().players.values().any(|p| {
                     account.is_some_and(|a| p.account.eq_ignore_ascii_case(a))
@@ -2925,9 +2931,67 @@ mod tests {
         let (reconnected, reconnect_task, new_id) = open("KickTarget").await;
         assert_ne!(target_id, new_id);
         assert!(lobby.social.lock().unwrap().players.contains_key(&new_id));
+
+        // A ban persists and closes the online session through the same path.
+        operator
+            .write_all(&chat("op ban KickTarget 7d botting"))
+            .await
+            .unwrap();
+        matching(
+            &mut operator,
+            &[0x10, 7],
+            b"Banned account KickTarget for 7d. Disconnect requested.",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), reconnect_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!lobby.social.lock().unwrap().players.contains_key(&new_id));
         drop(reconnected);
+
+        // The banned account gets the existing game login failure.
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        lobby.record_login(peer.ip(), "KickTarget").unwrap();
+        let task = tokio::spawn(handle_game_client(socket, peer, lobby.clone()));
+        assert_eq!(exchange(&mut client, &[1]).await, [1, 0xFF]);
+        drop(client);
+        task.await.unwrap();
+
+        // A session already on the selection screen cannot enter after a ban.
+        operator
+            .write_all(&chat("op unban @kicktarget"))
+            .await
+            .unwrap();
+        matching(&mut operator, &[0x10, 7], b"Unbanned account KickTarget.").await;
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        lobby.record_login(peer.ip(), "KickTarget").unwrap();
+        let task = tokio::spawn(handle_game_client(socket, peer, lobby.clone()));
+        assert_eq!(exchange(&mut client, &[1]).await, [1, 1]);
+        operator
+            .write_all(&chat("op ban @KickTarget"))
+            .await
+            .unwrap();
+        matching(
+            &mut operator,
+            &[0x10, 7],
+            b"Banned account KickTarget permanently.",
+        )
+        .await;
+        let mut select = vec![4, 0, 0];
+        social::string(&mut select, "KickTarget");
+        select.extend([1, 21]);
+        assert_eq!(exchange(&mut client, &select).await, [4, 0]);
+        drop(client);
+        task.await.unwrap();
+
         drop(operator);
-        reconnect_task.await.unwrap();
         operator_task.await.unwrap();
     }
 
