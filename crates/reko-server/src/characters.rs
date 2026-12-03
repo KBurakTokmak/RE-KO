@@ -85,6 +85,12 @@ pub(crate) struct Character {
     pub stats: [u8; 5],
 }
 
+/// Character name characters shared by creation and the Scroll of Identity.
+pub(crate) fn valid_name_chars(name: &[u8]) -> bool {
+    name.iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
 impl Character {
     pub fn parse(payload: &[u8]) -> Result<Self, u8> {
         if payload.len() < 4 || payload[0] != 0x02 {
@@ -105,10 +111,7 @@ impl Character {
             return Err(11);
         }
         let name_bytes = &payload[4..4 + name_len];
-        if !name_bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
+        if !valid_name_chars(name_bytes) {
             return Err(5);
         }
         let fields = &payload[4 + name_len..];

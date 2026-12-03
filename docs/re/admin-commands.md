@@ -48,4 +48,5 @@ collision bypass; see [admin testing](admin-testing.md).
 | `quest` | `quest <id>` | Show one quest's description and counters |
 | `questcancel` | `questcancel <id>` | Abandon an active quest |
 | `/town` | `/town` | Return to the zone's town start |
+| `/rename` | `/rename` | Open the native name dialog (needs a Name Change Scroll, no clan) |
 | `bdw`, `+bdw` | `bdw` | Join or leave the Border Defence War queue while sign-up is open |

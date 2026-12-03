@@ -126,3 +126,30 @@ and the login, nation and remaining procedures use F2..F6, 05, 10/35/62. No
 code writes `0x89` as a packet opcode, the client UI has hair/face buttons only
 in the creation screens, and the 1453 item table has no appearance voucher.
 RE-KO therefore implements no `0x89` handler; unknown opcodes stay ignored.
+
+## Name, nation, gender and job change (CHAR-02)
+
+Evidence per service (native client, 1453 item table, known 1453 server):
+
+| Service | Client UI/texts | 1453 item | Status |
+| --- | --- | --- | --- |
+| Name (`WIZ_NAME_CHANGE` 0x6E) | Yes: server sub 1 opens an ID dialog (text 7619), 2 refuses (7620), 3 confirms (7621), 4 clan (7670); client sub 0 sends `u16 len + name`, 1..20 alphanumerics, confirm text 7622 | Name Change Scroll 800032000 (no effect skill) | Implemented |
+| Nation | None: no dialog, no text, no opcode | Nation Transfer 800016000 (no effect skill) | Not reachable |
+| Gender | None | None (known server id 800560000 is absent from the table) | Not reachable |
+| Job | None | Only quest marker 900006000, consumed by quest scripts | Not reachable |
+
+The native client only activates items that carry an effect skill (the inventory
+and hotbar look up the item's first effect id in the skill table), and the client
+image holds no scroll item ids. The Name Change Scroll has no effect skill, so
+the native client cannot open the dialog from the item; known 1453 servers open
+it from a script. RE-KO opens the same native dialog with `/rename` while a scroll
+is owned. The request is refused (`6E 02`) for empty, over-long or non-alphanumeric
+names (the client also rejects `_`) and for names already used by any character
+(case-insensitive); `6E 04` when in a clan. Success renames the character,
+repoints friend-list entries, consumes one scroll in one SQLite transaction,
+sends the new count, `6E 03`, and re-announces the player to observers. There is
+no king system yet, so the known king refusal is not applied.
+
+Nation transfer, gender change and job change have no native client path; the
+permanent server faction stays locked and no handler is implemented. Job change
+and gender change also lack any consumable in the 1453 table.

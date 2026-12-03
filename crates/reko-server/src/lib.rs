@@ -84,6 +84,7 @@ mod quest_journal;
 mod quest_rewards;
 mod quests;
 mod rates;
+mod rename;
 mod resources;
 #[cfg(test)]
 mod rogue_tests;
@@ -1127,6 +1128,11 @@ async fn handle_game_payload_inner(
                 population::request(sock, peer, lobby, session, payload).await;
             }
         }
+        0x6e => {
+            if let (Some(session), Some(account)) = (world.as_mut(), account) {
+                rename::handle(sock, peer, lobby, account, session, payload).await;
+            }
+        }
         0x45 => {
             if let (Some(session), Some(account)) = (world.as_mut(), account) {
                 storage::handle(sock, peer, lobby, account, session, payload).await;
@@ -1423,6 +1429,12 @@ async fn handle_game_payload_inner(
                 && let Some(packet) = event_runtime::bdw_chat(lobby, session, text)
             {
                 send_response(sock, peer, &None, &packet, "BDW_COMMAND").await;
+                return;
+            }
+            if channel == 1 && text.eq_ignore_ascii_case(b"/rename") {
+                if let Some(account) = account {
+                    rename::command(sock, peer, lobby, account, session).await;
+                }
                 return;
             }
             if channel == 1 && text.eq_ignore_ascii_case(b"/town") {

@@ -409,6 +409,7 @@ impl Hub {
                         .ne(s.costumes.iter().map(|item| item.id))
                     || prior.s.clan != s.clan
                     || prior.s.character.class != s.character.class
+                    || prior.s.character.name != s.character.name
                     || prior.s.sitting != s.sitting
                     || (prior.s.skills.hp == 0) != (s.skills.hp == 0);
                 if appearance {
