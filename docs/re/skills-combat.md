@@ -12,7 +12,7 @@ are `magic.rs`, `archery.rs`, `mage.rs`, `priest.rs`, `utility.rs` and `skills.r
 | Rogue | Melee damage, percentage drains, Sprint/Swift/Light Feet, party Wolf, friendly buffs, stealth, multi-arrow volleys, poison/elemental arrows, healing/armor/AP/resistance/cures | Full detection/PvP effects, Illusion/Concentration and displacement effects |
 | Warrior | Physical skills, Blooding/periodic recovery, HP Booster, stat/AC/speed buffs, MP absorption, supported defense/master passives | Party movement/sacrifice, provoke/binding, full stun/AI effects |
 | Mage | Elemental/AoE/staff damage, NPC lightning stun, self/friendly buffs, transport, bounded player drains/control and NPC reactive armor | Full player damage, exact retail freeze/slow chances, bind points and terrain collision |
-| Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP curses | Resurrection and several control effects |
+| Priest | Instant/periodic self, friendly and party healing, moral-scoped HP/AC/stat/resistance buffs, cures, Counter Curse protection, physical/offensive skills, NPC AC/max-HP curses, monster sleep, priest-paid resurrection | Player curses, Confusion/Slow/Massive NPC modifiers and Elysian Web |
 
 Mage cast state and paid projectile tickets have separate lifetimes. After
 launch, another skill may cast and resolve while the older projectile travels.
