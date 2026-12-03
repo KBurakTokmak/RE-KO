@@ -69,6 +69,7 @@ mod npc_magic;
 mod npc_scripts;
 mod operator_chat;
 mod party;
+mod party_board;
 mod population;
 mod priest;
 #[cfg(test)]
@@ -516,6 +517,11 @@ async fn handle_game_payload_inner(
         0x2f => {
             if let Some(s) = world.as_ref().filter(|s| s.entered) {
                 party::process(&mut lobby.social.lock().unwrap(), s.player_id, payload);
+            }
+        }
+        0x4f => {
+            if let Some(s) = world.as_ref().filter(|s| s.entered) {
+                party_board::process(&mut lobby.social.lock().unwrap(), s.player_id, payload);
             }
         }
         0x3c => {

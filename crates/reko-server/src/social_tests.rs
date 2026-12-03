@@ -1452,3 +1452,139 @@ async fn whisper_routes_only_to_selected_visible_session_and_never_reuses_failed
     }
     assert!(broadcasts.try_recv().is_err());
 }
+
+fn board_list(h: &mut Hub, viewer: u16, filter: [u8; 3]) -> Vec<String> {
+    h.queues.remove(&viewer);
+    let mut p = vec![0x4f, 0x0b, 0, 0];
+    p.extend(filter);
+    crate::party_board::process(h, viewer, &p);
+    let reply = h.queues[&viewer].last().unwrap().clone();
+    assert_eq!(&reply[..3], &[0x4f, 0x0b, 1]);
+    let mut at = 3;
+    let mut names = Vec::new();
+    for _ in 0..12 {
+        let len = u16::from_le_bytes([reply[at], reply[at + 1]]) as usize;
+        at += 2;
+        names.push(String::from_utf8(reply[at..at + len].to_vec()).unwrap());
+        at += len + 4 + 2;
+        let text = reply[at] as usize;
+        at += 1 + text + 3;
+    }
+    assert_eq!(at + 4, reply.len(), "twelve records then page and total");
+    names.retain(|n| !n.is_empty());
+    names
+}
+
+#[test]
+fn party_board_registers_lists_and_clears_on_party_zone_and_disconnect() {
+    let lobby = lobby();
+    let a = player(&lobby, "BoardSeeker", 1, 80);
+    let b = player(&lobby, "BoardViewer", 1, 80);
+    let far = player(&lobby, "BoardLow", 1, 20);
+    let enemy = player(&lobby, "BoardEnemy", 2, 80);
+    let mut h = lobby.social.lock().unwrap();
+    let mut reg = vec![0x4f, 1, 5];
+    reg.extend(b"hello");
+    crate::party_board::process(&mut h, a.player_id, &reg);
+    assert_eq!(h.queues[&a.player_id].last().unwrap()[..], [0x4f, 1, 1]);
+    let mut seeking = vec![0x29];
+    seeking.extend(a.player_id.to_le_bytes());
+    seeking.extend([2, 2, 0, 0, 0]);
+    assert!(h.queues[&b.player_id].contains(&seeking));
+    crate::party_board::process(&mut h, a.player_id, &reg);
+    assert_eq!(h.queues[&a.player_id].last().unwrap()[..], [0x4f, 1, 0]);
+    for id in [far.player_id, enemy.player_id] {
+        crate::party_board::process(&mut h, id, &reg);
+    }
+    assert_eq!(
+        board_list(&mut h, b.player_id, [0, 0, 0]),
+        ["BoardSeeker".to_string(), "BoardEnemy".to_string()],
+        "test players share Moradon, where the nations may mix; the level-20 player is out of range"
+    );
+    assert!(board_list(&mut h, b.player_id, [3, 0, 0]).is_empty());
+    assert!(board_list(&mut h, b.player_id, [0, 1, 0]).is_empty());
+    assert!(board_list(&mut h, b.player_id, [0, 0, 1]).is_empty());
+    assert_eq!(board_list(&mut h, b.player_id, [2, 0, 8]).len(), 2);
+    crate::party_board::process(&mut h, a.player_id, &[0x4f, 2]);
+    assert_eq!(
+        board_list(&mut h, b.player_id, [0, 0, 0]),
+        ["BoardEnemy".to_string()]
+    );
+    crate::party_board::process(&mut h, a.player_id, &reg);
+    invite(&mut h, b.player_id, a.player_id);
+    party::process(&mut h, a.player_id, &[0x2f, 2, 1]);
+    assert!(!h.party_board.contains(a.player_id));
+    crate::party_board::process(&mut h, a.player_id, &reg);
+    assert_eq!(h.queues[&a.player_id].last().unwrap()[..], [0x4f, 1, 0]);
+    let mut post = vec![0x4f, 4, 0, 0, 0, 0, 2, 0];
+    post.extend(b"go");
+    crate::party_board::process(&mut h, a.player_id, &post);
+    assert_eq!(h.queues[&a.player_id].last().unwrap()[..], [0x4f, 4, 0]);
+    crate::party_board::process(&mut h, b.player_id, &post);
+    assert_eq!(h.queues[&b.player_id].last().unwrap()[..], [0x4f, 4, 1]);
+    assert_eq!(
+        board_list(&mut h, a.player_id, [3, 0, 0]),
+        ["BoardViewer".to_string()]
+    );
+    let mut promote = vec![0x2f, 0x1c];
+    promote.extend(a.player_id.to_le_bytes());
+    party::process(&mut h, b.player_id, &promote);
+    assert!(h.party_board.contains(a.player_id) && !h.party_board.contains(b.player_id));
+    party::zone_leave(&mut h, a.player_id);
+    assert!(!h.party_board.contains(a.player_id));
+    crate::party_board::process(&mut h, far.player_id, &reg);
+    h.disconnect(far.player_id);
+    assert!(!h.party_board.contains(far.player_id));
+}
+
+#[test]
+fn party_board_invitation_prompts_the_listed_player_and_forms_the_party_on_accept() {
+    let lobby = lobby();
+    let a = player(&lobby, "InviterBoard", 1, 80);
+    let b = player(&lobby, "InviteeBoard", 1, 80);
+    let mut h = lobby.social.lock().unwrap();
+    let mut invite = vec![0x4f, 8];
+    string(&mut invite, "InviteeBoard");
+    crate::party_board::process(&mut h, a.player_id, &invite);
+    let prompt = h.queues[&b.player_id]
+        .iter()
+        .find(|p| p[0] == 0x4f)
+        .unwrap()
+        .clone();
+    assert_eq!(&prompt[..3], &[0x4f, 8, 1]);
+    assert_eq!(prompt.len(), 3 + 2 + 12 + 1 + 2);
+    let mut accept = vec![0x4f, 0x0a];
+    string(&mut accept, "InviterBoard");
+    crate::party_board::process(&mut h, b.player_id, &accept);
+    assert_eq!(h.group(a.player_id), [a.player_id, b.player_id]);
+}
+
+#[test]
+fn party_members_see_poison_and_curse_status_changes() {
+    let lobby = lobby();
+    let a = player(&lobby, "StatusLeader", 1, 80);
+    let b = player(&lobby, "StatusMember", 1, 80);
+    let mut h = lobby.social.lock().unwrap();
+    invite(&mut h, a.player_id, b.player_id);
+    party::process(&mut h, b.player_id, &[0x2f, 2, 1]);
+    h.queues.clear();
+    let mut poisoned = b.clone();
+    assert!(
+        poisoned
+            .skills
+            .track_periodic_damage(
+                2,
+                crate::skills::Periodic {
+                    amount: -5,
+                    next: u64::MAX,
+                    until: u64::MAX,
+                },
+            )
+            .is_some()
+    );
+    h.synchronize("StatusMember", &poisoned);
+    let mut expected = vec![0x2f, 9];
+    expected.extend(b.player_id.to_le_bytes());
+    expected.extend([1, 1]);
+    assert!(h.queues[&a.player_id].contains(&expected));
+}

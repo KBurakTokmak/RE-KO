@@ -20,6 +20,7 @@ pub(crate) struct Hub {
     pub merchant_views: HashMap<u16, u16>,
     pub parties: HashMap<u16, Vec<u16>>,
     pub party_invites: HashMap<u16, (u16, u64)>,
+    pub party_board: crate::party_board::Board,
     pub clan_invites: HashMap<u16, (u16, u16, u64)>,
     pub chat_mutes: HashMap<String, std::time::Instant>,
     whisper_targets: HashMap<u16, u16>,
@@ -325,6 +326,7 @@ impl Hub {
         self.skill_notice.remove(&id);
         self.take_transfer(id);
         party::leave(self, id, id);
+        crate::party_board::remove(self, id, false);
         self.party_invites
             .retain(|target, (leader, _)| *target != id && *leader != id);
         self.clan_invites
@@ -416,10 +418,12 @@ impl Hub {
                     let p = self.user_in(id);
                     self.send(viewer, p);
                     crate::merchant::show_region(self, viewer, std::iter::once(id));
+                    crate::party_board::show_region(self, viewer, std::iter::once(id));
                 }
             }
             if old != now {
                 crate::merchant::show_region(self, viewer, now.difference(&old).copied());
+                crate::party_board::show_region(self, viewer, now.difference(&old).copied());
             }
         }
         if let Some(prior) = prior {
@@ -462,6 +466,15 @@ impl Hub {
                 ) {
                     let p = party::health(s);
                     self.send_many(&members, &p);
+                }
+                let (before, after) = (
+                    prior.s.skills.periodic_statuses(),
+                    s.skills.periodic_statuses(),
+                );
+                for (n, (was, now)) in before.into_iter().zip(after).enumerate() {
+                    if was != now {
+                        self.send_many(&members, &party::status(id, n as u8 + 1, now));
+                    }
                 }
                 if prior.s.progress.level != s.progress.level {
                     let mut p = vec![0x2f, 7];

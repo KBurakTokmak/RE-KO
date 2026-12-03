@@ -255,8 +255,45 @@ exclusions, atomic coin rollback, XP level weights and nearby quest credit.
 Ordinary friendly/party buffs, heals, periodic restores and cures use the original
 skill morals and table radii; see [skills and combat](skills-combat.md).
 Caster payment and recipient saves are atomic, with party vitals refreshed after
-commit. Party finder and resurrection remain
-unimplemented; core membership/rewards do not imply every retail social feature.
+commit. Resurrection remains unimplemented; core membership/rewards do not imply
+every retail social feature.
+
+### Party board (party finder)
+
+Native `0x4F` (`party_board.rs`), decoded from the 1453 client's board window
+(handler `00540680`, state change `006B3180`); the supplied private server's
+board layout differs (22 records, extra header) and is not used.
+
+Client requests `[4F, sub, ...]`: `1` register as an individual (`u8 length`,
+message, max 40 bytes); `2` cancel; `4`/`5` leader posts or updates the party's
+wanted message (`i32`, `u16 length`, message; both treated as upsert, the `i32`
+is ignored); `6` remove my entry; `0B` list (`u16 page`, `u8 type` 0/2/3, `u8
+zone` from the zone combo, `u8 level band` 0..8 = 1~10..71~80); `8` invite a
+listed player (`u16 length`, name); `0A` accept / `09` decline a board invite
+(`u16 length`, inviter name). Replies are `[4F, sub, 1|0]`; the client ignores
+`0`. The list reply is `[4F, 0B, 1]`, twelve records, `i16 page`, `i16 total`;
+a record is `u16 len, name, u32 class, u8 level, u8 type (2 individual, 3
+leader), u8 len, message, u8 zone, u8 party size, u8 nation`, empty slots are 12
+zero bytes. A board invite reaches the invitee as `[4F, 8, 1, u16 len, name, u8
+level, u16 class]` (dialog with ID/level/job) and reuses the ordinary party
+create/invite rules, so failures use the `0x2F 3` codes.
+
+Seekers are announced with `0x29` type 2 (`1` clear, `2` seeking; the client
+shows "Seeking Party: Level x ~ y" over the head and tracks its own flag). New
+viewers receive it when the seeker enters their region. Listings are runtime
+only and are removed on joining a party as a member, disband, disconnect and
+zone/room change; promotion moves a leader's listing. Visibility: same nation
+(any nation in Moradon/Forgotten Temple), the party level rule, no hidden GMs;
+the requester's own entry is always listed (the client looks for it).
+Unverified: whether `4` and `5` differ in the retail server (e.g. update vs
+register), and the exact meaning of the leading `i32`. Block/Allow party-request
+commands and the client's "Auto Entry" button (client-side; it only uses list
+and invite requests) are not specially handled.
+
+Member poison/curse: when a member's periodic damage status changes (and on
+joining) members receive native `0x2F 9` `[id, kind 1|2, on]`. Party member
+minimap positions and 0x2F HP/level/class are already covered; no further
+status packets were found in the native parser (subs 2..9 only).
 
 ## Clans
 

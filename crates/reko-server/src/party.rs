@@ -17,6 +17,13 @@ pub(crate) fn health(s: &Session) -> Vec<u8> {
     }
     p
 }
+/// Native `0x2F 9`: member poison/curse (1 = HP drain, 2 = other) indicator.
+pub(crate) fn status(id: u16, kind: u8, on: bool) -> Vec<u8> {
+    let mut p = vec![0x2f, 9];
+    p.extend(id.to_le_bytes());
+    p.extend([kind, u8::from(on)]);
+    p
+}
 fn member(s: &Session) -> Vec<u8> {
     let mut p = vec![0x2f, 3];
     p.extend(s.player_id.to_le_bytes());
@@ -31,7 +38,7 @@ fn member(s: &Session) -> Vec<u8> {
     p.push(s.character.nation());
     p
 }
-fn fail(h: &mut Hub, id: u16, code: i16) {
+pub(crate) fn fail(h: &mut Hub, id: u16, code: i16) {
     let mut p = vec![0x2f, 3];
     p.extend(code.to_le_bytes());
     h.send(id, p);
@@ -65,6 +72,7 @@ pub(crate) fn leave(h: &mut Hub, actor: u16, target: u16) {
         h.parties.remove(&leader);
         h.loot_rotation.remove(&leader);
         h.party_invites.retain(|_, (owner, _)| *owner != leader);
+        crate::party_board::remove(h, leader, true);
         leader_state(h, leader, false);
     } else {
         let cursor = *h.loot_rotation.get(&leader).unwrap_or(&0) % members.len();
@@ -105,9 +113,66 @@ pub(crate) fn zone_leave(h: &mut Hub, id: u16) {
         process(h, id, &promote);
     }
     leave(h, id, id);
+    crate::party_board::remove(h, id, true);
     h.party_invites
         .retain(|target, (owner, _)| *target != id && *owner != id);
     h.take_transfer(id);
+}
+pub(crate) fn invite(h: &mut Hub, id: u16, target: u16, sub: u8, now: u64, board: bool) {
+    if target == id || h.party(target).is_some() || h.party_invites.contains_key(&target) {
+        fail(h, id, -1);
+        return;
+    }
+    let actor = &h.players[&id].s;
+    let other = &h.players[&target].s;
+    if actor.skills.hp == 0
+        || other.skills.hp == 0
+        || actor.zone_loading
+        || other.zone_loading
+        || actor.position.zone != other.position.zone
+        || !crate::events::same_room(actor, other)
+        || (actor.character.nation() != other.character.nation()
+            && !matches!(actor.position.zone, 21 | 55))
+    {
+        fail(h, id, -3);
+        return;
+    }
+    let a = u32::from(actor.progress.level);
+    let b = u32::from(other.progress.level);
+    if !(actor.clan.id != 0 && actor.clan.id == other.clan.id
+        || (b <= a * 3 / 2 && b >= a * 2 / 3)
+        || a.abs_diff(b) <= 8)
+    {
+        fail(h, id, -2);
+        return;
+    }
+    if (sub == 1 && h.party(id).is_some()) || (sub == 3 && h.party(id) != Some(id)) {
+        fail(h, id, -1);
+        return;
+    }
+    if h.parties.get(&id).is_some_and(|v| v.len() >= 8) {
+        fail(h, id, -1);
+        return;
+    }
+    let actor_name = actor.character.name.clone();
+    let (actor_level, actor_class) = (actor.progress.level, actor.character.class);
+    if !h.parties.contains_key(&id) {
+        h.loot_rotation.remove(&id);
+    }
+    h.parties.entry(id).or_insert_with(|| vec![id]);
+    h.party_invites.insert(target, (id, now + 60000));
+    let mut reply = vec![0x2f, 2];
+    if board {
+        reply = vec![0x4f, 8, 1];
+        string(&mut reply, &actor_name);
+        reply.push(actor_level);
+        reply.extend(actor_class.to_le_bytes());
+    } else {
+        reply.extend(id.to_le_bytes());
+        string(&mut reply, &actor_name);
+    }
+    h.send(target, reply);
+    leader_state(h, id, true);
 }
 pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
     let now = crate::skills::now_ms();
@@ -134,52 +199,7 @@ pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
                 fail(h, id, -1);
                 return;
             };
-            if target == id || h.party(target).is_some() || h.party_invites.contains_key(&target) {
-                fail(h, id, -1);
-                return;
-            }
-            let actor = &h.players[&id].s;
-            let other = &h.players[&target].s;
-            if actor.skills.hp == 0
-                || other.skills.hp == 0
-                || actor.zone_loading
-                || other.zone_loading
-                || actor.position.zone != other.position.zone
-                || !crate::events::same_room(actor, other)
-                || (actor.character.nation() != other.character.nation()
-                    && !matches!(actor.position.zone, 21 | 55))
-            {
-                fail(h, id, -3);
-                return;
-            }
-            let a = u32::from(actor.progress.level);
-            let b = u32::from(other.progress.level);
-            if !(actor.clan.id != 0 && actor.clan.id == other.clan.id
-                || (b <= a * 3 / 2 && b >= a * 2 / 3)
-                || a.abs_diff(b) <= 8)
-            {
-                fail(h, id, -2);
-                return;
-            }
-            if (sub == 1 && h.party(id).is_some()) || (sub == 3 && h.party(id) != Some(id)) {
-                fail(h, id, -1);
-                return;
-            }
-            if h.parties.get(&id).is_some_and(|v| v.len() >= 8) {
-                fail(h, id, -1);
-                return;
-            }
-            let actor_name = actor.character.name.clone();
-            if !h.parties.contains_key(&id) {
-                h.loot_rotation.remove(&id);
-            }
-            h.parties.entry(id).or_insert_with(|| vec![id]);
-            h.party_invites.insert(target, (id, now + 60000));
-            let mut reply = vec![0x2f, 2];
-            reply.extend(id.to_le_bytes());
-            string(&mut reply, &actor_name);
-            h.send(target, reply);
-            leader_state(h, id, true);
+            invite(h, id, target, sub, now, false);
         }
         2 if args.len() == 1 => {
             let Some((leader, _)) = h.party_invites.remove(&id) else {
@@ -204,11 +224,26 @@ pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
                 return;
             }
             h.parties.get_mut(&leader).unwrap().push(id);
+            crate::party_board::joined(h, id);
             let members = h.parties[&leader].clone();
             for &existing in &members {
                 if existing != id {
                     let packet = member(&h.players[&existing].s);
                     h.send(id, packet);
+                }
+            }
+            // Members that already suffer poison/curse show it to the newcomer, and vice versa.
+            for &existing in &members {
+                for (other, viewer) in [(existing, id), (id, existing)] {
+                    if existing == id {
+                        continue;
+                    }
+                    let active = h.players[&other].s.skills.periodic_statuses();
+                    for (n, on) in active.into_iter().enumerate() {
+                        if on {
+                            h.send(viewer, status(other, n as u8 + 1, true));
+                        }
+                    }
                 }
             }
             let packet = member(&h.players[&id].s);
@@ -243,6 +278,7 @@ pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
             }
             leader_state(h, id, false);
             leader_state(h, next, true);
+            crate::party_board::transfer(h, id, next);
         }
         _ => fail(h, id, -1),
     }
