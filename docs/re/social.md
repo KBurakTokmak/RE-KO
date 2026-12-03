@@ -371,8 +371,15 @@ different clan leaders) are handled:
 - Inside Zone 48, the center lobby around Judge (`13010`) uses 1453
   `Unit.cpp::isInSafetyArea` bounds, and Judge returns players to Moradon's
   imported 1453 start position. Pit damage follows
-  [PvP combat](skills-combat.md#pvp-combat-and-4-class-skill-behavior); no
-  win/leave result is recorded yet.
+  [PvP combat](skills-combat.md#pvp-combat-and-4-class-skill-behavior).
+- Results: known 1453 server behavior has no duel/clan-challenge result state,
+  winner packet, win/loss record or leave penalty (leaving or disconnecting just
+  ends the session; the native client has no result display either), so none is
+  implemented. An Arena kill only shows the coordinate death notice: no NP gain
+  or loss, no experience loss, no rival/anger/gold change and no opposite-nation
+  quest credit. `pvp::kill_np` returns none for Zone 48 and a test covers it, so
+  duels cannot be farmed; Arena deaths are not counted as war casualties unless
+  a war gate covers the zone.
 
 On a shared client installation, the initial Combat invite and its acknowledgement
 both open a native message box through `0075CDF0`. The server delivers the

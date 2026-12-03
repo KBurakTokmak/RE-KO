@@ -369,3 +369,60 @@ fn enemy_homeland_pvp_death_takes_one_percent_once_and_basic_hits_wear_armour() 
         50000 - victim.max_exp / 100
     );
 }
+
+#[test]
+fn arena_duel_kill_moves_no_np_experience_or_quest_credit() {
+    let Some((lobby, _)) = crate::world_service_tests::setup() else {
+        return;
+    };
+    let mut killer = duelist(&lobby, "killer", 2, 60, 5000);
+    let mut victim = duelist(&lobby, "victim", 1, 40, 5000);
+    for s in [&mut killer, &mut victim] {
+        s.position = Position {
+            zone: crate::challenge::ZONE_ARENA,
+            x: 300,
+            z: 300,
+            y: 0,
+        };
+    }
+    crate::social::synchronize(&lobby, "victim", &mut victim);
+    crate::social::synchronize(&lobby, "killer", &mut killer);
+    let attack = || crate::monsters::Attack {
+        position: killer.position,
+        range: 2.0,
+        attack: 3000,
+        percent: 100,
+        extra: 0,
+        skill: false,
+        drain_percent: 0,
+        arrow: false,
+        penetrate: false,
+        magic: None,
+    };
+    let mut dead = false;
+    for _ in 0..200 {
+        if let Ok(hit) = crate::pvp::hit_player(
+            &lobby,
+            "killer",
+            &killer,
+            victim.player_id,
+            attack(),
+            false,
+            None,
+            || Ok(()),
+        ) {
+            dead = hit.dead;
+            if dead {
+                break;
+            }
+        }
+    }
+    assert!(dead, "the duel victim must die");
+    let db = lobby.db.lock().unwrap();
+    for account in ["killer", "victim"] {
+        let totals = quest_rewards::load(&db, account, 0).unwrap();
+        assert_eq!(totals.experience, 50000, "{account} keeps experience");
+        assert_eq!(totals.loyalty, 300, "{account} keeps NP");
+        assert_eq!(totals.monthly, 0, "{account} monthly NP unchanged");
+    }
+}

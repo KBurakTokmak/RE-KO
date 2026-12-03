@@ -136,6 +136,8 @@ pub(crate) fn kill_np(
     victim: &Session,
 ) -> Option<(u32, u32)> {
     match killer.position.zone {
+        // Known 1453 server: Arena kills (duels, clan challenges) never move NP.
+        challenge::ZONE_ARENA => None,
         ZONE_RONARK_LAND => Some((64, 50)),
         ZONE_ARDREAM => Some((32, 25)),
         crate::events::BDW_ZONE => {
