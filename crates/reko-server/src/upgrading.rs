@@ -110,6 +110,14 @@ fn upgrade_item_type(tx: &rusqlite::Connection, item_id: u32) -> anyhow::Result<
         )
         .optional()?)
 }
+/// Accessory Enchant Scrolls (STR, HP, DEX, INT, MP).
+const ENCHANT_SCROLLS: [u32; 5] = [
+    379_160_000,
+    379_161_000,
+    379_162_000,
+    379_163_000,
+    379_164_000,
+];
 type Outcome = ([starter::Item; 28], u32, Vec<u8>, u8);
 fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Result<Outcome> {
     anyhow::ensure!(
@@ -184,15 +192,21 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
     ingredients.sort_unstable();
     let ext_kind = combat::integer(ext, 7);
     let weapon_kind = combat::integer(base, 10);
-    // Accessory/non-upgradeable class 0 items stay excluded; rebirth items (ext 11|12) and +10 unique conversions keep class 0 support.
+    // Accessories upgrade only with one Accessory Enchant Scroll (known 1453 server
+    // behavior: class 0 rows in the normal upgrade table). Other class 0 items stay
+    // excluded; rebirth items (ext 11|12) and +10 unique conversions keep class 0 support.
+    let accessory = origin / 100_000_000 == 3 || matches!(weapon_kind, 91..=94);
+    let enchant = ingredients.len() == 1 && ENCHANT_SCROLLS.contains(&ingredients[0]);
     anyhow::ensure!(
-        origin / 100_000_000 != 3
-            && class != 8
-            && !matches!(weapon_kind, 91..=94)
-            && (matches!(class, 1..=4)
-                || (class == 0
-                    && (matches!(ext_kind, 11 | 12)
-                        || (ingredients == [379256000] && ext_kind == 4)))),
+        if accessory {
+            enchant && bonus.is_none() && p[1] != 7 && class == 0
+        } else {
+            class != 8
+                && (matches!(class, 1..=4)
+                    || (class == 0
+                        && (matches!(ext_kind, 11 | 12)
+                            || (ingredients == [379256000] && ext_kind == 4))))
+        },
         "unsupported upgrade class"
     );
     anyhow::ensure!(
@@ -236,6 +250,7 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
                 2 => class <= 2,
                 3 => class <= 3,
                 4 => class <= 4,
+                0 => accessory && enchant && class == 0,
                 _ => false,
             };
             r.origin == origin % 100000
@@ -645,6 +660,118 @@ mod tests {
         );
         s.position.x += 101;
         assert!(attempt(&lobby, "test", &s, &p).is_err());
+    }
+
+    #[test]
+    fn accessory_enchant_scroll_converts_one_accessory_atomically_and_rejects_misuse() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        s.anvil = Some((5001, 0, s.position));
+        let rule = |index: u32, origin: u32, scroll: u32, give: u32| {
+            lobby.db.lock().unwrap().execute(
+                "INSERT INTO world_reference_rules VALUES ('ITEM_UPGRADE',?1,?2)",
+                rusqlite::params![index, serde_json::json!({"nIndex":index,"nOriginItem":origin,"nOriginType":-1,"nReqNoah":0,"bRateType":0,"nGenRate":10000,"nGiveItem":give,"nNPCNum":5001,"nReqItem1":scroll,"nReqItem2":0,"nReqItem3":0,"nReqItem4":0,"nReqItem5":0,"nReqItem6":0,"nReqItem7":0,"nReqItem8":0}).to_string()],
+            ).unwrap();
+        };
+        rule(300830, 10020, 379160000, 531);
+        rule(300870, 10010, 379161000, 491);
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO world_upgrade_item_types VALUES (310110020,0,18),(310110551,0,18)",
+                [],
+            )
+            .unwrap();
+        let stock = |items: &[(u8, u32, u16)]| {
+            let db = lobby.db.lock().unwrap();
+            db.execute("DELETE FROM character_inventory", []).unwrap();
+            for &(pos, id, count) in items {
+                db.execute(
+                    "INSERT INTO character_inventory VALUES('test',0,?1,?2,5,?3)",
+                    rusqlite::params![pos, id, count],
+                )
+                .unwrap();
+            }
+        };
+        let request = |mode: u8, entries: &[(u32, u8)]| {
+            let mut p = vec![0x5b, 2, mode, 0, 0];
+            for &(id, pos) in entries.iter().chain(std::iter::repeat(&(0, 255))).take(10) {
+                p.extend(id.to_le_bytes());
+                p.push(pos);
+            }
+            p
+        };
+        stock(&[(0, 310110020, 1), (1, 379160000, 2)]);
+        let ok = request(1, &[(310110020, 0), (379160000, 1)]);
+        let (_, _, reply, _) = attempt(
+            &lobby,
+            "test",
+            &s,
+            &request(2, &[(310110020, 0), (379160000, 1)]),
+        )
+        .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(reply[4..8].try_into().unwrap()),
+            310110551
+        );
+        assert_eq!(
+            starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap()[1].count,
+            2
+        );
+        let (bag, _, reply, _) = attempt(&lobby, "test", &s, &ok).unwrap();
+        assert_eq!((bag[0].id, bag[1].count, reply[3]), (310110551, 1, 1));
+        assert_eq!(
+            starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap(),
+            bag
+        );
+        // A replay no longer owns the +0 accessory, so the second scroll survives.
+        assert!(attempt(&lobby, "test", &s, &ok).is_err());
+        assert_eq!(
+            starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap()[1].count,
+            1
+        );
+        // Enchanted result is not enchantable again; the wrong-stat scroll has no recipe.
+        let again = request(1, &[(310110551, 0), (379160000, 1)]);
+        assert!(attempt(&lobby, "test", &s, &again).is_err());
+        stock(&[
+            (0, 310110020, 1),
+            (1, 379161000, 1),
+            (2, 700002000, 1),
+            (3, 379160000, 1),
+        ]);
+        assert!(
+            attempt(
+                &lobby,
+                "test",
+                &s,
+                &request(1, &[(310110020, 0), (379161000, 1)])
+            )
+            .is_err()
+        );
+        let boosted = request(1, &[(310110020, 0), (379160000, 3), (700002000, 2)]);
+        assert!(attempt(&lobby, "test", &s, &boosted).is_err());
+        // Stacked accessories, duplicate slots and the reverse subtype are refused.
+        stock(&[(0, 310110020, 2), (1, 379160000, 1)]);
+        assert!(attempt(&lobby, "test", &s, &ok).is_err());
+        stock(&[(0, 310110020, 1), (1, 379160000, 1)]);
+        let mut reverse = ok.clone();
+        reverse[1] = 7;
+        assert!(attempt(&lobby, "test", &s, &reverse).is_err());
+        assert!(
+            attempt(
+                &lobby,
+                "test",
+                &s,
+                &request(1, &[(310110020, 0), (379160000, 0)])
+            )
+            .is_err()
+        );
+        // Nothing changed after every refusal.
+        let bag = starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
+        assert_eq!((bag[0].id, bag[1].count), (310110020, 1));
     }
 
     #[test]

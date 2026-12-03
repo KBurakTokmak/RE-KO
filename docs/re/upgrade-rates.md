@@ -71,7 +71,7 @@ request builder `004B7AE0` and reply parser `004B7890`.
 
 - Three identical earrings, pendants, rings or belts (item kind91–94, unique
   extension4/5) and one Accessory Compound Scroll379159000 are required.
-  Enchant scrolls379160000–379164000 are refused until their behavior is known.
+  Enchant scrolls 379160000–379164000 are refused here; see below.
 - The1453 data has no accessory recipes. Item chains, costs (500,000 Noah for
   +0→+1, 240,000 after) and the scroll come from supplementary2086 rows
   (migration010). A recipe's level is its position in the chain; +5 is the
@@ -83,3 +83,28 @@ request builder `004B7AE0` and reply parser `004B7890`.
   scroll are consumed. Failure destroys all three accessories and the scroll.
   Coins are charged either way. Preview consumes nothing.
 
+
+## Accessory Enchant Scrolls
+
+Known 1453 server behavior treats the STR/HP/DEX/INT/MP scrolls
+(379160000–379164000) as ordinary class 0 upgrade rows (rate 10000, no Noah,
+no index prefix check), not as the compound window: one accessory plus one
+scroll through the normal anvil request (`5B 02`, 55 bytes). Each scroll lists
+four grade suffixes (e.g. STR: 10020/10030/10040/10080) for two families
+(10xxx and 50xxx); the result ID adds a per-suffix delta (e.g. +531 gives the
+"+1" stat variant). The result is not an origin of any scroll, so it cannot be
+enchanted twice. The rate is 100%, so the roll never burns the item; if a local
+row ever lowers it, the normal burn-on-failure rule applies. Trina/boosters,
+`5B 07` and stacked accessories are refused. Preview consumes nothing; success
+swaps the accessory and consumes one scroll in one transaction. The rows are in
+the existing `ITEM_UPGRADE` rule data (no migration). The native client has no
+hard-coded scroll IDs, so whether its anvil window accepts an accessory in the
+normal slot is unverified in-game.
+
+## Remaining reverse branches
+
+The 1453 table holds Reverse Scroll 379256000 rows (10000, 0 or 240000 Noah) and
+Rebirth Upgrade Scroll 379257000 rows (2000) only for the groups the shared
+matcher already serves (generic, unique/rebirth and +7..+10 conversions). No
+separate recipe kind was found; a per-item audit of every origin against the
+native client item table has not been done.
