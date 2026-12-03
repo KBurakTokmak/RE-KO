@@ -60,8 +60,7 @@ VersionManager/User.cpp LogInReq and client GameProcLogIn_1298.cpp
 MsgRecv_GameServerLogIn corroborate this. First-login registration is the
 owner's requested policy, not copied SQL/ODBC account provisioning.
 
-The game handoff supports both the single-use 60-second IP association and
-direct native `WIZ_LOGIN` (`0x01`) credential verification. Native 1453
+The game handoff supports direct native `WIZ_LOGIN` (`0x01`) credential verification. Native 1453
 `MsgSend_GameServerLogIn` (`0x0075E890`) sends `0x01`, u16-length account and
 password strings, a u16 field and a u8-length token string. Direct `0x01`
 verification checks existing `account_passwords` entries off the async executor
@@ -75,7 +74,26 @@ TCP keepalive probes detect dead game connections so a lost network link can
 release its account lease without restarting the server. On Windows, Linux and
 macOS the settings are 60 seconds idle, 10 seconds between probes and five
 unanswered probes. Healthy idle connections retain their leases.
-Native token binding, password recovery and stronger transport remain separate work.
+Binding: the native client re-sends account and password in every `0x01`, so
+that verified pair is the binding and works for any number of clients behind
+one IP. A failed credentialed `0x01` never falls back to the IP association;
+only a bare `0x01` without credentials (not sent by the native client) uses the
+one-time, unambiguous same-IP association. The u8-length token string is not
+verified (its origin is unknown; known 1453 servers do not issue one).
+
+Duplicate login follows known 1453/Open-KO behavior: `LS_LOGIN` for an account
+with a live game connection, after password and ban checks, answers `F3 05`
+plus game IP string and port (Open-KO client layout; the native 1453 client
+layout of this reply is not decompiled, so unverified in-game) and issues a
+60-second single-use kick ticket for that IP and account. The client then
+opens the game port and sends `WIZ_KICKOUT` (`0x51`, u16 length + account);
+with a matching ticket the old connection is closed and saved through the
+normal disconnect path, without one nothing happens. Unlike Open-KO, a kick
+cannot be sent by an unauthenticated peer. The second login itself is
+refused; the player retries once the lease is released. A direct duplicate
+`0x01` is still refused with `01 FF`.
+
+Password recovery and stronger transport remain separate work.
 Passwords now validate, but the legacy protocol is not modern secure internet
 transport. Keep the server on trusted development/LAN networks.
 The server-list handoff automatically uses the local IPv4 of each accepted login

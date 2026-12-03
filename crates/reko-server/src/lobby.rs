@@ -1,7 +1,8 @@
 //! Temporary login-to-game association until the v1453 account token is recovered.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,23 +32,59 @@ pub(crate) struct Lobby {
     /// Operator gain multipliers; leaf lock, never held across other locks.
     pub rates: Mutex<crate::rates::Rates>,
     pending: Mutex<HashMap<IpAddr, Vec<PendingLogin>>>,
-    active_accounts: Mutex<HashSet<String>>,
+    active_accounts: Mutex<HashMap<String, Arc<KickSignal>>>,
+    /// Single-use permissions for a native `WIZ_KICKOUT`, issued only after
+    /// `LS_LOGIN` verified the password of an account that is already in game.
+    kick_tickets: Mutex<Vec<KickTicket>>,
+}
+
+struct KickTicket {
+    account: String,
+    ip: IpAddr,
+    issued: Instant,
+}
+
+const TICKET_LIFETIME: Duration = Duration::from_secs(60);
+
+/// Wakes a live game connection so it closes (duplicate-login kick).
+#[derive(Default)]
+pub(crate) struct KickSignal {
+    requested: AtomicBool,
+    pub notify: tokio::sync::Notify,
+}
+
+impl KickSignal {
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
 }
 
 pub(crate) struct AccountLease<'a> {
     account: String,
-    active: &'a Mutex<HashSet<String>>,
+    active: &'a Mutex<HashMap<String, Arc<KickSignal>>>,
+    signal: Arc<KickSignal>,
 }
 
 impl AccountLease<'_> {
     pub fn name(&self) -> &str {
         &self.account
     }
+
+    pub fn signal(&self) -> &Arc<KickSignal> {
+        &self.signal
+    }
 }
 
 impl Drop for AccountLease<'_> {
     fn drop(&mut self) {
-        self.active.lock().unwrap().remove(&self.account);
+        let mut active = self.active.lock().unwrap();
+        // A newer lease for the same name must not be released by an old one.
+        if active
+            .get(&self.account)
+            .is_some_and(|signal| Arc::ptr_eq(signal, &self.signal))
+        {
+            active.remove(&self.account);
+        }
     }
 }
 
@@ -76,7 +113,8 @@ impl Lobby {
             login_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             events: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
-            active_accounts: Mutex::new(HashSet::new()),
+            active_accounts: Mutex::new(HashMap::new()),
+            kick_tickets: Mutex::new(Vec::new()),
         })
     }
 
@@ -139,14 +177,67 @@ impl Lobby {
             tracing::info!(%account, "banned account game login refused");
             return None;
         }
-        if !self.active_accounts.lock().unwrap().insert(account.clone()) {
-            tracing::info!(%account, "duplicate game login refused");
-            return None;
+        let signal = Arc::new(KickSignal::default());
+        match self.active_accounts.lock().unwrap().entry(account.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                tracing::info!(%account, "duplicate game login refused");
+                return None;
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(signal.clone());
+            }
         }
         Some(AccountLease {
             account,
             active: &self.active_accounts,
+            signal,
         })
+    }
+
+    pub fn is_in_game(&self, account: &str) -> bool {
+        self.active_accounts
+            .lock()
+            .unwrap()
+            .contains_key(&account.to_ascii_lowercase())
+    }
+
+    /// Records that this peer proved the account password while the account is
+    /// in game, so its client may ask the game server to drop the old session.
+    pub fn issue_kick_ticket(&self, ip: IpAddr, account: &str) {
+        let account = account.to_ascii_lowercase();
+        let mut tickets = self.kick_tickets.lock().unwrap();
+        tickets.retain(|t| t.issued.elapsed() < TICKET_LIFETIME);
+        tickets.retain(|t| !(t.ip == ip && t.account == account));
+        if tickets.len() < 256 {
+            tickets.push(KickTicket {
+                account,
+                ip,
+                issued: Instant::now(),
+            });
+        }
+    }
+
+    /// Native `WIZ_KICKOUT`: consumes this peer's ticket and disconnects the
+    /// account's live game connection. Returns whether a ticket matched.
+    pub fn kick_with_ticket(&self, ip: IpAddr, account: &str) -> bool {
+        let account = account.to_ascii_lowercase();
+        {
+            let mut tickets = self.kick_tickets.lock().unwrap();
+            tickets.retain(|t| t.issued.elapsed() < TICKET_LIFETIME);
+            let Some(at) = tickets
+                .iter()
+                .position(|t| t.ip == ip && t.account == account)
+            else {
+                return false;
+            };
+            tickets.remove(at);
+        }
+        if let Some(signal) = self.active_accounts.lock().unwrap().get(&account) {
+            signal.requested.store(true, Ordering::SeqCst);
+            // notify_one stores a permit, so a kick during a busy tick is kept.
+            signal.notify.notify_one();
+        }
+        true
     }
 
     pub fn clear_login(&self, ip: IpAddr) {

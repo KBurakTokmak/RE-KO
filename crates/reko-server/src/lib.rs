@@ -342,6 +342,24 @@ async fn handle_payload(
                 p.extend((account.len() as u16).to_le_bytes());
                 p.extend(account.as_bytes());
                 p
+            } else if result == auth::AUTH_IN_GAME {
+                // Open-KO client layout: game IP string and port, to which the
+                // client sends WIZ_KICKOUT before reporting "already connected".
+                let ip = match lobby.advertised_ip {
+                    Some(ip) => Some(ip),
+                    None => match sock.local_addr().map(|a| a.ip()) {
+                        Ok(std::net::IpAddr::V4(ip)) => Some(ip),
+                        _ => None,
+                    },
+                };
+                let mut p = vec![0xF3, result];
+                if let Some(ip) = ip {
+                    let ip = ip.to_string();
+                    p.extend((ip.len() as u16).to_le_bytes());
+                    p.extend(ip.as_bytes());
+                    p.extend(DEFAULT_GAME_PORT.to_le_bytes());
+                }
+                p
             } else {
                 vec![0xF3, result]
             };
@@ -1946,10 +1964,16 @@ async fn handle_game_client(mut sock: TcpStream, peer: SocketAddr, lobby: Arc<lo
     let mut last_received = tokio::time::Instant::now();
     let mut social_notify: Option<Arc<tokio::sync::Notify>> = None;
     let kicked = 'connection: loop {
-        if social_guard.disconnect_requested() {
+        if social_guard.disconnect_requested()
+            || lease.as_ref().is_some_and(|l| l.signal().requested())
+        {
             break true;
         }
+        let kick_signal = lease.as_ref().map(|l| l.signal().clone());
         let read = tokio::select! {
+            _=async {kick_signal.as_ref().unwrap().notify.notified().await}, if kick_signal.is_some()=> {
+                continue;
+            }
             _=async {social_notify.as_ref().unwrap().notified().await}, if social_notify.is_some()=> {
                 if social_guard.disconnect_requested() {
                     break true;
@@ -2026,16 +2050,33 @@ async fn handle_game_client(mut sock: TcpStream, peer: SocketAddr, lobby: Arc<lo
                             packet_count += 1;
                             last_opcode = payload.first().map(|opcode| format!("0x{opcode:02X}"));
                             let span = tracing::info_span!("request", packet = packet_count, opcode = %last_opcode.as_deref().unwrap_or("empty"));
+                            if payload.first() == Some(&0x51) && lease.is_none() {
+                                // WIZ_KICKOUT: u16 length + account, honoured only
+                                // with the ticket from a password-verified LS_LOGIN.
+                                let account = payload
+                                    .get(1..3)
+                                    .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+                                    .and_then(|n| payload.get(3..3 + n))
+                                    .filter(|b| !b.is_empty() && payload.len() == 3 + b.len())
+                                    .and_then(|b| std::str::from_utf8(b).ok());
+                                let accepted =
+                                    account.is_some_and(|a| lobby.kick_with_ticket(peer.ip(), a));
+                                tracing::info!(%peer, accepted, "WIZ_KICKOUT");
+                                break 'connection false;
+                            }
                             if payload.first() == Some(&1) {
                                 if lease.is_none() {
                                     lease = if payload.len() == 1 {
+                                        // Bare request (no credentials): unambiguous
+                                        // one-time IP association only.
                                         lobby.claim_game_login(peer.ip())
                                     } else if let Some(account) =
                                         auth::game_login(lobby.clone(), &payload).await
                                     {
                                         lobby.lease_account(peer.ip(), &account)
                                     } else {
-                                        lobby.claim_game_login(peer.ip())
+                                        // Credentials were sent and failed: no fallback.
+                                        None
                                     };
                                 }
                                 let nation = lease
@@ -2859,6 +2900,83 @@ mod tests {
         drop(different);
         retried_task.await.unwrap();
         different_task.await.unwrap();
+    }
+
+    fn wiz_login(account: &str, password: &str) -> Vec<u8> {
+        let mut p = vec![0x01];
+        p.extend((account.len() as u16).to_le_bytes());
+        p.extend(account.as_bytes());
+        p.extend((password.len() as u16).to_le_bytes());
+        p.extend(password.as_bytes());
+        p
+    }
+
+    #[tokio::test]
+    async fn same_ip_clients_bind_by_credentials_and_duplicate_login_is_kicked_by_ticket() {
+        let lobby = Arc::new(social::tests::lobby());
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ls = |account: &str, password: &str| {
+            let mut p = vec![0xf3];
+            p.extend((account.len() as u16).to_le_bytes());
+            p.extend(account.as_bytes());
+            p.extend((password.len() as u16).to_le_bytes());
+            p.extend(password.as_bytes());
+            p
+        };
+        // Two clients on one PC log in at once.
+        assert_eq!(auth::login(lobby.clone(), ip, &ls("Alpha", "pw1")).await, 1);
+        assert_eq!(auth::login(lobby.clone(), ip, &ls("Beta", "pw2")).await, 1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = async |login: Vec<u8>| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, peer) = listener.accept().await.unwrap();
+            let task = tokio::spawn(handle_game_client(socket, peer, lobby.clone()));
+            let reply = exchange(&mut client, &login).await;
+            (client, task, reply)
+        };
+        let (_a, a_task, reply) = open(wiz_login("alpha", "pw1")).await;
+        assert_eq!(reply[0], 1);
+        assert_ne!(reply[1], 0xff);
+        let (_b, b_task, reply) = open(wiz_login("beta", "pw2")).await;
+        assert_ne!(reply[1], 0xff);
+        // Wrong password never falls back to the IP association.
+        let (_w, w_task, reply) = open(wiz_login("gamma", "bad")).await;
+        assert_eq!(reply, [1, 0xff]);
+        drop(_w);
+        w_task.await.unwrap();
+        assert!(lobby.is_in_game("alpha"));
+        // A kick without a ticket does nothing.
+        let mut rogue = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        let rogue_task = tokio::spawn(handle_game_client(socket, peer, lobby.clone()));
+        let mut kick = vec![0x51, 5, 0];
+        kick.extend(b"alpha");
+        rogue.write_all(&frame_packet(&kick)).await.unwrap();
+        rogue_task.await.unwrap();
+        assert!(lobby.is_in_game("alpha"));
+        // Second login of an in-game account: result 5 and a kick ticket.
+        let mut dup_sock = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        let (result, _) = auth::login_account(lobby.clone(), peer.ip(), &ls("ALPHA", "pw1")).await;
+        assert_eq!(result, auth::AUTH_IN_GAME);
+        let (_, none) = auth::login_account(lobby.clone(), peer.ip(), &ls("ALPHA", "no")).await;
+        assert!(none.is_none());
+        let dup_task = tokio::spawn(handle_game_client(socket, peer, lobby.clone()));
+        dup_sock.write_all(&frame_packet(&kick)).await.unwrap();
+        dup_task.await.unwrap();
+        a_task.await.unwrap();
+        assert!(!lobby.is_in_game("alpha"));
+        assert!(lobby.is_in_game("beta"));
+        // The ticket is single use.
+        assert!(!lobby.kick_with_ticket(ip, "alpha"));
+        drop(_b);
+        b_task.await.unwrap();
     }
 
     #[tokio::test]

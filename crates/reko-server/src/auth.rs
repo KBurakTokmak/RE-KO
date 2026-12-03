@@ -15,6 +15,9 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// `LS_LOGIN` result for an account that already has a live game connection.
+pub(crate) const AUTH_IN_GAME: u8 = 5;
+
 fn parse_credentials(
     payload: &[u8],
     opcode: u8,
@@ -186,6 +189,13 @@ pub(crate) async fn login_account(
         Ok(Ok(true)) if crate::bans::is_banned(&lobby.db.lock().unwrap(), &account) => {
             tracing::info!(%account, "banned account login refused");
             (crate::bans::LOGIN_BANNED, None)
+        }
+        // Known 1453 server behavior: an account already in game gets
+        // AUTH_IN_GAME and its client sends WIZ_KICKOUT to the game server.
+        Ok(Ok(true)) if lobby.is_in_game(&account) => {
+            lobby.issue_kick_ticket(ip, &account);
+            tracing::info!(%account, "login refused: account already in game");
+            (AUTH_IN_GAME, None)
         }
         Ok(Ok(true)) => match lobby.record_login(ip, &account) {
             Ok(()) => (1, Some(account)),
