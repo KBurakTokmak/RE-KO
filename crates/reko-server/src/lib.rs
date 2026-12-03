@@ -1001,6 +1001,11 @@ async fn handle_game_payload_inner(
                 }
             }
         }
+        0x09 => {
+            if let Some(session) = world.as_mut() {
+                social::rotation(lobby, session, payload, std::time::Instant::now());
+            }
+        }
         0x08 => {
             let Some(session) = world.as_mut().filter(|s| s.entered && s.skills.hp > 0) else {
                 return;

@@ -88,6 +88,9 @@ pub(crate) struct Session {
     pub arrows: std::collections::HashMap<u32, Vec<crate::archery::Volley>>,
     pub last_position_save: Option<std::time::Instant>,
     pub last_stun_snap: Option<std::time::Instant>,
+    /// Last client yaw (radians x 100) from the native rotate packet.
+    pub heading: i16,
+    pub last_rotate: Option<std::time::Instant>,
 }
 
 impl Session {
@@ -138,6 +141,8 @@ impl Session {
             arrows: std::collections::HashMap::new(),
             last_position_save: None,
             last_stun_snap: None,
+            heading: 0,
+            last_rotate: None,
         })
     }
 
@@ -374,6 +379,8 @@ mod tests {
             arrows: std::collections::HashMap::new(),
             last_position_save: None,
             last_stun_snap: None,
+            heading: 0,
+            last_rotate: None,
         }
     }
 

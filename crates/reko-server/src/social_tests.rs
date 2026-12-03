@@ -264,6 +264,71 @@ fn validated_movement_relays_speed_direction_and_unchanged_position_stop() {
 }
 
 #[test]
+fn rotation_relays_to_observers_validates_and_throttles() {
+    let lobby = lobby();
+    let mut a = player(&lobby, "TurnActor", 1, 80);
+    let b = player(&lobby, "TurnObserver", 1, 80);
+    lobby.social.lock().unwrap().queues.clear();
+    let yaw = |v: i16| [&[9u8][..], &v.to_le_bytes()].concat();
+    let t0 = std::time::Instant::now();
+    assert!(rotation(&lobby, &mut a, &yaw(157), t0));
+    // Too soon: heading is kept, nothing relayed.
+    assert!(!rotation(
+        &lobby,
+        &mut a,
+        &yaw(200),
+        t0 + std::time::Duration::from_millis(10)
+    ));
+    assert_eq!(a.heading, 200);
+    // Malformed or out of range payloads are ignored.
+    assert!(!rotation(
+        &lobby,
+        &mut a,
+        &[9, 1],
+        t0 + std::time::Duration::from_secs(1)
+    ));
+    assert!(!rotation(
+        &lobby,
+        &mut a,
+        &yaw(5000),
+        t0 + std::time::Duration::from_secs(1)
+    ));
+    assert_eq!(a.heading, 200);
+    assert!(rotation(
+        &lobby,
+        &mut a,
+        &yaw(-314),
+        t0 + std::time::Duration::from_secs(2)
+    ));
+    a.skills.hp = 0;
+    assert!(!rotation(
+        &lobby,
+        &mut a,
+        &yaw(10),
+        t0 + std::time::Duration::from_secs(3)
+    ));
+    let mut hub = lobby.social.lock().unwrap();
+    assert_eq!(hub.players[&a.player_id].s.heading, -314);
+    let q = hub.take_queue(b.player_id);
+    let turns: Vec<_> = q.iter().filter(|p| p.first() == Some(&9)).collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(
+        turns[0][..],
+        [
+            &[9u8][..],
+            &a.player_id.to_le_bytes(),
+            &157i16.to_le_bytes()
+        ]
+        .concat()[..]
+    );
+    assert!(
+        hub.take_queue(a.player_id)
+            .iter()
+            .all(|p| p.first() != Some(&9))
+    );
+}
+
+#[test]
 fn durability_changes_do_not_reemit_user_in_out() {
     let lobby = lobby();
     let mut a = player(&lobby, "WearActor", 1, 80);

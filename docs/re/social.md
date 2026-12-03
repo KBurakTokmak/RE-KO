@@ -18,6 +18,16 @@ flags, including a stop at unchanged coordinates. Snapshot synchronization no
 longer invents a constant45-speed move for every changed position. Teleports
 invalidate both sides' visibility caches and rebuild native OUT/IN and region
 records even within the same region, without exposing hidden GMs.
+
+Rotation: the client sends `[0x09, yaw:i16]` (yaw = radians x 100) when a
+player turns. The server accepts it only from a live, entered player with
+|yaw| <= 700, stores the heading on the session and hub copy, and relays
+`[0x09, id:u16, yaw:i16]` to visible players (not the sender), at most one per
+100 ms per player (extra packets only update the stored heading). The native
+user IN record has no heading field, so players entering view face their
+default direction until the next turn. Sit/stand, death and class/gear changes
+already refresh through OUT/IN. Not implemented: standing emotes or other
+region state-change packets, and heading replay on IN.
 The connection's online-player guard stays registered during zone loading.
 Cross-zone travel explicitly removes the travelling character from its party
 before the loading handshake, including pending invites/summons. Returning does

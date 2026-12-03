@@ -650,6 +650,42 @@ pub(crate) fn movement(lobby: &Lobby, account: &str, s: &Session, payload: &[u8]
     packet.extend(&payload[1..]);
     hub.broadcast_visual(s.player_id, None, None, &packet);
 }
+/// Minimum spacing between relayed rotate packets from one player.
+const ROTATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// Native rotate `[0x09, yaw:i16]` (yaw = radians x 100, so |yaw| < 2 pi x 100).
+/// Stores the heading and relays `[0x09, id:u16, yaw:i16]` to players who see the
+/// sender (never the sender). Returns whether the packet was relayed; excess
+/// packets still update the stored heading but are not broadcast.
+pub(crate) fn rotation(
+    lobby: &Lobby,
+    s: &mut Session,
+    payload: &[u8],
+    now: std::time::Instant,
+) -> bool {
+    if payload.len() != 3 || payload[0] != 9 || !s.entered || s.zone_loading || s.skills.hp == 0 {
+        return false;
+    }
+    let yaw = i16::from_le_bytes([payload[1], payload[2]]);
+    if !(-700..=700).contains(&yaw) {
+        return false;
+    }
+    s.heading = yaw;
+    let mut hub = lobby.social.lock().unwrap();
+    if let Some(p) = hub.players.get_mut(&s.player_id) {
+        p.s.heading = yaw;
+    }
+    if s.last_rotate
+        .is_some_and(|at| now.saturating_duration_since(at) < ROTATE_INTERVAL)
+    {
+        return false;
+    }
+    s.last_rotate = Some(now);
+    let mut packet = vec![9];
+    packet.extend(s.player_id.to_le_bytes());
+    packet.extend(yaw.to_le_bytes());
+    hub.broadcast_visual(s.player_id, None, None, &packet);
+    true
+}
 pub(crate) async fn visibility_command(
     sock: &mut TcpStream,
     peer: SocketAddr,
