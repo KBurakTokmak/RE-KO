@@ -827,7 +827,7 @@ pub(crate) async fn handle(
             matches!(
                 kind,
                 1 | 2 | 4 | 5 | 7 | 8 | 9 | 10 | 18 | 19 | 23 | 28 | 30 | 31
-            ) || matches!(kind, 6 | 13 | 14) && spell.skill_group == 0
+            ) || matches!(kind, 6 | 11 | 13 | 14 | 15 | 16) && spell.skill_group == 0
                 || kind == 25
                     && matches!(session.character.class % 100, 3 | 9 | 10)
                     && (5..=7).contains(&(spell.skill_group % 10))

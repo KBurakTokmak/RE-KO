@@ -42,10 +42,6 @@ pub(crate) fn bonuses(items: &[starter::Item; 2]) -> Bonuses {
     result
 }
 
-pub(crate) fn gain(amount: u32, percent: u16) -> u32 {
-    (u64::from(amount) * (100 + u64::from(percent)) / 100).min(u64::from(u32::MAX)) as u32
-}
-
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS character_costumes (

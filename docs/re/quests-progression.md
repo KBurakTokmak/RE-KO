@@ -190,6 +190,31 @@ through60,5afterward, and2 skill points per level starting at10; stats/vitals
 recalculate. Normal point allocation preserves current HP/MP on max increases.
 Party XP and nearby quest kill sharing are described in [social systems](social.md).
 
+### Gain modifiers (PROG-03)
+
+Applied after the damage share, level modifier and party split, as in known 1453
+server behavior (`rates.rs`):
+
+- **XP:** `base * (buff% + costume%) / 100`, then the operator multiplier. The
+  buff is Type 4 category 11 (`ExpPct`; default 100): Rising/Mount/Ascent
+  Scrolls, Symbols and Spirit scrolls (120..200). Valkyrie costume XP bonus
+  adds to it.
+- **NP (monster kills):** category 15 (Amplify Scroll, 150), then the operator
+  multiplier.
+- **Noah (pickup, including party splits):** category 16 (Super/Hyper Noah,
+  150/200) plus costume bonus, then the operator multiplier.
+- **Scrolls:** categories 11/15/16 are accepted on the generic Type 4 item path
+  (one per category, persist through zone travel like other item buffs).
+- **Operator rates:** `op rate exp|np|coin|all <1-10>` (default 1x), stored in
+  `server_rates` and loaded at startup; see [commands](admin-commands.md).
+- **Party bonus:** already implemented (30% XP, 20% NP per extra member).
+
+Not implemented: premium accounts (the premium table has no account source in
+RE-KO, the client only shows a premium value at login), king experience/Noah/NP
+events (no king system), the PK-zone XP bonus (Ronark Land not simulated), the
+PvP-kill NP buff/event multipliers (PvP NP uses its own tuned values) and
+quest-reward scaling (fixed rewards are not multiplied in 1453).
+
 ## Death experience and resurrection
 
 Known 1453 `OnDeath`/`ExpChange` behavior, implemented in `death.rs` inside the

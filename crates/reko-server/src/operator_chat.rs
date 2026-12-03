@@ -60,6 +60,9 @@ pub(crate) fn command(
                 .set_weather(args, &chrono::Local::now()),
         ));
     }
+    if command.eq_ignore_ascii_case(b"rate") {
+        return Some(notice(&rate(lobby, actor, args)));
+    }
     if command.eq_ignore_ascii_case(b"invade") {
         return Some(notice(&invade(lobby, args)));
     }
@@ -185,8 +188,65 @@ pub(crate) fn command(
     Some(notice(reply.as_bytes()))
 }
 
+const RATE_USAGE: &[u8] = b"Use op rate, or op rate exp|np|coin|all <1-10>.";
+
+/// `op rate [exp|np|coin|all <multiplier>]`: show or persist the server-wide
+/// monster experience, national point and Noah multipliers (default 1x).
+fn rate(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(args) else {
+        return RATE_USAGE.to_vec();
+    };
+    let mut words = text.split_ascii_whitespace();
+    let Some(kind) = words.next() else {
+        let r = *lobby.rates.lock().unwrap();
+        return format!(
+            "Rates: exp {}, np {}, coin {}.",
+            crate::rates::describe(r.exp),
+            crate::rates::describe(r.np),
+            crate::rates::describe(r.coin)
+        )
+        .into_bytes();
+    };
+    let kind = kind.to_ascii_lowercase();
+    let value = words.next().and_then(crate::rates::parse_multiplier);
+    let (Some(percent), None) = (value, words.next()) else {
+        return RATE_USAGE.to_vec();
+    };
+    let kinds: &[&str] = match kind.as_str() {
+        "exp" => &["exp"],
+        "np" => &["np"],
+        "coin" | "noah" => &["coin"],
+        "all" => &["exp", "np", "coin"],
+        _ => return RATE_USAGE.to_vec(),
+    };
+    {
+        // Persist first so a failed write leaves the live rates unchanged.
+        let mut db = lobby.db.lock().unwrap();
+        let result = db.transaction().and_then(|tx| {
+            for k in kinds {
+                crate::rates::save(&tx, k, percent)?;
+            }
+            tx.commit()
+        });
+        if let Err(error) = result {
+            tracing::error!(%error, "operator rate save failed");
+            return b"The rate could not be saved.".to_vec();
+        }
+    }
+    let mut r = lobby.rates.lock().unwrap();
+    for k in kinds {
+        match *k {
+            "exp" => r.exp = percent,
+            "np" => r.np = percent,
+            _ => r.coin = percent,
+        }
+    }
+    tracing::info!(operator=%actor.character.name, kind=%kind, percent, "operator rate changed");
+    format!("Rate {kind} set to {}.", crate::rates::describe(percent)).into_bytes()
+}
+
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, or op event list|status|start|stop|advance|result.")
+    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>],op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, or op event list|status|start|stop|advance|result.")
 }
 
 const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";
@@ -443,6 +503,42 @@ mod tests {
 
     fn text(reply: Option<Vec<u8>>) -> String {
         String::from_utf8_lossy(&reply.unwrap()).into_owned()
+    }
+
+    #[test]
+    fn rate_command_validates_persists_and_requires_an_administrator() {
+        let lobby = crate::social::tests::lobby();
+        let gm = crate::social::tests::player(&lobby, "RateGm", 1, 80);
+        let other = crate::social::tests::player(&lobby, "RatePlayer", 1, 80);
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO character_privileges VALUES ('RateGm',0,1)", [])
+            .unwrap();
+        let run = |who: &Session, account: &str, cmd: &str| {
+            text(command(&lobby, account, who, cmd.as_bytes()))
+        };
+        assert!(run(&other, "RatePlayer", "op rate exp 2").contains("require an administrator"));
+        assert_eq!(lobby.rates.lock().unwrap().exp, 100);
+        let shown = run(&gm, "RateGm", "op rate");
+        assert!(shown.contains("exp 1x, np 1x, coin 1x"), "{shown:?}");
+        assert!(run(&gm, "RateGm", "op rate exp 2").contains("set to 2x"));
+        assert!(run(&gm, "RateGm", "op rate noah 1.5").contains("1.50x"));
+        for bad in [
+            "op rate exp 0",
+            "op rate exp 50",
+            "op rate bad 2",
+            "op rate exp",
+            "op rate exp 2 3",
+        ] {
+            assert!(run(&gm, "RateGm", bad).contains("Use op rate"), "{bad}");
+        }
+        let r = *lobby.rates.lock().unwrap();
+        assert_eq!((r.exp, r.np, r.coin), (200, 100, 150));
+        assert_eq!(crate::rates::load(&lobby.db.lock().unwrap()).unwrap(), r);
+        assert!(run(&gm, "RateGm", "op rate all 1").contains("all set to 1x"));
+        assert_eq!(*lobby.rates.lock().unwrap(), crate::rates::Rates::default());
     }
 
     #[test]

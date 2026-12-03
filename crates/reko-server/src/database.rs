@@ -12,6 +12,7 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
     }
     crate::characters::initialize(db)?;
     crate::costumes::initialize(db)?;
+    crate::rates::initialize(db)?;
     crate::auth::initialize(db)?;
     crate::hotkeys::initialize(db)?;
     crate::admin::initialize(db)?;

@@ -28,6 +28,8 @@ pub(crate) struct Lobby {
     pub login_slots: Arc<tokio::sync::Semaphore>,
     /// Scheduled events; never hold while locking `db` or `social`.
     pub events: Mutex<crate::events::Controller>,
+    /// Operator gain multipliers; leaf lock, never held across other locks.
+    pub rates: Mutex<crate::rates::Rates>,
     pending: Mutex<HashMap<IpAddr, Vec<PendingLogin>>>,
     active_accounts: Mutex<HashSet<String>>,
 }
@@ -56,7 +58,9 @@ impl Lobby {
         bootstrap: super::world_entry::Bootstrap,
     ) -> rusqlite::Result<Self> {
         super::database::initialize(&db)?;
+        let rates = crate::rates::load(&db)?;
         Ok(Self {
+            rates: Mutex::new(rates),
             advertised_ip: None,
             sky: Mutex::default(),
             social: Arc::new(Mutex::new(super::social::Hub::default())),

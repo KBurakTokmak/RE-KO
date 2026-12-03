@@ -133,7 +133,19 @@ fn apply_monster(
             .parse()?)
     };
     let (xp, np) = amounts(credit, s.progress.level, value("iExp")?, value("iLoyalty")?);
-    let xp = crate::costumes::gain(xp, crate::costumes::bonuses(&s.costumes).experience);
+    let rates = *lobby.rates.lock().unwrap();
+    let catalog = lobby.skills.as_ref();
+    let xp = crate::rates::gain(
+        xp,
+        crate::rates::buff_percent(&s.skills, catalog, crate::rates::EXP_BUFF),
+        crate::costumes::bonuses(&s.costumes).experience,
+        rates.exp,
+    );
+    let np = crate::rates::np_gain(
+        np,
+        crate::rates::buff_percent(&s.skills, catalog, crate::rates::NP_BUFF),
+        rates.np,
+    );
     if xp == 0 && np == 0 {
         return Ok(None);
     }

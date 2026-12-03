@@ -82,6 +82,7 @@ mod pvp;
 mod quest_journal;
 mod quest_rewards;
 mod quests;
+mod rates;
 mod resources;
 #[cfg(test)]
 mod rogue_tests;

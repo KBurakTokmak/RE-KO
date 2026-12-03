@@ -403,6 +403,7 @@ fn pickup(
     id: u32,
     item: u32,
 ) -> anyhow::Result<Pickup> {
+    let coin_rate = lobby.rates.lock().unwrap().coin;
     let mut inner = book.inner.lock().unwrap();
     let b = inner
         .bundles
@@ -443,9 +444,15 @@ fn pickup(
                     continue;
                 }
                 let amount = u32::from(count) * u32::from(player.s.progress.level) / total_levels;
-                let amount = crate::costumes::gain(
+                let amount = crate::rates::gain(
                     amount,
+                    crate::rates::buff_percent(
+                        &player.s.skills,
+                        lobby.skills.as_ref(),
+                        crate::rates::NOAH_BUFF,
+                    ),
                     crate::costumes::bonuses(&player.s.costumes).coins,
+                    coin_rate,
                 );
                 let before = starter::coins(&tx, &player.account, player.s.character.slot)?;
                 let after = before
@@ -497,9 +504,15 @@ fn pickup(
     let mut position = 255u8;
     let total;
     if item == GOLD {
-        let amount = crate::costumes::gain(
+        let amount = crate::rates::gain(
             u32::from(count),
+            crate::rates::buff_percent(
+                &session.skills,
+                lobby.skills.as_ref(),
+                crate::rates::NOAH_BUFF,
+            ),
             crate::costumes::bonuses(&session.costumes).coins,
+            coin_rate,
         );
         total = amount.min(u32::from(u16::MAX)) as u16;
         coins = coins
