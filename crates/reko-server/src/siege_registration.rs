@@ -258,6 +258,7 @@ mod tests {
             weapons: [0; 2],
             direction: 0,
             bounds: [0; 4],
+            route: None,
             hp: 1,
             armor: 0,
             resistance: [0; 6],
