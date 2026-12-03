@@ -1,5 +1,5 @@
 use super::*;
-use crate::chests::{ABYSS, CHESTS, MOIRA};
+use crate::chests::{ABYSS, CHESTS, Chest, LOTTO, MOIRA};
 
 /// First 1453 exchange row of each chest (Blue 410, Green 430, Red 2200): the
 /// same five prizes with chest-specific weights out of 10000.
@@ -61,6 +61,7 @@ fn setup() -> Option<(Lobby, Session)> {
             (4041, 402, 4, 2, 280, 410),
             (9857, 557, 4, 1, 500, 2200),
             (4133, 409, 4, 2, 300, 410),
+            (4427, 448, 4, 2, 400, 2070),
         ] {
             db.execute(
                 "INSERT INTO world_reference_rules VALUES('QUEST_HELPER',?1,?2)",
@@ -76,9 +77,13 @@ fn setup() -> Option<(Lobby, Session)> {
             )
             .unwrap();
         }
-        // Abyss rows use the 1453 weights 10/50/500/2000/7440.
+        // Abyss and Lotto rows use the 1453 weights 10/50/500/2000/7440.
         let abyss = [10, 50, 500, 2000, 7440];
-        for (chest, weights) in CHESTS.iter().zip(WEIGHTS).chain([(&ABYSS, abyss)]) {
+        for (chest, weights) in CHESTS
+            .iter()
+            .zip(WEIGHTS)
+            .chain([(&ABYSS, abyss), (&LOTTO, abyss)])
+        {
             for row in chest.first..chest.first + chest.rows {
                 let mut data = serde_json::json!({"nIndex":row.to_string(),"bRandomFlag":"101",
                     "nOriginItemNum1":chest.item.to_string(),"nOriginItemCount1":"1"});
@@ -226,39 +231,79 @@ fn missing_chest_and_full_bag_refuse_without_changes() {
     assert!(bag(&l).iter().all(|i| i.id == 0));
 }
 
-#[test]
-fn jewel_of_the_abyss_trades_one_gem_for_one_prize() {
+/// A single-item trade (Abyss Gem or Lotto ticket) through its helper.
+fn trade_one_item_for_one_prize(helper: u32, trade: &Chest) {
     let Some((l, s)) = setup() else {
         return;
     };
-    // Missing gem: the 1453 refusal talk, nothing changes.
-    let missing = run(&l, &s, 4133, ABYSS.ask).unwrap();
-    assert_eq!(talk(&missing), ABYSS.missing);
-    let refused = run(&l, &s, 4133, ABYSS.confirm).unwrap();
-    assert_eq!(talk(&refused), ABYSS.missing);
+    // Missing item: the 1453 refusal talk, nothing changes.
+    let missing = run(&l, &s, helper, trade.ask).unwrap();
+    assert_eq!(talk(&missing), trade.missing);
+    let refused = run(&l, &s, helper, trade.confirm).unwrap();
+    assert_eq!(talk(&refused), trade.missing);
     assert!(bag(&l).iter().all(|i| i.id == 0));
 
     // Success: a type-2 question whose Yes leads to the confirmation event.
-    put(&l, 0, ABYSS.item, 3);
-    let question = run(&l, &s, 4133, ABYSS.ask).unwrap();
-    assert_eq!(talk(&question), ABYSS.talk);
+    put(&l, 0, trade.item, 3);
+    let question = run(&l, &s, helper, trade.ask).unwrap();
+    assert_eq!(talk(&question), trade.talk);
     let p = question.packets.iter().find(|p| p[0] == 0x55).unwrap();
     assert_eq!(p[3], 2, "type-2 choice so the client replies");
-    assert!(question.context.choices.contains(&ABYSS.confirm));
-    let result = run(&l, &s, 4133, ABYSS.confirm).unwrap();
+    assert!(question.context.choices.contains(&trade.confirm));
+    let result = run(&l, &s, helper, trade.confirm).unwrap();
     let after = bag(&l);
     assert_eq!(after, result.bag);
-    assert_eq!((after[0].id, after[0].count), (ABYSS.item, 2));
+    assert_eq!((after[0].id, after[0].count), (trade.item, 2));
     let prizes: Vec<_> = after[1..].iter().filter(|i| i.id != 0).collect();
     assert_eq!(prizes.len(), 1, "{prizes:?}");
     assert!(PRIZES.contains(&prizes[0].id));
+    assert_eq!(prizes[0].count, 1);
 
-    // Full bag: talk 4645, the gem stays.
+    // Full bag: talk 4645, the item stays.
     for slot in 1..28 {
         put(&l, slot, CHESTS[1].item, 1);
     }
     let before = bag(&l);
-    let full = run(&l, &s, 4133, ABYSS.confirm).unwrap();
+    let full = run(&l, &s, helper, trade.confirm).unwrap();
     assert_eq!(talk(&full), 4645);
     assert_eq!(bag(&l), before);
+}
+
+#[test]
+fn jewel_of_the_abyss_trades_one_gem_for_one_prize() {
+    trade_one_item_for_one_prize(4133, &ABYSS);
+}
+
+#[test]
+fn lottery_trades_one_ticket_for_one_prize() {
+    trade_one_item_for_one_prize(4427, &LOTTO);
+    // The lottery rolls exactly the twenty 1453 rows 2070-2089.
+    let script = String::from_utf8(crate::chests::script("16047_Moira.lua").unwrap()).unwrap();
+    assert!(script.contains("CheckExchange(UID,2089) then RunExchange(UID,2070+RollDice(UID,19))"));
+}
+
+#[test]
+fn moira_talks_exist_in_the_1453_client() {
+    let path = reko_common::game_dir().join("Data/Quest_Talk_us.tbl");
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let talks = reko_assets::Table::from_encrypted_bytes(&bytes).unwrap();
+    for c in CHESTS.iter().chain([&ABYSS, &LOTTO]) {
+        for id in [c.talk, c.missing] {
+            assert!(
+                talks
+                    .rows
+                    .iter()
+                    .any(|r| crate::combat::integer(r, 0) == id),
+                "talk {id}"
+            );
+        }
+    }
+    assert!(
+        talks
+            .rows
+            .iter()
+            .any(|r| crate::combat::integer(r, 0) == 4645)
+    );
 }

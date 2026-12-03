@@ -397,9 +397,6 @@ These need evidence or an owner decision before they can be implemented:
 - **NPCs absent from 1453 data:** 525 (13016), 537-545 and 555 (18017/18018;
   their scripts are absent too) and the Prisia chocolate event 574-578 (25000).
   2086 places 13016 and 25000 only at new-Moradon coordinates.
-- **Moira's lottery trade (448):** not wired; her Blue/Green/Red chest and
-  Jewel of the Abyss exchanges (402, 557, 409) work, see
-  [world services](world-services.md#treasure-chests-operator-moira).
 - **Heppa crafting (130-134, 141-146):** rewards of 130, 141 and 146 are absent
   from 1453 ITEM; the others need levels above 80.
 - **Practice Dagger +4 (104):** no 1453 source.

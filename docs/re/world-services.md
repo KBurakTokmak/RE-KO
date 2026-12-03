@@ -375,8 +375,16 @@ or scroll; rows ending in 9/0 swap the weapons for Gold/Silver Bars and upgrade
 scrolls). No 1453 script survives; events 300/301 and talks 4141 (question) and
 4142 (no gem) follow the later supplementary script, with the roll clamped to the
 rows 1453 has. Confirmations are type-2 choices (the native type-4 quest dialog
-sends no reply without a valid quest flag). The lottery entry (helper 4427) is
-not wired.
+sends no reply without a valid quest flag).
+
+The lottery trade (quest 448, helper 4427, event 400) works the same way: one
+Lotto ticket (379095000, a 1453 monster drop) for a weighted prize of one of the
+twenty 1453 rows 2070-2089 (same 0.1/0.5/5/20/74.4 % split: two +1 weapons,
+two +1 pauldrons and a potion or scroll; rows 2078/2088 and 2079/2089 swap the
+weapons for a Gold Bar at 0.01 % or a Silver Bar and blessed scrolls). Events
+400/401 and talks 4665 (question) and 4664 (no ticket) follow the later
+supplementary script, whose own exchange rows are replaced by the 1453 ones;
+all talks exist in the 1453 client.
 
 ### Chaotic Generator and Hemes
 

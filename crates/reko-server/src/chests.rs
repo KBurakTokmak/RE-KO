@@ -14,6 +14,12 @@
 //! and talks (4141, 4142) follow the later supplementary script, clamped to
 //! the rows the 1453 table has.
 //!
+//! The lottery trade (helper 4427, quest 448, event 400, exchange 2070) takes
+//! one Lotto ticket (379095000) for a weighted prize of a random row of the
+//! twenty 1453 rows 2070-2089. Again no 1453 script survives: events 400/401
+//! and talks 4665 (question) and 4664 (no ticket) follow the later
+//! supplementary script, whose rows are replaced by the 1453 ones.
+//!
 //! The later supplementary script for this NPC shows dialog 8898 for a full
 //! bag, which the original client lacks; this script uses 1453 talk 4645.
 
@@ -80,6 +86,18 @@ pub(crate) const ABYSS: Chest = Chest {
     missing: 4142,
 };
 
+/// Lottery trade: one Lotto ticket for a weighted prize of a random row of
+/// 2070-2089.
+pub(crate) const LOTTO: Chest = Chest {
+    item: 379095000,
+    first: 2070,
+    rows: ROWS,
+    ask: 400,
+    confirm: 401,
+    talk: 4665,
+    missing: 4664,
+};
+
 /// The built-in `16047_Moira.lua` chest script, or `None` for other files.
 pub(crate) fn script(file: &str) -> Option<Vec<u8>> {
     if file != "16047_Moira.lua" {
@@ -103,7 +121,7 @@ end
     // The confirmation is a plain type-2 choice: the native type-4 quest
     // dialog sends no reply without a valid quest flag, which left the Yes
     // button dead in game.
-    for c in CHESTS.iter().chain([&ABYSS]) {
+    for c in CHESTS.iter().chain([&ABYSS, &LOTTO]) {
         let (item, missing) = (c.item, c.missing);
         script.push_str(&format!(
             r#"if EVENT=={} then
