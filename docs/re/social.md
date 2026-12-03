@@ -152,6 +152,26 @@ Alliance chat: 1453 uses chat type 15 and requires a clan alliance; RE-KO has no
 alliances (the existing channel 13 "not in an alliance" notice is a placeholder,
 13 is command chat in the known server) and the client path is unverified.
 
+## Logos's Shout and helmet visibility
+
+Logos's Shout (`WIZ_LOGOSSHOUT 0x7D`, `logos.rs`) is reachable from the native
+client. Using an item whose first effect is 504002 or 504007 (800075000 and
+910143000, kind 255 charged items with 10 and 5 uses) opens a text box and sends
+`[0x7D, 1, len:u8, text]` (1..=80 bytes, no terminator). The server consumes one
+charge atomically (`consume_charges`, transaction committed before anything is
+sent), refuses dead, zone-loading and chat-muted senders, and queues the banner
+`[0x7D, 2, len:u8, "Name : text"]` for every online player. The requester gets
+`[0x7D, 1, 1, 1]` ("registered as number 1") plus the `0x3D` count update, or
+`[0x7D, 1, 0xFE]` (no item) / `[0x7D, 1, 0xFF]` (failed). The client's request
+sub 2 (a different item family, effect 500122) is ignored. The native client
+draws the banner itself; the server-side colour/queue behaviour of the original
+is not known, so messages are delivered immediately.
+
+Helmet visibility toggle (`WIZ_HELMET 0x87` in the supplied server source) is not
+reachable: the native 1453 game-packet dispatch table covers opcodes 6..0x81, so
+0x87 is dropped, and no client code sends it. The server does not implement it;
+revisit only if a different client build is supplied.
+
 ## Player trading
 
 Native0x30 supports request1, consent2, add3/other-add4, confirm5/other-confirm6,

@@ -54,6 +54,7 @@ mod item_drain;
 #[cfg(test)]
 mod item_scroll_tests;
 mod lobby;
+mod logos;
 mod loot;
 mod loot_generation;
 mod mage;
@@ -1341,6 +1342,13 @@ async fn handle_game_payload_inner(
             if let (Some(session), Some(account)) = (world.as_ref(), account) {
                 for reply in friends::process(lobby, account, session, payload) {
                     send_response(sock, peer, &None, &reply, "FRIEND_PROCESS").await;
+                }
+            }
+        }
+        0x7D => {
+            if let (Some(session), Some(account)) = (world.as_mut(), account) {
+                for reply in logos::process(lobby, account, session, payload) {
+                    send_response(sock, peer, &None, &reply, "LOGOS_SHOUT").await;
                 }
             }
         }
