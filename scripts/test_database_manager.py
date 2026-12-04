@@ -434,7 +434,7 @@ class DatabaseTests(unittest.TestCase):
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
             db.execute("INSERT INTO world_reference_rules VALUES('MONSTER_EVADE',100,'{\"evade\":99}')")
             for _ in range(2):
-                manager.monster_evasion(db, self.historical, None)
+                manager.monster_evasion(db, None)
             self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules").fetchone()[0], 796)
             self.assertEqual(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=100").fetchone()[0], '{"evade":99}')
             self.assertEqual(json.loads(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=101").fetchone()[0]), {'evade': 8})
