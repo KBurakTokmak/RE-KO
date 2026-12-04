@@ -196,6 +196,28 @@ fn election_runs_from_nomination_to_a_crowned_king() {
     assert_eq!(voter.coins, before + 700);
     let r = king::process(&lobby, "Voter", &mut voter, &req(&[3, 2], &[]));
     assert_eq!(r[0][9..], [0, 0, 0, 0]);
+    // Tax already spent from the treasury cannot be withdrawn a second time.
+    crate::castle_tax::credit(&lobby.db.lock().unwrap(), 1, 900).unwrap();
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE king_nations SET treasury=300 WHERE nation=1", [])
+        .unwrap();
+    let before = voter.coins;
+    king::process(&lobby, "Voter", &mut voter, &req(&[3, 2], &[]));
+    assert_eq!(voter.coins, before + 300);
+    let pools: (i64, i64) = lobby
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT territory_tax,treasury FROM king_nations WHERE nation=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pools, (0, 0));
     // Events cost treasury coins; no funds, no event.
     assert_eq!(
         code(&king::process(

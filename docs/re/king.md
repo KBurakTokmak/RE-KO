@@ -33,7 +33,7 @@ nomination from 25 h to 1 h before the election time T, pre-election gap 1 h,
 election T to T+24 h (client text: until the same time next day), then the
 count. Senators (who may nominate once each) are the chiefs of the 10 best
 clans of the nation by clan points at nomination start. Any same-nation
-character can be nominated. One vote per account (`king_ballots`), level 20.
+character can be nominated. One vote per account (`king_ballots`), level 20, at the Election Official.
 Most votes wins, ties go to the earlier nomination; no vote means the sitting
 king stays. Announcements: nomination, close, election, result (1453 texts).
 The 1453 timeline constants are inconsistent with its own client texts, so the
@@ -51,8 +51,8 @@ King only (others get -1). `03` rate lookup -> `1 <u8 rate>`; `04 <rate 0-10>` s
 The rate is the surcharge percent on shop purchases in the nation homeland
 zone (raw zone tariff 10+rate, default 0 = neutral). It rides the existing
 `castle_tax` hooks: the surcharge is credited in the buyer's transaction to
-the tax pool and the treasury (1453). Deliberate rule: collecting the pool also
-removes that amount from the treasury (1453 leaves it, which doubles money).
+the tax pool and the treasury (1453). Deliberate rule: collecting pays at most what the treasury still holds and
+lowers both pools by it, so spent tax cannot be withdrawn again (1453 leaves the treasury, which doubles money).
 The treasury has no other income; operators can `op king fund`.
 
 ## King events (`78 04 ...`, king only, -1 otherwise)

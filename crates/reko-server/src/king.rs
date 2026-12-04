@@ -667,7 +667,7 @@ fn election(lobby: &Lobby, account: &str, s: &mut Session, sub: u8, rest: &[u8])
             reply(1)
         }
         3 => board(lobby, &db, s, phase, rest),
-        4 => poll(&db, account, s, phase, rest),
+        4 if near(lobby, s, NPC_ELECTION) => poll(&db, account, s, phase, rest),
         5 if rest.is_empty() && near(lobby, s, NPC_ELECTION) => {
             let reply = |c: i16| vec![code(&[1, 5], c)];
             if phase != NOMINATION {
@@ -887,8 +887,10 @@ fn tax(lobby: &Lobby, account: &str, s: &mut Session, sub: u8, rest: &[u8]) -> V
         (2, []) => {
             let slot = s.character.slot;
             let result = db.unchecked_transaction().and_then(|tx| {
+                // Tax income is also part of the treasury, so only what the treasury
+                // still holds can be withdrawn; both pools drop by that amount.
                 let tax: i64 = tx.query_row(
-                    "SELECT territory_tax FROM king_nations WHERE nation=?1",
+                    "SELECT MIN(territory_tax,treasury) FROM king_nations WHERE nation=?1",
                     [nation],
                     |r| r.get(0),
                 )?;
@@ -897,7 +899,7 @@ fn tax(lobby: &Lobby, account: &str, s: &mut Session, sub: u8, rest: &[u8]) -> V
                     return Ok(None);
                 }
                 tx.execute(
-                    "UPDATE king_nations SET territory_tax=0,treasury=MAX(treasury-?2,0) WHERE nation=?1",
+                    "UPDATE king_nations SET territory_tax=0,treasury=treasury-?2 WHERE nation=?1",
                     params![nation, tax],
                 )?;
                 tx.execute(
