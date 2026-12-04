@@ -377,6 +377,9 @@ pub(crate) struct Stats {
     pub max_weight: u16,
     pub weight: u16,
     pub delay_ms: u64,
+    /// Unbuffed right-hand weapon table delay (0 when empty-handed), for the
+    /// 1453 reported-interval check.
+    pub right_delay: u16,
     pub range: f32,
     pub hit_rate: f32,
     pub evasion: f32,
@@ -399,6 +402,7 @@ impl Default for Stats {
             max_weight: 1500,
             weight: 0,
             delay_ms: 1100,
+            right_delay: 0,
             range: 2.0,
             hit_rate: 1.0,
             evasion: 1.0,
@@ -852,6 +856,7 @@ impl Catalog {
         let mut armor = enchantments.armor + i32::from(set.ac);
         let mut weight = 0;
         let mut delay_ms = 1100;
+        let mut right_delay = 0u16;
         let mut range = 2.0;
         for (slot, item) in gear.iter().enumerate().filter(|(_, item)| item.id != 0) {
             let Some((base, extension)) = self.item(item.id) else {
@@ -867,6 +872,9 @@ impl Catalog {
                         / condition;
                 let weapon_kind = integer(base, 10) as u8;
                 let bow = matches!(weapon_kind / 10, 7 | 8 | 10);
+                if slot == 6 {
+                    right_delay = integer(base, 16).clamp(0, i32::from(u16::MAX)) as u16;
+                }
                 if slot == 6 || bow {
                     kind = weapon_kind;
                     damage = attack;
@@ -926,6 +934,7 @@ impl Catalog {
             max_weight: ((strength + level) * 50.0).min(32767.0) as u16,
             weight: weight.min(32767) as u16,
             delay_ms,
+            right_delay,
             range,
             hit_rate: ((1.0 + c[12] * level * dexterity) * f64::from(accuracy) / 100.0) as f32,
             evasion: ((1.0 + c[13] * level * dexterity) * f64::from(evasion) / 100.0) as f32,

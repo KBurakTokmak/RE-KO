@@ -645,10 +645,11 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   (Type 9 state 5, party hide) has no handler in the known server, and
   stealthed players are not marked for observers entering range later (the
   known server does not either).
-- **Attack timing and hit rolls:** A basic attack reporting an interval below
-  80% of the current weapon delay is dropped silently (known 1453 requires the
-  table delay + 0.1 s; the native client reports the table interval scaled by
-  the item's interval percentage, which is not modelled, hence the tolerance).
+- **Attack timing and hit rolls:** As in known 1453 behavior, a basic attack
+  reporting an interval below the unbuffed right-hand weapon table delay + 10
+  (empty-handed 100) is dropped silently; mages are exempt. The native client
+  reports exactly that table value (captures show delay + 10), so speed buffs
+  and curses never affect this check; the buffed delay only paces `next_attack`.
   The reported distance stays unenforced (surface distance, see above).
   Basic hits roll the attacker's hit rate against the target's evasion with
   the `GetHitRate` tiers (players: combat stats; monsters: known 1453

@@ -1038,13 +1038,16 @@ async fn handle_game_payload_inner(
                     .unwrap_or(false)
             });
             let reported_delay = u16::from_le_bytes([payload[5], payload[6]]);
-            // Known 1453 `CUser::Attack` drops requests reporting an attack interval
-            // below the weapon delay (+0.1 s the native client adds; empty-handed
-            // minimum 1 s). The native client reports the table interval scaled by
-            // the item's interval percentage, which is not modelled, so accept
-            // anything within 80% of the current delay. The reported distance is
+            // Known 1453 behavior drops basic attacks whose reported interval is
+            // below the unbuffed right-hand weapon delay + 10 (empty-handed: 100);
+            // mages are exempt. The native client reports exactly that table value,
+            // so speed buffs and curses never change it. The reported distance is
             // not enforced: it is a surface distance (see the R attack notes).
-            if u64::from(reported_delay) * 50 < session.combat.delay_ms * 4 {
+            let minimum = match session.combat.right_delay {
+                0 => 100,
+                delay => delay.saturating_add(10),
+            };
+            if !mage::is_mage(session.character.class) && reported_delay < minimum {
                 tracing::info!(%peer, reported_delay, "attack interval below weapon delay");
                 return;
             }

@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn control_resistance_matches_known_1453_roll() {
-        // Low resistance counts as 110 of a 0..=140 roll: 31 of 141 rolls land.
+        // Low resistance counts as 110 of a 0..=140 roll: 30 of 141 rolls land.
         let landed = (0..=140).filter(|r| !control_resisted(0, |_| *r)).count();
         assert_eq!(landed, 30);
         assert!(control_resisted(110, |_| 110));

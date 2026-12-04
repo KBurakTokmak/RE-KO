@@ -1521,7 +1521,15 @@ mod tests {
         )
         .unwrap();
         lobby.combat = Some(crate::combat::Catalog::load(&game, rules).unwrap());
-        let a = spawn(&lobby, "wa", "WearAttacker", 1, 71, 5000, 5000);
+        let mut a = spawn(&lobby, "wa", "WearAttacker", 1, 71, 5000, 5000);
+        // Concentration never misses, so the 1453 hit roll cannot skip the kill.
+        a.skills.buffs.insert(
+            9,
+            skills::Buff {
+                skill: 108775,
+                until: skills::now_ms() + 60_000,
+            },
+        );
         let b = spawn(&lobby, "wd", "WearDefender", 2, 71, 5010, 5000);
         let catalog = lobby.combat.as_ref().unwrap();
         let cap = 201003001;

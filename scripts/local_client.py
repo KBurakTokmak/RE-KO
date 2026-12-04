@@ -10,14 +10,15 @@ import json
 from client_dir import client_dir, client_exe, launch_token
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL_GAME = client_dir()
+ORIGINAL_GAME = client_dir(required=False)
 LOCAL_GAME = ROOT / ".local" / "client-1453"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--attach-new', type=int)
 parser.add_argument('--game-dir', type=Path)
 args = parser.parse_args()
-GAME = (args.game_dir or (LOCAL_GAME if (LOCAL_GAME / '.reko-local-client.json').is_file() else ORIGINAL_GAME)).resolve()
-assert GAME in (ORIGINAL_GAME.resolve(), LOCAL_GAME.resolve()), 'Unexpected client directory'
+GAME = args.game_dir or (LOCAL_GAME if (LOCAL_GAME / '.reko-local-client.json').is_file() else ORIGINAL_GAME or client_dir())
+GAME = Path(GAME).resolve()
+assert GAME in {LOCAL_GAME.resolve()} | ({ORIGINAL_GAME.resolve()} if ORIGINAL_GAME else set()), 'Unexpected client directory'
 EXE = client_exe(GAME)
 if EXE is None:
     raise SystemExit(f"Supported client executable not found in {GAME}")

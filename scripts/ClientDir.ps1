@@ -33,7 +33,15 @@ function Resolve-ClientDir([string]$Root, [string]$ClientDir) {
     $saved = Join-Path $Root 'local-data/client-dir.txt'
     $folder = $ClientDir
     if (-not $folder) { $folder = $env:REKO_GAME_DIR }
-    if (-not $folder -and (Test-Path -LiteralPath $saved)) { $folder = (Get-Content -LiteralPath $saved -TotalCount 1).Trim() }
+    if (-not $folder -and (Test-Path -LiteralPath $saved)) {
+        $line = Get-Content -LiteralPath $saved -TotalCount 1
+        if ($line) { $folder = "$line".Trim().Trim('"') }
+        # A saved folder that moved or was emptied is asked for again.
+        if ($folder -and (Test-ClientDir $folder)) {
+            Write-Warning "Saved client folder '$folder' is no longer valid; please select it again."
+            $folder = $null
+        }
+    }
     if (-not $folder) {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
         try {

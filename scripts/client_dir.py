@@ -29,8 +29,8 @@ def client_dir(required=True):
 
 
 def client_exe(folder=None):
-    """Find the client executable: the .exe whose SHA256 matches the supported build,
-    else the file named by REKO_CLIENT_EXE. Returns a Path or None."""
+    """Find the client executable: the file named by REKO_CLIENT_EXE, else the .exe
+    whose SHA256 matches the supported build. Returns a Path or None."""
     folder = Path(folder) if folder else client_dir()
     configured = os.environ.get("REKO_CLIENT_EXE", "").strip()
     if configured and (folder / configured).is_file():

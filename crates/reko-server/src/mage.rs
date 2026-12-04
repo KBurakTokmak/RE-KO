@@ -15,7 +15,7 @@ pub(crate) struct Flight {
     pub center: Option<Position>,
 }
 
-fn is_mage(class: u16) -> bool {
+pub(crate) fn is_mage(class: u16) -> bool {
     matches!(class % 100, 3 | 9 | 10)
 }
 
