@@ -47,6 +47,8 @@ pub(crate) struct Spell {
     pub use_item: u32,
     pub cast_ms: u64,
     pub cooldown_ms: u64,
+    /// Main-table SuccessRate column (percent).
+    pub success_rate: u8,
     pub types: [u8; 2],
     pub range: u16,
     pub required_quest: u16,
@@ -55,6 +57,13 @@ pub(crate) struct Spell {
 }
 
 impl Spell {
+    /// Known 1453 lightning gate before the resistance roll: a rate below 100
+    /// fails when the rate is at most a roll of 0..=(100-rate)*10.
+    /// `roll(max)` returns a value in 0..=max.
+    pub fn lightning_gate(&self, roll: impl FnOnce(u32) -> u32) -> bool {
+        let rate = u32::from(self.success_rate);
+        rate >= 100 || rate > roll((100 - rate) * 10)
+    }
     pub fn consumed_item(&self) -> u32 {
         if self.skill_group % 10 == 8
             && self.required_points == 2
@@ -202,6 +211,7 @@ impl Catalog {
                 use_item: get(20),
                 cast_ms: u64::from(get(21)) * 100,
                 cooldown_ms: u64::from(get(22)) * 100,
+                success_rate: get(25).min(255) as u8,
                 types: [get(26) as u8, get(27) as u8],
                 range: get(28) as u16,
                 required_quest: get(29) as u16,
@@ -862,6 +872,22 @@ mod tests {
         assert!(s.cast(102001, sprint, 17000).is_err());
         assert_eq!(s.mana, 4);
         assert_eq!(s.mana_packet(), [0x18, 100, 0, 4, 0]);
+    }
+    #[test]
+    fn lightning_gate_follows_the_table_success_rate() {
+        let root = reko_common::game_dir();
+        if !root.join("Data/Skill_Magic_4.tbl").exists() {
+            return;
+        }
+        let c = Catalog::load(&root).unwrap();
+        let spark = &c.spells[&109009];
+        assert_eq!(spark.success_rate, 30);
+        // Rate 30 passes only on rolls 0..=29 of 0..=700.
+        assert!(spark.lightning_gate(|_| 29));
+        assert!(!spark.lightning_gate(|_| 30));
+        let mut certain = spark.clone();
+        certain.success_rate = 100;
+        assert!(certain.lightning_gate(|_| unreachable!()));
     }
     #[test]
     fn original_sprint_is_not_modern_stroke() {

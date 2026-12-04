@@ -264,11 +264,20 @@ resistance) minus resistance, and the effect is resisted when resistance is at
 least the roll. That is about 21% at low resistance and nothing from 125
 upward; it replaces the earlier approximated percentages. Freeze (category 22)
 has no roll in the known source, Shock Stun keeps its fixed owner-approved
-stun, and monster targets keep the lightning formula above. Open questions: the
-source gates lightning stun by the spell's own success rate before the
-resistance roll, which is not yet modelled, and no known 1453 evidence exists
-for a distinct sleep wake-on-damage rule or a root state, so monster sleep and
-stun share one suspension of movement, swings and casts.
+stun, and monster targets keep the lightning formula above. Lightning stun on a player first passes the spell's table SuccessRate, as the
+known source does only for direct lightning damage: a rate under 100 passes when
+it exceeds a roll of 0..=(100-rate)*10 (rate 30 passes about 4% of the time),
+then the resistance roll applies. Slow and other control curses have no such
+gate. Reflection: known 1453 reflects through the armor type on any damaging
+player hit (basic and skill, arrow, direct magic) and on monster-cast instant
+damage; both already work here (armor consumed, mirror items unchanged).
+Curse Refraction blocks or reflects only player-cast curses; monster curses are
+blocked, with no known reflection path. Monsters carry no reflect state, so
+player spells are not reflected by monsters. The known type 7 handler only
+subtracts HP, and the original type 4 table has no sleep, root or zero-speed
+rows (no buff type above 32), so monster sleep (priest Type 7 skills) and stun
+remain a local owner-approved suspension of movement, swings and casts without a
+wake-on-damage rule, and there is no player sleep or root.
 
 Absolute Power, Instantly Magic, Bright Dew regeneration and
 Absoluteness/Matchless damage reduction already work and are retained. Ice

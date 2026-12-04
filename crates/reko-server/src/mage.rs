@@ -324,7 +324,7 @@ async fn execute(
         super::send_response(sock, peer, &None, payload, "MAGE_FLYING").await;
         return Ok(());
     }
-    let slow_debuff = if spell.types[1] == 4
+    let slow_debuff_base = if spell.types[1] == 4
         && let Some(slow) = catalog.effects.get(&(4, spell.id))
         && combat::integer(slow, 1) == 6
     {
@@ -333,6 +333,20 @@ async fn execute(
         Some((47u8, spell.id, 2000))
     } else {
         None
+    };
+    // Known 1453: a lightning stun on a player first passes the spell's own
+    // success rate (then the resistance roll in the PvP hit).
+    let mut gate_seed = now.wrapping_mul(6364136223846793005);
+    let mut slow_debuff_for = |salt: u16| {
+        slow_debuff_base.filter(|d| {
+            d.0 != 47
+                || spell.lightning_gate(|max| {
+                    gate_seed = gate_seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407 ^ u64::from(salt));
+                    ((gate_seed >> 16) as u32) % (max + 1)
+                })
+        })
     };
     let mut paid = None;
     let mut hits: Vec<(u16, u32)> = Vec::new();
@@ -379,7 +393,7 @@ async fn execute(
                 id,
                 make_attack(center, (radius - 2.0).max(0.0)),
                 false,
-                slow_debuff,
+                slow_debuff_for(id),
                 || Ok(()),
             ) {
                 hits.push((id, hit.damage));
@@ -411,7 +425,7 @@ async fn execute(
                 target,
                 make_attack(origin, f32::from(spell.range)),
                 false,
-                slow_debuff,
+                slow_debuff_for(target),
                 || {
                     if !launched {
                         paid = Some(pay(lobby, account, session, spell)?);
