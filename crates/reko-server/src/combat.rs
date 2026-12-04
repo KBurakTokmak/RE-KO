@@ -58,6 +58,9 @@ mod tests {
             catalog.eligible(507004008, &c, 80).is_ok(),
             "Dragon Flight on a warrior"
         );
+        // The King's Sceptor needs rank 1, which only the king has.
+        assert!(catalog.eligible(910074311, &c, 80).is_err());
+        assert!(catalog.eligible_ranked(910074311, &c, 80, 1).is_ok());
         c.class = 108;
         c.race = 2;
         c.stats = [60, 150, 255, 50, 50];
@@ -613,6 +616,17 @@ impl Catalog {
         Ok(())
     }
     pub fn eligible(&self, id: u32, character: &Character, level: u8) -> anyhow::Result<()> {
+        self.eligible_ranked(id, character, level, 0)
+    }
+
+    /// [`Self::eligible`] for a character of `rank` (1 for the king, else 0).
+    pub fn eligible_ranked(
+        &self,
+        id: u32,
+        character: &Character,
+        level: u8,
+        rank: u8,
+    ) -> anyhow::Result<()> {
         let (base, Some(ext)) = self
             .item(id)
             .ok_or_else(|| anyhow::anyhow!("unknown equipment"))?
@@ -658,9 +672,11 @@ impl Catalog {
             };
             anyhow::ensure!(i32::from(stat) >= need, "equipment stat requirement");
         }
-        // Rank/title are currently sent as zero; they cannot grant eligibility.
+        // Known 1453 server: rank >= required rank (the king has rank 1, e.g. for the
+        // King's Sceptor); titles are unused and always zero.
         anyhow::ensure!(
-            integer(base, 28) + integer(ext, 46) <= 0 && integer(base, 29) + integer(ext, 47) <= 0,
+            integer(base, 28) + integer(ext, 46) <= i32::from(rank)
+                && integer(base, 29) + integer(ext, 47) <= 0,
             "equipment rank/title requirement"
         );
         Ok(())

@@ -71,6 +71,7 @@ fn move_items(
     account: &str,
     session: &Session,
     catalog: &combat::Catalog,
+    rank: u8,
     payload: &[u8],
 ) -> anyhow::Result<([starter::Item; 14], [starter::Item; 28], combat::Stats)> {
     anyhow::ensure!(
@@ -96,14 +97,14 @@ fn move_items(
     };
     anyhow::ensure!(id != 0 && from.id == id, "item ownership mismatch");
     if matches!(direction, 1 | 4) {
-        catalog.eligible(from.id, &session.character, session.progress.level)?;
+        catalog.eligible_ranked(from.id, &session.character, session.progress.level, rank)?;
         anyhow::ensure!(
             catalog.equip_slot(from.id, destination),
             "invalid equipment destination"
         );
     }
     if matches!(direction, 2 | 4) && to.id != 0 {
-        catalog.eligible(to.id, &session.character, session.progress.level)?;
+        catalog.eligible_ranked(to.id, &session.character, session.progress.level, rank)?;
         anyhow::ensure!(catalog.equip_slot(to.id, source), "invalid equipment swap");
     }
     match direction {
@@ -296,9 +297,14 @@ pub(crate) fn handle(
     }
     // Known 1453 behavior: no item moves while trading, running a selling
     // stall or inside the Chaos Dungeon.
-    let busy = {
+    let (busy, rank) = {
         let hub = lobby.social.lock().unwrap();
-        crate::trade::busy(&hub, session.player_id) || hub.stalls.contains_key(&session.player_id)
+        (
+            crate::trade::busy(&hub, session.player_id)
+                || hub.stalls.contains_key(&session.player_id),
+            // The king has rank 1 (known 1453 server), e.g. for the King's Sceptor.
+            u8::from(hub.is_king(session)),
+        )
     };
     if busy || session.position.zone == 85 {
         tracing::info!(account, "item move refused while busy");
@@ -309,6 +315,7 @@ pub(crate) fn handle(
         account,
         session,
         catalog,
+        rank,
         payload,
     );
     match result {
@@ -848,22 +855,22 @@ mod tests {
             p
         };
         let (_, bag, one_hand) =
-            move_items(&mut db, "admin", &session, &catalog, &request(2, 8, 0)).unwrap();
+            move_items(&mut db, "admin", &session, &catalog, 0, &request(2, 8, 0)).unwrap();
         assert_eq!(bag[0].id, 110110001);
         assert_eq!(starter::equipment(&db, "admin", 0).unwrap()[8].id, 0);
-        assert!(move_items(&mut db, "other", &session, &catalog, &request(1, 0, 8)).is_err());
-        assert!(move_items(&mut db, "admin", &session, &catalog, &request(1, 0, 7)).is_err());
+        assert!(move_items(&mut db, "other", &session, &catalog, 0, &request(1, 0, 8)).is_err());
+        assert!(move_items(&mut db, "admin", &session, &catalog, 0, &request(1, 0, 7)).is_err());
         assert_eq!(
             starter::inventory(&db, "admin", 0).unwrap()[0].id,
             110110001
         );
         let (gear, bag, dual) =
-            move_items(&mut db, "admin", &session, &catalog, &request(1, 0, 8)).unwrap();
+            move_items(&mut db, "admin", &session, &catalog, 0, &request(1, 0, 8)).unwrap();
         assert_eq!(gear[8].id, 110110001);
         assert_eq!(bag[0].id, 0);
         assert!(dual.attack > one_hand.attack);
         assert_eq!(attributes(&dual, 1).len(), 34);
-        assert!(move_items(&mut db, "admin", &session, &catalog, &request(4, 8, 7)).is_err());
+        assert!(move_items(&mut db, "admin", &session, &catalog, 0, &request(4, 8, 7)).is_err());
         db.execute(
             "INSERT INTO character_inventory VALUES ('admin',0,1,160100001,5000,1)",
             [],
@@ -881,13 +888,13 @@ mod tests {
             packet
         };
         let bow = item_request(1, 160100001, 1, 8);
-        assert!(move_items(&mut db, "admin", &session, &catalog, &bow).is_err());
+        assert!(move_items(&mut db, "admin", &session, &catalog, 0, &bow).is_err());
         assert_eq!(
             starter::inventory(&db, "admin", 0).unwrap()[1].id,
             160100001
         );
-        move_items(&mut db, "admin", &session, &catalog, &request(2, 8, 0)).unwrap();
-        let (gear, _, _) = move_items(&mut db, "admin", &session, &catalog, &bow).unwrap();
+        move_items(&mut db, "admin", &session, &catalog, 0, &request(2, 8, 0)).unwrap();
+        let (gear, _, _) = move_items(&mut db, "admin", &session, &catalog, 0, &bow).unwrap();
         assert_eq!(gear[8].id, 160100001);
         assert_eq!(gear[6].id, 0);
         let bag = starter::inventory(&db, "admin", 0).unwrap();
@@ -900,15 +907,17 @@ mod tests {
             "admin",
             &session,
             &catalog,
+            0,
             &item_request(2, 160100001, 8, 4),
         )
         .unwrap();
-        move_items(&mut db, "admin", &session, &catalog, &request(1, 1, 8)).unwrap();
+        move_items(&mut db, "admin", &session, &catalog, 0, &request(1, 1, 8)).unwrap();
         let (gear, bag, _) = move_items(
             &mut db,
             "admin",
             &session,
             &catalog,
+            0,
             &item_request(1, 160100001, 4, 8),
         )
         .unwrap();
@@ -916,7 +925,7 @@ mod tests {
         assert_eq!(gear[6].id, 0);
         assert_eq!(bag[4].id, 110110001);
         let (gear, bag, _) =
-            move_items(&mut db, "admin", &session, &catalog, &request(1, 4, 6)).unwrap();
+            move_items(&mut db, "admin", &session, &catalog, 0, &request(1, 4, 6)).unwrap();
         assert_eq!(gear[6].id, 110110001);
         assert_eq!(gear[8].id, 0);
         assert_eq!(
@@ -929,11 +938,12 @@ mod tests {
             "admin",
             &session,
             &catalog,
+            0,
             &item_request(1, 160100001, 4, 8),
         )
         .unwrap();
         let (gear, bag, _) =
-            move_items(&mut db, "admin", &session, &catalog, &request(1, 4, 8)).unwrap();
+            move_items(&mut db, "admin", &session, &catalog, 0, &request(1, 4, 8)).unwrap();
         assert_eq!(gear[8].id, 110110001);
         assert_eq!(gear[6].id, 0);
         assert_eq!(bag[4].id, 160100001);
@@ -942,6 +952,7 @@ mod tests {
             "admin",
             &session,
             &catalog,
+            0,
             &item_request(3, 391010000, 2, 3),
         )
         .unwrap();

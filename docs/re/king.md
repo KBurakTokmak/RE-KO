@@ -51,7 +51,8 @@ overweight), else one scepter (item 910074311, "King's Sceptor" in the client
 item table) is added to the bag and the bag is refreshed, then `1`. The known
 server calls its give routine twice, a duplicate-item bug, so one is given.
 Only the bag is checked, and nothing removes the scepter when a crown is lost
-(the known server does not either). Both homelands have a Grand Chamberlain
+(the known server does not either). Equipping it needs rank 1 (item rank requirement), which only the
+current king has; an ex-king keeps the item but cannot equip it. Both homelands have a Grand Chamberlain
 (El Morad "Laisa", Karus "Rina") and an Election Official, as in the native
 NPC table; the Karus pair stands in Luferson Castle.
 
