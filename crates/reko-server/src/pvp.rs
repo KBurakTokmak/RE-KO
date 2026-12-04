@@ -75,6 +75,10 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
     }
     if hub.at_war(caster.clan.id, target.clan.id)
         && crate::clan_war::zone_allowed(caster.position.zone)
+        && !caster.clan.allied_with(&target.clan)
+        && !hub
+            .party(caster.player_id)
+            .is_some_and(|p| hub.party(target.player_id) == Some(p))
     {
         return true;
     }

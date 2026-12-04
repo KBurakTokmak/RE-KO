@@ -102,6 +102,20 @@ fn battle_lifecycle_hostility_records_and_replays() {
             &h.players[&b.player_id].s
         ));
     }
+    // Allied clans and members of one party never fight in a clan battle.
+    {
+        let mut h = lobby.social.lock().unwrap();
+        let (mut ally_a, mut ally_b) = (a.clone(), b.clone());
+        ally_a.clan.alliance = a.clan.id;
+        ally_b.clan.alliance = a.clan.id;
+        assert!(!crate::pvp::is_hostile(&h, &ally_a, &ally_b));
+        h.parties
+            .insert(a.player_id, vec![a.player_id, b.player_id]);
+        let same_party =
+            crate::pvp::is_hostile(&h, &h.players[&a.player_id].s, &h.players[&b.player_id].s);
+        h.parties.remove(&a.player_id);
+        assert!(!same_party);
+    }
     // In-war challenges are refused.
     challenge(&lobby, &mut a, "WarA", &b);
     assert!(sent(&lobby, a.player_id, &[0x3c, 0x13, 9]).len() >= 2);
