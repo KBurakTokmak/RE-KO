@@ -423,7 +423,7 @@ class DatabaseTests(unittest.TestCase):
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
             db.execute("INSERT INTO world_reference_rules VALUES('SET_ITEM',1110018,'{\"hp\":1}')")
             for _ in range(2):
-                manager.armour_set_bonuses(db, self.historical, None)
+                manager.armour_set_bonuses(db, None)
             self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules").fetchone()[0], 416)
             self.assertEqual(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=1110018").fetchone()[0], '{"hp":1}')
             row = json.loads(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=1110514").fetchone()[0])
@@ -432,9 +432,9 @@ class DatabaseTests(unittest.TestCase):
     def test_letters_migration_creates_mailbox_once_and_keeps_mail(self):
         with closing(sqlite3.connect(':memory:')) as db:
             for _ in range(2):
-                manager.letters(db, self.historical, None)
+                manager.letters(db, None)
             db.execute("INSERT INTO character_letters(account,slot,sender,subject,body,sent_at) VALUES('a',0,'s',x'01',x'02',1)")
-            manager.letters(db, self.historical, None)
+            manager.letters(db, None)
             self.assertEqual(db.execute("SELECT count(*) FROM character_letters").fetchone()[0], 1)
             names = {r[1] for r in db.execute("PRAGMA table_info(character_letters)")}
             self.assertLessEqual({'account', 'slot', 'status', 'claimed', 'returned', 'sent_at'}, names)

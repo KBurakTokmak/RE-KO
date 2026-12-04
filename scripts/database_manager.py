@@ -4,6 +4,7 @@ import csv
 from contextlib import closing, contextmanager
 from datetime import datetime
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -501,7 +502,7 @@ def patrol_routes(db, template):
                    "zone=? AND prototype=? AND x0=? AND z0=? AND x1=? AND z1=? AND direction=?", (path, *key))
 
 
-def armour_set_bonuses(db, historical, template):
+def armour_set_bonuses(db, template):
     """Adds the known 1453 armour set bonus rules (SET_ITEM) as reference rules."""
     spec = importlib.util.spec_from_file_location('set_item_data', Path(__file__).with_name('set_item_data.py'))
     data = importlib.util.module_from_spec(spec)
@@ -513,7 +514,7 @@ def armour_set_bonuses(db, historical, template):
 LETTERS_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "letters.sql"
 
 
-def letters(db, historical, template):
+def letters(db, template):
     """Creates the mailbox table for a save made before letters existed (idempotent)."""
     for statement in LETTERS_SQL.read_text(encoding="utf-8").split(";"):
         if statement.strip():
