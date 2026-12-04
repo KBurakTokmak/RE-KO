@@ -68,6 +68,12 @@ impl Sky {
         }
     }
 
+    /// King weather event: `kind` 1 clear, 2 rain, 3 snow, until the next hourly roll.
+    pub(crate) fn set_king_weather(&mut self, kind: u8, amount: u8, now: &DateTime<Local>) {
+        self.advance(now);
+        self.weather = Weather { kind, amount };
+    }
+
     pub(crate) fn set_weather(&mut self, args: &[u8], now: &DateTime<Local>) -> &'static [u8] {
         let usage = b"Use op weather clear|rain|snow <0-100>.";
         let Ok(args) = std::str::from_utf8(args) else {

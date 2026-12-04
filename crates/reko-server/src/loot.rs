@@ -404,6 +404,7 @@ fn pickup(
     item: u32,
 ) -> anyhow::Result<Pickup> {
     let coin_rate = lobby.rates.lock().unwrap().coin;
+    let king_noah = *lobby.king.lock().unwrap();
     let mut inner = book.inner.lock().unwrap();
     let b = inner
         .bundles
@@ -452,7 +453,7 @@ fn pickup(
                         crate::rates::NOAH_BUFF,
                     ),
                     crate::costumes::bonuses(&player.s.costumes).coins,
-                    coin_rate,
+                    coin_rate + king_noah.noah(player.s.character.nation()),
                 );
                 let before = starter::coins(&tx, &player.account, player.s.character.slot)?;
                 let after = before
@@ -512,7 +513,7 @@ fn pickup(
                 crate::rates::NOAH_BUFF,
             ),
             crate::costumes::bonuses(&session.costumes).coins,
-            coin_rate,
+            coin_rate + king_noah.noah(session.character.nation()),
         );
         total = amount.min(u32::from(u16::MAX)) as u16;
         coins = coins

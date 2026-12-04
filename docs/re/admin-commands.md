@@ -26,6 +26,12 @@ the same text is sent as ordinary chat. Details and evidence are in
 | `op event start` | `op event start temple [level]\|lunar [61\|62\|64]\|darklunar\|siege\|bdw` | Start an event now; the temple level picks the bracket; a zone outside the war's rotation is refused; `bdw` opens the Border Defence War sign-up |
 | `op event stop` | `op event stop <event>` | Stop at once: despawn, no rewards, players leave |
 | `op event advance` | `op event advance <event>` | Skip temple sign-up or to the next wave, war to the half-time result, siege countdown; BDW sign-up close, then fight start, then time-out |
+| `op king status` | `op king status` | Both nations: election phase, king, tariff, tax pool, treasury, candidates |
+| `op king start` | `op king start [karus\|elmorad]` | Begin nomination now (default both); refused while an election runs |
+| `op king advance` | `op king advance [karus\|elmorad]` | Skip to the next phase: pre-election, election, then the count and coronation |
+| `op king stop` | `op king stop [karus\|elmorad]` | Cancel the election and clear lists; the king stays |
+| `op king crown` / `dethrone` | `op king crown <karus\|elmorad> <name>`, `op king dethrone <nation>` | Appoint a same-nation character, or remove the king |
+| `op king fund` | `op king fund <karus\|elmorad> <coins>` | Administrative grant to the national treasury (king events cost treasury coins) |
 | `op event result` | `op event result karus\|elmorad\|draw` | Decide the running war |
 | `op event result bdw` | `op event result bdw <room> karus\|elmorad\|draw` | Decide one Border Defence War room (`op event status` lists rooms) |
 | `gmvisible` | `gmvisible on\|off\|status` | Show or hide this admin to normal players (session only) |

@@ -139,7 +139,7 @@ fn apply_monster(
         xp,
         crate::rates::buff_percent(&s.skills, catalog, crate::rates::EXP_BUFF),
         crate::costumes::bonuses(&s.costumes).experience,
-        rates.exp,
+        rates.exp + lobby.king.lock().unwrap().exp(s.character.nation()),
     );
     let np = crate::rates::np_gain(
         np,

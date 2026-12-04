@@ -31,6 +31,8 @@ pub(crate) struct Hub {
     /// Enemy clan each client was last told about (absent = none).
     pub war_client: HashMap<u16, u16>,
     pub chat_mutes: HashMap<String, std::time::Instant>,
+    /// Character names of the Karus and El Morad kings (empty = none).
+    pub kings: [String; 2],
     whisper_targets: HashMap<u16, u16>,
     whisper_blocked: HashSet<u16>,
     disconnect_requests: HashSet<u16>,
@@ -564,6 +566,22 @@ impl Hub {
         self.send(id, packet.clone());
         self.broadcast_visual(id, None, None, &packet);
     }
+    /// Re-announces a player to every viewer that currently sees them.
+    pub fn reintroduce(&mut self, id: u16) {
+        let viewers: Vec<u16> = self
+            .visible
+            .iter()
+            .filter(|(_, seen)| seen.contains(&id))
+            .map(|(&v, _)| v)
+            .collect();
+        for viewer in viewers {
+            let mut p = vec![7, 2];
+            p.extend(id.to_le_bytes());
+            self.send(viewer, p);
+            let p = self.user_in(id);
+            self.send(viewer, p);
+        }
+    }
     pub fn user_in(&self, id: u16) -> Vec<u8> {
         let s = &self.players[&id].s;
         let mut p = vec![7, 1];
@@ -599,7 +617,11 @@ impl Hub {
         p.extend([1, 1, u8::from(self.party(id) == Some(id)), 0, 0]);
         p.extend(0u16.to_le_bytes());
         // Beginner flag, king flag, then the NP rank symbol bytes.
-        p.extend([0, 0, s.np_rank[0], s.np_rank[1]]);
+        let king = self
+            .kings
+            .get(usize::from(s.character.nation()).wrapping_sub(1))
+            .is_some_and(|k| !k.is_empty() && k.eq_ignore_ascii_case(&s.character.name));
+        p.extend([0, u8::from(king), s.np_rank[0], s.np_rank[1]]);
         // Native remote appearance order: chest, legs, head, gloves, boots, cape, hands.
         for slot in [4, 10, 1, 12, 13, 5, 6, 8] {
             let item = s.equipment[slot];

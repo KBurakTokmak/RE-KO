@@ -151,8 +151,8 @@ sends the new count, `6E 03`, re-announces the player to observers and then
 closes the session: monster credit, loot ownership and event state are keyed by
 the live name and rebuild on the next login. Renaming is allowed only in
 Moradon or a home town, while no Border Defence War runs, and with no event
-reward waiting. There is no king system yet, so the known king refusal is not
-applied.
+reward waiting. The king is stored by account and slot (see [king](king.md)), so a rename
+does not lose the crown and the known king refusal is not applied.
 
 Nation transfer, gender change and job change have no native client path; the
 permanent server faction stays locked and no handler is implemented. Job change

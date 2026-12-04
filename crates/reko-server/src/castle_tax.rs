@@ -45,6 +45,9 @@ fn column(zone: u8) -> Option<(&'static str, &'static str)> {
 
 /// Raw tariff of a zone: the stored rate in Moradon and Delos, neutral elsewhere.
 pub(crate) fn zone_tariff(db: &Connection, zone: u8) -> u16 {
+    if let Some(king) = crate::king::homeland_tariff(db, zone) {
+        return king;
+    }
     column(zone)
         .and_then(|(rate, _)| {
             db.query_row(
@@ -68,6 +71,9 @@ pub(crate) fn adjust(base: u64, tariff: u16) -> (u64, u64) {
 
 /// Credits a purchase surcharge to the treasury. Runs inside the buyer's transaction.
 pub(crate) fn credit(db: &Connection, zone: u8, tax: u64) -> anyhow::Result<()> {
+    if (1..=2).contains(&zone) {
+        return crate::king::credit_tax(db, zone, tax);
+    }
     let Some((_, tax_column)) = column(zone).filter(|_| tax > 0) else {
         return Ok(());
     };

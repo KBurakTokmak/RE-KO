@@ -31,6 +31,8 @@ pub(crate) struct Lobby {
     pub events: Mutex<crate::events::Controller>,
     /// Operator gain multipliers; leaf lock, never held across other locks.
     pub rates: Mutex<crate::rates::Rates>,
+    /// Active king bonus events; leaf lock.
+    pub king: Mutex<crate::king::Bonuses>,
     pending: Mutex<HashMap<IpAddr, Vec<PendingLogin>>>,
     active_accounts: Mutex<HashMap<String, Arc<KickSignal>>>,
     /// Single-use permissions for a native `WIZ_KICKOUT`, issued only after
@@ -98,6 +100,7 @@ impl Lobby {
         let rates = crate::rates::load(&db)?;
         Ok(Self {
             rates: Mutex::new(rates),
+            king: Mutex::default(),
             advertised_ip: None,
             sky: Mutex::default(),
             social: Arc::new(Mutex::new(super::social::Hub::default())),

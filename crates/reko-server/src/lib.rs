@@ -56,6 +56,9 @@ mod inventory_service_tests;
 mod item_drain;
 #[cfg(test)]
 mod item_scroll_tests;
+mod king;
+#[cfg(test)]
+mod king_tests;
 mod letters;
 mod lobby;
 mod logos;
@@ -1328,6 +1331,11 @@ async fn handle_game_payload_inner(
                 shops::handle(sock, peer, lobby, account, session, payload).await;
             }
         }
+        0x78 => {
+            if let (Some(session), Some(account)) = (world.as_mut(), account) {
+                king::handle(sock, peer, lobby, account, session, payload).await;
+            }
+        }
         0x6d => {
             if let (Some(session), Some(account)) = (world.as_mut(), account) {
                 castle_tax::handle(sock, peer, lobby, account, session, payload).await;
@@ -2315,6 +2323,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let lobby = Arc::new(lobby);
     tokio::spawn(event_runtime::run(lobby.clone()));
     tokio::spawn(np_ranks::run(lobby.clone()));
+    tokio::spawn(king::run(lobby.clone()));
     let login_listener = TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, "listening for login client connections");
 

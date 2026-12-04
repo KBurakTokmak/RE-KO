@@ -77,6 +77,17 @@ pub(crate) fn command(
         }
         return Some(notice(last.as_bytes()));
     }
+    if command.eq_ignore_ascii_case(b"king") {
+        let text: String = args.iter().map(|b| char::from(*b)).collect();
+        let lines = crate::king::command(lobby, &text);
+        tracing::info!(operator=%actor.character.name, command=%text, "operator king command");
+        let mut hub = lobby.social.lock().unwrap();
+        let (last, rest) = lines.split_last()?;
+        for line in rest {
+            hub.send(actor.player_id, notice(line.as_bytes()));
+        }
+        return Some(notice(last.as_bytes()));
+    }
     if command.eq_ignore_ascii_case(b"ban") {
         return Some(notice(&ban(lobby, account, actor, args)));
     }
@@ -246,7 +257,7 @@ fn rate(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
 }
 
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>],op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, or op event list|status|start|stop|advance|result.")
+    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>],op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
 }
 
 const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";

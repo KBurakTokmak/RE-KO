@@ -488,6 +488,12 @@ pub(crate) async fn handle(
                 }
                 return;
             }
+            if matches!(merchant.kind, 79 | 80) {
+                for packet in crate::king::open(lobby, account, session, merchant.kind) {
+                    super::send_response(sock, peer, &None, &packet, "KING_NPC_OPEN").await;
+                }
+                return;
+            }
             if merchant.kind == 44 && merchant.zone() == crate::events::MORADON {
                 if let Some(open) = crate::siege_registration::open(lobby, session, id) {
                     super::send_response(sock, peer, &None, &open, "SIEGE_NPC_OPEN").await;
