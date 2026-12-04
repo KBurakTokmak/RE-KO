@@ -241,6 +241,84 @@ fn election_runs_from_nomination_to_a_crowned_king() {
     assert!(king::process(&lobby, "Voter", &mut voter, &req(&[4, 3], &prize)).is_empty());
     let hub = lobby.social.lock().unwrap();
     assert_eq!(hub.players[&kid.player_id].s.coins, 1_000_500);
+    drop(hub);
+    // Invalid prize requests are always answered: amount 0, unknown name, short packet,
+    // treasury shortage.
+    let mut zero = 0u32.to_le_bytes().to_vec();
+    zero.extend(name("5"));
+    let go = |s: &mut crate::world_entry::Session, rest: &[u8]| {
+        code(&king::process(&lobby, "Voter", s, &req(&[4, 3], rest)))
+    };
+    assert_eq!(go(&mut voter, &zero), -2);
+    let mut ghost = 10u32.to_le_bytes().to_vec();
+    ghost.extend(name("Ghost"));
+    assert_eq!(go(&mut voter, &ghost), -2);
+    assert_eq!(go(&mut voter, &[1, 2]), -2);
+    let mut rich = 900_000_000u32.to_le_bytes().to_vec();
+    rich.extend(name("Kid"));
+    assert_eq!(go(&mut voter, &rich), -4);
+}
+
+#[test]
+fn scepter_is_given_once_to_the_king_and_needs_room() {
+    let Some((mut lobby, mut king_s)) = crate::world_service_tests::setup() else {
+        return;
+    };
+    let position = Position {
+        zone: 1,
+        x: 3000,
+        z: 3000,
+        y: 0,
+    };
+    lobby.merchants.push(npc(14002, 80, 1, position));
+    king_s.position = position;
+    let slot = king_s.character.slot;
+    let go =
+        |s: &mut crate::world_entry::Session| king::process(&lobby, "test", s, &req(&[3, 7], &[]));
+    // Not the king: refused.
+    assert_eq!(code(&go(&mut king_s)), -1);
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE king_nations SET king_account='test',king_slot=?1 WHERE nation=1",
+            [slot],
+        )
+        .unwrap();
+    king_s.combat.max_weight = u16::MAX;
+    // The catalog resolves the item and one scepter is given and persisted.
+    assert!(lobby.combat.as_ref().unwrap().item(910_074_311).is_some());
+    let r = go(&mut king_s);
+    assert_eq!(code(&r[r.len() - 1..]), 1);
+    let owned = |s: &crate::world_entry::Session| {
+        crate::starter::inventory(&lobby.db.lock().unwrap(), "test", slot)
+            .unwrap()
+            .iter()
+            .filter(|i| i.id == 910_074_311)
+            .map(|i| i.count)
+            .collect::<Vec<_>>()
+            .len()
+            + s.inventory.iter().filter(|i| i.id == 910_074_311).count()
+    };
+    assert_eq!(owned(&king_s), 2);
+    // A second request does not duplicate it.
+    assert_eq!(code(&go(&mut king_s)), -1);
+    assert_eq!(owned(&king_s), 2);
+    // Without a scepter and without a free slot: -2.
+    {
+        let db = lobby.db.lock().unwrap();
+        db.execute("DELETE FROM character_inventory WHERE account='test'", [])
+            .unwrap();
+        for i in 0..28 {
+            db.execute(
+                "INSERT INTO character_inventory VALUES ('test',?1,?2,110110001,100,1)",
+                rusqlite::params![slot, i],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(code(&go(&mut king_s)), -2);
 }
 
 #[test]
@@ -263,4 +341,32 @@ fn schedule_math_and_disabled_cycle() {
         })
         .unwrap();
     assert_eq!(phase, 0);
+}
+
+#[test]
+fn both_homelands_have_an_election_official_and_a_grand_chamberlain() {
+    let text = std::fs::read_to_string("../../data/world-template.json").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let table = &v["payload"]["tables"]["world_spawns"];
+    let col = |name: &str| {
+        table["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c == name)
+            .unwrap()
+    };
+    let (kind, nation, zone) = (col("kind"), col("nation"), col("zone"));
+    for homeland in [1u64, 2] {
+        for npc in [79u64, 80] {
+            assert!(
+                table["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| { r[kind] == npc && r[nation] == homeland && r[zone] == homeland }),
+                "missing NPC type {npc} for nation {homeland}"
+            );
+        }
+    }
 }

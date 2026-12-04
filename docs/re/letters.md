@@ -29,13 +29,19 @@ attachment stays "new" when read until the attachment is taken. Native client te
 an unread letter returns to its sender after a week and is destroyed with its
 attachment a week later; the server applies this lazily on every mailbox request.
 Deliberate choices: a mailbox holds at most 10 unread letters (native text), the whole
-stack in the chosen bag slot is attached, a claimed attachment is listed as a plain
+stack in the chosen bag slot is attached (the native client has no count picker), a claimed attachment is listed as a plain
 letter, a repeated take is refused, and delete is allowed for any own letter.
 
 Persistence: `character_letters` (created by server start and by migration 023).
 Sending removes the item and Noah and inserts the letter in one SQLite transaction;
 taking adds the item/Noah and marks the letter claimed in one transaction after bag
-slot, stack, weight and Noah-limit checks. Recipient deletion removes the mailbox;
+slot, stack, weight and Noah-limit checks. Owner rule (known 1453 behavior refuses the
+whole stack when it does not fit): when the stack does not fully fit, as many units as
+slots, the stack cap and the weight limit allow are taken, the letter keeps the rest
+(updated count, still new; the Noah is paid with the first take) and the server pushes
+a fresh new-letters list after the reply; only when not even one unit fits is the take
+refused. Overweight is never allowed. Whether the native client re-reads the pushed
+list is an in-game check. Recipient deletion removes the mailbox;
 sender deletion clears the return address; rename updates the sender name.
 Only the acting player's own save and session change, so nothing needs the remote
 refresh flags. Not covered: premium 20-letter mailbox, item flags (sealed/rented).

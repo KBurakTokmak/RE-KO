@@ -27,6 +27,8 @@ const COIN_CAP: i64 = 2_100_000_000;
 const NPC_ELECTION: u8 = 79;
 const NPC_TREASURY: u8 = 80;
 const GOLD: u32 = 900_000_000;
+/// The king's scepter (client item table, base 910074000 extension 311).
+const KING_SCEPTER: u32 = 910_074_311;
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("king.sql"))
@@ -927,9 +929,57 @@ fn tax(lobby: &Lobby, account: &str, s: &mut Session, sub: u8, rest: &[u8]) -> V
             p.extend(s.coins.to_le_bytes());
             vec![p]
         }
-        // The king's scepter item is absent from the client item table.
-        (7, []) => vec![code(&[3, 7], -2)],
+        (7, []) => scepter(lobby, &db, account, s),
         _ => Vec::new(),
+    }
+}
+
+/// `78 03 07`: hands the king one scepter. Known 1453 behavior: -1 when one is
+/// already carried, -2 without a free slot, else the item is given. The known
+/// server calls its give routine twice, which is a duplicate-item bug, so one
+/// scepter is given here; overweight also answers -2. Only the bag is checked
+/// (a stored or equipped scepter is not tracked, as on 1453).
+fn scepter(lobby: &Lobby, db: &Connection, account: &str, s: &mut Session) -> Vec<Vec<u8>> {
+    let slot = s.character.slot;
+    let Some(catalog) = lobby.combat.as_ref() else {
+        return vec![code(&[3, 7], -2)];
+    };
+    let Some(durability) = catalog
+        .item(KING_SCEPTER)
+        .map(|(row, _)| crate::combat::integer(row, 19).clamp(0, i32::from(u16::MAX)) as u16)
+    else {
+        return vec![code(&[3, 7], -2)];
+    };
+    let given = db.unchecked_transaction().and_then(|tx| {
+        let before = starter::inventory(&tx, account, slot)?;
+        if before.iter().any(|i| i.id == KING_SCEPTER) {
+            return Ok(Err(-1));
+        }
+        let mut bag = before;
+        let Some(free) = bag.iter().position(|i| i.id == 0) else {
+            return Ok(Err(-2));
+        };
+        bag[free] = starter::Item {
+            id: KING_SCEPTER,
+            durability,
+            count: 1,
+        };
+        if crate::letters::overweight(lobby, s, &bag).unwrap_or(true) {
+            return Ok(Err(-2));
+        }
+        let coins = starter::coins(&tx, account, slot)?;
+        crate::letters::write_bag(&tx, account, slot, &before, &bag, coins)?;
+        tx.commit()?;
+        Ok(Ok((bag, coins)))
+    });
+    match given {
+        Ok(Ok((bag, coins))) => {
+            let mut out = crate::letters::apply(lobby, s, bag, coins);
+            out.push(code(&[3, 7], 1));
+            out
+        }
+        Ok(Err(c)) => vec![code(&[3, 7], c)],
+        Err(_) => vec![code(&[3, 7], -2)],
     }
 }
 
@@ -1001,13 +1051,19 @@ fn event(lobby: &Lobby, account: &str, s: &mut Session, sub: u8, rest: &[u8]) ->
             );
             Vec::new()
         }
-        (3, r) if r.len() > 5 => {
-            let coins = i64::from(u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
-            let Some(name) = short_string(&r[4..]).and_then(name_arg) else {
-                return Vec::new();
+        (3, r) => {
+            // Known 1453 behavior silently ignores amount 0, which leaves the client
+            // without any answer for a mistyped `/Prize <name> <amount>`; every
+            // invalid request is answered -2 here instead.
+            let Some((&[a, b, c, d], tail)) = r.split_first_chunk::<4>() else {
+                return reply(-2);
+            };
+            let coins = i64::from(u32::from_le_bytes([a, b, c, d]));
+            let Some(name) = short_string(tail).and_then(name_arg) else {
+                return reply(-2);
             };
             if coins == 0 {
-                return Vec::new();
+                return reply(-2);
             }
             let target = {
                 let hub = lobby.social.lock().unwrap();

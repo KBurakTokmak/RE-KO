@@ -250,24 +250,33 @@ fn delete(db: &mut Connection, account: &str, slot: u8, ids: &[u32]) -> rusqlite
     Ok(reply(DELETE, &body))
 }
 
-/// Whether the carried weight (unsaturated bag sum, as the trade path computes it)
-/// exceeds the limit.
-fn overweight(lobby: &Lobby, s: &Session, bag: &[starter::Item; 28]) -> anyhow::Result<bool> {
+/// Carried weight in `bag` (unsaturated bag sum, as the trade path computes it)
+/// minus the limit; positive means overweight.
+fn excess_weight(lobby: &Lobby, s: &Session, bag: &[starter::Item; 28]) -> anyhow::Result<i64> {
     let c = lobby
         .combat
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("item catalog unavailable"))?;
-    let mut weight = u64::from(c.calculate(&s.character, &s.progress, &s.equipment)?.weight);
+    let mut weight = i64::from(c.calculate(&s.character, &s.progress, &s.equipment)?.weight);
     for item in bag.iter().filter(|i| i.id != 0) {
         let (row, _) = c
             .item(item.id)
             .ok_or_else(|| anyhow::anyhow!("unknown inventory item"))?;
-        weight += crate::combat::integer(row, 18).max(0) as u64 * u64::from(item.count);
+        weight += i64::from(crate::combat::integer(row, 18).max(0)) * i64::from(item.count);
     }
-    Ok(weight > u64::from(s.combat.max_weight))
+    Ok(weight - i64::from(s.combat.max_weight))
 }
 
-fn write_bag(
+/// Whether the carried weight exceeds the limit.
+pub(crate) fn overweight(
+    lobby: &Lobby,
+    s: &Session,
+    bag: &[starter::Item; 28],
+) -> anyhow::Result<bool> {
+    Ok(excess_weight(lobby, s, bag)? > 0)
+}
+
+pub(crate) fn write_bag(
     tx: &Transaction,
     account: &str,
     slot: u8,
@@ -304,7 +313,7 @@ fn write_bag(
 
 /// Commits the new bag and wallet to the session and returns the packets that
 /// bring the client in line.
-fn apply(
+pub(crate) fn apply(
     lobby: &Lobby,
     session: &mut Session,
     bag: [starter::Item; 28],
@@ -336,26 +345,43 @@ fn apply(
     out
 }
 
-/// Places the attachment in one slot: onto a matching stack when the item stacks,
-/// otherwise into the first free slot.
-fn place(bag: &mut [starter::Item; 28], item: starter::Item, stackable: bool, limit: u16) -> bool {
-    if stackable
-        && let Some(held) = bag.iter_mut().find(|i| {
-            i.id == item.id
-                && i.durability == item.durability
-                && u32::from(i.count) + u32::from(item.count) <= u32::from(limit)
-        })
-    {
-        held.count += item.count;
-        return true;
-    }
-    match bag.iter().position(|i| i.id == 0) {
-        Some(free) => {
-            bag[free] = item;
-            true
+/// Places as much of the attachment as fits (`room` is the most units the weight
+/// limit allows): onto matching stacks first, then into free slots, at most
+/// `limit` per stack. Returns the units placed.
+fn place(
+    bag: &mut [starter::Item; 28],
+    item: starter::Item,
+    stackable: bool,
+    limit: u16,
+    room: u32,
+) -> u16 {
+    let mut left = u32::from(item.count).min(room);
+    let mut placed = 0u32;
+    if stackable {
+        for held in bag
+            .iter_mut()
+            .filter(|i| i.id == item.id && i.durability == item.durability && i.count < limit)
+        {
+            let add = left.min(u32::from(limit - held.count));
+            held.count += add as u16;
+            left -= add;
+            placed += add;
         }
-        None => false,
     }
+    let per_slot = if stackable { u32::from(limit) } else { 1 };
+    while left > 0 {
+        let Some(free) = bag.iter().position(|i| i.id == 0) else {
+            break;
+        };
+        let add = left.min(per_slot);
+        bag[free] = starter::Item {
+            count: add as u16,
+            ..item
+        };
+        left -= add;
+        placed += add;
+    }
+    placed as u16
 }
 
 fn take(
@@ -390,37 +416,66 @@ fn take(
     let before = starter::inventory(&tx, account, slot)?;
     let wallet_before = starter::coins(&tx, account, slot)?;
     let mut bag = before;
+    let mut remaining = 0u16;
     if item.id != 0 {
         let catalog = lobby
             .combat
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("item catalog unavailable"))?;
         let stackable = trade::tradable(catalog, item.id)?;
-        anyhow::ensure!(
-            place(
-                &mut bag,
-                item,
-                stackable,
-                trade::stack_limit(catalog, item.id)
-            ),
-            "bag is full"
+        // Known 1453 behavior refuses the whole stack when it does not fit. Owner
+        // rule: take as many units as fit (slots, stack cap and weight) and leave the
+        // rest in the letter; refuse only when not even one unit fits.
+        let unit = i64::from(
+            crate::combat::integer(
+                catalog
+                    .item(item.id)
+                    .ok_or_else(|| anyhow::anyhow!("unknown letter item"))?
+                    .0,
+                18,
+            )
+            .max(0),
         );
+        let slack = -excess_weight(lobby, session, &bag)?;
+        let room = if unit == 0 {
+            u32::MAX
+        } else {
+            u32::try_from((slack / unit).max(0)).unwrap_or(u32::MAX)
+        };
+        let placed = place(
+            &mut bag,
+            item,
+            stackable,
+            trade::stack_limit(catalog, item.id),
+            room,
+        );
+        anyhow::ensure!(placed > 0, "nothing fits");
         anyhow::ensure!(!overweight(lobby, session, &bag)?, "weight limit exceeded");
+        remaining = item.count - placed;
     }
     let total = wallet_before
         .checked_add(coins)
         .filter(|n| *n <= trade::COIN_MAX)
         .ok_or_else(|| anyhow::anyhow!("Noah limit exceeded"))?;
     write_bag(&tx, account, slot, &before, &bag, total)?;
+    // A partial take keeps the letter open with the remaining count (the Noah, if
+    // any, is paid with the first take); a complete take claims it.
     let changed = tx.execute(
-        "UPDATE character_letters SET claimed=1,status=2,read_at=coalesce(read_at,?4)
-         WHERE id=?1 AND account=?2 AND slot=?3 AND claimed=0",
-        params![id, account, slot, at],
+        "UPDATE character_letters SET claimed=(?5=0),status=CASE WHEN ?5=0 THEN 2 ELSE status END,
+            item_count=?5, coins=CASE WHEN ?5=0 THEN coins ELSE 0 END,
+            read_at=coalesce(read_at,?4)
+         WHERE id=?1 AND account=?2 AND slot=?3 AND claimed=0 AND item_count=?6",
+        params![id, account, slot, at, remaining, item.count],
     )?;
     anyhow::ensure!(changed == 1, "already taken");
     tx.commit()?;
     drop(db);
-    Ok(apply(lobby, session, bag, total))
+    let mut out = apply(lobby, session, bag, total);
+    if remaining > 0 {
+        // Keep the client's letter view in line with the remaining count.
+        out.push(list(&mut lobby.db.lock().unwrap(), account, slot, LIST)?);
+    }
+    Ok(out)
 }
 
 struct Outgoing<'a> {

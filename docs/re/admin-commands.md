@@ -31,6 +31,7 @@ the same text is sent as ordinary chat. Details and evidence are in
 | `op king advance` | `op king advance [karus\|elmorad]` | Skip to the next phase: pre-election, election, then the count and coronation |
 | `op king stop` | `op king stop [karus\|elmorad]` | Cancel the election and clear lists; the king stays |
 | `op king crown` / `dethrone` | `op king crown <karus\|elmorad> <name>`, `op king dethrone <nation>` | Appoint a same-nation character, or remove the king |
+| `/Prize` (player, king) | `/Prize <User ID> <Amount of Coins>` | Native king chat command; prize from the treasury to an online same-nation player; invalid requests are answered -2 (see [king](king.md)) |
 | `op king fund` | `op king fund <karus\|elmorad> <coins>` | Administrative grant to the national treasury (king events cost treasury coins) |
 | `op event result` | `op event result karus\|elmorad\|draw` | Decide the running war |
 | `op event result bdw` | `op event result bdw <room> karus\|elmorad\|draw` | Decide one Border Defence War room (`op event status` lists rooms) |

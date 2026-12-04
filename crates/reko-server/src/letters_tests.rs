@@ -430,3 +430,96 @@ fn attachments_move_in_one_transaction_and_are_claimed_once() {
         1_000_250
     );
 }
+
+#[test]
+fn heavy_stack_is_taken_in_parts_and_the_rest_stays_in_the_letter() {
+    let Some((lobby, mut a)) = crate::world_service_tests::setup() else {
+        return;
+    };
+    let c = lobby.combat.as_ref().unwrap();
+    // A light stackable item: unit weight 1..=5.
+    let (stack, unit) = c
+        .item_ids()
+        .filter(|id| *id < ITEM_GOLD && matches!(trade::tradable(c, *id), Ok(true)))
+        .filter(|id| trade::stack_limit(c, *id) == 9999)
+        .map(|id| {
+            (
+                id,
+                i64::from(crate::combat::integer(c.item(id).unwrap().0, 18)),
+            )
+        })
+        .find(|(_, w)| (1..=5).contains(w))
+        .unwrap();
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO character_letters(account,slot,sender,subject,body,item_id,item_count,item_durability,coins,sent_at)
+             VALUES ('test',0,'Peer',x'73',x'74',?1,100,100,50,?2)",
+            params![stack, now()],
+        )
+        .unwrap();
+    let id = first_id(&lobby.db.lock().unwrap());
+    let mut take = vec![0x6a, 6, GET_ITEM];
+    take.extend(id.to_le_bytes());
+    let go = |s: &mut Session| process(&lobby, "test", s, &take);
+    let remaining = || -> (u16, u32, bool) {
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT item_count,coins,claimed FROM character_letters WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let carried = |s: &Session| -> u32 {
+        s.inventory
+            .iter()
+            .filter(|i| i.id == stack)
+            .map(|i| u32::from(i.count))
+            .sum()
+    };
+    // Room for three units and a fraction: three are given, the rest stays.
+    a.combat.max_weight = 0;
+    let base = excess_weight(&lobby, &a, &a.inventory).unwrap();
+    a.combat.max_weight = (base + 3 * unit + unit / 2) as u16;
+    let coins = a.coins;
+    let out = go(&mut a);
+    assert_eq!(code(&out, GET_ITEM), 1);
+    assert_eq!(carried(&a), 3);
+    assert!(!overweight(&lobby, &a, &a.inventory).unwrap());
+    assert_eq!(remaining(), (97, 0, false));
+    assert_eq!(a.coins, coins + 50);
+    // The view is refreshed with the remaining count.
+    let list = out.iter().find(|r| r[..3] == [0x6a, 6, LIST]).unwrap();
+    assert!(list.windows(2).any(|w| w == 97u16.to_le_bytes()));
+    // Not even one more unit fits: refused and unchanged.
+    a.combat.max_weight = (base + 3 * unit + unit / 2) as u16;
+    assert_eq!(code(&go(&mut a), GET_ITEM), FAILED);
+    assert_eq!(carried(&a), 3);
+    assert_eq!(remaining(), (97, 0, false));
+    // With room for everything the rest is taken, the letter is claimed, and the
+    // Noah is not paid twice.
+    a.combat.max_weight = u16::MAX;
+    assert_eq!(code(&go(&mut a), GET_ITEM), 1);
+    assert_eq!(carried(&a), 100);
+    assert_eq!(remaining(), (0, 0, true));
+    assert_eq!(a.coins, coins + 50);
+    assert_eq!(code(&go(&mut a), GET_ITEM), FAILED);
+    assert_eq!(carried(&a), 100);
+    let saved: u32 = lobby
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT sum(count) FROM character_inventory WHERE account='test' AND item_id=?1",
+            [stack],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, 100);
+}

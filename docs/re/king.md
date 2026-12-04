@@ -45,8 +45,15 @@ at once without announcements. Reminder announcements every 30 minutes are not s
 King only (others get -1). `03` rate lookup -> `1 <u8 rate>`; `04 <rate 0-10>` set
 -> `78 03 04 1 rate nation` to the king and nation players in their homeland
 (the client stores rate+10 as the zone tariff); `02` collect -> `1 <u32 balance>
-<u32 collected>`; `05` tribute -> always 0 (no source); `07` scepter -> -2
-(the item is not in the client item table).
+<u32 collected>`; `05` tribute -> always 0 (no source); `07` scepter: -1 when a scepter is
+already carried, -2 without a free bag slot (RE-KO also when it would be
+overweight), else one scepter (item 910074311, "King's Sceptor" in the client
+item table) is added to the bag and the bag is refreshed, then `1`. The known
+server calls its give routine twice, a duplicate-item bug, so one is given.
+Only the bag is checked, and nothing removes the scepter when a crown is lost
+(the known server does not either). Both homelands have a Grand Chamberlain
+(El Morad "Laisa", Karus "Rina") and an Election Official, as in the native
+NPC table; the Karus pair stands in Luferson Castle.
 
 The rate is the surcharge percent on shop purchases in the nation homeland
 zone (raw zone tariff 10+rate, default 0 = neutral). It rides the existing
@@ -60,10 +67,14 @@ The treasury has no other income; operators can `op king fund`.
 `01 <1-3>` Noah event (50M x n), `02 <10|30|50>` experience event (30M x n):
 30 minutes, +percent to monster experience and Noah pickups of that nation;
 `03 <u32 coins><len,name>` prize from the treasury to an online same-nation
-player (-2 unknown, -3 wallet cap, -4 treasury short); `05 <1 clear|2 rain|3
+player (-2 invalid: amount 0, short packet, unknown, offline or other-nation
+name; -3 wallet cap, -4 treasury short; the known server ignores amount 0
+silently, RE-KO answers -2 so the client always reacts). Native syntax from the
+client help text: `/Prize <User ID> <Amount of Coins>` (name first, then
+coins; a bare `/Prize 5` sends amount 0 and name "5"); `05 <1 clear|2 rain|3
 snow><1-100>` costs 100,000 and sets the shared sky until the next hourly roll
 (1453: 5 minutes; no clear-day rule); `06 <len,text>` royal order to the
-nation (`78 04 06 1 <len,text>`). Shortage is -3 (-4 for prize). The
+nation (`78 04 06 1 <len,text>`). Shortage is -3 (-4 for prize); the client has a "not enough coins in the National Treasury" text, the exact code-to-text mapping is an in-game check. The
 fugitive event (04) has no known behavior and is ignored.
 
 ## Not implemented / unreachable
