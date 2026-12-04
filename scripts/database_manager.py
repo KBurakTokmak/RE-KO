@@ -511,6 +511,16 @@ def armour_set_bonuses(db, template):
         db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SET_ITEM',?,?)",
                    (row[0], json.dumps(dict(zip(data.SET_COLUMNS, row[1:])), sort_keys=True)))
 
+def monster_evasion(db, historical, template):
+    """Known 1453 monster evasion rates (K_MONSTER sEvadeRate) for player hit/miss rolls."""
+    spec = importlib.util.spec_from_file_location('monster_evade_data', Path(__file__).with_name('monster_evade_data.py'))
+    data = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(data)
+    for sid, evade in data.MONSTER_EVADE.items():
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('MONSTER_EVADE',?,?)",
+                   (sid, json.dumps({'evade': evade}, sort_keys=True)))
+
+
 LETTERS_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "letters.sql"
 
 
@@ -536,7 +546,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x),
               ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x),
               ('021-patrol-routes', patrol_routes),
-              ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters))
+              ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters),
+              ('024-monster-evasion', monster_evasion))
 
 
 def migrate_content(db, template=None):

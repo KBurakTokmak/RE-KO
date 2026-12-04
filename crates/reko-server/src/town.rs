@@ -230,6 +230,8 @@ pub(crate) async fn respawn(
     for packet in crate::utility::buff_restore_packets(s, skills::now_ms()) {
         super::send_response(sock, peer, &None, &packet, "RESPAWN_BUFF_RESTORE").await;
     }
+    let detect = crate::magic::detection_packet(lobby, s, skills::now_ms());
+    super::send_response(sock, peer, &None, &detect, "RESPAWN_STEALTH_DETECT").await;
     s.entity_region = None;
     crate::population::refresh(sock, peer, lobby, s).await;
     crate::social::refresh_region(lobby, account, s);

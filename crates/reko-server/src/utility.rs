@@ -48,6 +48,8 @@ pub(crate) async fn restore_after_zone(
     if s.skills.buffs.get(&91).is_some_and(|b| now < b.until) {
         crate::magic::visibility(lobby, s, true);
     }
+    let detect = crate::magic::detection_packet(lobby, s, now);
+    super::send_response(sock, peer, &None, &detect, "ZONE_STEALTH_DETECT").await;
 }
 
 pub(crate) fn refresh(

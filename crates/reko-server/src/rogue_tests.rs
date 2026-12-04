@@ -1016,3 +1016,57 @@ async fn targets_regenerate_clamp_and_respawn_after_death() {
     assert_eq!(&events[1].packet[..2], &[0x0a, 1]);
     assert_eq!(hp(&lobby), 25000);
 }
+
+#[tokio::test]
+async fn basic_r_rejects_reported_intervals_below_the_weapon_delay() {
+    let Some((lobby, mut s, mut socket, _client, peer)) = setup().await else {
+        return;
+    };
+    s.combat.weapon_kind = 11;
+    s.combat.range = 1.0;
+    s.position.x = 3259;
+    s.position.z = 4022;
+    let health = || {
+        let p = lobby.monsters.as_ref().unwrap().health(10000, 21).unwrap();
+        u32::from_le_bytes(p[8..12].try_into().unwrap())
+    };
+    let before = health();
+    let mut session = Some(s);
+    let account = Some("admin");
+    // 0.1 s against a 1.1 s weapon delay is a forged interval (known 1453 drop).
+    let forged = [0x08, 1, 1, 0x10, 0x27, 10, 0, 9, 0];
+    crate::handle_game_payload_inner(&mut socket, peer, &forged, &lobby, account, &mut session)
+        .await;
+    assert_eq!(health(), before);
+    assert_eq!(session.as_ref().unwrap().next_attack, 0);
+    let honest = [0x08, 1, 1, 0x10, 0x27, 0x77, 0, 9, 0];
+    crate::handle_game_payload_inner(&mut socket, peer, &honest, &lobby, account, &mut session)
+        .await;
+    assert!(health() < before);
+}
+
+#[tokio::test]
+async fn detection_packet_follows_the_active_eyes_buff() {
+    let Some((lobby, mut s, _socket, _client, _peer)) = setup().await else {
+        return;
+    };
+    let now = skills::now_ms();
+    assert_eq!(magic::detection_packet(&lobby, &s, now), [0x42, 0, 0, 0]);
+    s.skills.buffs.insert(
+        92,
+        skills::Buff {
+            skill: 108715,
+            until: now + 50_000,
+        },
+    );
+    let packet = magic::detection_packet(&lobby, &s, now);
+    assert_eq!(&packet[..2], &[0x42, 1]);
+    assert!(u16::from_le_bytes([packet[2], packet[3]]) >= 1);
+    // An expired buff or a cleared zone state resets detection.
+    assert_eq!(
+        magic::detection_packet(&lobby, &s, now + 60_000),
+        [0x42, 0, 0, 0]
+    );
+    crate::travel::clear_zone_effects(&mut s.skills, lobby.skills.as_ref());
+    assert_eq!(magic::detection_packet(&lobby, &s, now), [0x42, 0, 0, 0]);
+}

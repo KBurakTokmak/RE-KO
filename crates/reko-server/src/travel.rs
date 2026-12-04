@@ -349,6 +349,15 @@ pub(crate) fn begin(lobby: &Lobby, s: &mut Session, position: movement::Position
     }
     s.suppression_notice = None;
     if !same_zone {
+        // Known 1453 `CheckExpiredType9Skills(force)`: leaving the zone ends
+        // stealth for everyone still watching.
+        if s.skills
+            .buffs
+            .get(&91)
+            .is_some_and(|b| skills::now_ms() < b.until)
+        {
+            crate::magic::visibility(lobby, s, false);
+        }
         clear_zone_effects(&mut s.skills, lobby.skills.as_ref());
     }
     if !same_zone

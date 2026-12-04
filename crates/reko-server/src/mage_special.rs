@@ -641,7 +641,7 @@ mod tests {
         let before = hp();
         let mut attack = vec![8, 1, 0];
         attack.extend(10000u16.to_le_bytes());
-        attack.extend([0; 4]);
+        attack.extend([110, 0, 0, 0]);
         crate::handle_game_payload(&mut sock, peer, &attack, &lobby, account, &mut world).await;
         assert_eq!(hp(), before);
         assert_eq!(world.as_ref().unwrap().next_attack, 0);

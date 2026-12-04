@@ -706,6 +706,7 @@ mod tests {
             armed: Mutex::new(std::collections::HashSet::new()),
             restricted: std::sync::atomic::AtomicUsize::new(0),
             siege_registered: Mutex::new(None),
+            evade: Mutex::new(HashMap::new()),
         };
         let attack = || Attack {
             position: Position {
@@ -750,6 +751,92 @@ mod tests {
                     "out-of-range attack must not spend resources"
                 ))
                 .is_err()
+        );
+    }
+    #[test]
+    fn basic_hits_roll_hit_rate_against_known_monster_evasion() {
+        let Some((_lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        let game = reko_common::game_dir();
+        let world = World::load(&game).unwrap();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        let mut definition = crate::population::load(&db, &game).unwrap().remove(0);
+        definition.appearance = 1701;
+        definition.size = 100;
+        definition.hp = 30_000_000;
+        definition.prototype = 4242;
+        definition.position = Position {
+            zone: 21,
+            x: 3250,
+            z: 4000,
+            y: 0,
+        };
+        s.position = definition.position;
+        let target = world.summon(definition, &Default::default()).unwrap();
+        let attack = |position| Attack {
+            position,
+            range: 1.0,
+            attack: 0,
+            percent: 100,
+            extra: 1,
+            skill: false,
+            drain_percent: 0,
+            arrow: false,
+            penetrate: false,
+            magic: None,
+        };
+        let misses = |s: &crate::world_entry::Session| {
+            (0..400)
+                .filter(|_| {
+                    world
+                        .hit_session_owned(target, attack(s.position), s, true, || Ok(()))
+                        .unwrap()
+                        .damage
+                        == 0
+                })
+                .count()
+        };
+        // No evasion data: basic hits never miss.
+        s.combat.hit_rate = 1.0;
+        assert_eq!(misses(&s), 0);
+        // Hit rate 1 against evasion 1000 is the 50% floor tier.
+        world.evade.lock().unwrap().insert(4242, 1000.0);
+        let floor = misses(&s);
+        assert!((120..=280).contains(&floor), "{floor}");
+        // A far higher hit rate rarely misses (2%).
+        s.combat.hit_rate = 10_000.0;
+        assert!(misses(&s) < 40);
+        // Concentration never misses.
+        s.combat.hit_rate = 1.0;
+        s.skills.buffs.insert(
+            9,
+            crate::skills::Buff {
+                skill: 108775,
+                until: crate::skills::now_ms() + 60000,
+            },
+        );
+        assert_eq!(misses(&s), 0);
+        // Illusion scales the accuracy down but still hits some.
+        s.skills.buffs.insert(
+            9,
+            crate::skills::Buff {
+                skill: 108630,
+                until: crate::skills::now_ms() + 60000,
+            },
+        );
+        assert!(misses(&s) > 120);
+        // Skills (non-basic) are unaffected.
+        s.skills.buffs.clear();
+        let mut skill = attack(s.position);
+        skill.skill = true;
+        assert!(
+            world
+                .hit_session_owned(target, skill, &s, false, || Ok(()))
+                .unwrap()
+                .damage
+                > 0
         );
     }
     #[test]
@@ -1183,6 +1270,8 @@ pub(crate) struct World {
     restricted: std::sync::atomic::AtomicUsize,
     /// Clans registered for the running siege; `None` means no registration rule.
     siege_registered: Mutex<Option<Vec<u16>>>,
+    /// Known 1453 monster evasion by prototype (`MONSTER_EVADE` rules).
+    evade: Mutex<HashMap<u16, f32>>,
 }
 
 #[derive(Debug)]
@@ -1255,6 +1344,16 @@ impl World {
         db: &rusqlite::Connection,
         catalog: Option<&crate::skills::Catalog>,
     ) -> anyhow::Result<()> {
+        // Optional rule set from migration 024; without it player hits never miss monsters.
+        if let Ok(mut q) = db.prepare(
+            "SELECT rule_id,CAST(json_extract(data,'$.evade') AS INTEGER) FROM world_reference_rules WHERE table_name='MONSTER_EVADE'",
+        ) && let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, u16>(0)?, r.get::<_, u32>(1)?)))
+        {
+            *self.evade.lock().unwrap() = rows
+                .flatten()
+                .map(|(id, evade)| (id, evade as f32))
+                .collect();
+        }
         self.ai.lock().unwrap().load(db, catalog)
     }
     pub fn observe(&self, s: &crate::world_entry::Session, now: u64) {
@@ -1547,6 +1646,7 @@ impl World {
             armed: Mutex::new(std::collections::HashSet::new()),
             restricted: std::sync::atomic::AtomicUsize::new(0),
             siege_registered: Mutex::new(None),
+            evade: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2062,7 +2162,7 @@ impl World {
         owner: Option<&str>,
         pay: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Hit, &'static str> {
-        self.hit_with_body(id, attack, owner, pay, None, None, [0; 4])
+        self.hit_with_body(id, attack, owner, pay, None, None, [0; 4], None)
     }
     /// Like `hit_owned`, adding the attacker's equipped elemental bonus damage.
     pub(crate) fn hit_owned_elemental(
@@ -2073,7 +2173,7 @@ impl World {
         elemental: [u16; 4],
         pay: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Hit, &'static str> {
-        self.hit_with_body(id, attack, owner, pay, None, None, elemental)
+        self.hit_with_body(id, attack, owner, pay, None, None, elemental, None)
     }
     #[cfg(test)]
     pub(crate) fn hit_basic_owned(
@@ -2084,7 +2184,16 @@ impl World {
         race: u8,
         pay: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Hit, &'static str> {
-        self.hit_with_body(id, attack, owner, pay, Some((race, None)), None, [0; 4])
+        self.hit_with_body(
+            id,
+            attack,
+            owner,
+            pay,
+            Some((race, None)),
+            None,
+            [0; 4],
+            None,
+        )
     }
     pub(crate) fn hit_session_owned(
         &self,
@@ -2106,6 +2215,7 @@ impl World {
             },
             Some(&s.movement),
             s.combat.elemental,
+            basic.then(|| crate::pvp::basic_accuracy(s)),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -2118,6 +2228,7 @@ impl World {
         race: Option<(u8, Option<u32>)>,
         motion: Option<&crate::movement::Validator>,
         elemental: [u16; 4],
+        accuracy: Option<f32>,
     ) -> Result<Hit, &'static str> {
         let Attack {
             position,
@@ -2192,6 +2303,22 @@ impl World {
             return Err("The target is too far away.");
         }
         pay()?;
+        // Known 1453 `Unit::GetDamage`: a basic hit rolls the attacker's hit rate
+        // against the monster's evasion; a miss deals nothing. Monsters without
+        // evasion data keep always hitting.
+        if let Some(numerator) = accuracy
+            && let Some(prototype) = mob.definition.as_ref().map(|d| d.prototype)
+            && let Some(&evade) = self.evade.lock().unwrap().get(&prototype)
+        {
+            let mut seed = random;
+            if !crate::pvp::hit_rate_tier(numerator / evade.max(0.001), &mut seed) {
+                return Ok(Hit {
+                    damage: 0,
+                    dead: false,
+                    wear: 0,
+                });
+            }
+        }
         let amount = if drain_percent > 0 {
             ((u64::from(mob.hp) * u64::from(drain_percent) / 100) as u32).max(1)
         } else {

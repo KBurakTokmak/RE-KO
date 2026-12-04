@@ -162,6 +162,7 @@ fn apply(
         for pkt in utility::buff_restore_packets(&dead_player.s, skills::now_ms()) {
             hub.send(target, pkt);
         }
+        hub.send(target, vec![0x42, 0, 0, 0]);
         let mut effect = skills::effect(spell.id, s.player_id);
         effect[8..10].copy_from_slice(&target.to_le_bytes());
         effect[12..14].copy_from_slice(&1u16.to_le_bytes());

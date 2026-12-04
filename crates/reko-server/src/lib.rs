@@ -925,6 +925,14 @@ async fn handle_game_payload_inner(
                 magic::visibility(lobby, session, true);
             }
             if first_entry {
+                send_response(
+                    sock,
+                    peer,
+                    &None,
+                    &magic::detection_packet(lobby, session, now),
+                    "STEALTH_DETECT_ON_ENTRY",
+                )
+                .await;
                 environment::sync(sock, peer, lobby, session, true, chrono::Local::now).await;
                 population::refresh(sock, peer, lobby, session).await;
             }
@@ -1029,6 +1037,17 @@ async fn handle_game_payload_inner(
                 admin::is_admin(&lobby.db.lock().unwrap(), account, session.character.slot)
                     .unwrap_or(false)
             });
+            let reported_delay = u16::from_le_bytes([payload[5], payload[6]]);
+            // Known 1453 `CUser::Attack` drops requests reporting an attack interval
+            // below the weapon delay (+0.1 s the native client adds; empty-handed
+            // minimum 1 s). The native client reports the table interval scaled by
+            // the item's interval percentage, which is not modelled, so accept
+            // anything within 80% of the current delay. The reported distance is
+            // not enforced: it is a surface distance (see the R attack notes).
+            if u64::from(reported_delay) * 50 < session.combat.delay_ms * 4 {
+                tracing::info!(%peer, reported_delay, "attack interval below weapon delay");
+                return;
+            }
             let mut result = 0;
             if now >= session.next_attack
                 && !session.skills.buffs.get(&20).is_some_and(|b| {
@@ -1059,6 +1078,24 @@ async fn handle_game_payload_inner(
                     penetrate: false,
                     magic: None,
                 };
+                // Known 1453 `CUser::Attack` drops stealth on every processed attack,
+                // hit or miss, before the target is resolved.
+                if let Some(account) = account {
+                    match magic::remove_stealth(lobby, account, session, false) {
+                        Ok(true) => {
+                            send_response(
+                                sock,
+                                peer,
+                                &None,
+                                &[0x31, 5, 91],
+                                "STEALTH_BROKEN_ON_ATTACK",
+                            )
+                            .await
+                        }
+                        Err(error) => tracing::error!(%peer,%error,"stealth break failed"),
+                        _ => {}
+                    }
+                }
                 let hit_outcome = if pvp::is_player_id(target) {
                     if let Some(account) = account {
                         pvp::hit_player(lobby, account, session, target, attack, true, None, || {
@@ -1077,7 +1114,14 @@ async fn handle_game_payload_inner(
                 };
                 match hit_outcome {
                     Ok((damage, dead, wear)) => {
-                        result = if dead { 2 } else { 1 };
+                        // Known 1453: a missed hit (no damage) reports ATTACK_FAIL.
+                        result = if dead {
+                            2
+                        } else if damage > 0 {
+                            1
+                        } else {
+                            0
+                        };
                         session.next_attack = now + session.combat.delay_ms;
                         // Known 1453 behavior: wear by the calculated damage, so
                         // a killing blow wears fully. Admin one-shot damage keeps
@@ -1106,20 +1150,6 @@ async fn handle_game_payload_inner(
                                 &[(target, damage)],
                             )
                             .await;
-                            match magic::remove_stealth(lobby, account, session, false) {
-                                Ok(true) => {
-                                    send_response(
-                                        sock,
-                                        peer,
-                                        &None,
-                                        &[0x31, 5, 91],
-                                        "STEALTH_BROKEN_ON_ATTACK",
-                                    )
-                                    .await
-                                }
-                                Err(error) => tracing::error!(%peer,%error,"stealth break failed"),
-                                _ => {}
-                            }
                         }
                         tracing::info!(%peer,target,damage,"normal attack applied");
                     }
@@ -2403,7 +2433,7 @@ mod tests {
             let p = monsters.health(id, 21).unwrap();
             u32::from_le_bytes(p[8..12].try_into().unwrap())
         };
-        let request = [8, 1, 0, 0xe0, 0x2e, 0, 0, 0, 0];
+        let request = [8, 1, 0, 0xe0, 0x2e, 110, 0, 0, 0];
         handle_game_payload(&mut socket, peer, &request, &lobby, account, &mut world).await;
         assert_eq!(hp(12000), 45000);
         handle_game_payload(&mut socket, peer, &request, &lobby, account, &mut world).await;
@@ -2433,7 +2463,7 @@ mod tests {
         handle_game_payload(
             &mut socket,
             peer,
-            &[8, 1, 0, 0x10, 0x27, 0, 0, 0, 0],
+            &[8, 1, 0, 0x10, 0x27, 110, 0, 0, 0],
             &lobby,
             account,
             &mut world,
@@ -2448,7 +2478,7 @@ mod tests {
         handle_game_payload(
             &mut socket,
             peer,
-            &[8, 1, 0, 0x10, 0x27, 0, 0, 0, 0],
+            &[8, 1, 0, 0x10, 0x27, 110, 0, 0, 0],
             &lobby,
             account,
             &mut world,
@@ -2740,6 +2770,7 @@ mod tests {
         assert_eq!(receive(&mut client).await, [0x5e, 1, 1, 0, 1, 10, 0]);
         assert_eq!(receive(&mut client).await, [0x64, 1, 1, 0, 0xf4, 1, 2]);
         assert_eq!(receive(&mut client).await, [0x64, 9, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(receive(&mut client).await, [0x42, 0, 0, 0]);
         let time = receive(&mut client).await;
         assert_eq!((time[0], time.len()), (0x13, 11));
         let weather = receive(&mut client).await;

@@ -33,6 +33,25 @@ pub(crate) fn visibility(lobby: &Lobby, session: &Session, invisible: bool) {
     }
 }
 
+/// Known 1453 `WIZ_STEALTH`: tells the client the radius within which it sees
+/// stealthed enemies (Cat's / Lupine Eyes), or `[0x42, 0, 0, 0]` when none is
+/// active. Sent on world entry, zone change and respawn (`InitializeStealth`),
+/// because detection is client-side state that those transitions must reset.
+pub(crate) fn detection_packet(lobby: &Lobby, session: &Session, now: u64) -> Vec<u8> {
+    let Some(buff) = session.skills.buffs.get(&92).filter(|b| now < b.until) else {
+        return vec![0x42, 0, 0, 0];
+    };
+    let radius = lobby
+        .skills
+        .as_ref()
+        .and_then(|c| c.effects.get(&(9, buff.skill)))
+        .map_or(25, |r| combat::integer(r, 8))
+        .clamp(1, 200) as u16;
+    let mut packet = vec![0x42, 1];
+    packet.extend(radius.to_le_bytes());
+    packet
+}
+
 pub(crate) fn remove_stealth(
     lobby: &Lobby,
     account: &str,

@@ -450,7 +450,22 @@ pub(crate) fn area_targets(
         .collect()
 }
 
-fn hit_rate_tier(ratio: f32, seed: &mut u64) -> bool {
+/// Accuracy numerator of a basic (R) attack: Concentration never misses
+/// (`INFINITY`) and Illusion scales the hit rate to 30%.
+pub(crate) fn basic_accuracy(caster: &Session) -> f32 {
+    let now = skills::now_ms();
+    match caster.skills.buffs.get(&9).filter(|b| now < b.until) {
+        Some(b) if matches!(b.skill, 108775 | 208775) => f32::INFINITY,
+        Some(b) if matches!(b.skill, 108630 | 208630) => caster.combat.hit_rate * 0.30,
+        _ => caster.combat.hit_rate,
+    }
+}
+
+/// Known 1453 `Unit::GetHitRate`: whether a roll at this hit/evasion ratio lands.
+pub(crate) fn hit_rate_tier(ratio: f32, seed: &mut u64) -> bool {
+    if ratio.is_infinite() {
+        return true;
+    }
     let success = if ratio >= 5.0 {
         9800
     } else if ratio >= 3.0 {
@@ -1128,7 +1143,9 @@ fn apply_curse(
             until: now + duration_ms,
         },
     );
-    let stealth_broken = category == 26 && next.buffs.remove(&91).is_some();
+    // Source Marking, and the area selection of Smoke Screen (known 1453 area
+    // Type 4 casts strip enemy-nation stealth), expose the target.
+    let stealth_broken = matches!(category, 20 | 26) && next.buffs.remove(&91).is_some();
     let stats = utility::effective(
         &victim.s,
         &next,

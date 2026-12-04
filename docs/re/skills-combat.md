@@ -633,6 +633,33 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   20, moral 12), `Wild Advent` (`WarpType 25`), `Blinding` / `Blinding Strafe`
   (cat 21), `Ice Shot` (Cold-resist slow), and `Lightning Shot` (3s stun) are
   enforced.
+  Stealth detection is client-side in known 1453 behavior: the server only
+  sends `WIZ_STEALTH (0x42)` (`[1, radius]` for Cat's / Lupine Eyes, `[0, 0, 0]`
+  to reset) and the native client reveals stealthed enemies itself. The server
+  therefore re-sends the state on first world entry, after a zone change and on
+  respawn or resurrection (`magic::detection_packet`), broadcasts the
+  invisibility reset when a zone change ends Stealth, and strips stealth from
+  players caught by Smoke Screen (area Type 4 casts do this to enemy players).
+  A basic attack drops the attacker's stealth before the target is resolved,
+  hit or miss. Not done: priest area curses do not strip stealth, Secrecy
+  (Type 9 state 5, party hide) has no handler in the known server, and
+  stealthed players are not marked for observers entering range later (the
+  known server does not either).
+- **Attack timing and hit rolls:** A basic attack reporting an interval below
+  80% of the current weapon delay is dropped silently (known 1453 requires the
+  table delay + 0.1 s; the native client reports the table interval scaled by
+  the item's interval percentage, which is not modelled, hence the tolerance).
+  The reported distance stays unenforced (surface distance, see above).
+  Basic hits roll the attacker's hit rate against the target's evasion with
+  the `GetHitRate` tiers (players: combat stats; monsters: known 1453
+  `sEvadeRate`, migration 024 `MONSTER_EVADE`; monsters without data never
+  miss). A miss reports `ATTACK_FAIL` (0) and deals no damage or wear.
+  Concentration never misses; Illusion scales accuracy to 30%. Skill hits
+  (Type 1/2 relative `HitRate`, `bHitType`) still always land, and great
+  success does not raise basic damage in PvP/PvE (known server only raises
+  great-success damage for NPC attackers). Cast timing: the 1453 server does
+  not validate cast duration; the Rust server keeps its bounded pending-cast
+  tickets and does not add cancellation rules the native client cannot meet.
 - **Mage:** Staff `[1, 3]` skills enforce the 700ms 1453 request interval;
   `Instantly Magic` (cat 23) skips both cast time and cooldown on the next
   spell; `Fire` / `Static Thorn` (`direct=8`) absorb HP on player hits; Mage 75
