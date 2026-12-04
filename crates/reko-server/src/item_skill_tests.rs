@@ -516,3 +516,34 @@ async fn laying_on_of_hands_heals_a_friendly_player_from_the_item() {
     // No second item: refused, the patient is unchanged.
     assert!(failed(&cast(&mut f, 490030, ally.player_id, 3).await));
 }
+
+#[tokio::test]
+async fn single_target_items_on_a_dead_enemy_player_keep_the_item() {
+    let Some(mut f) = fixture().await else {
+        return;
+    };
+    // Arena fighting pit: enemy players are hostile there.
+    f.session.position.zone = 48;
+    f.session.position.x = 1900;
+    f.session.position.z = 1900;
+    let mut enemy = social::tests::player(&f.lobby, "Corpse", 2, 80);
+    enemy.position = f.session.position;
+    enemy.skills.hp = 0;
+    skills::save(&f.lobby.db.lock().unwrap(), "Corpse", 0, &enemy.skills).unwrap();
+    social::synchronize(&f.lobby, "Corpse", &mut enemy);
+    social::synchronize(&f.lobby, "test", &mut f.session);
+    // Styx (mana damage), Spell of Flame (thrown damage) and Net (curse).
+    for (skill, item) in [
+        (490033, 389033000),
+        (490021, 389021000),
+        (490025, 389025000),
+    ] {
+        give(&mut f, item, 1);
+        f.session.combat.weapon_kind = 70;
+        assert!(
+            failed(&cast(&mut f, skill, enemy.player_id, 3).await),
+            "{skill}"
+        );
+        assert_eq!(uses(&f), 1, "{skill} keeps the item");
+    }
+}

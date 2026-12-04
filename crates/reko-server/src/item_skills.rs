@@ -211,6 +211,7 @@ async fn thrown(
     }
     let nation = session.character.nation();
     let mut paid = None;
+    let mut failure = None;
     let mut hits: Vec<(u16, u32)> = Vec::new();
     if spell.moral == 7 {
         if target == u16::MAX {
@@ -236,8 +237,11 @@ async fn thrown(
                     )?);
                     Ok(())
                 },
-            )?;
-            hits.push((target, drained));
+            );
+            match drained {
+                Ok(d) => hits.push((target, d)),
+                Err(e) => failure = Some(e),
+            }
         } else if crate::pvp::is_player_id(target) {
             let hit = crate::pvp::hit_player(
                 lobby,
@@ -258,8 +262,11 @@ async fn thrown(
                     )?);
                     Ok(())
                 },
-            )?;
-            hits.push((target, hit.damage));
+            );
+            match hit {
+                Ok(h) => hits.push((target, h.damage)),
+                Err(e) => failure = Some(e),
+            }
         } else {
             let hit = world.hit_owned_elemental(
                 target,
@@ -277,8 +284,11 @@ async fn thrown(
                     )?);
                     Ok(())
                 },
-            )?;
-            hits.push((target, hit.damage));
+            );
+            match hit {
+                Ok(h) => hits.push((target, h.damage)),
+                Err(e) => failure = Some(e),
+            }
         }
     } else {
         // Area items: Explosive Arrow (ground target, moral 10) and Prayer of
@@ -328,6 +338,11 @@ async fn thrown(
     }
     if let Some(paid) = paid {
         resources::sync(sock, peer, lobby, account, session, paid).await;
+    }
+    // A target that changed after payment (for example died meanwhile) still
+    // leaves the client's bag in step with the committed payment above.
+    if let Some(error) = failure {
+        return Err(error);
     }
     let mut effect = payload.to_vec();
     effect[12..14].copy_from_slice(&1u16.to_le_bytes());

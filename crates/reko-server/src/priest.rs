@@ -60,6 +60,7 @@ async fn execute(
     let target = u16::from_le_bytes([payload[8], payload[9]]);
     let world = lobby.monsters.as_ref();
     let mut paid = None;
+    let mut failure = None;
     if spell.moral == 10 {
         if target != u16::MAX {
             return Err("Choose a ground area for this curse.");
@@ -128,7 +129,7 @@ async fn execute(
             );
         }
     } else if crate::pvp::is_player_id(target) {
-        crate::pvp::curse_player(
+        failure = crate::pvp::curse_player(
             lobby,
             session,
             target,
@@ -148,7 +149,8 @@ async fn execute(
                 )?);
                 Ok(())
             },
-        )?;
+        )
+        .err();
     } else {
         world.ok_or("Combat targets unavailable.")?.curse(
             target,
@@ -169,7 +171,14 @@ async fn execute(
             },
         )?;
     }
-    resources::sync(sock, peer, lobby, account, session, paid.unwrap()).await;
+    // A target that changed after payment (for example died meanwhile) still
+    // leaves the client's bag and mana in step with the committed payment.
+    if let Some(paid) = paid {
+        resources::sync(sock, peer, lobby, account, session, paid).await;
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
     let mut effect = payload.to_vec();
     effect[12..14].copy_from_slice(&1u16.to_le_bytes());
     super::send_response(sock, peer, &None, &effect, "PRIEST_CURSE").await;
