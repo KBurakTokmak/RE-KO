@@ -1653,3 +1653,23 @@ fn party_members_see_poison_and_curse_status_changes() {
     expected.extend([1, 1]);
     assert!(h.queues[&a.player_id].contains(&expected));
 }
+
+#[test]
+fn range_check_is_two_dimensional_like_1453_and_never_crosses_zones() {
+    let a = Position {
+        zone: 21,
+        x: 1000,
+        z: 1000,
+        y: 0,
+    };
+    // 10 m in x (decimetre units), huge height difference: height is ignored.
+    let high = Position {
+        x: 1100,
+        y: 3000,
+        ..a
+    };
+    assert!(near(a, high, 10));
+    assert!(!near(a, high, 9));
+    let other_zone = Position { zone: 22, ..a };
+    assert!(!near(a, other_zone, 100));
+}

@@ -366,6 +366,32 @@ before rounding tolerance. Small targets still allow at least3.15m.
 Regression compares the same skeleton at sizes100/240 and rejects targets
 beyond their respective reach, plus animation keys and malformed skeletons.
 
+### Range, height and line of sight (WORLD-09)
+
+Known 1453 server behavior: every range test (`isInAttackRange`, area radius,
+loot, NPC interaction) is a flat 2D x/z distance; height is never compared, and
+map validation only bounds-checks coordinates. Players get a base 15 m
+allowance plus the skill range (type 1 also adds weapon reach; type 3 uses the
+skill range, or weapon reach when zero); type 2 uses weapon reach plus the
+flight add-range with no base allowance. Neither the 1453 GameServer nor the
+AIServer has any line-of-sight, wall or terrain check for attacks, skills or
+monster targeting.
+
+The only blocking in the original game is native client-side: the Open-KO
+client source refuses targeted and area skills when its object/shape collision
+test between caster and target hits a wall (the "blocked by object" message),
+and uses collision for movement and projectile effects. The server never sees
+such skills, so no server rule exists or is needed. RE-KO therefore adds no
+LOS rule (matches 1453); inventing one would diverge from the original and
+conflict with monsters walking through walls (no terrain pathfinding).
+
+RE-KO ranges are 2D as well (positions are compared on x/z only; a regression
+covers height and zone). Existing reach (skeleton radii for basic attacks,
+spell range plus a small packet tolerance for skills) is intentionally tighter
+than the 15 m 1453 allowance, which the 1453 source itself calls far too
+generous; it stays as the owner-approved behavior. Unverified: whether the
+1453 client binary applies the same object-block test as the Open-KO source.
+
 ### Moving melee and false misses
 
 Native-client testing exposed a separate stale final-stop failure after the
