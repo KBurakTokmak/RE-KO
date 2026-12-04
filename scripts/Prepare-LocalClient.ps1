@@ -8,7 +8,7 @@ $source = (Resolve-Path -LiteralPath $SourceDirectory).Path
 $destination = Join-Path $root '.local/client-1453'
 $expectedHash = '9513ecdf29e99bfee307fa8dc93ef64bf616d77d475d57fde906107f32169bb0'
 $sourceExe = Find-ClientExe $source
-if (-not $sourceExe -or (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash -ine $expectedHash) {
+if (-not $sourceExe -or (Get-Sha256 $sourceExe) -ine $expectedHash) {
     throw 'Unknown source client build.'
 }
 if (Test-Path -LiteralPath $destination) {
@@ -38,8 +38,8 @@ try {
     @{
         profile = 'local-1453-inert-guard-v1'
         client_sha256 = $expectedHash
-        guard_sha256 = (Get-FileHash -LiteralPath (Join-Path $destination 'XTrap/XTrap.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
-        patch_sha256 = (Get-FileHash -LiteralPath (Join-Path $destination 'XPatch.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+        guard_sha256 = (Get-Sha256 (Join-Path $destination 'XTrap/XTrap.exe')).ToLowerInvariant()
+        patch_sha256 = (Get-Sha256 (Join-Path $destination 'XPatch.exe')).ToLowerInvariant()
     } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $destination '.reko-local-client.json') -Encoding ASCII
     Write-Output "Local client prepared: $destination"

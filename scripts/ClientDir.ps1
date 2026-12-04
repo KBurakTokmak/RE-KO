@@ -2,12 +2,19 @@
 # Order: -ClientDir, REKO_GAME_DIR, local-data/client-dir.txt, then ask once.
 $script:ClientSha256 = '9513ecdf29e99bfee307fa8dc93ef64bf616d77d475d57fde906107f32169bb0'
 
+function Get-Sha256([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try { return ([System.BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '') }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+
 function Find-ClientExe([string]$Folder) {
     if ($env:REKO_CLIENT_EXE -and (Test-Path -LiteralPath (Join-Path $Folder $env:REKO_CLIENT_EXE) -PathType Leaf)) {
         return (Join-Path $Folder $env:REKO_CLIENT_EXE)
     }
     foreach ($file in @(Get-ChildItem -LiteralPath $Folder -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
-        if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ieq $script:ClientSha256) { return $file.FullName }
+        if ((Get-Sha256 $file.FullName) -ieq $script:ClientSha256) { return $file.FullName }
     }
     return $null
 }
