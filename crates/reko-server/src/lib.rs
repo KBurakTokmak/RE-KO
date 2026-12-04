@@ -178,6 +178,21 @@ pub fn format_hex(bytes: &[u8]) -> String {
 }
 
 // Wraps payload bytes in KO framing: 0xAA 0x55 [len: u16] [payload] 0x55 0xAA
+/// `LS_LOGIN` result 5 (account already in game): `[0xF3, 5, u16 len, game IP,
+/// u16 port, u16 len, account]`.
+fn in_game_reply(ip: Option<std::net::Ipv4Addr>, account: &str) -> Vec<u8> {
+    let mut p = vec![0xF3, auth::AUTH_IN_GAME];
+    if let Some(ip) = ip {
+        let ip = ip.to_string();
+        p.extend((ip.len() as u16).to_le_bytes());
+        p.extend(ip.as_bytes());
+        p.extend(DEFAULT_GAME_PORT.to_le_bytes());
+        p.extend((account.len() as u16).to_le_bytes());
+        p.extend(account.as_bytes());
+    }
+    p
+}
+
 pub fn frame_packet(payload: &[u8]) -> Vec<u8> {
     let len = payload.len() as u16;
     let mut out = Vec::with_capacity(payload.len() + 6);
@@ -356,8 +371,10 @@ async fn handle_payload(
                 p.extend(account.as_bytes());
                 p
             } else if result == auth::AUTH_IN_GAME {
-                // Open-KO client layout: game IP string and port, to which the
-                // client sends WIZ_KICKOUT before reporting "already connected".
+                // Native layout (confirmed in the client's LS_LOGIN handler):
+                // game IP string, port and the account string. The client
+                // stores the account and sends it in WIZ_KICKOUT to that IP and
+                // port when the player agrees to disconnect the old session.
                 let ip = match lobby.advertised_ip {
                     Some(ip) => Some(ip),
                     None => match sock.local_addr().map(|a| a.ip()) {
@@ -365,14 +382,7 @@ async fn handle_payload(
                         _ => None,
                     },
                 };
-                let mut p = vec![0xF3, result];
-                if let Some(ip) = ip {
-                    let ip = ip.to_string();
-                    p.extend((ip.len() as u16).to_le_bytes());
-                    p.extend(ip.as_bytes());
-                    p.extend(DEFAULT_GAME_PORT.to_le_bytes());
-                }
-                p
+                in_game_reply(ip, &account.unwrap_or_default())
             } else {
                 vec![0xF3, result]
             };
@@ -875,7 +885,8 @@ async fn handle_game_payload_inner(
                 return;
             }
             if !session.snapshot_sent {
-                let packet = session.my_info(&lobby.bootstrap);
+                let king = lobby.social.lock().unwrap().is_king(session);
+                let packet = session.my_info_ranked(&lobby.bootstrap, king);
                 tracing::info!(%peer, name = %session.character.name, player_id = session.player_id, bytes = packet.len(), "sending initial character data after map load");
                 send_response(sock, peer, &None, &packet, "WIZ_MYINFO").await;
                 session.snapshot_sent = true;
@@ -3056,8 +3067,21 @@ mod tests {
             .await
             .unwrap();
         let (socket, peer) = listener.accept().await.unwrap();
-        let (result, _) = auth::login_account(lobby.clone(), peer.ip(), &ls("ALPHA", "pw1")).await;
+        let (result, account) =
+            auth::login_account(lobby.clone(), peer.ip(), &ls("ALPHA", "pw1")).await;
         assert_eq!(result, auth::AUTH_IN_GAME);
+        assert_eq!(account.as_deref(), Some("alpha"));
+        assert_eq!(
+            in_game_reply(Some("192.168.1.5".parse().unwrap()), "ALPHA"),
+            [
+                &[0xF3, 5, 11, 0][..],
+                b"192.168.1.5",
+                &15001u16.to_le_bytes(),
+                &[5, 0],
+                b"ALPHA"
+            ]
+            .concat()
+        );
         let (_, none) = auth::login_account(lobby.clone(), peer.ip(), &ls("ALPHA", "no")).await;
         assert!(none.is_none());
         let dup_task = tokio::spawn(handle_game_client(socket, peer, lobby.clone()));

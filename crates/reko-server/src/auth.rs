@@ -195,7 +195,7 @@ pub(crate) async fn login_account(
         Ok(Ok(true)) if lobby.is_in_game(&account) => {
             lobby.issue_kick_ticket(ip, &account);
             tracing::info!(%account, "login refused: account already in game");
-            (AUTH_IN_GAME, None)
+            (AUTH_IN_GAME, Some(account))
         }
         Ok(Ok(true)) => match lobby.record_login(ip, &account) {
             Ok(()) => (1, Some(account)),

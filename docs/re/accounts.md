@@ -83,8 +83,11 @@ verified (its origin is unknown; known 1453 servers do not issue one).
 
 Duplicate login follows known 1453/Open-KO behavior: `LS_LOGIN` for an account
 with a live game connection, after password and ban checks, answers `F3 05`
-plus game IP string and port (Open-KO client layout; the native 1453 client
-layout of this reply is not decompiled, so unverified in-game) and issues a
+`[F3, 5, u16 len, game IP, u16 port, u16 len, account]` (layout confirmed in the
+native client's `LS_LOGIN` handler: it reads IP, port and a third string, which
+replaces its stored account and is what its `WIZ_KICKOUT` carries; known 1453
+login server sends nothing after the result, so this is a RE-KO addition; in-game
+check pending) and issues a
 60-second single-use kick ticket for that IP and account. The client then
 opens the game port and sends `WIZ_KICKOUT` (`0x51`, u16 length + account);
 with a matching ticket the old connection is closed and saved through the
