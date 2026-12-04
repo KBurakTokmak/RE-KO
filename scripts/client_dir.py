@@ -44,6 +44,26 @@ def client_exe(folder=None):
     return None
 
 
+def original_name(exe):
+    """The OriginalFilename from the executable's version resource (keeps the exact
+    case the client was built with), else the file name on disk."""
+    try:
+        import ctypes
+        api = ctypes.windll.version
+        size = api.GetFileVersionInfoSizeW(str(exe), None)
+        data = ctypes.create_string_buffer(size)
+        if size and api.GetFileVersionInfoW(str(exe), 0, size, data):
+            pointer, length = ctypes.c_void_p(), ctypes.c_uint()
+            if api.VerQueryValueW(data, r"\VarFileInfo\Translation", ctypes.byref(pointer), ctypes.byref(length)) and length.value >= 4:
+                language, codepage = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_ushort * 2)).contents
+                key = rf"\StringFileInfo\{language:04x}{codepage:04x}\OriginalFilename"
+                if api.VerQueryValueW(data, key, ctypes.byref(pointer), ctypes.byref(length)) and length.value:
+                    return Path(ctypes.wstring_at(pointer, length.value - 1).strip())
+    except (AttributeError, OSError):
+        pass
+    return Path(exe)
+
+
 def launch_token(exe):
-    """Argument the client expects on its command line: USA + executable base name."""
-    return "USA" + Path(exe).stem
+    """Argument the client expects on its command line: USA + its original base name."""
+    return "USA" + original_name(exe).stem
