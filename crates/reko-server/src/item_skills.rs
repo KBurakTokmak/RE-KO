@@ -21,6 +21,8 @@ use tokio::net::TcpStream;
 
 /// Cosmetic Lunar New Year fireworks: area Type 4 rows with no buff category.
 const FIREWORKS: [u32; 2] = [490403, 491017];
+/// Item skills deliberately left without a route (owner decision).
+const NOT_OFFERED: [u32; 2] = [490029, 490404];
 
 /// Whether `spell` (group 0) has a server route in this module or in the
 /// Type 8 / curse paths that accept item skills. Evaluated while the catalog
@@ -30,6 +32,11 @@ pub(crate) fn supported(
     effects: &HashMap<(u8, u32), Vec<CellValue>>,
 ) -> bool {
     if spell.skill_group != 0 || spell.use_item == 0 {
+        return false;
+    }
+    // Owner decision: Prayer of Earth (near-root) and Madness Scroll (L)
+    // (speeds the target up) stay unavailable.
+    if NOT_OFFERED.contains(&spell.id) {
         return false;
     }
     let row = |kind: u8| effects.get(&(kind, spell.id));

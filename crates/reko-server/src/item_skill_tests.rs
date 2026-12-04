@@ -157,8 +157,8 @@ fn supported_item_skill_inventory_matches_the_original_rows() {
     // Thrown damage, area items, ground fireworks, enemy debuffs, scrolls.
     for id in [
         490021, 490022, 490028, 490032, 490033, 490043, 490057, 490058, 490077, 490083, 490024,
-        490030, 490025, 490029, 490045, 490403, 491017, 490042, 490050, 500022, 500038, 500106,
-        480002, 480003, 480009, 490211,
+        490030, 490025, 490045, 490403, 491017, 490042, 490050, 500022, 500038, 500106, 480002,
+        480003, 480009, 490211,
     ] {
         assert!(flagged(id), "{id} should have an item route");
         assert!(
@@ -174,6 +174,8 @@ fn supported_item_skill_inventory_matches_the_original_rows() {
     // stay refused without charging.
     for id in [
         490101, 490107, 490044, 490099, 501011, 500117, 502001, 490100, 490401, 300139, 490088,
+        // Prayer of Earth and Madness Scroll (L): owner decision.
+        490029, 490404,
     ] {
         assert!(!flagged(id), "{id} has no supported route");
     }

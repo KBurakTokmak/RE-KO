@@ -217,7 +217,7 @@ area for moral 13. Direct type 2 (Styx) drains player MP and hurts monsters; typ
 (Acid Potion, durability shells) wears every worn armor piece of an enemy player by
 the table amount and does nothing to monsters. Arrow items (item group 7) still need
 a bow. Enemy debuff items reuse the priest curse path for any class; the speed curse
-(category 6, Net/Prayer of Earth/Madness/Diffusal) sets the monster slow state or the
+(category 6, Net/Diffusal; Prayer of Earth and Madness Scroll (L) stay refused by owner decision) sets the monster slow state or the
 player category-6 buff.
 
 Type 8 scrolls use `mage_special::transport` with the known MAGIC_TYPE8 rows (Call
@@ -226,7 +226,7 @@ per use; Bind returns to the resurrection spot; Teleport Friend moves to any fri
 player in the same Moradon-or-lower zone). Call scrolls refuse above zone 31 and in
 the Forgotten Temple, as in the known source. Self-resurrection scrolls (480002-
 480009) work only on a dead caster with a kept experience loss: revive in place with
-zero MP and the table share of the loss, one scroll per use, all in one transaction. The known source also lets the scroll revive after a PvP death without returning experience; RE-KO keeps a refundable loss only for monster deaths, so it refuses then. Madness Scroll (L) is an enemy-targeted speed curse with speed 170 in the table and is applied as data says.
+zero MP and the table share of the loss, one scroll per use, all in one transaction. The known source also lets the scroll revive after a PvP death without returning experience; RE-KO keeps a refundable loss only for monster deaths, so it refuses then.
 Laying on of Hands heals a friendly player through the friendly route, Abyss Eye grants
 the Cat's Eye detection state (category 92) for its table duration, and the Lunar New
 Year fireworks are an effect-only ground item.

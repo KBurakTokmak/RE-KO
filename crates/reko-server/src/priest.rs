@@ -38,7 +38,7 @@ async fn execute(
         .and_then(|c| c.effects.get(&(4, spell.id)))
         .ok_or("Curse data unavailable.")?;
     let category = combat::integer(row, 1);
-    // Speed curses are only item skills (Net, Prayer of Earth, ...).
+    // Speed curses are only item skills (Net, Diffusal Scroll, ...).
     if !matches!(category, 1 | 2 | 4 | 5 | 7) && !(category == 6 && spell.item_use) {
         return Err(
             "This curse needs player attributes or active NPC behavior, which is not available yet.",
