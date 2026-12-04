@@ -944,10 +944,10 @@ fn scepter(lobby: &Lobby, db: &Connection, account: &str, s: &mut Session) -> Ve
     let Some(catalog) = lobby.combat.as_ref() else {
         return vec![code(&[3, 7], -2)];
     };
-    let Some(durability) = catalog
-        .item(KING_SCEPTER)
-        .map(|(row, _)| crate::combat::integer(row, 19).clamp(0, i32::from(u16::MAX)) as u16)
-    else {
+    let Some(durability) = catalog.item(KING_SCEPTER).map(|(row, ext)| {
+        (crate::combat::integer(row, 19) + ext.map_or(0, |e| crate::combat::integer(e, 12)))
+            .clamp(0, i32::from(u16::MAX)) as u16
+    }) else {
         return vec![code(&[3, 7], -2)];
     };
     let given = db.unchecked_transaction().and_then(|tx| {

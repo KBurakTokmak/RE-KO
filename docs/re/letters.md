@@ -40,7 +40,7 @@ whole stack when it does not fit): when the stack does not fully fit, as many un
 slots, the stack cap and the weight limit allow are taken, the letter keeps the rest
 (updated count, still new; the Noah is paid with the first take) and the server pushes
 a fresh new-letters list after the reply; only when not even one unit fits is the take
-refused. Overweight is never allowed. Whether the native client re-reads the pushed
+refused. A non-stacking item is never split. Overweight is never allowed. Whether the native client re-reads the pushed
 list is an in-game check. Recipient deletion removes the mailbox;
 sender deletion clears the return address; rename updates the sender name.
 Only the acting player's own save and session change, so nothing needs the remote

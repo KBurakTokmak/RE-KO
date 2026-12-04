@@ -494,8 +494,14 @@ fn heavy_stack_is_taken_in_parts_and_the_rest_stays_in_the_letter() {
     assert!(!overweight(&lobby, &a, &a.inventory).unwrap());
     assert_eq!(remaining(), (97, 0, false));
     assert_eq!(a.coins, coins + 50);
-    // The view is refreshed with the remaining count.
-    let list = out.iter().find(|r| r[..3] == [0x6a, 6, LIST]).unwrap();
+    // The view is refreshed with the remaining count, after the take reply.
+    let at = out.iter().position(|r| r[..3] == [0x6a, 6, LIST]).unwrap();
+    let reply_at = out
+        .iter()
+        .position(|r| r[..3] == [0x6a, 6, GET_ITEM])
+        .unwrap();
+    assert!(reply_at < at, "the list follows the take reply");
+    let list = &out[at];
     assert!(list.windows(2).any(|w| w == 97u16.to_le_bytes()));
     // Not even one more unit fits: refused and unchanged.
     a.combat.max_weight = (base + 3 * unit + unit / 2) as u16;

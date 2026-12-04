@@ -355,9 +355,20 @@ fn place(
     limit: u16,
     room: u32,
 ) -> u16 {
+    if !stackable {
+        // A non-stacking item is never split: it moves whole into one free slot.
+        if u32::from(item.count) > room {
+            return 0;
+        }
+        let Some(free) = bag.iter().position(|i| i.id == 0) else {
+            return 0;
+        };
+        bag[free] = item;
+        return item.count;
+    }
     let mut left = u32::from(item.count).min(room);
     let mut placed = 0u32;
-    if stackable {
+    {
         for held in bag
             .iter_mut()
             .filter(|i| i.id == item.id && i.durability == item.durability && i.count < limit)
@@ -368,7 +379,7 @@ fn place(
             placed += add;
         }
     }
-    let per_slot = if stackable { u32::from(limit) } else { 1 };
+    let per_slot = u32::from(limit);
     while left > 0 {
         let Some(free) = bag.iter().position(|i| i.id == 0) else {
             break;
@@ -389,7 +400,7 @@ fn take(
     account: &str,
     session: &mut Session,
     id: u32,
-) -> anyhow::Result<Vec<Vec<u8>>> {
+) -> anyhow::Result<(Vec<Vec<u8>>, bool)> {
     let slot = session.character.slot;
     let at = now();
     let mut db = lobby.db.lock().unwrap();
@@ -470,12 +481,7 @@ fn take(
     anyhow::ensure!(changed == 1, "already taken");
     tx.commit()?;
     drop(db);
-    let mut out = apply(lobby, session, bag, total);
-    if remaining > 0 {
-        // Keep the client's letter view in line with the remaining count.
-        out.push(list(&mut lobby.db.lock().unwrap(), account, slot, LIST)?);
-    }
-    Ok(out)
+    Ok((apply(lobby, session, bag, total), remaining > 0))
 }
 
 struct Outgoing<'a> {
@@ -688,12 +694,14 @@ pub(crate) fn process(
                     vec![read(&mut lobby.db.lock().unwrap(), account, slot, id)?]
                 } else {
                     let mut out = Vec::new();
+                    let mut partial = false;
                     let code = if busy(lobby, session.player_id) {
                         FAILED
                     } else {
                         match take(lobby, account, session, id) {
-                            Ok(packets) => {
+                            Ok((packets, rest)) => {
                                 out = packets;
+                                partial = rest;
                                 1
                             }
                             Err(error) => {
@@ -703,6 +711,14 @@ pub(crate) fn process(
                         }
                     };
                     out.push(reply(GET_ITEM, &[code]));
+                    // After a partial take, resend the list (after the reply) so the
+                    // client shows the remaining count; a failure here is cosmetic.
+                    if partial {
+                        let slot = session.character.slot;
+                        if let Ok(p) = list(&mut lobby.db.lock().unwrap(), account, slot, LIST) {
+                            out.push(p);
+                        }
+                    }
                     out
                 }
             }

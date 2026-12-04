@@ -50,6 +50,21 @@ mod tests {
             catalog.eligible(206002001, &c, 80).is_err(),
             "warrior pads cannot equip on rogue"
         );
+        // Set armour (race 111 is a SET_ITEM key, not a race) follows the class rule.
+        c.race = 1;
+        c.class = 106;
+        c.stats = [255; 5];
+        assert!(
+            catalog.eligible(507004008, &c, 80).is_ok(),
+            "Dragon Flight on a warrior"
+        );
+        c.class = 108;
+        c.race = 2;
+        c.stats = [60, 150, 255, 50, 50];
+        assert!(
+            catalog.eligible(507004008, &c, 80).is_err(),
+            "Dragon Flight is warrior-only"
+        );
         c.class = 208;
         c.race = 12;
         assert!(
@@ -607,6 +622,9 @@ impl Catalog {
         let race = integer(base, 13);
         anyhow::ensure!(
             race == 0
+                // Races of 100 or more only key armour sets (SET_ITEM); known
+                // 1453 server equip checks never test race, the class rule applies.
+                || race >= 100
                 || race == i32::from(character.race)
                 || (matches!(integer(base, 12), 105 | 107) && matches!(race, 20 | 30)),
             "equipment race requirement"

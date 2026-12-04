@@ -598,7 +598,8 @@ description. Item tables have no XP bonus column: 1453 XP bonuses come only
 from set items and buffs; Valkyrie costumes keep their own monster EXP bonus.
 
 **Armour sets.** Known 1453 server behavior (`SET_ITEM`): worn pieces whose
-item-table race is 100 or more form one set per race, keyed
+item-table race is 100 or more form one set per race (such a race is only a set key:
+equipping follows the class rule, as the known 1453 equip check never tests race), keyed
 `race * 10000` plus helmet 2, pauldron 16, pads 512, gloves 2048, boots 4096
 (slot values 7, 5, 6, 8, 9 of the client item table). The key exists in the
 table only for the combinations the data defines, and its bonus is added on
