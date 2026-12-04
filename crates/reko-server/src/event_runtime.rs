@@ -238,7 +238,7 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
                     None => c.war_npc_killed(death.nation, death.prototype, &name, &clan, now),
                 },
                 EventTag::Siege if death.prototype == ARTIFACT => {
-                    c.artifact_destroyed(clan_id, &clan)
+                    c.artifact_destroyed(clan_id, &clan, now)
                 }
                 EventTag::Bdw => c.bdw_monument_destroyed(death.id, now),
                 _ => {}

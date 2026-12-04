@@ -419,6 +419,17 @@ class DatabaseTests(unittest.TestCase):
             paths = dict(db.execute("SELECT id,path FROM world_spawns"))
             self.assertEqual(paths, {1: route, 2: '0999099909990999', 3: '5,2806E+14', 4: '5,2806E+14', 5: '5,2806E+14'})
 
+    def test_armour_set_bonuses_are_added_once_and_keep_local_edits(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
+            db.execute("INSERT INTO world_reference_rules VALUES('SET_ITEM',1110018,'{\"hp\":1}')")
+            for _ in range(2):
+                manager.armour_set_bonuses(db, self.historical, None)
+            self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules").fetchone()[0], 416)
+            self.assertEqual(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=1110018").fetchone()[0], '{"hp":1}')
+            row = json.loads(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=1110514").fetchone()[0])
+            self.assertEqual((row['hp'], row['mp'], row['str'], row['sta'], row['fire'], row['lightning']), (150, 50, 1, 2, 5, 5))
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])

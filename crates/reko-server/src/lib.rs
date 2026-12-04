@@ -2237,6 +2237,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .as_mut()
             .unwrap()
             .load_item_economy(&lobby.db.lock().unwrap())?;
+        lobby
+            .combat
+            .as_mut()
+            .unwrap()
+            .load_set_items(&lobby.db.lock().unwrap())?;
     }
     let mut target_world = monsters::World::load(&cfg.game_dir)?;
     target_world.social = Some(lobby.social.clone());

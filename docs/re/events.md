@@ -162,8 +162,13 @@ The clan whose member destroys the artifact becomes the persistent owner
 (`castle_siege_owner`, notices 179/194, native `WIZ_SIEGE` owner update). Like
 known 1453 behavior, everyone in Delos is then re-placed: the owner clan at the
 castle (455/555, 790 by nation) and everyone else at the Delos start position,
-on each player's next tick. The artifact is captured once per siege
-(owner-confirmed); the battle continues to its end, which names the owner.
+on each player's next tick. Recapture (owner decision; the known 1453
+server never respawns the artifact): 10 seconds after a capture the artifact is
+placed again on its spot with the new owner, so any other registered clan can
+take the castle, but not the current owner clan or its alliance. The per-viewer
+nation 3 and the damage gate use the owner at each respawn. The battle runs to
+its end, which names the last owner; ending or stopping the siege removes the
+artifact, and a capture too close to the end does not respawn it.
 **Tariff and treasury** (`castle_tax.rs`, table `castle_treasury`). The native
 client prices a purchase as `price + trunc(price * (tariff - 10) * 0.01)` from
 the zone-ability tariff, so 10 is neutral (now sent for every zone; it was 0 in
@@ -203,9 +208,6 @@ schedule war-type byte (1 = Castle Siege War) is unconfirmed, and no cancel
 packet exists in the client. The 1453 "6 chosen by clan ranking" is not
 modelled.
 
-**Not implemented.** Artifact recapture: the 1453 artifact is a
-one-off map NPC with no respawn and the one-capture rule above is owner-confirmed;
-a respawn with the new owner restriction would enable it if the owner wants it.
 Artifact visibility follows known 1453 behavior: spawn records carry nation 3 for
 viewers in the owner clan or whose alliance id is the owner clan's id (they also
 cannot damage it or register) and 0 for everyone else,

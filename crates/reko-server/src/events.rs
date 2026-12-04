@@ -605,7 +605,14 @@ struct Siege {
     end_at: NaiveDateTime,
     warned: Vec<i64>,
     battle: bool,
+    /// When the destroyed artifact is placed again for the next capture.
+    respawn_at: Option<NaiveDateTime>,
 }
+
+/// Owner decision: the Center Artifact respawns this long after a capture so
+/// another registered clan can take the castle (the known 1453 server never
+/// respawns it).
+const ARTIFACT_RESPAWN_S: i64 = 10;
 
 fn compare(karus: u64, elmorad: u64) -> Option<u8> {
     match karus.cmp(&elmorad) {
@@ -1200,6 +1207,7 @@ impl Controller {
             end_at: battle_at + Duration::seconds(rule.duration_s),
             warned: Vec::new(),
             battle: false,
+            respawn_at: None,
         });
         self.push(notice(
             "Castle Siege War is about to begin. The designated Knights should enter the Castle Siege War zone.",
@@ -1214,10 +1222,14 @@ impl Controller {
     }
 
     /// A clan member destroyed the Center Artifact.
-    pub fn artifact_destroyed(&mut self, clan: u16, name: &str) {
-        if !self.siege.as_ref().is_some_and(|s| s.battle) || clan == 0 {
+    pub fn artifact_destroyed(&mut self, clan: u16, name: &str, now: NaiveDateTime) {
+        let Some(siege) = self.siege.as_mut().filter(|s| s.battle) else {
+            return;
+        };
+        if clan == 0 {
             return;
         }
+        siege.respawn_at = Some(now + Duration::seconds(ARTIFACT_RESPAWN_S));
         self.castle_owner = Some((clan, name.to_owned()));
         self.push(Action::CastleOwner { clan });
         self.push(notice("Center Artifact has been destroyed"));
@@ -1253,7 +1265,15 @@ impl Controller {
                     owner: owner.as_ref().map_or(0, |(id, _)| *id),
                 });
             }
-        } else if now >= siege.end_at {
+        } else if now < siege.end_at {
+            if siege.respawn_at.is_some_and(|at| now >= at) {
+                siege.respawn_at = None;
+                // Restricted to clans outside the owner at the moment of respawn.
+                pending.push(Action::SpawnArtifact {
+                    owner: owner.as_ref().map_or(0, |(id, _)| *id),
+                });
+            }
+        } else {
             self.siege = None;
             pending.push(notice("The Castle Siege War has ended!"));
             if let Some((_, name)) = owner {

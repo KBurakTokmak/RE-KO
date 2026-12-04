@@ -595,7 +595,7 @@ fn artifact_destruction_repositions_delos_and_siege_sets_zone_ability() {
     c.command("advance siege", now);
     let actions = c.tick(now + Duration::seconds(1));
     assert!(actions.contains(&Action::DelosAbility { battle: true }));
-    c.artifact_destroyed(7, "Knights");
+    c.artifact_destroyed(7, "Knights", now);
     let actions = c.take_actions();
     assert!(actions.contains(&Action::DelosReposition { owner: 7 }));
     assert!(actions.contains(&Action::CastleOwner { clan: 7 }));
@@ -631,7 +631,7 @@ fn siege_countdown_battle_artifact_owner_and_end() {
         4,
         "10, 3, 2 and 1 minutes"
     );
-    c.artifact_destroyed(9, "Early");
+    c.artifact_destroyed(9, "Early", start);
     assert!(c.take_actions().is_empty(), "no capture before the battle");
     let actions = run(
         &mut c,
@@ -641,7 +641,8 @@ fn siege_countdown_battle_artifact_owner_and_end() {
     assert!(actions.contains(&Action::SpawnArtifact { owner: 7 }));
     assert!(c.gates().siege_battle());
     assert_eq!(c.gates().exit(DELOS, 1, false), None);
-    c.artifact_destroyed(9, "Winners");
+    let captured = start + Duration::seconds(600);
+    c.artifact_destroyed(9, "Winners", captured);
     let actions = c.take_actions();
     assert!(actions.contains(&Action::CastleOwner { clan: 9 }));
     assert!(
@@ -661,6 +662,66 @@ fn siege_countdown_battle_artifact_owner_and_end() {
     );
     assert!(actions.contains(&Action::Despawn(EventTag::Siege)));
     assert_eq!(c.castle_owner, Some((9, "Winners".into())));
+}
+
+#[test]
+fn artifact_respawns_for_recapture_until_the_battle_ends() {
+    let mut c = controller();
+    c.castle_owner = Some((7, "Old".into()));
+    let start = at(Weekday::Sun, 20, 0, 0);
+    c.start_siege(
+        SiegeRule {
+            countdown_s: 0,
+            duration_s: 3600,
+        },
+        start,
+    )
+    .unwrap();
+    run(&mut c, start, start + Duration::seconds(2));
+    let t1 = start + Duration::seconds(100);
+    c.artifact_destroyed(9, "First", t1);
+    c.take_actions();
+    let before = run(&mut c, t1, t1 + Duration::seconds(9));
+    assert!(!before.contains(&Action::SpawnArtifact { owner: 9 }));
+    let after = run(
+        &mut c,
+        t1 + Duration::seconds(9),
+        t1 + Duration::seconds(12),
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|a| matches!(a, Action::SpawnArtifact { .. }))
+            .count(),
+        1,
+        "one respawn"
+    );
+    assert!(after.contains(&Action::SpawnArtifact { owner: 9 }));
+    let t2 = t1 + Duration::seconds(300);
+    c.artifact_destroyed(11, "Second", t2);
+    let actions = c.take_actions();
+    assert!(actions.contains(&Action::CastleOwner { clan: 11 }));
+    assert_eq!(c.castle_owner, Some((11, "Second".into())));
+    let respawn = run(&mut c, t2, t2 + Duration::seconds(11));
+    assert!(respawn.contains(&Action::SpawnArtifact { owner: 11 }));
+    // A capture right before the end does not respawn the artifact.
+    let t3 = start + Duration::seconds(3595);
+    c.artifact_destroyed(13, "Last", t3);
+    let end = run(
+        &mut c,
+        t2 + Duration::seconds(11),
+        t3 + Duration::seconds(30),
+    );
+    assert!(
+        !end.iter()
+            .any(|a| matches!(a, Action::SpawnArtifact { owner: 13 }))
+    );
+    assert!(
+        texts(&end)
+            .iter()
+            .any(|t| t == "The Knights Last is victorious")
+    );
+    assert!(end.contains(&Action::Despawn(EventTag::Siege)));
 }
 
 #[test]
@@ -1234,6 +1295,32 @@ fn armed_war_npcs_respect_nation_and_monuments_change_hands() {
             .dead
     );
     assert_eq!(world.take_event_deaths()[0].tag, EventTag::Siege);
+    // Recapture: the respawned artifact follows the new owner (clan 6).
+    world.set_siege_registered(Some(vec![7, 6, 8]));
+    let again = world
+        .summon_with(
+            spawn(0, 3, 64),
+            &Default::default(),
+            Some(EventTag::Siege),
+            Some(crate::monsters::Restriction::Clan { owner: 6 }),
+            false,
+        )
+        .unwrap();
+    assert!(
+        world
+            .hit_owned(again, strike(), Some("keepere"), || Ok(()))
+            .is_err(),
+        "the new owner clan cannot damage the respawned artifact"
+    );
+    assert!(
+        world
+            .hit_owned(again, strike(), Some("keeperk"), || Ok(()))
+            .unwrap()
+            .dead,
+        "another registered clan captures it again"
+    );
+    let deaths = world.take_event_deaths();
+    assert_eq!(deaths[0].attacker.map(|(_, clan)| clan), Some(8));
 }
 
 #[test]

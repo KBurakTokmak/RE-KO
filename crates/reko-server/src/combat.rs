@@ -106,6 +106,7 @@ mod tests {
             coefficients: HashMap::from([(103, [0.001; 14])]),
             items: HashMap::from([(330310000, base)]),
             extensions: HashMap::from([(23, HashMap::from([(1, ext)]))]),
+            sets: HashMap::new(),
         };
         let mut character = Character {
             slot: 0,
@@ -188,6 +189,64 @@ mod tests {
             let stats = catalog.calculate(&character, &progress, &gear).unwrap();
             assert_eq!((stats.elemental, stats.mirror), (expected, mirror), "{id}");
         }
+    }
+
+    #[test]
+    fn armour_set_bonuses_follow_the_worn_piece_combination() {
+        let game = reko_common::game_dir();
+        let rules = Path::new("../../logs/reference-coefficients.csv");
+        let alternative = Path::new("logs/reference-coefficients.csv");
+        let rules = if rules.exists() { rules } else { alternative };
+        if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+            return;
+        }
+        let mut catalog = Catalog::load(&game, rules).unwrap();
+        let character = Character {
+            slot: 1,
+            name: "Sets".into(),
+            race: 2,
+            class: 101,
+            face: 0,
+            hair: 0,
+            stats: [60, 60, 60, 60, 60],
+        };
+        let progress = Progress {
+            level: 80,
+            points: [0; 9],
+        };
+        let piece = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+        };
+        let mut pair = [Item::default(); 14];
+        pair[1] = piece(507003000); // race 111 helmet
+        pair[5] = piece(507001000); // race 111 pauldron
+        let mut single = [Item::default(); 14];
+        single[1] = piece(507003000);
+        let before = catalog.calculate(&character, &progress, &pair).unwrap();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT);
+             INSERT INTO world_reference_rules VALUES('SET_ITEM',1110018,
+             '{\"ac\":3,\"hp\":125,\"mp\":75,\"str\":2,\"sta\":1,\"fire\":10,\"curse\":4,\"poison\":6}');",
+        )
+        .unwrap();
+        catalog.load_set_items(&db).unwrap();
+        let after = catalog.calculate(&character, &progress, &pair).unwrap();
+        // The +1 stamina also raises base HP, so the gain is at least the set HP.
+        assert!(after.hp - before.hp >= 125);
+        assert!(after.mp - before.mp >= 75);
+        assert_eq!(after.bonus_stats[0] - before.bonus_stats[0], 2);
+        assert_eq!(after.bonus_stats[1] - before.bonus_stats[1], 1);
+        assert_eq!(after.resistance[0] - before.resistance[0], 10);
+        assert_eq!(after.resistance[4] - before.resistance[4], 4);
+        assert_eq!(after.resistance[5] - before.resistance[5], 6);
+        assert!(after.defence > before.defence);
+        // One piece, or no pieces, grants no set bonus.
+        assert_eq!(catalog.set_bonus(&single).hp, 0);
+        assert_eq!(catalog.set_bonus(&[Item::default(); 14]).hp, 0);
+        assert_eq!(catalog.set_bonus(&pair).hp, 125);
     }
 
     #[test]
@@ -383,9 +442,99 @@ pub(crate) struct Catalog {
     coefficients: HashMap<u16, [f64; 14]>,
     items: HashMap<u32, Vec<CellValue>>,
     extensions: HashMap<u8, HashMap<u32, Vec<CellValue>>>,
+    sets: HashMap<u32, SetBonus>,
+}
+
+/// Known 1453 armour set bonus (`SET_ITEM`), added once while the matching
+/// pieces are worn.
+#[derive(Debug, Default, Clone, Copy, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct SetBonus {
+    pub ac: u16,
+    pub hp: u16,
+    pub mp: u16,
+    pub str: u16,
+    pub sta: u16,
+    pub dex: u16,
+    pub int: u16,
+    pub cha: u16,
+    pub fire: u16,
+    pub ice: u16,
+    pub lightning: u16,
+    pub poison: u16,
+    pub magic: u16,
+    pub curse: u16,
+}
+
+/// Set id contribution of an armour piece by item-table slot (known 1453
+/// `ApplySetItemBonuses` keys): helmet, pauldron, pads, gloves, boots.
+fn set_slot_value(slot: i32) -> u32 {
+    match slot {
+        7 => 2,
+        5 => 16,
+        6 => 512,
+        8 => 2048,
+        9 => 4096,
+        _ => 0,
+    }
 }
 
 impl Catalog {
+    /// Loads the `SET_ITEM` reference rules (migration 022).
+    pub fn load_set_items(&mut self, db: &rusqlite::Connection) -> anyhow::Result<()> {
+        let mut query = db.prepare(
+            "SELECT rule_id,data FROM world_reference_rules WHERE table_name='SET_ITEM'",
+        )?;
+        let rows = query.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
+        self.sets.clear();
+        for row in rows {
+            let (id, text) = row?;
+            self.sets.insert(id, serde_json::from_str(&text)?);
+        }
+        Ok(())
+    }
+
+    /// Sums the set bonuses of the worn armour. Pieces whose race is 100 or
+    /// more form a set per race; the set exists in the table only for the
+    /// piece combinations the original data defines (two or more pieces).
+    pub(crate) fn set_bonus(&self, gear: &[Item; 14]) -> SetBonus {
+        let mut keys: Vec<(i32, u32)> = Vec::new();
+        for item in gear.iter().filter(|item| item.id != 0) {
+            let Some((base, _)) = self.item(item.id) else {
+                continue;
+            };
+            let race = integer(base, 13);
+            if race < 100 {
+                continue;
+            }
+            let value = set_slot_value(integer(base, 12));
+            match keys.iter_mut().find(|(r, _)| *r == race) {
+                Some((_, key)) => *key += value,
+                None => keys.push((race, race as u32 * 10000 + value)),
+            }
+        }
+        let mut total = SetBonus::default();
+        for (_, key) in keys {
+            if let Some(set) = self.sets.get(&key) {
+                total.ac = total.ac.saturating_add(set.ac);
+                total.hp = total.hp.saturating_add(set.hp);
+                total.mp = total.mp.saturating_add(set.mp);
+                total.str = total.str.saturating_add(set.str);
+                total.sta = total.sta.saturating_add(set.sta);
+                total.dex = total.dex.saturating_add(set.dex);
+                total.int = total.int.saturating_add(set.int);
+                total.cha = total.cha.saturating_add(set.cha);
+                total.fire = total.fire.saturating_add(set.fire);
+                total.ice = total.ice.saturating_add(set.ice);
+                total.lightning = total.lightning.saturating_add(set.lightning);
+                total.poison = total.poison.saturating_add(set.poison);
+                total.magic = total.magic.saturating_add(set.magic);
+                total.curse = total.curse.saturating_add(set.curse);
+            }
+        }
+        total
+    }
+
     pub fn load_item_economy(&mut self, db: &rusqlite::Connection) -> anyhow::Result<()> {
         #[derive(serde::Deserialize)]
         struct Economy {
@@ -592,6 +741,7 @@ impl Catalog {
             coefficients,
             items,
             extensions,
+            sets: HashMap::new(),
         })
     }
 
@@ -647,6 +797,25 @@ impl Catalog {
         let mut mirror = 0u16;
         let mut accuracy = 100u32;
         let mut evasion = 100u32;
+        let set = self.set_bonus(gear);
+        for (bonus, value) in signed_bonuses
+            .iter_mut()
+            .zip([set.str, set.sta, set.dex, set.int, set.cha])
+        {
+            *bonus += i32::from(value);
+        }
+        item_hp += u32::from(set.hp);
+        item_mp += u32::from(set.mp);
+        for (value, extra) in resistance.iter_mut().zip([
+            set.fire,
+            set.ice,
+            set.lightning,
+            set.magic,
+            set.curse,
+            set.poison,
+        ]) {
+            *value = value.saturating_add(extra);
+        }
         for item in gear.iter().filter(|item| item.id != 0) {
             let (_, extension) = self
                 .item(item.id)
@@ -680,7 +849,7 @@ impl Catalog {
         let rogue = matches!(character.class % 100, 2 | 7 | 8);
         let mut damage = 0;
         let mut kind = 0;
-        let mut armor = enchantments.armor;
+        let mut armor = enchantments.armor + i32::from(set.ac);
         let mut weight = 0;
         let mut delay_ms = 1100;
         let mut range = 2.0;

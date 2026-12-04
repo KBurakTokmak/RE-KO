@@ -539,6 +539,16 @@ def patrol_routes(db, historical, template):
                    "zone=? AND prototype=? AND x0=? AND z0=? AND x1=? AND z1=? AND direction=?", (path, *key))
 
 
+def armour_set_bonuses(db, historical, template):
+    """Adds the known 1453 armour set bonus rules (SET_ITEM) as reference rules."""
+    spec = importlib.util.spec_from_file_location('set_item_data', Path(__file__).with_name('set_item_data.py'))
+    data = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(data)
+    for row in data.SET_ITEMS:
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SET_ITEM',?,?)",
+                   (row[0], json.dumps(dict(zip(data.SET_COLUMNS, row[1:])), sort_keys=True)))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -553,7 +563,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('018-border-defence-monument-hp', border_defence_monument_hp),
               ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x),
               ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x),
-              ('021-patrol-routes', patrol_routes))
+              ('021-patrol-routes', patrol_routes),
+              ('022-armour-set-bonuses', armour_set_bonuses))
 
 
 def migrate_content(db, historical, template=None):

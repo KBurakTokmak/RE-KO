@@ -505,8 +505,22 @@ Mage Armor reflection; a reflection kill uses the same kill credit as Mage
 Armor) and monsters via `World::reflect_flat`. The supplied server applies the
 mirror to the wearer's own hits (an apparent bug); RE-KO follows the item
 description. Item tables have no XP bonus column: 1453 XP bonuses come only
-from set items (`SET_ITEM`, not modelled here) and buffs; Valkyrie costumes
-keep their own monster EXP bonus.
+from set items and buffs; Valkyrie costumes keep their own monster EXP bonus.
+
+**Armour sets.** Known 1453 server behavior (`SET_ITEM`): worn pieces whose
+item-table race is 100 or more form one set per race, keyed
+`race * 10000` plus helmet 2, pauldron 16, pads 512, gloves 2048, boots 4096
+(slot values 7, 5, 6, 8, 9 of the client item table). The key exists in the
+table only for the combinations the data defines, and its bonus is added on
+every stat recompute (equip, unequip, relog) regardless of durability.
+Migration `022-armour-set-bonuses` stores the 416 armour rows as `SET_ITEM`
+reference rules and `combat::Catalog::set_bonus` adds AC, HP, MP, the five
+stats and fire/ice/lightning/poison/magic/curse resistance, so the stat
+packets show them. In the data every armour set row has zero XP, coin, AP, NP,
+weight and class-percentage columns, so those are not modelled. The other 125
+rows are keyed by single item ids (Valkyrie costumes, already handled in
+`costumes.rs` with the same values, plus a few necklace and glove entries
+whose use is unconfirmed); only the costumes are applied.
 
 ## Recovery
 
