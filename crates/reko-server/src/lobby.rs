@@ -35,18 +35,7 @@ pub(crate) struct Lobby {
     pub king: Mutex<crate::king::Bonuses>,
     pending: Mutex<HashMap<IpAddr, Vec<PendingLogin>>>,
     active_accounts: Mutex<HashMap<String, Arc<KickSignal>>>,
-    /// Single-use permissions for a native `WIZ_KICKOUT`, issued only after
-    /// `LS_LOGIN` verified the password of an account that is already in game.
-    kick_tickets: Mutex<Vec<KickTicket>>,
 }
-
-struct KickTicket {
-    account: String,
-    ip: IpAddr,
-    issued: Instant,
-}
-
-const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 
 /// Wakes a live game connection so it closes (duplicate-login kick).
 #[derive(Default)]
@@ -117,7 +106,6 @@ impl Lobby {
             events: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             active_accounts: Mutex::new(HashMap::new()),
-            kick_tickets: Mutex::new(Vec::new()),
         })
     }
 
@@ -202,41 +190,6 @@ impl Lobby {
             .lock()
             .unwrap()
             .contains_key(&account.to_ascii_lowercase())
-    }
-
-    /// Records that this peer proved the account password while the account is
-    /// in game, so its client may ask the game server to drop the old session.
-    pub fn issue_kick_ticket(&self, ip: IpAddr, account: &str) {
-        let account = account.to_ascii_lowercase();
-        let mut tickets = self.kick_tickets.lock().unwrap();
-        tickets.retain(|t| t.issued.elapsed() < TICKET_LIFETIME);
-        tickets.retain(|t| !(t.ip == ip && t.account == account));
-        if tickets.len() < 256 {
-            tickets.push(KickTicket {
-                account,
-                ip,
-                issued: Instant::now(),
-            });
-        }
-    }
-
-    /// Native `WIZ_KICKOUT`: consumes this peer's ticket and disconnects the
-    /// account's live game connection. Returns whether a ticket matched.
-    pub fn kick_with_ticket(&self, ip: IpAddr, account: &str) -> bool {
-        let account = account.to_ascii_lowercase();
-        {
-            let mut tickets = self.kick_tickets.lock().unwrap();
-            tickets.retain(|t| t.issued.elapsed() < TICKET_LIFETIME);
-            let Some(at) = tickets
-                .iter()
-                .position(|t| t.ip == ip && t.account == account)
-            else {
-                return false;
-            };
-            tickets.remove(at);
-        }
-        self.request_disconnect(&account);
-        true
     }
 
     /// Asks the account's live game connection to save and close.

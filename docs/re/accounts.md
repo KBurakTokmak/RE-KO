@@ -81,20 +81,24 @@ only a bare `0x01` without credentials (not sent by the native client) uses the
 one-time, unambiguous same-IP association. The u8-length token string is not
 verified (its origin is unknown; known 1453 servers do not issue one).
 
-Duplicate login follows known 1453/Open-KO behavior: `LS_LOGIN` for an account
-with a live game connection, after password and ban checks, answers `F3 05`
-`[F3, 5, u16 len, game IP, u16 port, u16 len, account]` (layout confirmed in the
-native client's `LS_LOGIN` handler: it reads IP, port and a third string, which
-replaces its stored account and is what its `WIZ_KICKOUT` carries; known 1453
-login server sends nothing after the result, so this is a RE-KO addition; in-game
-check pending) and issues a
-60-second single-use kick ticket for that IP and account. The client then
-opens the game port and sends `WIZ_KICKOUT` (`0x51`, u16 length + account);
-with a matching ticket the old connection is closed and saved through the
-normal disconnect path, without one nothing happens. Unlike Open-KO, a kick
-cannot be sent by an unauthenticated peer. The second login itself is
-refused; the player retries once the lease is released. A direct duplicate
-`0x01` is still refused with `01 FF`.
+Duplicate login is a server-side takeover. Known 1453/Open-KO servers answer
+`F3 05` (game IP, port, account) and the client then sends `WIZ_KICKOUT` and
+re-logs in, but the native client cannot complete that: its `LS_LOGIN` result-5
+handler first assigns empty strings to both its stored account and password
+buffers and only then reads the account from the packet. The kick sender
+(connect to the given IP and port, send `0x51` + u16 length + account, wait about
+two seconds, close) is followed by a fresh login-server connection that sends
+only the `F2` key exchange; the `F2` reply handler calls the `F3` sender, which
+returns without sending when the stored account or password is empty. The
+client therefore resets the login socket and reports a disconnect, and the
+player must retype the password. RE-KO instead verifies the password (and ban
+status), asks the live game connection of that account to save and close
+through the normal disconnect path, waits up to 10 seconds for its lease to be
+released and then continues as an ordinary successful login; if the old session
+does not close in time the login fails with the generic result 6. A wrong
+password never disturbs the running session. The native client therefore never
+sees the "already connected" dialog, and `WIZ_KICKOUT` is not handled. A direct
+duplicate `0x01` is still refused with `01 FF`.
 
 Password recovery and stronger transport remain separate work.
 Passwords now validate, but the legacy protocol is not modern secure internet

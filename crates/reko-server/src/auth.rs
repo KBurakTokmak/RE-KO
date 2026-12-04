@@ -15,8 +15,9 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// `LS_LOGIN` result for an account that already has a live game connection.
-pub(crate) const AUTH_IN_GAME: u8 = 5;
+/// How long a login waits for the previous session of the same account to save
+/// and close before it is refused.
+const TAKEOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn parse_credentials(
     payload: &[u8],
@@ -190,12 +191,13 @@ pub(crate) async fn login_account(
             tracing::info!(%account, "banned account login refused");
             (crate::bans::LOGIN_BANNED, None)
         }
-        // Known 1453 server behavior: an account already in game gets
-        // AUTH_IN_GAME and its client sends WIZ_KICKOUT to the game server.
-        Ok(Ok(true)) if lobby.is_in_game(&account) => {
-            lobby.issue_kick_ticket(ip, &account);
-            tracing::info!(%account, "login refused: account already in game");
-            (AUTH_IN_GAME, Some(account))
+        // The native client clears its stored password when it receives
+        // `F3 05` (account already in game), so its automatic re-login after
+        // the kick never sends `F3`. The password-verified login therefore
+        // takes the account over: the old session is saved and closed first.
+        Ok(Ok(true)) if lobby.is_in_game(&account) && !take_over(&lobby, &account).await => {
+            tracing::warn!(%account, "previous session did not close; login refused");
+            (6, None)
         }
         Ok(Ok(true)) => match lobby.record_login(ip, &account) {
             Ok(()) => (1, Some(account)),
@@ -210,6 +212,21 @@ pub(crate) async fn login_account(
             (6, None)
         }
     }
+}
+
+/// Disconnects the live session of `account` and waits until its lease is
+/// released. Returns false when it is still in game after [`TAKEOVER_WAIT`].
+async fn take_over(lobby: &Lobby, account: &str) -> bool {
+    tracing::info!(%account, "duplicate login: closing the previous session");
+    lobby.request_disconnect(account);
+    let deadline = tokio::time::Instant::now() + TAKEOVER_WAIT;
+    while lobby.is_in_game(account) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    true
 }
 
 /// Waits briefly for one of the bounded password-hashing slots, so several
