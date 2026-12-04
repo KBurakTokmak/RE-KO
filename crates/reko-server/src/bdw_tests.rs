@@ -938,6 +938,7 @@ fn monuments_are_per_room_and_immune_to_their_own_side() {
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: None,
     };
     // Monuments stand from the room's start but take no damage before the fight.
@@ -1157,6 +1158,7 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         assert!(

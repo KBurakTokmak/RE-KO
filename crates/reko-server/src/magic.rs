@@ -113,6 +113,7 @@ pub(crate) fn provoke_damage(position: crate::movement::Position, range: f32) ->
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: Some(monsters::MagicDamage {
             element: 0,
             first: 10,
@@ -405,6 +406,7 @@ pub(crate) async fn handle(
             let targets = crate::pvp::area_targets(lobby, session, center, radius);
             match resources::commit(lobby, account, session.character.slot, spell, 1, |_| Ok(())) {
                 Ok(paid) => {
+                    crate::pvp::strip_area_stealth(lobby, &targets);
                     for tid in targets {
                         let _ = crate::pvp::curse_player(
                             lobby,
@@ -963,6 +965,10 @@ pub(crate) async fn handle(
         },
         arrow: false,
         penetrate: false,
+        hit: (!drain).then(|| monsters::SkillHit {
+            rate: combat::integer(effect, 2).clamp(0, 32767) as u16,
+            relative: combat::integer(effect, 1) == 0,
+        }),
         magic: if spell.types[1] == 3
             && secondary.is_some_and(|r| combat::integer(r, 2) == 2 && combat::integer(r, 5) > 0)
         {
@@ -1154,6 +1160,10 @@ pub(crate) async fn handle(
             }
             let mut packet = skills::effect(id, caster);
             packet[8..10].copy_from_slice(&target.to_le_bytes());
+            // Known 1453 ExecuteType1: zero damage reports "<skill> missed".
+            if damage == 0 {
+                packet[16..18].copy_from_slice(&(-104i16).to_le_bytes());
+            }
             super::send_response(sock, peer, &None, &packet, "SKILL_EFFECT").await;
             if drain && damage > 32767 {
                 let text = format!("{} inflicted {} damage.", spell.name, damage);

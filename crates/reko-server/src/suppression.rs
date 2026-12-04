@@ -161,6 +161,7 @@ mod tests {
                         drain_percent: 0,
                         arrow: false,
                         penetrate: false,
+                        hit: None,
                         magic: None,
                     },
                     Some("ServiceTest"),

@@ -147,6 +147,7 @@ mod tests {
                     drain_percent: 0,
                     arrow: false,
                     penetrate: false,
+                    hit: None,
                     magic: None,
                 },
                 Some("DirectOwner"),
@@ -239,6 +240,7 @@ mod tests {
                             drain_percent: 0,
                             arrow: false,
                             penetrate: false,
+                            hit: None,
                             magic: periodic.then_some(MagicDamage {
                                 element: 1,
                                 first: 0,
@@ -283,6 +285,7 @@ mod tests {
                                 drain_percent: 0,
                                 arrow: false,
                                 penetrate: false,
+                                hit: None,
                                 magic: None
                             },
                             Some("Test"),
@@ -330,6 +333,7 @@ mod tests {
                     drain_percent: 0,
                     arrow: false,
                     penetrate: false,
+                    hit: None,
                     magic: None,
                 },
                 Some("WorldA"),
@@ -380,6 +384,7 @@ mod tests {
                         drain_percent: percent,
                         arrow: false,
                         penetrate: false,
+                        hit: None,
                         magic: None,
                     },
                     Some("DrainTester"),
@@ -431,6 +436,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let hp = world.inner.lock().unwrap().mobs[&12000].hp;
@@ -465,6 +471,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         assert!(
@@ -545,6 +552,7 @@ mod tests {
             drain_percent: 100,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         world
@@ -612,6 +620,7 @@ mod tests {
                     drain_percent: 0,
                     arrow: false,
                     penetrate: false,
+                    hit: None,
                     magic: Some(MagicDamage {
                         element: 4,
                         first: 0,
@@ -723,6 +732,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         assert!(world.hit(10000, attack(), || Err("No mana")).is_err());
@@ -785,6 +795,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let misses = |s: &crate::world_entry::Session| {
@@ -883,6 +894,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         assert!(
@@ -973,6 +985,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         assert!(
@@ -1031,6 +1044,7 @@ mod tests {
                     drain_percent: 0,
                     arrow: false,
                     penetrate: false,
+                    hit: None,
                     magic: None,
                 },
                 || Ok(()),
@@ -1300,7 +1314,17 @@ pub(crate) struct Attack {
     pub drain_percent: u8,
     pub arrow: bool,
     pub penetrate: bool,
+    /// Skill hit roll (Type 1 / Type 2 tables); `None` always lands.
+    pub hit: Option<SkillHit>,
     pub magic: Option<MagicDamage>,
+}
+
+/// Known 1453 skill accuracy: a fixed percentage chance, or the caster's hit
+/// rate against the target's evasion scaled by `rate / 100`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SkillHit {
+    pub rate: u16,
+    pub relative: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2085,6 +2109,7 @@ impl World {
                 drain_percent: 0,
                 arrow: false,
                 penetrate: false,
+                hit: None,
                 magic: Some(MagicDamage {
                     element: 0,
                     first: reflected,
@@ -2175,6 +2200,27 @@ impl World {
     ) -> Result<Hit, &'static str> {
         self.hit_with_body(id, attack, owner, pay, None, None, elemental, None)
     }
+    /// Like `hit_owned_elemental`, with the caster's accuracy for skill hit rolls.
+    pub(crate) fn hit_owned_accurate(
+        &self,
+        id: u16,
+        attack: Attack,
+        owner: Option<&str>,
+        elemental: [u16; 4],
+        accuracy: f32,
+        pay: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<Hit, &'static str> {
+        self.hit_with_body(
+            id,
+            attack,
+            owner,
+            pay,
+            None,
+            None,
+            elemental,
+            Some(accuracy),
+        )
+    }
     #[cfg(test)]
     pub(crate) fn hit_basic_owned(
         &self,
@@ -2203,6 +2249,7 @@ impl World {
         basic: bool,
         pay: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<Hit, &'static str> {
+        let attack_hit = attack.hit.is_some();
         self.hit_with_body(
             id,
             attack,
@@ -2215,7 +2262,7 @@ impl World {
             },
             Some(&s.movement),
             s.combat.elemental,
-            basic.then(|| crate::pvp::basic_accuracy(s)),
+            (basic || attack_hit).then(|| crate::pvp::basic_accuracy(s)),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -2240,6 +2287,7 @@ impl World {
             drain_percent,
             arrow,
             penetrate,
+            hit: skill_hit,
             magic,
         } = attack;
         let attacker = self.attacker(owner);
@@ -2306,9 +2354,19 @@ impl World {
         // Known 1453 `Unit::GetDamage`: a basic hit rolls the attacker's hit rate
         // against the monster's evasion; a miss deals nothing. Monsters without
         // evasion data keep always hitting.
-        if let Some(numerator) = accuracy
-            && let Some(prototype) = mob.definition.as_ref().map(|d| d.prototype)
-            && let Some(&evade) = self.evade.lock().unwrap().get(&prototype)
+        let evade = mob
+            .definition
+            .as_ref()
+            .and_then(|d| self.evade.lock().unwrap().get(&d.prototype).copied());
+        // Known 1453 skill rolls: a miss loses the physical part only (flat
+        // Type 1 bonus and elemental/magic parts still land).
+        let skill_missed = skill_hit.is_some_and(|h| {
+            let mut seed = random ^ 0x9E37_79B9_7F4A_7C15;
+            !crate::pvp::skill_lands(h, accuracy, evade, &mut seed)
+        });
+        if skill_hit.is_none()
+            && let Some(numerator) = accuracy
+            && let Some(evade) = evade
         {
             let mut seed = random;
             if !crate::pvp::hit_rate_tier(numerator / evade.max(0.001), &mut seed) {
@@ -2327,10 +2385,16 @@ impl World {
             } else {
                 u32::from(attack) * 200 / (mob.defence() + 240)
             };
-            let hit = base * u32::from(percent) / 100;
+            let hit = if skill_missed {
+                0
+            } else {
+                base * u32::from(percent) / 100
+            };
             let roll = (random % (u64::from(hit) + 1)) as f32;
             let physical = if arrow {
                 0.6 * hit as f32 + roll + 0.99
+            } else if skill_missed {
+                0.0
             } else if skill {
                 hit as f32 + 0.3 * roll + 0.99
             } else {

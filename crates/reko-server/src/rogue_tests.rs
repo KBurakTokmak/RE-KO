@@ -245,6 +245,7 @@ async fn spike_and_basic_melee_follow_recent_movement_without_extending_sideways
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let mut charged = false;
@@ -998,6 +999,7 @@ async fn targets_regenerate_clamp_and_respawn_after_death() {
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: None,
     };
     world.hit(10000, attack(3000, 0), || Ok(())).unwrap();

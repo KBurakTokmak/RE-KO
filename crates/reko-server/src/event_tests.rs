@@ -1108,6 +1108,7 @@ fn strike() -> crate::monsters::Attack {
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: None,
     }
 }

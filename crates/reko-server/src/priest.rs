@@ -110,7 +110,9 @@ async fn execute(
                 || Ok(()),
             );
         }
-        for id in crate::pvp::area_targets(lobby, session, center, radius) {
+        let targets = crate::pvp::area_targets(lobby, session, center, radius);
+        crate::pvp::strip_area_stealth(lobby, &targets);
+        for id in targets {
             let _ = crate::pvp::curse_player(
                 lobby,
                 session,

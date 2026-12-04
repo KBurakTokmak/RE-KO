@@ -81,6 +81,7 @@ fn attack(position: Position, drain_percent: u8) -> Attack {
         drain_percent,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: None,
     }
 }

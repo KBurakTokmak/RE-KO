@@ -323,6 +323,7 @@ fn enemy_homeland_pvp_death_takes_one_percent_once_and_basic_hits_wear_armour() 
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: None,
     };
     let mut dead = false;
@@ -397,6 +398,7 @@ fn arena_duel_kill_moves_no_np_experience_or_quest_credit() {
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: None,
     };
     let mut dead = false;

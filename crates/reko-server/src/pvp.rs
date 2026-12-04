@@ -488,6 +488,32 @@ pub(crate) fn hit_rate_tier(ratio: f32, seed: &mut u64) -> bool {
     next_rand(seed, 9999) < success
 }
 
+/// Known 1453 `Unit::GetDamage` skill roll. A non-relative skill lands when a
+/// 0-100 roll is below its table rate; a relative one rolls the caster's hit
+/// rate against the target's evasion scaled by `rate / 100` (Concentration
+/// never misses, Illusion's reduction is already in `accuracy`). Missing
+/// accuracy or evasion data keeps the relative roll a hit.
+pub(crate) fn skill_lands(
+    hit: monsters::SkillHit,
+    accuracy: Option<f32>,
+    evasion: Option<f32>,
+    seed: &mut u64,
+) -> bool {
+    if !hit.relative {
+        return next_rand(seed, 100) < u32::from(hit.rate);
+    }
+    let (Some(accuracy), Some(evasion)) = (accuracy, evasion) else {
+        return true;
+    };
+    if accuracy.is_infinite() {
+        return true;
+    }
+    hit_rate_tier(
+        accuracy / evasion.max(0.001) * f32::from(hit.rate) / 100.0,
+        seed,
+    )
+}
+
 fn compute_damage(
     caster: &Session,
     target: &Session,
@@ -522,7 +548,14 @@ fn compute_damage(
         let acc_buff = caster.skills.buffs.get(&9).filter(|b| now < b.until);
         let concentration = acc_buff.is_some_and(|b| matches!(b.skill, 108775 | 208775));
         let illusion = acc_buff.is_some_and(|b| matches!(b.skill, 108630 | 208630));
-        let hit_ok = if concentration {
+        let hit_ok = if let Some(skill_hit) = attack.hit {
+            skill_lands(
+                skill_hit,
+                Some(basic_accuracy(caster)),
+                Some(target.combat.evasion),
+                seed,
+            )
+        } else if concentration {
             true
         } else if illusion {
             let ratio = caster.combat.hit_rate / target.combat.evasion.max(0.001) * 0.30;
@@ -533,8 +566,13 @@ fn compute_damage(
             let ratio = caster.combat.hit_rate / target.combat.evasion.max(0.001);
             hit_rate_tier(ratio, seed)
         };
-        if hit_ok {
-            let phys = if attack.skill {
+        // A missed skill roll loses the physical part only; the flat bonus and
+        // elemental part still land (known 1453 `GetDamage` / `ExecuteType1`).
+        let skill_missed = attack.hit.is_some() && !hit_ok;
+        if hit_ok || skill_missed {
+            let phys = if skill_missed {
+                0
+            } else if attack.skill {
                 let temp_hit = if attack.arrow && attack.penetrate {
                     eff_attack * u32::from(attack.percent) / 100
                 } else {
@@ -559,7 +597,11 @@ fn compute_damage(
             // Unit::GetDamage halves physical damage before ExecuteType1 adds its flat bonus.
             total = total
                 // The elemental bonus joins before the halving.
-                .saturating_add((phys.saturating_add(elemental) / 2).max(1))
+                .saturating_add(if skill_missed {
+                    phys.saturating_add(elemental) / 2
+                } else {
+                    (phys.saturating_add(elemental) / 2).max(1)
+                })
                 .saturating_add(extra);
         }
     }
@@ -1164,6 +1206,39 @@ fn apply_curse(
     ))))
 }
 
+/// Known 1453 area Type 4 casts strip the stealth of every enemy-nation player
+/// they select, whatever the curse category or whether it then lands.
+pub(crate) fn strip_area_stealth(lobby: &Lobby, targets: &[u16]) {
+    let mut db = lobby.db.lock().unwrap();
+    let mut hub = lobby.social.lock().unwrap();
+    for &id in targets {
+        let Some(player) = hub.players.get(&id).cloned() else {
+            continue;
+        };
+        if !player.s.skills.buffs.contains_key(&91) {
+            continue;
+        }
+        let stripped = (|| -> rusqlite::Result<Option<skills::State>> {
+            let tx = db.transaction()?;
+            let mut next = skills::load(&tx, &player.account, player.s.character.slot)?;
+            if next.buffs.remove(&91).is_none() {
+                return Ok(None);
+            }
+            skills::save_in(&tx, &player.account, player.s.character.slot, &next)?;
+            tx.commit()?;
+            Ok(Some(next))
+        })();
+        if let Ok(Some(next)) = stripped {
+            hub.skill_refresh.insert(id);
+            if let Some(p) = hub.players.get_mut(&id) {
+                p.s.skills = next;
+            }
+            hub.send(id, vec![0x31, 5, 91]);
+            crate::magic::visibility(lobby, &player.s, false);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn curse_player(
     lobby: &Lobby,
@@ -1508,6 +1583,68 @@ mod tests {
     }
 
     #[test]
+    fn skill_rolls_follow_known_hit_types() {
+        let hit = |rate, relative| monsters::SkillHit { rate, relative };
+        let mut seed = 7u64;
+        let landed = |h, acc, ev, seed: &mut u64| {
+            (0..1000).filter(|_| skill_lands(h, acc, ev, seed)).count()
+        };
+        // Non-relative: the table percentage, ignoring accuracy and evasion.
+        assert_eq!(landed(hit(0, false), Some(1e6), Some(1.0), &mut seed), 0);
+        assert_eq!(
+            landed(hit(101, false), Some(0.0), Some(1e6), &mut seed),
+            1000
+        );
+        let half = landed(hit(50, false), None, None, &mut seed);
+        assert!((400..=600).contains(&half), "{half}");
+        // Relative: Concentration (infinite accuracy) and missing data always land.
+        assert_eq!(
+            landed(hit(0, true), Some(f32::INFINITY), Some(5.0), &mut seed),
+            1000
+        );
+        assert_eq!(landed(hit(100, true), None, Some(5.0), &mut seed), 1000);
+        // Strong evasion lowers the chance to the 50% floor tier; high accuracy rarely misses.
+        let floor = landed(hit(100, true), Some(1.0), Some(1000.0), &mut seed);
+        assert!((400..=600).contains(&floor), "{floor}");
+        assert!(landed(hit(100, true), Some(1000.0), Some(1.0), &mut seed) > 950);
+        // The skill's own rate scales the ratio.
+        assert!(landed(hit(10, true), Some(1.0), Some(1.0), &mut seed) < 700);
+    }
+
+    #[test]
+    fn area_curse_selection_strips_enemy_stealth_and_notifies_observers() {
+        let lobby = test_lobby();
+        let _caster = spawn(&lobby, "sa", "StealthCaster", 1, 71, 5000, 5000);
+        let mut b = spawn(&lobby, "sb", "StealthVictim", 2, 71, 5005, 5000);
+        b.skills.buffs.insert(
+            91,
+            skills::Buff {
+                skill: 107725,
+                until: skills::now_ms() + 60_000,
+            },
+        );
+        skills::save(&lobby.db.lock().unwrap(), "sb", 0, &b.skills).unwrap();
+        social::synchronize(&lobby, "sb", &mut b);
+        let _ = lobby.social.lock().unwrap().take_queue(b.player_id);
+        strip_area_stealth(&lobby, &[b.player_id]);
+        assert!(
+            !skills::load(&lobby.db.lock().unwrap(), "sb", 0)
+                .unwrap()
+                .buffs
+                .contains_key(&91)
+        );
+        {
+            let hub = lobby.social.lock().unwrap();
+            assert!(!hub.players[&b.player_id].s.skills.buffs.contains_key(&91));
+            assert!(hub.skill_refresh.contains(&b.player_id));
+        }
+        let q = lobby.social.lock().unwrap().take_queue(b.player_id);
+        assert!(q.contains(&vec![0x31, 5, 91]));
+        // Repeating, or naming an unknown player, is harmless.
+        strip_area_stealth(&lobby, &[b.player_id, 9999]);
+    }
+
+    #[test]
     fn killing_basic_hit_wears_armour_by_calculated_damage_and_shows_damaged_look() {
         let game = reko_common::game_dir();
         let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
@@ -1558,6 +1695,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let hit = hit_player(&lobby, "wa", &a, b.player_id, attack, true, None, || Ok(())).unwrap();
@@ -1858,6 +1996,7 @@ mod tests {
             drain_percent: 0,
             arrow: true,
             penetrate: false,
+            hit: None,
             magic: None,
         }
     }
@@ -1977,6 +2116,7 @@ mod tests {
             drain_percent: 0,
             arrow: true,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let hit = hit_player(
@@ -2018,6 +2158,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         // Inside Arena 48 center safety lobby -> refused!
@@ -2137,6 +2278,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let kill = hit_player(
@@ -2200,6 +2342,7 @@ mod tests {
             drain_percent: 0,
             arrow: true,
             penetrate: false,
+            hit: None,
             magic: None,
         };
         let hit = hit_player(
@@ -2386,6 +2529,7 @@ mod tests {
             drain_percent: 0,
             arrow: false,
             penetrate: false,
+            hit: None,
             magic: Some(magic),
         };
         let mut seed = 1u64;

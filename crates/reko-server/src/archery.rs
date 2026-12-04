@@ -233,6 +233,10 @@ pub(crate) async fn handle(
         drain_percent: 0,
         arrow: true,
         penetrate: combat::integer(row, 1) == 1,
+        hit: Some(monsters::SkillHit {
+            rate: combat::integer(row, 2).clamp(0, 32767) as u16,
+            relative: !matches!(combat::integer(row, 1), 1 | 2),
+        }),
         magic,
     };
     let debuff = if spell.types[1] == 4
@@ -263,18 +267,21 @@ pub(crate) async fn handle(
         .map(|h| (h.damage, h.wear))
     } else {
         world
-            .hit_owned_elemental(
+            .hit_owned_accurate(
                 target,
                 attack,
                 Some(&session.character.name),
                 session.combat.elemental,
+                crate::pvp::basic_accuracy(session),
                 || Ok(()),
             )
             .map(|h| (h.damage, h.wear))
     };
     match result {
         Ok((damage, wear)) => {
-            packet[16..18].copy_from_slice(&0i16.to_le_bytes());
+            // Known 1453 ExecuteType2: zero damage reports "<skill> missed".
+            let status = if damage == 0 { -104i16 } else { 0 };
+            packet[16..18].copy_from_slice(&status.to_le_bytes());
             // Owner rule (beyond 1453): offensive skills wear the weapon once
             // per cast, like a basic attack of the same calculated damage.
             crate::durability::attack(sock, peer, lobby, account, session, wear.min(32767) as u16)

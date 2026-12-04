@@ -1079,6 +1079,7 @@ async fn handle_game_payload_inner(
                     drain_percent: 0,
                     arrow: false,
                     penetrate: false,
+                    hit: None,
                     magic: None,
                 };
                 // Known 1453 `CUser::Attack` drops stealth on every processed attack,

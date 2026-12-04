@@ -439,6 +439,7 @@ mod tests {
                     extra: 1000,
                     skill: true,
                     penetrate: false,
+                    hit: None,
                     drain_percent: 0,
                     magic: None,
                     arrow: false,

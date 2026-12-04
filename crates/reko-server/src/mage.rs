@@ -282,6 +282,7 @@ async fn execute(
         drain_percent: 0,
         arrow: false,
         penetrate: false,
+        hit: None,
         magic: Some(elemental),
     };
     if payload[1] == 2 {

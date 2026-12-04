@@ -639,9 +639,10 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   therefore re-sends the state on first world entry, after a zone change and on
   respawn or resurrection (`magic::detection_packet`), broadcasts the
   invisibility reset when a zone change ends Stealth, and strips stealth from
-  players caught by Smoke Screen (area Type 4 casts do this to enemy players).
-  A basic attack drops the attacker's stealth before the target is resolved,
-  hit or miss. Not done: priest area curses do not strip stealth, Secrecy
+  every enemy-nation player selected by any area Type 4 curse (Smoke Screen,
+  priest area curses), even when Counter Curse blocks the curse
+  (`pvp::strip_area_stealth`, observers see the reveal). A basic attack drops
+  the attacker's stealth before the target is resolved, hit or miss. Not done: Secrecy
   (Type 9 state 5, party hide) has no handler in the known server, and
   stealthed players are not marked for observers entering range later (the
   known server does not either).
@@ -655,8 +656,15 @@ Piercing +50, and no bonus for Blow Arrow, Blinding, Beast Hiding or Shock Stun)
   the `GetHitRate` tiers (players: combat stats; monsters: known 1453
   `sEvadeRate`, migration 024 `MONSTER_EVADE`; monsters without data never
   miss). A miss reports `ATTACK_FAIL` (0) and deals no damage or wear.
-  Concentration never misses; Illusion scales accuracy to 30%. Skill hits
-  (Type 1/2 relative `HitRate`, `bHitType`) still always land, and great
+  Concentration never misses; Illusion scales accuracy to 30%. Type 1/2 skill hits roll too (`pvp::skill_lands`): a non-zero Type 1
+  `bHitType` or Type 2 `bHitType` 1/2 lands when a 0-100 roll is below
+  `HitRate`; otherwise the caster's accuracy against the target's evasion
+  (players and monsters) is scaled by `HitRate/100` through the same tiers.
+  Concentration never misses relative rolls, Illusion's 30% applies; monsters
+  without evasion data keep landing relative rolls. A miss loses only the
+  physical part (Type 1 flat bonus and elemental parts still land, as in known
+  1453); zero total damage replies with the `-104` "missed" status in the
+  effect packet, like the arrow miss. Drain skills do not roll. Great
   success does not raise basic damage in PvP/PvE (known server only raises
   great-success damage for NPC attackers). Cast timing: the 1453 server does
   not validate cast duration; the Rust server keeps its bounded pending-cast
