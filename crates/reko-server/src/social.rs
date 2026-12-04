@@ -77,6 +77,13 @@ pub(crate) fn name(p: &[u8]) -> Option<&str> {
         .then_some(text)
 }
 impl Hub {
+    /// Whether the character is the current king of its nation.
+    pub fn is_king(&self, s: &Session) -> bool {
+        self.kings
+            .get(usize::from(s.character.nation()).wrapping_sub(1))
+            .is_some_and(|k| !k.is_empty() && k.eq_ignore_ascii_case(&s.character.name))
+    }
+
     pub fn notifier(&mut self, id: u16) -> std::sync::Arc<tokio::sync::Notify> {
         self.notifiers.entry(id).or_default().clone()
     }
@@ -617,10 +624,7 @@ impl Hub {
         p.extend([1, 1, u8::from(self.party(id) == Some(id)), 0, 0]);
         p.extend(0u16.to_le_bytes());
         // Beginner flag, king flag, then the NP rank symbol bytes.
-        let king = self
-            .kings
-            .get(usize::from(s.character.nation()).wrapping_sub(1))
-            .is_some_and(|k| !k.is_empty() && k.eq_ignore_ascii_case(&s.character.name));
+        let king = self.is_king(s);
         p.extend([0, u8::from(king), s.np_rank[0], s.np_rank[1]]);
         // Native remote appearance order: chest, legs, head, gloves, boots, cape, hands.
         for slot in [4, 10, 1, 12, 13, 5, 6, 8] {

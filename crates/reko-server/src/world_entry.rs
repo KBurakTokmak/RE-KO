@@ -166,7 +166,14 @@ impl Session {
         crate::zone_rules::rule(zone).ability_packet(ability, 10)
     }
 
+    #[cfg(test)]
     pub fn my_info(&self, bootstrap: &Bootstrap) -> Vec<u8> {
+        self.my_info_ranked(bootstrap, false)
+    }
+
+    /// `WIZ_MYINFO`; `king` sets the rank byte after the hair, which the native
+    /// client stores as the player's rank (1 = king mark, as in user-in).
+    pub fn my_info_ranked(&self, bootstrap: &Bootstrap, king: bool) -> Vec<u8> {
         let mut packet = vec![0x0E];
         put_u16(&mut packet, self.player_id);
         packet.push(self.character.name.len() as u8);
@@ -180,7 +187,7 @@ impl Session {
         packet.extend_from_slice(&[
             self.character.face,
             self.character.hair,
-            0,
+            u8::from(king),
             0,
             self.progress.level,
         ]);

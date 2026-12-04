@@ -71,9 +71,12 @@ fugitive event (04) has no known behavior and is ignored.
 - Impeachment: request and election are empty in the known server. The two
   UI-open requests (`78 02 08/09`) answer -1, so the client shows "not
   available"; nothing else is offered. Simplest consistent rule.
-- Nation introduction (`78 06`) has no known server behavior; MYINFO is not
-  changed (its king byte position was not confirmed against the native
-  parser); the remote player IN packet carries the king flag.
+- Nation introduction (`78 06`) has no known server behavior.
+- King mark: the native MYINFO parser reads the rank byte right after the hair
+  byte (before title and level) into the same player rank field that user-in
+  fills; rank 1 is the king mark (known server sets 1 for the king). MYINFO
+  sets it at world entry, so a king crowned while online gets the mark on
+  their own character at the next entry (viewers see it at once via user-in).
 - War levers stay open to any player of their nation (owner decision
   2026-12-04); known 1453 limits them to captains and the king. Hook if that
   changes: `social`'s `kings` names / `king::is_king`.
