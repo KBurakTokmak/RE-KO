@@ -1,6 +1,6 @@
-//! JvCryption stream cipher used by Knight Online v1453.
+//! JvCryption stream cipher used by KO v1453.
 
-/// Hardcoded client private key recovered from KnightOnline.exe at 0x004624E0.
+/// Hardcoded client private key recovered from the client executable at 0x004624E0.
 pub const KO_PRIVATE_KEY: u64 = 0x1257091582190465;
 
 /// Server public key exchanged during opcode 0xF2.

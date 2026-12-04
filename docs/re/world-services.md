@@ -343,7 +343,7 @@ SQLite correctly imported those omissions; this was not a random-roll or client
 item-filter bug. The supplementary2086 export uses newer810418000 drops and is
 not suitable for the original1453 suppression quests.
 
-`scripts/Repair-1453SuppressionLoot.py` is an explicit offline repair, not a
+The suppression loot repair (now a world-template migration) is not a
 startup grant. It validates original client items, quest exchanges94/98 and
 zone/prototype/drop links. Normal zone82 mobs7005/7006/7007/7009/7040 drop
 Certificate of Hunting910138000; Grape Ripper7008 drops910135000. Zone83 mobs
@@ -634,7 +634,7 @@ sessions without a clan chief can still open the doors. Administrators may pull 
 `K_OBJECTEVENT` table (a flag lever in zone 1) is not part of the imported
 object data.
 
-`Repair-1453MageTravel.py` repairs bounded missing travel rules offline. Legacy
+The mage travel migration supplies bounded missing travel rules. Legacy
 Colony Zone destination201 is normalized to original1453 zone71 while keeping
 the historical name, fee and coordinates. Missing Delos30 groups301..305 come
 from Open-KO `siege_0722.smd`, including nation-specific old Moradon exits and
@@ -652,7 +652,7 @@ The explicit town fallback uses the incoming nation destinations(843,140) and
 (190,897), with provenance distinguishing this adaptation from primary1453 data.
 Original GTD extents validate outdoor endpoints.
 
-`Repair-1453CombatZones.py` separately repairs the absent Ardream population:
+The combat-zone migration separately supplies the absent Ardream population:
 379 monsters and63 NPCs/towers. Its supplementary2086 K_NPCPOS centers, counts,
 directions and timers are adapted to original1453 FreeZone_a terrain, not claimed
 as a recovered retail1453 spawn layout. Monster spawn ranges use the supplied
@@ -669,11 +669,8 @@ Potion, sundries, storage and tower visibility at both towns and live monster
 streaming are covered by socket tests. This is bounded population restoration,
 not a claim of complete tower combat, PvP or all Ardream quest/event controllers.
 
-The repair is offline, checks collisions/customizations, is idempotent, backs up
-the save and verifies hashes for all unrelated tables. It changes only population,
-population conditions, boss pools/members and the Bifrost policy rule. Run
-`python scripts/Test-1453CombatZones.py` to verify a disposable copy and provision
-`logs/combat-zones-test.db` for the Rust population/scheduler/socket regression.
+The migration is idempotent and changes only population, population conditions,
+boss pools/members and the Bifrost policy rule.
 
 Gate menus show both combat zones; selection requires level35+, positive NP,
 and a maximum of59 for Ardream. Administrative characters bypass those entry

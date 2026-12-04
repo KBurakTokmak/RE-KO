@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+from client_dir import client_dir
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -14,7 +15,7 @@ args = parser.parse_args()
 supplies = {370001000, 370002000, 370003000, 379065000, 379069000, 379070000}
 dump = subprocess.check_output([
     str(root / "target/debug/reko.exe"), "dump-tbl",
-    str(root.parent / "KnightOnline1453/Data/item_org_us.tbl"),
+    str(client_dir() / "Data/item_org_us.tbl"),
     "--limit", "20000", "--full"], encoding="utf-8")
 items = {}
 for line in dump.splitlines():

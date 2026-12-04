@@ -233,7 +233,10 @@ def install(pid, remove=False, command=False, melee=False):
         path, length = c.create_unicode_buffer(32768), w.DWORD(32768)
         if not k.QueryFullProcessImageNameW(process, 0, path, c.byref(length)):
             raise c.WinError(c.get_last_error())
-        expected = ROOT / '.local/client-1453/KnightOnline.exe'
+        from client_dir import client_exe
+        expected = client_exe(ROOT / '.local/client-1453')
+        if expected is None:
+            raise RuntimeError('Isolated local client executable not found.')
         if Path(path.value).resolve() != expected.resolve():
             raise RuntimeError('Tooltip cache is restricted to the isolated local client.')
         if hashlib.sha256(expected.read_bytes()).hexdigest() != CLIENT_HASH:

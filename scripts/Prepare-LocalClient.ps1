@@ -1,12 +1,14 @@
-param([string]$SourceDirectory, [string]$ServerIp)
+param([string]$SourceDirectory, [string]$ServerIp, [string]$ClientDir)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $SourceDirectory) { $SourceDirectory = Join-Path (Split-Path -Parent $root) 'KnightOnline1453' }
+. (Join-Path $PSScriptRoot 'ClientDir.ps1')
+if (-not $SourceDirectory) { $SourceDirectory = Resolve-ClientDir $root $ClientDir }
 $source = (Resolve-Path -LiteralPath $SourceDirectory).Path
 $destination = Join-Path $root '.local/client-1453'
 $expectedHash = '9513ecdf29e99bfee307fa8dc93ef64bf616d77d475d57fde906107f32169bb0'
-if ((Get-FileHash -LiteralPath (Join-Path $source 'KnightOnline.exe') -Algorithm SHA256).Hash -ine $expectedHash) {
+$sourceExe = Find-ClientExe $source
+if (-not $sourceExe -or (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash -ine $expectedHash) {
     throw 'Unknown source client build.'
 }
 if (Test-Path -LiteralPath $destination) {

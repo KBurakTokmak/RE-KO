@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+from client_dir import client_dir
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -16,7 +17,7 @@ fixtures = [("admin", "AdminRogue80", 2),
             ("testkarus", "KarusPriest80", 4), ("testelmorad", "ElmoWar80", 1),
             ("testelmorad", "ElmoMage80", 3), ("testelmorad", "ElmoPriest80", 4)]
 dump = subprocess.check_output([str(root / "target/debug/reko.exe"), "dump-tbl",
-    str(root.parent / "KnightOnline1453/Data/item_org_us.tbl"), "--limit", "20000", "--full"], encoding="utf-8")
+    str(client_dir() / "Data/item_org_us.tbl"), "--limit", "20000", "--full"], encoding="utf-8")
 items = {}
 for line in dump.splitlines():
     match = re.match(r"\s*\[\s*\d+\]\s+(.*)", line)

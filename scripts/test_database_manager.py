@@ -56,16 +56,15 @@ class DatabaseTests(unittest.TestCase):
         self.root_patch.start()
         self.addCleanup(self.root_patch.stop)
         self.template = self.root / "local-data/world-template.json"
-        self.historical = self.root / "missing-maps"
 
     def test_update_preserves_players_and_is_idempotent(self):
         with manager.connect(self.save) as db:
             db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
-        backup = manager.prepare(self.save, self.template, Path("server"), self.historical)
+        backup = manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:
             self.assertEqual(db.execute("SELECT * FROM lobby_accounts").fetchall(), [("private", "secret")])
             self.assertEqual(db.execute("SELECT count(*) FROM reko_content_migrations").fetchone()[0], 1)
-            manager.migrate_content(db, self.historical)
+            manager.migrate_content(db)
         self.assertTrue(backup.is_file())
         self.assertEqual(manager.status(self.save), [])
 
@@ -74,7 +73,7 @@ class DatabaseTests(unittest.TestCase):
             db.execute("DELETE FROM world_reference_rules WHERE table_name='HISTORICAL_WARP' AND rule_id=3003014")
         before = self.save.read_bytes()
         with self.assertRaisesRegex(ValueError, "Delos migration needs"):
-            manager.prepare(self.save, self.template, Path("server"), self.historical)
+            manager.prepare(self.save, self.template, Path("server"))
         self.assertEqual(self.save.read_bytes(), before)
         self.assertFalse(list(self.root.glob(".reko-update-*")))
 
@@ -85,7 +84,7 @@ class DatabaseTests(unittest.TestCase):
         with manager.connect(self.save) as db:
             db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
             db.execute("DELETE FROM world_reference_rules WHERE table_name='HISTORICAL_WARP' AND rule_id=3003014")
-        manager.prepare(self.save, self.template, Path("server"), self.historical)
+        manager.prepare(self.save, self.template, Path("server"))
         self.assertEqual(coefficients.read_text(encoding="utf-8"), "class,hp\n101,1\n")
         with manager.connect(self.save, True) as db:
             self.assertEqual(db.execute("SELECT password FROM lobby_accounts").fetchone()[0], "secret")
@@ -98,10 +97,10 @@ class DatabaseTests(unittest.TestCase):
         self.assertNotIn("secret", self.template.read_text())
         self.assertNotIn("lobby_accounts", self.template.read_text())
         target = self.root / "friend.db"
-        manager.prepare(target, self.template, Path("server"), self.historical)
+        manager.prepare(target, self.template, Path("server"))
         with manager.connect(target, True) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM lobby_accounts").fetchone()[0], 0)
-        backup = manager.prepare(self.save, self.template, Path("server"), self.historical, reset=True)
+        backup = manager.prepare(self.save, self.template, Path("server"), reset=True)
         with manager.connect(backup, True) as db:
             self.assertEqual(db.execute("SELECT password FROM lobby_accounts").fetchone()[0], "secret")
         with manager.connect(self.save, True) as db:
@@ -111,7 +110,7 @@ class DatabaseTests(unittest.TestCase):
         with manager.connect(self.save) as db:
             db.execute("PRAGMA user_version=2")
         with self.assertRaisesRegex(ValueError, "newer"):
-            manager.prepare(self.save, self.template, Path("server"), self.historical)
+            manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save) as db:
             db.execute("PRAGMA user_version=1")
         manager.export_template(self.save, self.template)
@@ -121,17 +120,17 @@ class DatabaseTests(unittest.TestCase):
         self.template.write_text(json.dumps(bundle))
         target = self.root / "friend.db"
         with self.assertRaisesRegex(ValueError, "unexpected tables"):
-            manager.prepare(target, self.template, Path("server"), self.historical)
+            manager.prepare(target, self.template, Path("server"))
         self.assertFalse(target.exists())
 
     def test_later_migration_failure_never_publishes_earlier_staged_changes(self):
         before = self.save.read_bytes()
-        def fail(db, historical, template):
+        def fail(db, template):
             db.execute("DELETE FROM lobby_accounts")
             raise ValueError("missing later input")
         with patch.object(manager, 'MIGRATIONS', ((manager.REVISION, manager.delos), ('002-failure', fail))):
             with self.assertRaisesRegex(ValueError, "missing later input"):
-                manager.prepare(self.save, self.template, Path("server"), self.historical)
+                manager.prepare(self.save, self.template, Path("server"))
         self.assertEqual(self.save.read_bytes(), before)
 
     def test_unknown_content_revision_is_rejected_before_updates(self):
@@ -144,9 +143,9 @@ class DatabaseTests(unittest.TestCase):
     def test_potion_defaults_are_absolute_idempotent_and_preserve_personal_data(self):
         with manager.connect(self.save) as db:
             db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
-            manager.potion_balance(db,self.historical,None)
+            manager.potion_balance(db,None)
             first=db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='ITEM_ECONOMY' ORDER BY rule_id").fetchall()
-            manager.potion_balance(db,self.historical,None)
+            manager.potion_balance(db,None)
             self.assertEqual(first,db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='ITEM_ECONOMY' ORDER BY rule_id").fetchall())
             self.assertEqual(len(first),11)
             by_id={key:json.loads(value) for key,value in first}
@@ -157,7 +156,7 @@ class DatabaseTests(unittest.TestCase):
             db.execute("UPDATE world_reference_rules SET data='{\"price\":1,\"weight\":1}' WHERE table_name='ITEM_ECONOMY' AND rule_id=389020000")
         with self.assertRaisesRegex(ValueError,'different local economy'):
             with manager.connect(self.save) as db:
-                manager.potion_balance(db,self.historical,None)
+                manager.potion_balance(db,None)
 
     def test_skill_type1_rules_are_idempotent_and_refuse_conflicts(self):
         rows = [dict(iNum=100000 + key, AddDamage=key, Name="synthetic") for key in range(200)]
@@ -165,9 +164,9 @@ class DatabaseTests(unittest.TestCase):
         (self.root / "logs/reference1453/MAGIC_TYPE1.json").write_text(json.dumps(rows), encoding="utf-8")
         with manager.connect(self.save) as db:
             db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
-            manager.skill_type1_damage(db, self.historical, None)
+            manager.skill_type1_damage(db, None)
             first = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='MAGIC_TYPE1' ORDER BY rule_id").fetchall()
-            manager.skill_type1_damage(db, self.historical, None)
+            manager.skill_type1_damage(db, None)
             self.assertEqual(first, db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='MAGIC_TYPE1' ORDER BY rule_id").fetchall())
             self.assertEqual(len(first), 200)
             self.assertEqual(json.loads(first[42][1])["AddDamage"], 42)
@@ -175,16 +174,16 @@ class DatabaseTests(unittest.TestCase):
             db.execute("UPDATE world_reference_rules SET data='{\"AddDamage\":9}' WHERE table_name='MAGIC_TYPE1' AND rule_id=100001")
         with self.assertRaisesRegex(ValueError, 'Skill Type1 customization'):
             with manager.connect(self.save) as db:
-                manager.skill_type1_damage(db, self.historical, None)
+                manager.skill_type1_damage(db, None)
         (self.root / "logs/reference1453/MAGIC_TYPE1.json").unlink()
         with self.assertRaisesRegex(ValueError, 'original inputs or an updated world template'):
             with manager.connect(self.save) as db:
                 db.execute("DELETE FROM world_reference_rules WHERE table_name='MAGIC_TYPE1'")
-                manager.skill_type1_damage(db, self.historical, None)
+                manager.skill_type1_damage(db, None)
 
     def test_missing_optional_accessory_recipes_do_not_block_later_migrations(self):
         with manager.connect(self.save) as db:
-            manager.accessory_compound(db, self.historical, None)
+            manager.accessory_compound(db, None)
             self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'").fetchone()[0], 0)
 
     def test_quest_corrections_fix_lich_target_reopen_repeatables_and_refuse_conflicts(self):
@@ -194,7 +193,7 @@ class DatabaseTests(unittest.TestCase):
             row = dict(sQuestNum='883', sNum1a='4501', sNum1b='1551', sCount1='10')
             db.execute("INSERT INTO world_reference_rules VALUES('QUEST_MONSTER',883,?)", (json.dumps(row),))
             for _ in range(2):
-                manager.quest_corrections(db, None, None)
+                manager.quest_corrections(db, None)
             data = json.loads(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=883").fetchone()[0])
             self.assertEqual((data['sNum1a'], data['sNum1b'], data['sCount1']), ('4501', '4551', '10'))
             states = dict(db.execute("SELECT quest,state FROM character_quests"))
@@ -202,7 +201,7 @@ class DatabaseTests(unittest.TestCase):
             data['sNum1b'] = '9999'
             db.execute("UPDATE world_reference_rules SET data=? WHERE rule_id=883", (json.dumps(data),))
             with self.assertRaises(ValueError):
-                manager.quest_corrections(db, None, None)
+                manager.quest_corrections(db, None)
 
     def test_quest_content_adds_lich_and_quest_drops_once_and_refuses_conflicts(self):
         with closing(sqlite3.connect(':memory:')) as db:
@@ -227,7 +226,7 @@ class DatabaseTests(unittest.TestCase):
                             resistance=[70, 70, 70, 130, 130, 180])
             db.execute("INSERT INTO world_reference_rules VALUES('MONSTER_TEMPLATE',4501,?)", (json.dumps(template),))
             for _ in range(2):
-                manager.quest_content(db, None, None)
+                manager.quest_content(db, None)
             spawns = db.execute("SELECT id,zone,prototype,hp,x0,z0,x1,z1 FROM world_spawns WHERE prototype=4501 ORDER BY id").fetchall()
             self.assertEqual(len(spawns), 12)
             self.assertEqual(spawns[0], (16800, 2, 4501, 8557, 13490, 18770, 13590, 18670))
@@ -236,7 +235,7 @@ class DatabaseTests(unittest.TestCase):
                              [(851, 379078000, 5000), (7003, 910117000, 10000)])
             db.execute("UPDATE world_drop_rules SET item=1 WHERE drop_id=851")
             with self.assertRaisesRegex(ValueError, 'conflicts'):
-                manager.quest_content(db, None, None)
+                manager.quest_content(db, None)
 
     def test_monster_magic_and_accessory_rules_are_idempotent_and_refuse_conflicts(self):
         for folder, name, rows, migrate, category, field in (
@@ -250,15 +249,15 @@ class DatabaseTests(unittest.TestCase):
             (self.root / "logs" / folder).mkdir(parents=True, exist_ok=True)
             (self.root / "logs" / folder / name).write_text(json.dumps(rows), encoding="utf-8")
             with manager.connect(self.save) as db:
-                migrate(db, self.historical, None)
+                migrate(db, None)
                 first = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name=? ORDER BY rule_id", (category,)).fetchall()
-                migrate(db, self.historical, None)
+                migrate(db, None)
                 self.assertEqual(first, db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name=? ORDER BY rule_id", (category,)).fetchall())
                 self.assertEqual(len(first), len(rows))
                 db.execute("UPDATE world_reference_rules SET data=? WHERE table_name=? AND rule_id=?", (json.dumps({field: 1}), category, first[0][0]))
             with self.assertRaisesRegex(ValueError, 'conflicts'):
                 with manager.connect(self.save) as db:
-                    migrate(db, self.historical, None)
+                    migrate(db, None)
 
     def test_world_events_import_waves_keep_owner_schedule_edits_and_use_template_fallback(self):
         rows = [dict(sIndex=key, bLevel=2 if key < 56 else 3, bStage=key % 56 + 1, bStageLevel=1, sTime=310,
@@ -267,10 +266,10 @@ class DatabaseTests(unittest.TestCase):
         (self.root / "logs/reference1453/MONSTER_CHALLENGE_SUMMON_LIST.json").write_text(json.dumps(rows), encoding="utf-8")
         with manager.connect(self.save) as db:
             db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
-            manager.world_events(db, self.historical, None)
+            manager.world_events(db, None)
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='EVENT_SCHEDULE' AND rule_id=1",
                        (json.dumps(dict(event="temple", time="21:00")),))
-            manager.world_events(db, self.historical, None)
+            manager.world_events(db, None)
             self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MONSTER_CHALLENGE_SUMMON_LIST'").fetchone()[0], 224)
             self.assertEqual(json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE' AND rule_id=1").fetchone()[0])["time"], "21:00")
             schedule = {key: json.loads(data) for key, data in db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE'")}
@@ -283,19 +282,19 @@ class DatabaseTests(unittest.TestCase):
                        (json.dumps(dict(sSid=1)),))
         with self.assertRaisesRegex(ValueError, 'wave customization'):
             with manager.connect(self.save) as db:
-                manager.world_events(db, self.historical, None)
+                manager.world_events(db, None)
         (self.root / "logs/reference1453/MONSTER_CHALLENGE_SUMMON_LIST.json").unlink()
         target = self.root / "friend.db"
         world(target)
         with manager.connect(target) as db:
-            manager.world_events(db, self.historical, self.template)
+            manager.world_events(db, self.template)
             self.assertEqual(db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MONSTER_CHALLENGE_SUMMON_LIST'").fetchone()[0], 224)
         partial = self.root / "partial.db"
         world(partial)
         (self.root / "logs/reference1453/MONSTER_CHALLENGE_SUMMON_LIST.json").write_text(json.dumps(rows[:56]), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             with manager.connect(partial) as db:
-                manager.world_events(db, self.historical, None)
+                manager.world_events(db, None)
 
     def test_siege_schedule_moves_only_the_shipped_row_and_is_idempotent(self):
         rows = [dict(sIndex=key, bLevel=2 if key < 56 else 3, bStage=key % 56 + 1, bStageLevel=1, sTime=310,
@@ -304,22 +303,22 @@ class DatabaseTests(unittest.TestCase):
         (self.root / "logs/reference1453/MONSTER_CHALLENGE_SUMMON_LIST.json").write_text(json.dumps(rows), encoding="utf-8")
         siege = "SELECT data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE' AND rule_id=5"
         with manager.connect(self.save) as db:
-            manager.world_events(db, self.historical, None)
+            manager.world_events(db, None)
             for _ in range(2):
-                manager.siege_schedule(db, self.historical, None)
+                manager.siege_schedule(db, None)
             row = json.loads(db.execute(siege).fetchone()[0])
             self.assertEqual((row["time"], row["countdown_minutes"], row["minutes"]), ("19:50", 10, 60))
             self.assertEqual(json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='EVENT_SCHEDULE' AND rule_id=3").fetchone()[0])["time"], "20:00")
             edited = json.dumps(dict(manager.EVENT_SCHEDULE[5], time="18:00"), sort_keys=True)
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='EVENT_SCHEDULE' AND rule_id=5", (edited,))
-            manager.siege_schedule(db, self.historical, None)
+            manager.siege_schedule(db, None)
             self.assertEqual(db.execute(siege).fetchone()[0], edited)
 
     def test_border_defence_rules_seed_once_and_keep_owner_edits(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
         with manager.connect(self.save) as db:
             db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
-            manager.border_defence(db, self.historical, None)
+            manager.border_defence(db, None)
             brackets = [json.loads(r[0]) for r in db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' ORDER BY rule_id")]
             self.assertEqual([(b["level_min"], b["level_max"]) for b in brackets], [(50, 59), (60, 69), (70, 80)])
             self.assertTrue(all(b["monument_hp"] > 0 for b in brackets))
@@ -327,7 +326,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual((data["fight_minutes"], data["room_size"], data["signup_minutes"]), (20, 8, 5))
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=2",
                        (json.dumps(dict(manager.BDW_BRACKETS[2], monument_hp=1234)),))
-            manager.border_defence(db, self.historical, None)
+            manager.border_defence(db, None)
             edited = json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=2").fetchone()[0])
             self.assertEqual(edited["monument_hp"], 1234)
             self.assertEqual(manager.BDW_BRACKETS[2]["monument_hp"], 80000, "shipped defaults stay unchanged")
@@ -340,12 +339,12 @@ class DatabaseTests(unittest.TestCase):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
         bracket = "SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?"
         with manager.connect(self.save) as db:
-            manager.border_defence(db, self.historical, None)
+            manager.border_defence(db, None)
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=3",
                        (json.dumps(dict(manager.BDW_BRACKETS[3], monument_hp=1234), sort_keys=True),))
             db.execute("INSERT INTO world_reference_rules VALUES('EVENT_SCHEDULE',7,'{\"event\": \"temple\"}')")
             for _ in range(2):
-                manager.border_defence_owner(db, self.historical, None)
+                manager.border_defence_owner(db, None)
             data = json.loads(db.execute(rule).fetchone()[0])
             self.assertEqual((data["signup_minutes"], data["signup_reminder_minutes"], data["win_item"],
                               data["participation_np"], data["win_np"]), (10, 5, 379154000, 75, 0))
@@ -358,48 +357,48 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(schedule[7], {"event": "temple"}, "an existing owner row is kept")
             # An owner-edited rule row is kept too.
             db.execute("UPDATE world_reference_rules SET data='{}' WHERE table_name='BDW_RULE'")
-            manager.border_defence_owner(db, self.historical, None)
+            manager.border_defence_owner(db, None)
             self.assertEqual(db.execute(rule).fetchone()[0], '{}')
 
     def test_border_defence_monuments_move_only_shipped_placements(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
         with manager.connect(self.save) as db:
-            manager.border_defence(db, self.historical, None)
-            manager.border_defence_owner(db, self.historical, None)
+            manager.border_defence(db, None)
+            manager.border_defence_owner(db, None)
             data = json.loads(db.execute(rule).fetchone()[0])
             data["elmorad_monument"] = [100, 100]
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_RULE'", (json.dumps(data),))
             for _ in range(2):
-                manager.border_defence_monuments(db, self.historical, None)
+                manager.border_defence_monuments(db, None)
             moved = json.loads(db.execute(rule).fetchone()[0])
             self.assertEqual((moved["karus_monument"], moved["elmorad_monument"]), ([44, 128], [100, 100]))
             self.assertEqual(moved["win_item"], 379154000, "other fields are kept")
             db.execute("UPDATE world_reference_rules SET data='{}' WHERE table_name='BDW_RULE'")
-            manager.border_defence_monuments(db, self.historical, None)
+            manager.border_defence_monuments(db, None)
             self.assertEqual(db.execute(rule).fetchone()[0], '{}')
 
     def test_border_defence_monument_hp_raises_only_shipped_values(self):
         bracket = "SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?"
         with manager.connect(self.save) as db:
-            manager.border_defence(db, self.historical, None)
-            manager.border_defence_owner(db, self.historical, None)
+            manager.border_defence(db, None)
+            manager.border_defence_owner(db, None)
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=2",
                        (json.dumps(dict(manager.BDW_BRACKETS[2], monument_hp=1234, win_np=300), sort_keys=True),))
             for _ in range(2):
-                manager.border_defence_monument_hp(db, self.historical, None)
+                manager.border_defence_monument_hp(db, None)
             rows = {key: json.loads(db.execute(bracket, (key,)).fetchone()[0]) for key in (1, 2, 3)}
             self.assertEqual([rows[key]["monument_hp"] for key in (1, 2, 3)], [500000, 1234, 1200000])
             self.assertEqual((rows[1]["win_np"], rows[3]["monument_armor"]), (250, 500), "other fields are kept")
             for _ in range(2):
-                manager.border_defence_monument_hp_4x(db, self.historical, None)
+                manager.border_defence_monument_hp_4x(db, None)
             rows = {key: json.loads(db.execute(bracket, (key,)).fetchone()[0]) for key in (1, 2, 3)}
             self.assertEqual([rows[key]["monument_hp"] for key in (1, 2, 3)], [200000, 1234, 480000])
             for _ in range(2):
-                manager.border_defence_monument_hp_2x(db, self.historical, None)
+                manager.border_defence_monument_hp_2x(db, None)
             rows = {key: json.loads(db.execute(bracket, (key,)).fetchone()[0]) for key in (1, 2, 3)}
             self.assertEqual([rows[key]["monument_hp"] for key in (1, 2, 3)], [100000, 1234, 240000])
             db.execute("DELETE FROM world_reference_rules WHERE table_name='BDW_BRACKET'")
-            manager.border_defence_monument_hp(db, self.historical, None)
+            manager.border_defence_monument_hp(db, None)
 
     def test_patrol_routes_fill_only_matched_unreadable_routes_and_are_idempotent(self):
         with closing(sqlite3.connect(':memory:')) as db:
@@ -415,7 +414,7 @@ class DatabaseTests(unittest.TestCase):
                 (5, 0, zone, proto, direction, x0, z0, x1, z1, 1, '5,2806E+14'),      # roaming type: kept
             ])
             for _ in range(2):
-                manager.patrol_routes(db, self.historical, None)
+                manager.patrol_routes(db, None)
             paths = dict(db.execute("SELECT id,path FROM world_spawns"))
             self.assertEqual(paths, {1: route, 2: '0999099909990999', 3: '5,2806E+14', 4: '5,2806E+14', 5: '5,2806E+14'})
 

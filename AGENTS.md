@@ -1,6 +1,6 @@
 # Contributor guide
 
-RE-KO is a Rust server for the original 1453 client, for singleplayer and small LAN sessions. Start with the [README](README.md), [reference guide](docs/reference-data.md) and the [subsystem notes](docs/README.md). Use the [backlog](docs/design/1453-feature-backlog.md) to find gaps and confirm them in the current code.
+RE-KO is a Rust server for the original 1453 client, for singleplayer and small LAN sessions. Start with the [README](README.md) and the [subsystem notes](docs/README.md). Development reference sources and their evidence order are described outside this repository (workspace notes). Use the [backlog](docs/design/1453-feature-backlog.md) to find gaps and confirm them in the current code.
 
 ## Before changing gameplay
 
@@ -14,7 +14,9 @@ RE-KO is a Rust server for the original 1453 client, for singleplayer and small 
 - The server owns gameplay and SQLite owns runtime persistence. Validate ownership, costs, scope and repeated requests. Commit transactions before reporting success. Keep administrative grants separate from ordinary defaults.
 - Register persistent data changes with the database manager, keep schema versions aligned, and test fresh creation, upgrades, rollback and repeat runs. Preserve local saves and customizations.
 - Keep gameplay portable and paths configurable. Isolate platform-specific unsafe code and explain its safety. Preserve source attribution.
-- Tracked docs and comments must not name private reference files or paths (supplied server sources, local exports, client dumps); others cannot obtain them. Describe the behavior and its evidence in general terms ("known 1453 server behavior", "native client"). Public sources such as [Open-KO](https://github.com/Open-KO/KnightOnline) may be linked. Many older entries still cite private files; replace them when touching those lines.
+- Tracked docs and comments must not name private reference files or paths (supplied server sources, local exports, client dumps); others cannot obtain them. Describe the behavior and its evidence in general terms ("known 1453 server behavior", "native client"). Public sources such as [Open-KO](https://github.com/Open-KO) may be linked. Many older entries still cite private files; replace them when touching those lines.
+- The repo must work on its own: never assume or reference a parent or sibling folder, and never hard-code where the client is installed (use `REKO_GAME_DIR` or `local-data/client-dir.txt`, see `scripts/client_dir.py` and `scripts/ClientDir.ps1`). Tools that need private reference folders live outside the repo.
+- Never write the game's full name in code, docs or comments; say "KO".
 - Every new chat command (admin or player) gets a row in [chat commands](docs/re/admin-commands.md).
 - Keep maintained docs concise. Update existing subsystem notes and remove obsolete reports and broken references. Keep private assets, binaries, databases, captures, credentials, generated research and test output outside Git.
 

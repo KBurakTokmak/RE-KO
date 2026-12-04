@@ -10,7 +10,7 @@ mod tests {
 
     #[test]
     fn test_cipher_roundtrip() {
-        let original = b"Knight Online 1453 table test payload 1234567890";
+        let original = b"KO 1453 table test payload 1234567890";
         let mut buf = original.to_vec();
         tbl::encrypt(&mut buf, tbl::DEFAULT_VOLATILE_KEY);
         assert_ne!(&buf[..], &original[..]);

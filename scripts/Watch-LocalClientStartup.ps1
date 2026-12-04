@@ -1,15 +1,19 @@
 param([Parameter(Mandatory=$true)][int]$ServerPid)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-$game=Join-Path (Split-Path -Parent $root) 'KnightOnline1453/KnightOnline.exe'
-$localGame=Join-Path $root '.local/client-1453/KnightOnline.exe'
+. (Join-Path $PSScriptRoot 'ClientDir.ps1')
+$gameDir=Resolve-ClientDir $root $null
+$game=Find-ClientExe $gameDir
+$localDir=Join-Path $root '.local/client-1453'
+$localGame=if (Test-Path -LiteralPath $localDir) { Find-ClientExe $localDir }
+$processName=[IO.Path]::GetFileNameWithoutExtension($game)
 $python=(Get-Command python -ErrorAction Stop).Source
 $seen=@{}
 Write-Output 'Monitoring new original-client launches; startup-only shutdown profile, no code/file writes.'
 while ($true) {
     $server=Get-Process -Id $ServerPid -ErrorAction SilentlyContinue
     if (-not $server -or $server.Path -ne (Join-Path $root 'target/debug/reko-serverd.exe')) { break }
-    foreach ($client in @(Get-Process KnightOnline -ErrorAction SilentlyContinue)) {
+    foreach ($client in @(Get-Process $processName -ErrorAction SilentlyContinue)) {
         if (($client.Path -ine $game -and $client.Path -ine $localGame) -or $seen.ContainsKey($client.Id)) {continue}
         $seen[$client.Id]=$true
         $age=((Get-Date)-$client.StartTime).TotalSeconds

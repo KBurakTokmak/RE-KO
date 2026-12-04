@@ -155,9 +155,8 @@ skip reserved map/NPC IDs and existing entities; dead IDs are not reused within
 the same run, avoiding stale-target/loot identity collisions. Exhaustion returns
 an explicit restart notice. Permission is rechecked in SQLite for every command.
 
-Offline setup: export supplied1453 K_MONSTER as CSV, then run
-`python scripts/Import-1453MonsterCatalog.py --reference <K_MONSTER.csv> --apply`
-with the daemon stopped. The importer backs up the save and only upserts
+Offline setup: the monster catalog comes from the world template. Provisioning
+tools are not part of this repository. The import only upserts
 MONSTER_TEMPLATE rows in world_reference_rules. The CSV remains external.
 
 ## Natural boss status

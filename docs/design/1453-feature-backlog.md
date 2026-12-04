@@ -14,10 +14,9 @@ code done, only the in-game check remains; **—** = nothing left. Update a row'
 status and size in the same commit that changes the feature, and add owner
 requests that are not yet built as new rows.
 
-Source abbreviations: GS=`1453_New_2025/Source/GameServer`,
-AI=`1453_New_2025/Source/AIServer`, DB=local supplied1453 exports,
-Rust=`crates/reko-server/src`. These references are outside Git; consult
-[reference data](../reference-data.md). The source packet dispatch is
+Source abbreviations: GS = known 1453 game server, AI = known 1453 AI server,
+DB = local supplied1453 exports, Rust=`crates/reko-server/src`. These references
+are outside Git. The source packet dispatch is
 `GS/User.cpp::HandlePacket`; source enums are not native1453 layout specifications.
 Existing handlers do not establish complete retail behavior. Preserve the working
 [world services](../re/world-services.md), [combat](../re/skills-combat.md),

@@ -8,7 +8,8 @@ import sqlite3
 import subprocess
 
 root = Path(__file__).resolve().parents[1]
-game = root.parent / "KnightOnline1453"
+from client_dir import client_dir
+game = client_dir()
 parser = argparse.ArgumentParser()
 parser.add_argument("--apply", action="store_true")
 args = parser.parse_args()

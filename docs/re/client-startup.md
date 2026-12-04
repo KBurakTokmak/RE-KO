@@ -19,11 +19,11 @@ then wait for explicit owner approval.
 
 Gameplay, inventory transactions, costume equipment/bonuses, reverse upgrades,
 monster drops and transformation rules remain server-side. The protected
-KnightOnline.exe is not patched on disk by the supported profile. Tooltip,
+The client executable is not patched on disk by the supported profile. Tooltip,
 autoloot routing and final-position synchronization are temporary process-memory
 hooks; English names and helper executables affect only the isolated copy.
 Do not disable working local remedies and claim stock-client equivalence without
-testing their replacements. The original sibling installation remains read-only.
+testing their replacements. The original client installation remains read-only.
 
 The repeated idle/combat exit was traced to explicit self-termination, not an
 unhandled game exception. A debugger caught TerminateProcess(self,0) at uptime
@@ -70,7 +70,7 @@ launch. The startup observer accepts only the original or this local directory,
 passing the observed directory explicitly; direct launches still need the
 watchdog shutdown. Use the CMD entry point for reliable local initialization.
 
-The original KnightOnline.exe and XTrapApi.dll remain unchanged. XTrapApi.dll is
+The original client executable and XTrapApi.dll remain unchanged. XTrapApi.dll is
 still required by this profile; this is not a fully stripped client. Removing
 the copied XTrap directory or DLL is unsupported. The inert child performs no
 checks, communication, or gameplay work. The existing watchdog shutdown is still

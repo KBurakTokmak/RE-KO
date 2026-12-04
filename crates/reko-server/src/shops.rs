@@ -651,8 +651,11 @@ mod tests {
         let Some((mut lobby, mut s)) = crate::world_service_tests::setup() else {
             return;
         };
-        let rules: serde_json::Value =
-            serde_json::from_str(include_str!("../../../config/item-balance.json")).unwrap();
+        let rules: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/item-balance.json"
+        )))
+        .unwrap();
         let db = lobby.db.lock().unwrap();
         let catalog = lobby.combat.as_mut().unwrap();
         let mut expected_weight = 0u16;

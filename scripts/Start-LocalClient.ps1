@@ -1,9 +1,12 @@
+param([string]$ClientDir)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$game = Join-Path (Split-Path -Parent $root) 'KnightOnline1453'
+. (Join-Path $PSScriptRoot 'ClientDir.ps1')
+$game = Resolve-ClientDir $root $ClientDir
 $localGame = Join-Path $root '.local/client-1453'
 if (Test-Path -LiteralPath (Join-Path $localGame '.reko-local-client.json')) { $game = $localGame }
-if (Get-Process KnightOnline -ErrorAction SilentlyContinue) { throw 'Close the running game before starting the local-server client.' }
+$processName = [IO.Path]::GetFileNameWithoutExtension((Find-ClientExe $game))
+if (Get-Process $processName -ErrorAction SilentlyContinue) { throw 'Close the running game before starting the local-server client.' }
 $serverIni = Get-Content -LiteralPath (Join-Path $game 'Server.ini') -Raw
 $serverAddress = [regex]::Match($serverIni, '(?mi)^IP0=([^\r\n]+)')
 $serverIp = $null

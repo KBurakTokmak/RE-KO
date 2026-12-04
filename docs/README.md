@@ -7,7 +7,6 @@ generated exports, account lists and deployment history do not belong here.
 | --- | --- |
 | [Setup](setup.md) | Required inputs, build, data import and start/stop commands |
 | [Architecture](architecture.md) | Workspace, authority, persistence and current limits |
-| [Reference data](reference-data.md) | Evidence order, local reference layout and reproducibility |
 | [Testing](testing.md) | Automated checks and useful in-game regression tests |
 | [Feature backlog](design/1453-feature-backlog.md) | Selectable missing/partial systems with source pointers |
 | [Protocol](re/protocol.md) | Native packet layouts and UI ownership requirements |

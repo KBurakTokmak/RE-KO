@@ -7,8 +7,10 @@ import time
 import argparse
 import json
 
+from client_dir import client_dir, client_exe, launch_token
+
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL_GAME = ROOT.parent / "KnightOnline1453"
+ORIGINAL_GAME = client_dir()
 LOCAL_GAME = ROOT / ".local" / "client-1453"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--attach-new', type=int)
@@ -16,7 +18,9 @@ parser.add_argument('--game-dir', type=Path)
 args = parser.parse_args()
 GAME = (args.game_dir or (LOCAL_GAME if (LOCAL_GAME / '.reko-local-client.json').is_file() else ORIGINAL_GAME)).resolve()
 assert GAME in (ORIGINAL_GAME.resolve(), LOCAL_GAME.resolve()), 'Unexpected client directory'
-EXE = GAME / "KnightOnline.exe"
+EXE = client_exe(GAME)
+if EXE is None:
+    raise SystemExit(f"Supported client executable not found in {GAME}")
 EXPECTED_HASH = "9513ecdf29e99bfee307fa8dc93ef64bf616d77d475d57fde906107f32169bb0"
 WATCHDOG_ADDRESS = 0x78D8C0
 WATCHDOG_CODE = bytes.fromhex("a1f4029e0081ecf40100005668c0d4010050")
@@ -74,7 +78,7 @@ if args.attach_new is not None:
     assert 0 <= age <= 30, 'Startup profile refuses late attachment'
     print(f'NEW_DIRECT_LAUNCH_AGE={age:.3f}',flush=True)
 else:
-    command = c.create_unicode_buffer(f'"{EXE}" USAKnightOnline')
+    command = c.create_unicode_buffer(f'"{EXE}" {launch_token(EXE)}')
     assert k.CreateProcessW(str(EXE), command, None, None, False, 0, None, str(GAME),
                             c.byref(startup), c.byref(process)), c.get_last_error()
 print(f"CLIENT_PID={process.pid}", flush=True)

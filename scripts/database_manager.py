@@ -4,7 +4,6 @@ import csv
 from contextlib import closing, contextmanager
 from datetime import datetime
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -64,18 +63,10 @@ def readiness(db):
     return issues
 
 
-def delos(db, historical, template=None):
+def delos(db, template=None):
     present = {int(i) % 100000: json.loads(data) for i, data in db.execute(
         "SELECT rule_id,data FROM world_reference_rules WHERE table_name='HISTORICAL_WARP' AND rule_id/100000=30")}
-    path = historical / "siege_0722.smd"
-    if path.is_file():
-        spec = importlib.util.spec_from_file_location("historical_travel", ROOT / "scripts/Import-1453TravelQuests.py")
-        travel = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(travel)
-        rows = travel.smd_warps(path)
-        if {r["id"] for r in rows} != DELOS_IDS:
-            raise ValueError("Unexpected historical Delos route set; refusing guessed destinations.")
-    elif DELOS_IDS <= present.keys():
+    if DELOS_IDS <= present.keys():
         rows = [present[i] for i in sorted(DELOS_IDS)]
     elif template and template.is_file():
         data = template_data(template)
@@ -87,7 +78,7 @@ def delos(db, historical, template=None):
         if {r["id"] for r in rows} != DELOS_IDS:
             raise ValueError("Local template is missing the five Delos routes; refresh the world template.")
     else:
-        raise ValueError(f"Delos migration needs {path} or an updated local world template.")
+        raise ValueError("Delos migration needs an updated local world template.")
     for row in rows:
         old = present.get(row["id"])
         # Provenance path separators do not affect gameplay. Preserve customized routes.
@@ -100,13 +91,6 @@ def delos(db, historical, template=None):
             raise ValueError(f"Delos destination zone {row['zone']} needs its original town data.")
         db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('HISTORICAL_WARP',?,?)",
                    (3000000 + row["id"], json.dumps(row, sort_keys=True)))
-
-
-def module(name):
-    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), ROOT / 'scripts' / (name + '.py'))
-    result = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(result)
-    return result
 
 
 def from_template(db, template, selectors, minimum=1):
@@ -152,69 +136,47 @@ def from_template(db, template, selectors, minimum=1):
         raise ValueError('World template predates this migration; obtain a current template.')
 
 
-def mage_travel(db, historical, template):
-    reference = ROOT / 'logs/reference1453'
-    supplementary = Path(os.environ.get('REKO_SUPPLEMENTARY_MAPS', ROOT.parent / 'kn_2086_patch_private_server/lCAFILES/Map'))
-    game = Path(os.environ.get('REKO_GAME_DIR', ROOT.parent / 'KnightOnline1453'))
-    if (reference / 'MAGIC_TYPE8.json').is_file() and (historical / 'freezone_1217.smd').is_file() and (supplementary / 'freezone_a.smd').is_file():
-        repair = module('Repair-1453MageTravel')
-        repair.apply(db, *repair.plan(db, reference, historical, supplementary, game))
-    else:
-        from_template(db, template, {
-            'world_reference_rules': lambda r: r['table_name'] in ('MAGIC_TYPE8', 'MAP_BOUNDS') or
-                r['table_name'] == 'HISTORICAL_WARP' and
-                (r['rule_id']//100000 in (30,71,72) or json.loads(r['data']).get('zone') in (71,72)),
-            'world_town_starts': lambda r: r['zone'] == 72,
-        }, minimum=15)
+def mage_travel(db, template):
+    from_template(db, template, {
+        'world_reference_rules': lambda r: r['table_name'] in ('MAGIC_TYPE8', 'MAP_BOUNDS') or
+            r['table_name'] == 'HISTORICAL_WARP' and
+            (r['rule_id']//100000 in (30,71,72) or json.loads(r['data']).get('zone') in (71,72)),
+        'world_town_starts': lambda r: r['zone'] == 72,
+    }, minimum=15)
     if db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MAGIC_TYPE8'").fetchone()[0] < 14:
         raise ValueError('Mage travel rules are incomplete.')
     if any(json.loads(r[0]).get('zone') == 201 for r in db.execute("SELECT data FROM world_reference_rules WHERE table_name='HISTORICAL_WARP'")):
         raise ValueError('Legacy Colony Zone201 routes still need migration to71.')
 
 
-def combat_zones(db, historical, template):
-    reference = ROOT / 'logs/reference-rules'
-    if (reference / 'K_NPCPOS.csv').is_file() and (reference / 'K_NPC.csv').is_file():
-        repair = module('Repair-1453CombatZones')
-        repair.apply(db, *repair.plan(db, reference, Path(os.environ.get('REKO_GAME_DIR', ROOT.parent / 'KnightOnline1453'))))
-    else:
-        data = template_data(template)
-        spawns = data['tables']['world_spawns']
-        ids = {dict(zip(spawns['columns'], row))['id'] for row in spawns['rows'] if dict(zip(spawns['columns'], row))['zone'] == 72}
-        from_template(db, template, {
-            'world_spawns': lambda r: r['zone'] == 72,
-            'world_spawn_conditions': lambda r: r['entity_id'] in ids,
-            'world_boss_pools': lambda r: r['zone'] == 71,
-            'world_boss_members': lambda r: r['pool_id'].startswith('71:'),
-            'world_reference_rules': lambda r: r['table_name'] == 'BIFROST_ACCESS',
-        }, minimum=442)
+def combat_zones(db, template):
+    data = template_data(template)
+    spawns = data['tables']['world_spawns']
+    ids = {dict(zip(spawns['columns'], row))['id'] for row in spawns['rows'] if dict(zip(spawns['columns'], row))['zone'] == 72}
+    from_template(db, template, {
+        'world_spawns': lambda r: r['zone'] == 72,
+        'world_spawn_conditions': lambda r: r['entity_id'] in ids,
+        'world_boss_pools': lambda r: r['zone'] == 71,
+        'world_boss_members': lambda r: r['pool_id'].startswith('71:'),
+        'world_reference_rules': lambda r: r['table_name'] == 'BIFROST_ACCESS',
+    }, minimum=442)
     if db.execute('SELECT count(*) FROM world_spawns WHERE zone=72').fetchone()[0] != 442:
         raise ValueError('Ardream population must contain442 source-adapted entities.')
 
 
-def transformations(db, historical, template):
-    reference = ROOT / 'logs/reference1453/MAGIC_TYPE6.json'
-    if reference.is_file():
-        repair = module('Import-1453Transformations')
-        repair.apply(db, repair.plan(db, reference, Path(os.environ.get('REKO_GAME_DIR', ROOT.parent / 'KnightOnline1453'))))
-    else:
-        from_template(db, template, {'world_reference_rules': lambda r: r['table_name'] == 'MAGIC_TYPE6'}, minimum=46)
+def transformations(db, template):
+    from_template(db, template, {'world_reference_rules': lambda r: r['table_name'] == 'MAGIC_TYPE6'}, minimum=46)
 
 
-def suppression_loot(db, historical, template):
-    game = Path(os.environ.get('REKO_GAME_DIR', ROOT.parent / 'KnightOnline1453'))
-    if (ROOT / 'target/debug/reko.exe').is_file() and (game / 'Data/item_org_us.tbl').is_file():
-        repair = module('Repair-1453SuppressionLoot')
-        repair.apply(db, *repair.plan(db, game, 150, 100))
-    else:
-        from_template(db, template, {
-            'world_drop_rules': lambda r: r['drop_id'] in (7005,7006,7007,7009,7040,7010,7011,7012,7014) and r['slot'] in (0,1,2) or
-                r['drop_id'] in (7008,7013) and r['slot'] == 2,
-            'world_drop_groups': lambda r: r['group_id'] in (82001,82002,83001,83002),
-        }, minimum=29)
+def suppression_loot(db, template):
+    from_template(db, template, {
+        'world_drop_rules': lambda r: r['drop_id'] in (7005,7006,7007,7009,7040,7010,7011,7012,7014) and r['slot'] in (0,1,2) or
+            r['drop_id'] in (7008,7013) and r['slot'] == 2,
+        'world_drop_groups': lambda r: r['group_id'] in (82001,82002,83001,83002),
+    }, minimum=29)
 
 
-def zone_names(db, historical, template):
+def zone_names(db, template):
     reference = ROOT / 'logs/reference1453/ZONE_INFO.json'
     if reference.is_file():
         rows = json.loads(reference.read_text(encoding='utf-8-sig'))
@@ -228,7 +190,7 @@ def zone_names(db, historical, template):
         from_template(db, template, {'world_reference_rules': lambda r: r['table_name'] == 'ZONE_INFO'})
 
 
-def potion_balance(db, historical, template):
+def potion_balance(db, template):
     from item_balance import definitions
     for item in definitions():
         value = json.dumps(dict(price=item['price'], weight=item['weight']), sort_keys=True)
@@ -239,7 +201,7 @@ def potion_balance(db, historical, template):
 
 
 
-def skill_type1_damage(db, historical, template):
+def skill_type1_damage(db, template):
     """Primary1453 MAGIC_TYPE1 rows supply flat AddDamage; the client table omits that column."""
     reference = ROOT / 'logs/reference1453/MAGIC_TYPE1.json'
     if reference.is_file():
@@ -255,7 +217,7 @@ def skill_type1_damage(db, historical, template):
         raise ValueError('Skill Type1 rules are incomplete.')
 
 
-def monster_magic(db, historical, template):
+def monster_magic(db, template):
     """Primary1453 K_MONSTER byMagicAttack selects when monsters cast iMagic1."""
     reference = ROOT / 'logs/reference1453/MONSTER_MAGIC.json'
     if reference.is_file():
@@ -272,7 +234,7 @@ def monster_magic(db, historical, template):
         raise ValueError('Monster magic rules are incomplete.')
 
 
-def accessory_compound(db, historical, template):
+def accessory_compound(db, template):
     """Accessory compound chains; the 1453 data has none, so supplementary 2086 rows
     supply item chains, costs and scroll. Success rates are an owner rule in code."""
     reference = ROOT / 'logs/reference2086/ACCESSORY_UPGRADE.json'
@@ -312,7 +274,7 @@ EVENT_SCHEDULE = {
 SUMMON_FIELDS = ('sIndex', 'bLevel', 'bStage', 'bStageLevel', 'sTime', 'sSid', 'sCount', 'sPosX', 'sPosZ', 'bRange')
 
 
-def world_events(db, historical, template):
+def world_events(db, template):
     """Forgotten Temple waves from 1453 MONSTER_CHALLENGE_SUMMON_LIST plus the owner event schedule."""
     reference = ROOT / 'logs/reference1453/MONSTER_CHALLENGE_SUMMON_LIST.json'
     if reference.is_file():
@@ -339,7 +301,7 @@ REPEATABLE_QUESTS = (114, 115, 116, 117, 118, 214, 215, 216, 217, 218, 307, 308,
                      312, 313, 314, 315, 316, 317, 318)
 
 
-def quest_corrections(db, historical, template):
+def quest_corrections(db, template):
     """Quest 883 names LICH 4501 and nonexistent prototype 1551; its Karus twin
     882 uses the spawned LICH 4551, so 1551 is read as 4551. Repeatable ingredient
     quests completed under the earlier one-shot rule return to state 4."""
@@ -355,7 +317,7 @@ def quest_corrections(db, historical, template):
         marks = ','.join('?' * len(REPEATABLE_QUESTS))
         db.execute(f"UPDATE character_quests SET state=4 WHERE state=2 AND quest IN ({marks})", REPEATABLE_QUESTS)
 
-def siege_schedule(db, historical, template):
+def siege_schedule(db, template):
     """Owner decision: the siege battle runs 20:00-21:00, so its 10-minute countdown
     starts at 19:50. Only the row shipped by 011-world-events is moved."""
     shipped = json.dumps(EVENT_SCHEDULE[5], sort_keys=True)
@@ -374,7 +336,7 @@ LICH_GROUPS = ((1354, 1872), (1332, 1777), (1338, 1820))
 QUEST_DROPS = ((851, 2, 379078000, 5000), (7003, 2, 910117000, 10000))
 
 
-def quest_content(db, historical, template):
+def quest_content(db, template):
     """LICH 4501 in zone 2, Wild Bandicoot teeth and the Rabuma proof (quests 69,
     102 and 600). Idempotent; refuses to overwrite customized drop slots."""
     row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MONSTER_TEMPLATE' AND rule_id=4501").fetchone()
@@ -417,7 +379,7 @@ BDW_BRACKETS = {
 }
 
 
-def border_defence(db, historical, template):
+def border_defence(db, template):
     """Border Defence War rules and per-bracket monument defaults; local edits are kept."""
     db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('BDW_RULE',1,?)", (json.dumps(BDW_RULE, sort_keys=True),))
     for key, value in BDW_BRACKETS.items():
@@ -435,7 +397,7 @@ BDW_SCHEDULE = {6: dict(event='bdw', days='daily', time='12:00', enabled=True),
                 7: dict(event='bdw', days='daily', time='19:30', enabled=True)}
 
 
-def border_defence_owner(db, historical, template):
+def border_defence_owner(db, template):
     """BDW rewards, registration window and schedule. Only rows still equal to the
     015 defaults are updated; owner-edited rows are kept. Schedule rows are added
     once (an existing owner row with the same ID is kept)."""
@@ -455,7 +417,7 @@ BDW_MONUMENTS_017 = dict(karus_monument=([60, 75], [44, 128]),
                          elmorad_monument=([205, 200], [212, 136]))
 
 
-def border_defence_monuments(db, historical, template):
+def border_defence_monuments(db, template):
     """Moves the BDW monuments to the owner placement."""
     row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1").fetchone()
     if row is None:
@@ -491,7 +453,7 @@ def set_monument_hp(db, changes):
                        (json.dumps(bracket, sort_keys=True), key))
 
 
-def border_defence_monument_hp(db, historical, template):
+def border_defence_monument_hp(db, template):
     """Raises the BDW monument HP of each bracket still at the shipped value."""
     set_monument_hp(db, BDW_MONUMENT_HP_018)
 
@@ -501,7 +463,7 @@ def border_defence_monument_hp(db, historical, template):
 BDW_MONUMENT_HP_019 = {key: (raised, shipped * 4) for key, (shipped, raised) in BDW_MONUMENT_HP_018.items()}
 
 
-def border_defence_monument_hp_4x(db, historical, template):
+def border_defence_monument_hp_4x(db, template):
     """Lowers the BDW monument HP from the 018 values to four times the original."""
     set_monument_hp(db, BDW_MONUMENT_HP_019)
 
@@ -511,7 +473,7 @@ def border_defence_monument_hp_4x(db, historical, template):
 BDW_MONUMENT_HP_020 = {key: (lowered, lowered // 2) for key, (_, lowered) in BDW_MONUMENT_HP_019.items()}
 
 
-def border_defence_monument_hp_2x(db, historical, template):
+def border_defence_monument_hp_2x(db, template):
     """Lowers the BDW monument HP from the 019 values to twice the original."""
     set_monument_hp(db, BDW_MONUMENT_HP_020)
 
@@ -532,7 +494,7 @@ PATROL_FALLBACK_021 = {
 }
 
 
-def patrol_routes(db, historical, template):
+def patrol_routes(db, template):
     """Replaces unreadable movement-3 routes with the matched 2086 fallback."""
     for key, path in PATROL_FALLBACK_021.items():
         db.execute("UPDATE world_spawns SET path=? WHERE monster=0 AND move_type=3 AND path LIKE '%E+%' AND "
@@ -576,14 +538,14 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters))
 
 
-def migrate_content(db, historical, template=None):
+def migrate_content(db, template=None):
     db.execute("CREATE TABLE IF NOT EXISTS reko_content_migrations (revision TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
     revisions = {r[0] for r in db.execute("SELECT revision FROM reko_content_migrations")}
     if revisions - {revision for revision, _ in MIGRATIONS}:
         raise ValueError("Save has newer/unknown content migrations; update the checkout first.")
     for revision, apply in MIGRATIONS:
         if revision not in revisions:
-            apply(db, historical, template)
+            apply(db, template)
             db.execute("INSERT INTO reko_content_migrations VALUES (?,?)", (revision, datetime.now().isoformat()))
 
 
@@ -667,7 +629,7 @@ def ensure_stopped():
             raise ValueError("Stop RE-KO before database maintenance.")
 
 
-def prepare(path, template, server, historical, reset=False):
+def prepare(path, template, server, reset=False):
     """Stage all changes on a copy; publish only after schema/content/integrity checks."""
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -691,7 +653,7 @@ def prepare(path, template, server, historical, reset=False):
             with db:
                 if not existed or reset:
                     inputs = load_template(template, db)
-                migrate_content(db, historical, template)
+                migrate_content(db, template)
                 issues = readiness(db)
                 if issues:
                     raise ValueError("World data incomplete: " + "; ".join(issues))
@@ -734,7 +696,6 @@ def main():
     parser.add_argument("--db", type=Path, default=ROOT / "reko.db")
     parser.add_argument("--template", type=Path, default=ROOT / "local-data/world-template.json")
     parser.add_argument("--server", type=Path, default=ROOT / "target/debug/reko-serverd.exe")
-    parser.add_argument("--historical", type=Path, default=ROOT.parent / "KnightOnline/assets/Server/MAP")
     parser.add_argument("--confirm-reset", help="For reset only: exact database filename; all players will be removed.")
     args = parser.parse_args()
     if args.command == "check":
@@ -752,7 +713,7 @@ def main():
     if not reset and args.db.exists() and not status(args.db):
         print("Database schema/content are current; no changes.")
         return 0
-    backup = prepare(args.db, args.template, args.server.resolve(), args.historical.resolve(), reset)
+    backup = prepare(args.db, args.template, args.server.resolve(), reset)
     print("Database ready. Previous save backup:", backup or "new save")
     return 0
 

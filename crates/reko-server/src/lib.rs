@@ -579,7 +579,7 @@ async fn handle_game_payload_inner(
         // Opcode 0x2B: WIZ_VERSION_CHECK
         0x2B => {
             tracing::info!(%peer, dump = %format_hex(payload), "handling game server WIZ_VERSION_CHECK (0x2B)");
-            // KnightOnline1453 (0x0075EE10):
+            // Native client (0x0075EE10):
             // byte 0: 0x2B opcode
             // byte 1..2: u16 version (1453 = 0x05AD)
             // byte 3..10: 8-byte public key (8 zeros -> crypto disabled for game session)

@@ -529,27 +529,6 @@ mod tests {
         );
     }
     #[test]
-    fn primary_database_thresholds_match_native_client() {
-        let path = std::path::Path::new("../../../PV_1453/inspection/LEVEL_UP.csv");
-        if !path.exists()
-            || !reko_common::game_dir()
-                .join("Data/Player_experience.tbl")
-                .exists()
-        {
-            return;
-        }
-        let rates = thresholds().unwrap();
-        let mut count = 0;
-        for line in std::fs::read_to_string(path).unwrap().lines().skip(1) {
-            let fields: Vec<_> = line.split(',').map(|v| v.trim_matches('"')).collect();
-            let level: u8 = fields[0].parse().unwrap();
-            let xp: u32 = fields[1].parse().unwrap();
-            assert_eq!(rates[&level], xp, "level {level}");
-            count += 1;
-        }
-        assert_eq!(count, 80);
-    }
-    #[test]
     fn monster_shares_modifiers_range_and_persistence() {
         let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
             return;

@@ -1,6 +1,6 @@
 # RE-KO
 
-RE-KO is a Rust reimplementation of the Knight Online **1453** server, aimed at
+RE-KO is a Rust reimplementation of the KO **1453** server, aimed at
 preserving the older game experience for singleplayer and small LAN sessions.
 The current implementation works with the original 1453 Windows client.
 
@@ -65,35 +65,28 @@ King events are among the remaining systems. See the [feature backlog](docs/desi
 
 ## Run and develop
 
-The supported development target is **Windows 11 x64**, using Rust stable
-(edition 2024/MSVC). Windows launcher/import tools also need PowerShell and Python 3.
+The supported target is **Windows 11 x64** with PowerShell and Python 3; building
+needs Rust stable (edition 2024/MSVC). A clone alone does not contain the client,
+a world template or a save; see the [setup guide](docs/setup.md).
 
-```powershell
-$env:REKO_GAME_DIR = (Resolve-Path '../KnightOnline1453').Path
-cargo build --workspace
-cargo test --workspace
-cargo clippy --all-targets -- -D warnings
-```
+1. Install the KO 1453 client anywhere. The server asks for that folder on first
+   start (or use `REKO_GAME_DIR` / `-ClientDir <path>`) and remembers it in the
+   ignored `local-data/client-dir.txt`.
+2. Put the world template at `local-data/world-template.json`, or reuse an
+   existing `reko.db`. World data provisioning tools are not part of this repository.
+3. Double-click `server_starter.bat` (or run `.\scripts\Start-ServerWatch.ps1`).
+   `server_stopper.bat` stops it.
+4. Connect with the client, optionally via `scripts/Start-LocalClient.cmd`.
 
-Read the [setup guide](docs/setup.md) before starting a new database. A clone
-alone does not contain the original client, game assets, reference databases,
-world data exports or an existing save. Several integration tests require those
-local inputs and skip when they are absent.
+For development: `cargo build --workspace`, `cargo test --workspace` and
+`cargo clippy --all-targets -- -D warnings`, with `REKO_GAME_DIR` set; several
+integration tests skip when local inputs are absent. See [testing](docs/testing.md).
 
-With local data prepared, run from the repository root:
-
-```powershell
-.\scripts\Start-ServerWatch.ps1
-```
-
-You can also double-click `server_starter.bat`; use `server_stopper.bat` to stop
-the server and its startup watcher.
-
-This starts the server in the background with login on TCP 15100 and game traffic
+The server runs in the background with login on TCP 15100 and game traffic
 on TCP 15001. For an attached terminal session, use `cargo run -p reko-serverd`.
-The daemon stores characters and imported rules in local `reko.db`.
+The daemon stores characters and rules in local `reko.db`.
 Startup checks and migrates that save while preserving players. A missing save
-is created from a separate local world-only template; see [database setup](docs/setup.md).
+is created from the local world-only template; see [database setup](docs/setup.md).
 
 **Trusted networks only:** passwords are validated, but the legacy game-session
 handoff still uses a temporary IP association and the default listeners bind

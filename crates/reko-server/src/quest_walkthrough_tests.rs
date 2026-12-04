@@ -647,11 +647,7 @@ async fn repeatable_ingredients_reoffer_and_pay_each_time() {
 
 /// Events of a reference script whose block saves a quest state.
 fn saving_events(file: &str) -> Vec<i32> {
-    let path = reko_common::game_dir()
-        .parent()
-        .unwrap()
-        .join("kn_2086_patch_private_server/lCAFILES/Quests")
-        .join(file);
+    let path = reko_common::quest_scripts_dir().join(file);
     let text = std::fs::read_to_string(path).unwrap_or_default();
     text.split("if (EVENT == ")
         .skip(1)
@@ -696,10 +692,7 @@ async fn seven_key_suffering_and_reconnaissance_chains_complete_through_referenc
     let Some(mut h) = harness().await else {
         return;
     };
-    let scripts = reko_common::game_dir()
-        .parent()
-        .unwrap()
-        .join("kn_2086_patch_private_server/lCAFILES/Quests");
+    let scripts = reko_common::quest_scripts_dir();
     if !scripts.join("26051_key01.lua").exists() {
         unavailable::<()>("supplementary key scripts are absent");
         return;

@@ -1,9 +1,10 @@
 """Verify the isolated English-name repair without changing any game table."""
 from pathlib import Path
+from client_dir import client_dir
 from local_client_tables import cipher,rows,english_transformations
 
 root=Path(__file__).resolve().parents[1]
-original=(root.parent / 'KnightOnline1453/Data/Skill_Magic_6.tbl').read_bytes()
+original=(client_dir() / 'Data/Skill_Magic_6.tbl').read_bytes()
 patched=english_transformations(original)
 assert english_transformations(patched)==patched
 header,before=rows(cipher(original))
@@ -21,5 +22,5 @@ try:
     raise AssertionError('Truncated table accepted.')
 except (ValueError,KeyError):
     pass
-assert (root.parent / 'KnightOnline1453/Data/Skill_Magic_6.tbl').read_bytes()==original
+assert (client_dir() / 'Data/Skill_Magic_6.tbl').read_bytes()==original
 print('English transformation tables passed:46 display names, every other raw cell/header unchanged, idempotent cipher round-trip, truncated input rejected, original file unchanged.')

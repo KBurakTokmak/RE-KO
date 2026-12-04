@@ -549,10 +549,7 @@ mod tests {
         if !game.join("Data/NPC_Looks.tbl").exists() {
             return;
         }
-        let script = game
-            .parent()
-            .unwrap()
-            .join("kn_2086_patch_private_server/lCAFILES/Quests/21610_delaga.lua");
+        let script = reko_common::quest_scripts_dir().join("21610_delaga.lua");
         if !script.exists()
             || !std::path::Path::new("../../logs/reference-coefficients.csv").exists()
         {

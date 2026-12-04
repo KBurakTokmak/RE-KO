@@ -70,7 +70,7 @@ The server remembers a self-bound list request for60seconds. A selected original
 target and zone/buff restrictions. A selection without that menu, a stale menu,
 forged target, duplicate transformation or unavailable scroll cannot charge.
 
-`Import-1453Transformations.py` imports only the46 supplied1453 MAGIC_TYPE6 rows
+The world template carries only the46 supplied1453 MAGIC_TYPE6 rows
 for the original scroll family, verifying model, one-hour duration and class mask
 against original Skill_Magic_6.tbl. Primary Nation0 allows both nations; the
 original client column25 is1 for all these rows and must not be misread as a

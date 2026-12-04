@@ -1919,11 +1919,7 @@ pub(crate) async fn handle(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')),
             "invalid script path"
         );
-        let path = reko_common::game_dir()
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("game directory unavailable"))?
-            .join("kn_2086_patch_private_server/lCAFILES/Quests")
-            .join(&context.file);
+        let path = reko_common::quest_scripts_dir().join(&context.file);
         let script = if let Some(script) = crate::event_runtime::iris_script(&context.file) {
             anyhow::ensure!(
                 merchant.prototype == 13015 && s.position.zone == 21,
@@ -3363,10 +3359,7 @@ mod tests {
             file: h.file,
             choices: [-1; 10],
         };
-        let path = reko_common::game_dir()
-            .parent()
-            .unwrap()
-            .join("kn_2086_patch_private_server/lCAFILES/Quests/16079_Menisia.lua");
+        let path = reko_common::quest_scripts_dir().join("16079_Menisia.lua");
         if path.exists() {
             let result = execute(
                 &l,
@@ -3529,11 +3522,7 @@ mod tests {
             let Some(m) = lobby.merchants.iter().find(|m| m.prototype == h.npc) else {
                 continue;
             };
-            let path = reko_common::game_dir()
-                .parent()
-                .unwrap()
-                .join("kn_2086_patch_private_server/lCAFILES/Quests")
-                .join(&h.file);
+            let path = reko_common::quest_scripts_dir().join(&h.file);
             let context = Context {
                 npc: m.id,
                 helper: h.id,

@@ -1,6 +1,6 @@
 # Native1453 protocol findings
 
-Widths/layouts below are observed in the unpacked1453 client or regression
+Widths/layouts below are observed in the native 1453 client or regression
 captures. Semantic labels for some ranking/tail fields remain inferred. Do not
 substitute the1298 or2086 wire format without native verification.
 

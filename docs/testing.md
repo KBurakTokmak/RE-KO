@@ -35,11 +35,11 @@ requires this manual client check.
 Run from the repository root:
 
 ```powershell
-$env:REKO_GAME_DIR = (Resolve-Path '../KnightOnline1453').Path
+$env:REKO_GAME_DIR = '<your client folder>'   # or local-data/client-dir.txt
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --all-targets -- -D warnings
-python -m unittest discover -s scripts -p test_database_manager.py -v
+(cd scripts; python -m unittest -q)
 ```
 
 Database-manager regressions use synthetic world rows and no private fixtures.
@@ -48,10 +48,9 @@ world-only template filtering, explicit reset backups and future-version rejecti
 Also test a disposable fresh database using a real local template before sharing
 it; verify empty account tables and normal registration/creation defaults.
 
-Some tests skip without original client assets, coefficient exports, supplementary
-Lua or imported fixture databases. Broad NPC/quest audits can take about two
-minutes with local data. A clean clone passing tests without those inputs does
-not exercise the same coverage as the fully provisioned development workspace.
+Some tests skip without the client assets (`REKO_GAME_DIR`), a populated `reko.db` or
+the local `logs/` inputs. A clean clone passing tests without those inputs does
+not exercise the same coverage as a fully provisioned workspace.
 
 The suite covers framing and crypto, character ownership/persistence, native
 packet widths, equipment moves, shops/storage/upgrades, loot replay protection,

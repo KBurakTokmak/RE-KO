@@ -1,7 +1,8 @@
-param([string]$AdvertiseIp, [switch]$SkipBuild, [string]$RustLog = 'info')
+param([string]$AdvertiseIp, [switch]$SkipBuild, [string]$RustLog = 'info', [string]$ClientDir)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'ClientDir.ps1')
 $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 15001,15100 -ErrorAction SilentlyContinue)
 if ($listeners.Count -gt 0) {
     throw "Server ports already occupied by PID(s): $($listeners.OwningProcess -join ', '). Stop that server before starting a capture."
@@ -18,6 +19,7 @@ if (-not [string]::IsNullOrWhiteSpace($AdvertiseIp) -and $AdvertiseIp -ine 'auto
         throw 'Advertise a reachable host address, not a bind, broadcast or multicast address.'
     }
 }
+$null = Resolve-ClientDir $projectRoot $ClientDir
 Push-Location $projectRoot
 $previousRustLog = $env:RUST_LOG
 $previousLogFile = $env:REKO_LOG_FILE

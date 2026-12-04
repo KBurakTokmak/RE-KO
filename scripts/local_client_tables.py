@@ -72,7 +72,8 @@ def english_transformations(encrypted):
 def prepare():
     destination=LOCAL / 'Data/Skill_Magic_6.tbl'
     if not (LOCAL / '.reko-local-client.json').is_file():raise ValueError('Prepare the isolated client first.')
-    source=ROOT.parent / 'KnightOnline1453/Data/Skill_Magic_6.tbl'
+    from client_dir import client_dir
+    source=client_dir() / 'Data/Skill_Magic_6.tbl'
     original=source.read_bytes()
     expected=english_transformations(original)
     current=destination.read_bytes()
