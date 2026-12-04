@@ -387,7 +387,15 @@ fn three_keeper_kills_win_the_war_open_invasion_and_banish_losers() {
         open: false
     }));
     assert!(actions.contains(&Action::Despawn(EventTag::War)));
-    assert_eq!(c.gates(), Gates::default());
+    assert!(actions.contains(&Action::ClearCaptains));
+    assert_eq!(
+        c.gates(),
+        Gates {
+            last_victory: 1,
+            ..Gates::default()
+        },
+        "only the last winner outlives the war"
+    );
     assert_eq!(Gates::default().exit(61, 1, false), Some(Exit::Home));
 }
 
@@ -1733,4 +1741,259 @@ fn war_recons_reject_friendly_damage_without_deciding_war() {
     assert!(c.gates().invasion.is_none());
     assert_eq!(world.despawn_event(EventTag::War), 1);
     assert!(!world.armed_ids().contains(&12550));
+}
+
+fn war_controller(kind: Kind, zone: u8, start: NaiveDateTime) -> Controller {
+    let mut c = controller();
+    let Rule::War(rule) = c.schedule[2].rule.clone() else {
+        panic!("war rule");
+    };
+    c.start_war(kind, rule, zone, start).unwrap();
+    c.take_actions();
+    c
+}
+
+#[test]
+fn captains_are_chosen_once_at_one_twenty_fourth_and_cleared_when_the_war_ends() {
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let mut c = war_controller(Kind::Lunar, 61, start);
+    let early = run(&mut c, start, start + Duration::seconds(299));
+    assert!(
+        !early
+            .iter()
+            .any(|a| matches!(a, Action::SelectCaptains { .. }))
+    );
+    // An undecided war closes at half time (a draw) and clears after the banish delay.
+    let picked = run(
+        &mut c,
+        start + Duration::seconds(299),
+        start + Duration::seconds(3600),
+    );
+    assert_eq!(
+        picked
+            .iter()
+            .filter(|a| matches!(a, Action::SelectCaptains { zone: 61 }))
+            .count(),
+        1,
+        "chosen once, not on every status tick"
+    );
+    assert!(
+        !picked.contains(&Action::ClearCaptains),
+        "still ranked while closing"
+    );
+    let cleared = run(
+        &mut c,
+        start + Duration::seconds(3600),
+        start + Duration::seconds(3700),
+    );
+    assert!(cleared.contains(&Action::ClearCaptains));
+    // A war decided before the selection time never picks captains.
+    let mut c = war_controller(Kind::Lunar, 61, start);
+    for (nation, id) in [(2, 11042), (2, 11047), (2, 11041)] {
+        c.war_npc_killed(nation, id, "Kar", "Clan", start);
+    }
+    assert!(
+        !run(&mut c, start, start + Duration::seconds(400))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCaptains { .. }))
+    );
+    // An operator stop also returns the rank.
+    let mut c = war_controller(Kind::DarkLunar, 63, start);
+    c.stop(Kind::DarkLunar).unwrap();
+    assert!(c.take_actions().contains(&Action::ClearCaptains));
+}
+
+#[test]
+fn decisive_results_record_the_last_winner_for_the_loading_screen() {
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let mut c = war_controller(Kind::Lunar, 61, start);
+    assert_eq!(c.gates().last_victory, 0);
+    for id in [11042, 11047, 11041] {
+        c.war_npc_killed(2, id, "Kar", "Clan", start);
+    }
+    assert!(c.take_actions().contains(&Action::RecordWinner {
+        winner: 1,
+        killer: Some("Kar".into())
+    }));
+    assert_eq!(c.gates().last_victory, 1);
+    // A draw changes nothing.
+    let mut c = war_controller(Kind::Lunar, 62, start);
+    c.last_winner = 2;
+    run(&mut c, start, start + Duration::seconds(3600));
+    assert_eq!(c.gates().last_victory, 2);
+    // An operator result records no killer.
+    let mut c = war_controller(Kind::Lunar, 62, start);
+    c.command("result karus", start);
+    assert!(c.take_actions().contains(&Action::RecordWinner {
+        winner: 1,
+        killer: None
+    }));
+}
+
+fn captain_fixture() -> (crate::lobby::Lobby, Vec<crate::world_entry::Session>) {
+    let lobby = crate::social::tests::lobby();
+    // (name, nation, zone)
+    let who = [
+        ("KChief1", 1u8, 61u8),
+        ("KChief2", 1, 61),
+        ("KFar", 1, 21),
+        ("KMember", 1, 61),
+        ("EChief", 2, 61),
+    ];
+    let mut sessions: Vec<_> = who
+        .iter()
+        .map(|(name, nation, _)| crate::social::tests::player(&lobby, name, *nation, 60))
+        .collect();
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO clans VALUES(1,'Clan1',1),(2,'Clan2',1),(3,'Clan3',1),(4,'Clan4',2);
+             INSERT INTO clan_members VALUES('KChief1',0,1,1),('KChief2',0,2,1),('KFar',0,3,1),
+              ('KMember',0,1,5),('EChief',0,4,1);
+             INSERT INTO clan_ranks VALUES(1,2,1,100),(2,1,1,500),(3,3,1,900),(4,1,1,10);",
+        )
+        .unwrap();
+    for (s, (name, _, zone)) in sessions.iter_mut().zip(who) {
+        s.position.zone = zone;
+        s.skills.hp = 100;
+        // Reloads the clan rank from the database.
+        crate::social::synchronize(&lobby, name, s);
+    }
+    (lobby, sessions)
+}
+
+fn chat_texts(packets: &[Vec<u8>]) -> Vec<String> {
+    packets
+        .iter()
+        .filter(|p| p.starts_with(&[0x10, 8]))
+        .map(|p| String::from_utf8_lossy(&p[8..]).to_string())
+        .collect()
+}
+
+#[test]
+fn captains_follow_clan_rank_show_fame_100_chat_and_are_announced() {
+    let (lobby, sessions) = captain_fixture();
+    let mut c = controller();
+    crate::event_runtime::apply(&lobby, &mut c, vec![Action::SelectCaptains { zone: 61 }]);
+    let id = |name: &str| {
+        sessions
+            .iter()
+            .find(|s| s.character.name == name)
+            .unwrap()
+            .player_id
+    };
+    let mut hub = lobby.social.lock().unwrap();
+    let mut captains: Vec<_> = hub.events.captains.iter().cloned().collect();
+    captains.sort();
+    assert_eq!(
+        captains,
+        ["echief", "kchief1", "kchief2"],
+        "chiefs in the war zone only; the far chief and plain members are skipped"
+    );
+    assert_eq!(hub.display_fame(id("KChief1")), 100);
+    assert_eq!(hub.display_fame(id("KMember")), 5);
+    // Others see fame 100 in the player-in packet (after nation and clan id).
+    let user_in = hub.user_in(id("KChief1"));
+    let at = 2 + 2 + 1 + "KChief1".len() + 1 + 2;
+    assert_eq!(user_in[at], 100);
+    // The chief is told through the native authority change.
+    let mut authority = vec![0x58, 1];
+    authority.extend(id("KChief1").to_le_bytes());
+    authority.push(100);
+    let own = hub.take_queue(id("KChief1"));
+    assert!(own.contains(&authority));
+    // Karus hears the list best clan first; El Morad hears only its own.
+    assert!(chat_texts(&own).iter().any(|t| {
+        t.contains("The captain(s) for Karus is(are) [Clan2][KChief2], [Clan1][KChief1]")
+    }));
+    let member = hub.take_queue(id("KMember"));
+    assert!(chat_texts(&member).iter().all(|t| !t.contains("El Morad")));
+    let elmo = hub.take_queue(id("EChief"));
+    assert!(
+        chat_texts(&elmo)
+            .iter()
+            .any(|t| t.contains("captain(s) for El Morad is(are) [Clan4][EChief]"))
+    );
+    // Commander chat: captains only, to the whole nation including themselves.
+    assert!(!hub.chat(id("KMember"), 13, b"hold"));
+    assert!(hub.chat(id("KChief1"), 13, b"attack"));
+    for name in ["KChief1", "KChief2", "KMember", "KFar"] {
+        assert!(
+            hub.take_queue(id(name))
+                .iter()
+                .any(|p| p.starts_with(&[0x10, 13, 1]) && p.ends_with(b"attack")),
+            "{name}"
+        );
+    }
+    assert!(
+        hub.take_queue(id("EChief"))
+            .iter()
+            .all(|p| !p.starts_with(&[0x10, 13]))
+    );
+    // A fallen captain is announced to the nation but keeps the rank.
+    hub.announce_death(id("KChief2"));
+    assert!(
+        chat_texts(&hub.take_queue(id("KMember")))
+            .iter()
+            .any(|t| t.contains("[Clan2][KChief2], the captain for Karus has been killed"))
+    );
+    assert_eq!(hub.display_fame(id("KChief2")), 100);
+    // Disconnecting (relog) drops the rank; the war end restores the others.
+    hub.disconnect(id("KChief2"));
+    assert!(!hub.events.captains.contains("kchief2"));
+    drop(hub);
+    crate::event_runtime::apply(&lobby, &mut c, vec![Action::ClearCaptains]);
+    let mut hub = lobby.social.lock().unwrap();
+    assert!(hub.events.captains.is_empty());
+    assert_eq!(hub.display_fame(id("KChief1")), 1);
+    let mut restore = vec![0x58, 1];
+    restore.extend(id("KChief1").to_le_bytes());
+    restore.push(1);
+    assert!(hub.take_queue(id("KChief1")).contains(&restore));
+}
+
+#[test]
+fn the_last_winner_is_stored_and_sent_after_the_position_on_entry_and_zone_change() {
+    let lobby = crate::social::tests::lobby();
+    let mut c = controller();
+    crate::event_runtime::apply(
+        &lobby,
+        &mut c,
+        vec![Action::RecordWinner {
+            winner: 2,
+            killer: Some("Kar".into()),
+        }],
+    );
+    crate::event_runtime::apply(
+        &lobby,
+        &mut c,
+        vec![Action::RecordWinner {
+            winner: 1,
+            killer: None,
+        }],
+    );
+    let (nation, killer): (u8, String) = lobby
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT nation,killer FROM war_last_result", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((nation, killer.as_str()), (1, ""), "one row, latest war");
+    let mut s = crate::social::tests::player(&lobby, "Victor", 1, 60);
+    assert_eq!(*s.select_response(0).last().unwrap(), 0);
+    assert_eq!(*s.select_response(2).last().unwrap(), 2);
+    lobby.social.lock().unwrap().events.gates.last_victory = 2;
+    let destination = crate::movement::Position {
+        zone: 1,
+        x: 3540,
+        z: 1610,
+        y: 0,
+    };
+    let packet = crate::travel::begin(&lobby, &mut s, destination);
+    assert_eq!(packet[..4], [0x27, 3, 1, 0]);
+    assert_eq!(*packet.last().unwrap(), 2);
 }

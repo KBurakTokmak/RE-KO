@@ -830,7 +830,7 @@ async fn handle_game_payload_inner(
             }
             let response = if let Some(session) = world {
                 tracing::info!(%peer, name = %session.character.name, player_id = session.player_id, "owned character selected; waiting for client map load");
-                session.select_response()
+                session.select_response(lobby.social.lock().unwrap().events.gates.last_victory)
             } else {
                 tracing::warn!(%peer, "character selection refused: malformed request or character not owned");
                 vec![4, 0]
@@ -1482,13 +1482,17 @@ async fn handle_game_payload_inner(
                 }
                 return;
             }
-            if matches!(channel, 3 | 6 | 15)
+            if matches!(channel, 3 | 6 | 15 | chat::COMMAND_CHANNEL)
                 && lobby
                     .social
                     .lock()
                     .unwrap()
                     .chat(session.player_id, channel, text)
             {
+                return;
+            }
+            if channel == chat::COMMAND_CHANNEL {
+                // Non-captains are ignored, as in the known 1453 server.
                 return;
             }
             if matches!(channel, 3 | 6 | 15) {

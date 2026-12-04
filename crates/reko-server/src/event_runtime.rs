@@ -17,10 +17,14 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Keepers and warders whose deaths decide a nation war in zones 61-63.
-const WAR_NPCS: [u16; 6] = [11041, 21041, 11042, 21042, 11047, 21045];
+pub(crate) const WAR_NPCS: [u16; 6] = [11041, 21041, 11042, 21042, 11047, 21045];
 /// Nereid monuments of zone 64.
 const MONUMENTS: [u16; 3] = [24527, 24528, 24529];
 const ARTIFACT: u16 = 541;
+/// Fame value of a war captain (known 1453 `COMMAND_CAPTAIN`, native client
+/// fame 100: a 0x58 authority change makes it show the captain rank).
+pub(crate) const COMMAND_CAPTAIN: u8 = 100;
+const CAPTAINS_PER_NATION: usize = 5;
 const REWARD_RETRY: Duration = Duration::from_secs(5);
 const FULL_RETRY: Duration = Duration::from_secs(60);
 /// Delay between Border Defence War entries of clients on one host.
@@ -52,6 +56,9 @@ pub(crate) struct Shared {
     pub bdw_kills: Vec<(u16, u8)>,
     /// Assigned players who disconnected or relogged (out of the match).
     pub bdw_left: Vec<String>,
+    /// Lowercase names of the current war captains. Known 1453 behavior keeps
+    /// the rank only in the online session: it is gone after a relog.
+    pub captains: HashSet<String>,
 }
 
 #[cfg(test)]
@@ -73,7 +80,11 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS character_event_rewards_owner ON character_event_rewards(account,slot);
         CREATE TABLE IF NOT EXISTS castle_siege_owner (
         castle INTEGER PRIMARY KEY CHECK(castle = 1),
-        clan_id INTEGER NOT NULL, updated TEXT NOT NULL);",
+        clan_id INTEGER NOT NULL, updated TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS war_last_result (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        nation INTEGER NOT NULL CHECK(nation IN (1,2)),
+        killer TEXT NOT NULL, updated TEXT NOT NULL);",
     )
 }
 
@@ -102,6 +113,12 @@ pub(crate) fn load(db: &Connection) -> anyhow::Result<Controller> {
             .filter_map(|(id, data)| serde_json::from_str(&data).ok().map(|v| (id, v))),
     );
     controller.castle_owner = castle_owner(db)?;
+    controller.last_winner = db
+        .query_row("SELECT nation FROM war_last_result WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or(0);
     let rule: Option<String> = db
         .query_row(
             "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1",
@@ -313,6 +330,26 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
                 s.character.nation() == nation && zones.contains(&s.position.zone)
             }),
             Action::ArmWar { zone } => arm_war(lobby, c, zone),
+            Action::SelectCaptains { zone } => select_captains(lobby, zone),
+            Action::ClearCaptains => {
+                clear_captains(lobby);
+                Ok(())
+            }
+            Action::RecordWinner { winner, killer } => lobby
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO war_last_result(id,nation,killer,updated) VALUES(1,?1,?2,?3)
+                     ON CONFLICT(id) DO UPDATE SET nation=?1,killer=?2,updated=?3",
+                    rusqlite::params![
+                        winner,
+                        killer.unwrap_or_default(),
+                        chrono::Local::now().to_rfc3339()
+                    ],
+                )
+                .map(|_| ())
+                .map_err(Into::into),
             Action::SpawnArtifact { owner } => spawn_artifact(lobby, owner),
             Action::CastleOwner { clan } => set_castle_owner(lobby, clan),
             Action::Invasion { zone, open } => {
@@ -901,6 +938,81 @@ fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Known 1453 behavior (`CKnightsRankSet`): going down the clan ranking, a
+/// clan's chief standing in the war zone becomes a captain (fame 100), up to
+/// five per nation. Both nations hear the list, and the rank is announced to
+/// the chief's client and to everyone who sees them.
+fn select_captains(lobby: &Lobby, zone: u8) -> anyhow::Result<()> {
+    let mut chiefs: [Vec<(u16, String)>; 2] = [Vec::new(), Vec::new()];
+    {
+        let db = lobby.db.lock().unwrap();
+        let mut q = db.prepare(
+            "SELECT c.id,lc.name FROM clans c
+             LEFT JOIN clan_ranks r ON r.clan_id=c.id
+             JOIN clan_members m ON m.clan_id=c.id AND m.fame=1
+             JOIN lobby_characters lc ON lc.account=m.account AND lc.slot=m.slot
+             WHERE c.nation=?1 ORDER BY COALESCE(r.points,0) DESC,c.id",
+        )?;
+        for nation in [1u8, 2] {
+            chiefs[usize::from(nation - 1)] = q
+                .query_map([nation], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+    }
+    let mut hub = lobby.social.lock().unwrap();
+    for nation in [1u8, 2] {
+        let mut names = Vec::new();
+        let mut elected = Vec::new();
+        for (clan, chief) in &chiefs[usize::from(nation - 1)] {
+            if elected.len() == CAPTAINS_PER_NATION {
+                break;
+            }
+            let Some(id) = hub.named(chief) else {
+                continue;
+            };
+            let s = &hub.players[&id].s;
+            if !s.entered || s.position.zone != zone || s.clan.id != *clan {
+                continue;
+            }
+            names.push(format!("[{}][{}]", s.clan.name, s.character.name));
+            elected.push(id);
+        }
+        for id in elected {
+            let name = hub.players[&id].s.character.name.to_ascii_lowercase();
+            hub.events.captains.insert(name);
+            hub.show_fame(id, COMMAND_CAPTAIN);
+        }
+        if !names.is_empty() {
+            let text = format!(
+                "The captain(s) for {} is(are) {}",
+                if nation == 1 { "Karus" } else { "El Morad" },
+                names.join(", ")
+            );
+            let packet = crate::chat::packet(8, 1, u16::MAX, "", &latin(&text));
+            let ids: Vec<u16> = hub
+                .players
+                .iter()
+                .filter(|(_, p)| p.s.entered && p.s.character.nation() == nation)
+                .map(|(&id, _)| id)
+                .collect();
+            hub.send_many(&ids, &packet);
+        }
+    }
+    Ok(())
+}
+
+/// The war is over: every captain returns to the clan rank and tells everyone.
+fn clear_captains(lobby: &Lobby) {
+    let mut hub = lobby.social.lock().unwrap();
+    let names: Vec<String> = hub.events.captains.drain().collect();
+    for name in names {
+        if let Some(id) = hub.named(&name) {
+            let fame = hub.players[&id].s.clan.fame;
+            hub.show_fame(id, fame);
+        }
+    }
+}
+
 /// Places the Center Artifact on its original Delos object position.
 fn spawn_artifact(lobby: &Lobby, owner: u16) -> anyhow::Result<()> {
     let world = lobby
@@ -1211,6 +1323,7 @@ pub(crate) fn login(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::Re
         let mut hub = lobby.social.lock().unwrap();
         hub.events.capped_told.remove(&name);
         hub.events.moves.remove(&name);
+        hub.events.captains.remove(&name);
         // Relogging leaves a Border Defence War match (no rejoin).
         if hub.events.bdw_rooms.remove(&name).is_some() {
             hub.events.bdw_left.push(name.clone());

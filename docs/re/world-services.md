@@ -626,9 +626,10 @@ object reply, so a refused lever click only gets a type-7 notice. Lever rules
 (known 1453 server): the lever's `Belong` nation (0 neutral) must match the
 player; in Delos only the chief of the castle-owning clan, during the siege.
 Zones 61-64 also need their war running. Not copied: the 1453 server requires
-the war commander fame and refuses neutral levers outside Delos; RE-KO has no
-commander rank, so any player of the lever's nation may pull it and neutral
-levers serve both nations. Administrators may pull any lever. Zone 81 gates
+the war captain rank (see [events](events.md#lunar-war-and-dark-lunar-war-zones-61-64))
+and refuses neutral levers outside Delos; RE-KO keeps levers open to any
+player of the lever's nation and neutral levers serve both nations, so small
+sessions without a clan chief can still open the doors. Administrators may pull any lever. Zone 81 gates
 (Status 0, no lever) and Snow War zone 69 objects are not loaded. The older
 `K_OBJECTEVENT` table (a flag lever in zone 1) is not part of the imported
 object data.

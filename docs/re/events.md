@@ -119,6 +119,42 @@ Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). S
   until the war closes. The Dark Lunar War closes on its result.
 - Close at 120 min (notice 133); 60 s later all war zones and invaders clear.
 
+Captains, result display and keepers (known 1453 server behavior, checked
+against the native client dispatch):
+
+- At 1/24 of the war (5 min of 120) while it has no result, each nation's
+  captains are chosen: down the clan ranking, a clan's chief who is online in
+  the war zone becomes a captain, at most five per nation (a ranked clan with
+  its chief elsewhere is skipped). The nation hears `The captain(s) for ... is(are)
+  [clan][name], ...` (type 8, no `#### NOTICE` wrapper; only the named captains,
+  where the original leaves empty slots). The rank is fame 100 in memory only:
+  `[0x58, 1, id:u16, fame:u8]` (native authority change, handled for self and
+  others) goes to the captain and viewers, and player-in packets carry 100 in
+  the fame byte; MYINFO is untouched because the rank is gone after a relog
+  (disconnect, login and war end all drop it, and the end restores clan fame).
+  Captains who die keep the rank but the nation gets the type-8 announcement
+  `[clan][name], the captain for Karus has been killed`.
+- Commander chat: the native client sends `WIZ_CHAT` type 13 only while its own
+  fame is 100 (it colors incoming type 13 green). The server relays it to every
+  online player of the nation, sender included; anyone else is ignored.
+  Not copied: levers stay open to any player of their nation (the original
+  needs a captain or king), and captains do not get the 90 speed limit (the
+  client moves them at class speed anyway).
+- No war ranking and no result window exist for the Lunar War. The original keeps
+  no per-war kill or NP ranking (kill counts are Chaos Dungeon only; war NP is
+  the ordinary personal/clan ranking), and its `WIZ_BATTLE_EVENT` (0x57) is a
+  server-to-database request only: the native client has no handler for it (the
+  dispatch ignores 0x57). Results reach players as the notices above. What the
+  client does read is the last winner, a `u8` after the position in the
+  character-selection reply and the zone-change reply (1 Karus, 2 El Morad, 0
+  none; it picks the loading screen). It is stored in `war_last_result`
+  (nation and the decisive killer, as the original `BATTLE` row) on every
+  decisive result, including operator results, never on a draw.
+- Keepers and warders (NPC type 11, act type 7, melee range 7, search 14,
+  delay 1.5 s) are aggressive in the original, so armed keepers now attack
+  enemy-nation players in reach at the war's 30% damage scaling; their own
+  nation is never attacked. Monuments (zone 64) stay passive.
+
 War gates (NPC type 50) and their levers (type 55) are loaded for zones 61-63
 and answer `WIZ_OBJECT_EVENT` as described in
 [object events](world-services.md#object-events-gates-levers-warps): only the
@@ -297,9 +333,11 @@ amount, capped at its maximum; enemies and other rooms cannot heal it.
 - Border Defence War in-game checks: crystal monument rendering and placement,
   the native timer and result UI (set `native_ui` false if the client
   misbehaves), and room isolation with two rooms side by side.
-- Snow War, King events, XP/Noah bonus events, war captains/commander fame,
-  `WIZ_BATTLE_EVENT` result UI, Delos tax and siege registration.
-- Keepers and monuments do not fight back; the owner packet on Delos entry.
+- Snow War (zone 69, `SNOW_BATTLE`: kill Noah and NP, death counts; zone 69
+  objects are not loaded), King events and XP/Noah bonus events.
+- Captain in-game checks: the captain icon and green commander chat, keeper
+  melee against the enemy nation, the loading screen after a winner.
+- The owner packet on Delos entry.
 - In-game checks: artifact visibility (no NPC_Looks model), temple respawn zone
   change while dead, monument look change, the type-8 top-of-screen
   announcement in the 1453 client (one line at a time, not in the chat log), Delos

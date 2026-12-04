@@ -680,6 +680,14 @@ impl Brain {
                 }
                 rule.magic = 0;
             }
+            if crate::event_runtime::WAR_NPCS.contains(&id) {
+                // Known 1453 behavior: Lunar War keepers and warders (aggressive
+                // guards) fight back in melee, at the war's 30% damage scaling.
+                let mut keeper = rule.clone();
+                keeper.damage = (u32::from(keeper.damage) * 3 / 10) as u16;
+                keeper.magic = 0;
+                self.rules.insert(id, keeper);
+            }
             self.guard_rules.insert(id, rule);
         }
         Ok(())
@@ -1175,8 +1183,21 @@ impl Brain {
                 agent.chase_start = mob.position;
             }
             agent.damage_seen = damage;
+            // War keepers and warders only fight the enemy nation.
+            let foe_of = match mob.event.restriction {
+                Some(super::Restriction::Nation(nation))
+                    if mob.event.tag == Some(super::EventTag::War) && !mob.event.capture =>
+                {
+                    Some(nation)
+                }
+                _ => None,
+            };
             let valid = |p: &Player| {
-                p.hp > 0 && !p.invisible && !p.is_admin && p.position.zone == mob.position.zone
+                p.hp > 0
+                    && !p.invisible
+                    && !p.is_admin
+                    && p.position.zone == mob.position.zone
+                    && foe_of.is_none_or(|nation| p.nation != nation)
             };
             let threat = |p: &Player| {
                 mob.damage_by
@@ -3023,5 +3044,58 @@ mod tests {
             let damage = npc_physical(&rule, 500, 194.0, &mut seed);
             assert!(damage == 0 || (1750..=3900).contains(&damage));
         }
+    }
+    #[test]
+    fn armed_war_keepers_only_fight_the_enemy_nation() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        db.execute_batch(include_str!("npc_ai.sql")).unwrap();
+        db.execute(
+            "INSERT INTO world_monster_ai VALUES(100,7,100,100,1000,1,4,5,20,30,100,0,0,0,0,1,1000)",
+            [],
+        )
+        .unwrap();
+        let world = super::super::World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let mut brain = Brain::default();
+        brain.load(&db, None).unwrap();
+        let mut mobs = world.inner.lock().unwrap();
+        let home = mobs.mobs[&12000].position;
+        {
+            // An armed war entity of nation 2 (El Morad).
+            let mob = mobs.mobs.get_mut(&12000).unwrap();
+            mob.event = super::super::EventMark {
+                tag: Some(super::super::EventTag::War),
+                restriction: Some(super::super::Restriction::Nation(2)),
+                ..Default::default()
+            };
+        }
+        let player = |nation: u8| Player {
+            name: format!("war{nation}"),
+            nation,
+            position: Position {
+                x: home.x + 3,
+                ..home
+            },
+            hp: 100,
+            stats: combat::Stats::default(),
+            invisible: false,
+            disguised: false,
+            is_admin: false,
+            at: 1000,
+        };
+        brain.players.insert(2, player(2));
+        brain.tick(&mut mobs.mobs, 1000);
+        assert!(
+            brain.agents[&12000].target.is_none(),
+            "an El Morad keeper ignores El Morad players"
+        );
+        brain.players.insert(1, player(1));
+        brain.tick(&mut mobs.mobs, 1100);
+        assert_eq!(brain.agents[&12000].target, Some(1));
     }
 }

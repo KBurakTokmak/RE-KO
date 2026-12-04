@@ -3,6 +3,8 @@
 use crate::{movement::Position, world_entry::Session};
 
 pub(crate) const MERCHANT_CHANNEL: u8 = 14;
+/// Commander chat, sent by the native client only for the war captain rank.
+pub(crate) const COMMAND_CHANNEL: u8 = 13;
 
 #[derive(Clone)]
 pub(crate) struct Message {
@@ -28,7 +30,10 @@ impl Message {
 pub(crate) fn parse(payload: &[u8]) -> Option<(u8, &[u8])> {
     if payload.len() < 4
         || payload[0] != 0x10
-        || !matches!(payload[1], 1 | 2 | 3 | 5 | 6 | 15 | MERCHANT_CHANNEL)
+        || !matches!(
+            payload[1],
+            1 | 2 | 3 | 5 | 6 | 15 | COMMAND_CHANNEL | MERCHANT_CHANNEL
+        )
     {
         return None;
     }
@@ -67,6 +72,14 @@ mod tests {
         for end in 0..request.len() {
             assert!(parse(&request[..end]).is_none());
         }
+    }
+
+    #[test]
+    fn commander_chat_is_accepted_for_the_server_to_gate() {
+        assert_eq!(
+            parse(b"\x10\x0d\x06\x00attack"),
+            Some((COMMAND_CHANNEL, b"attack".as_slice()))
+        );
     }
 
     #[test]

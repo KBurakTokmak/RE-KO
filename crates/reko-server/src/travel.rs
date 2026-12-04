@@ -385,7 +385,8 @@ pub(crate) fn begin(lobby: &Lobby, s: &mut Session, position: movement::Position
     packet.extend(position.z.to_le_bytes());
     packet.extend(position.y.to_le_bytes());
     if !same_zone {
-        packet.push(0);
+        // Last war's winner: the native loading screen shows its nation.
+        packet.push(lobby.social.lock().unwrap().events.gates.last_victory);
     }
     packet
 }

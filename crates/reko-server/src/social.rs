@@ -283,11 +283,35 @@ impl Hub {
     }
     /// Death side effects for everyone except the victim's own socket.
     pub fn announce_death(&mut self, id: u16) {
+        self.captain_fell(id);
         let packet = death_packet(id);
         self.broadcast_visual(id, None, Some(id), &packet);
         crate::trade::cancel(self, id, "Trade cancelled: player died.");
         crate::merchant::close(self, id);
         crate::challenge::disconnect(self, id);
+    }
+    /// Known 1453 behavior: a dying captain keeps the rank, but the nation is
+    /// told (announcement type 8) that the captain has been killed.
+    fn captain_fell(&mut self, id: u16) {
+        if self.display_fame(id) != crate::event_runtime::COMMAND_CAPTAIN {
+            return;
+        }
+        let s = &self.players[&id].s;
+        let nation = s.character.nation();
+        let clan = if s.clan.id == 0 { "***" } else { &s.clan.name };
+        let text = format!(
+            "[{clan}][{}], the captain for {} has been killed",
+            s.character.name,
+            if nation == 1 { "Karus" } else { "El Morad" }
+        );
+        let packet = crate::operator_chat::announcement(text.as_bytes());
+        let ids: Vec<u16> = self
+            .players
+            .iter()
+            .filter(|(_, p)| p.s.entered && p.s.character.nation() == nation)
+            .map(|(&id, _)| id)
+            .collect();
+        self.send_many(&ids, &packet);
     }
     pub fn party(&self, id: u16) -> Option<u16> {
         self.parties
@@ -309,6 +333,7 @@ impl Hub {
     pub fn disconnect(&mut self, id: u16) {
         if let Some(p) = self.players.get(&id) {
             let name = p.s.character.name.to_ascii_lowercase();
+            self.events.captains.remove(&name);
             if self.events.bdw_rooms.contains_key(&name) {
                 // A disconnect leaves the Border Defence War match for good.
                 self.events.bdw_rooms.remove(&name);
@@ -514,6 +539,31 @@ impl Hub {
         }
         self.send(viewer, packet);
     }
+    /// Fame byte other clients see: the war captain rank (known 1453 server
+    /// behavior overrides the clan fame in memory only) or the clan fame.
+    pub fn display_fame(&self, id: u16) -> u8 {
+        let Some(p) = self.players.get(&id) else {
+            return 0;
+        };
+        if self
+            .events
+            .captains
+            .contains(&p.s.character.name.to_ascii_lowercase())
+        {
+            crate::event_runtime::COMMAND_CAPTAIN
+        } else {
+            p.s.clan.fame
+        }
+    }
+    /// Native `WIZ_AUTHORITY_CHANGE`: `[0x58, 1, id:u16, fame:u8]` for the
+    /// player and everyone who sees them.
+    pub fn show_fame(&mut self, id: u16, fame: u8) {
+        let mut packet = vec![0x58, 1];
+        packet.extend(id.to_le_bytes());
+        packet.push(fame);
+        self.send(id, packet.clone());
+        self.broadcast_visual(id, None, None, &packet);
+    }
     pub fn user_in(&self, id: u16) -> Vec<u8> {
         let s = &self.players[&id].s;
         let mut p = vec![7, 1];
@@ -522,7 +572,7 @@ impl Hub {
         p.extend(s.character.name.as_bytes());
         p.push(s.character.nation());
         p.extend(s.clan.id.to_le_bytes());
-        p.push(s.clan.fame);
+        p.push(self.display_fame(id));
         p.extend(s.clan.alliance.to_le_bytes());
         p.push(s.clan.name.len() as u8);
         p.extend(s.clan.name.as_bytes());
@@ -630,7 +680,19 @@ impl Hub {
 
     pub fn chat(&mut self, id: u16, channel: u8, text: &[u8]) -> bool {
         let s = &self.players[&id].s;
-        let members = if channel == 15 {
+        let members = if channel == crate::chat::COMMAND_CHANNEL {
+            // Known 1453 behavior: commander chat reaches every online player
+            // of the nation (the sender included) and only captains may use it.
+            if self.display_fame(id) != crate::event_runtime::COMMAND_CAPTAIN {
+                return false;
+            }
+            let nation = s.character.nation();
+            self.players
+                .iter()
+                .filter(|(_, p)| p.s.entered && p.s.character.nation() == nation)
+                .map(|(&id, _)| id)
+                .collect()
+        } else if channel == 15 {
             if s.clan.alliance == 0 {
                 return false;
             }

@@ -146,12 +146,14 @@ impl Session {
         })
     }
 
-    pub fn select_response(&self) -> Vec<u8> {
+    /// `victory` is the last war's winning nation (0 = none), as in the known
+    /// 1453 server's reply.
+    pub fn select_response(&self, victory: u8) -> Vec<u8> {
         let mut packet = vec![0x04, 1, self.position.zone];
         put_u16(&mut packet, self.position.x);
         put_u16(&mut packet, self.position.z);
         put_u16(&mut packet, self.position.y as u16);
-        packet.push(0);
+        packet.push(victory);
         packet
     }
 

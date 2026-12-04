@@ -314,6 +314,19 @@ pub(crate) enum Action {
     ArmWar {
         zone: u8,
     },
+    /// Pick each nation's war captains (1453: at 1/24 of the war, the chiefs of
+    /// the best-ranked clans who stand in the war zone).
+    SelectCaptains {
+        zone: u8,
+    },
+    /// The war is over: captains lose their rank.
+    ClearCaptains,
+    /// Persist the last war's winner (the loading-screen nation byte) and the
+    /// killer of the decisive keeper, when known.
+    RecordWinner {
+        winner: u8,
+        killer: Option<String>,
+    },
     SpawnArtifact {
         owner: u16,
     },
@@ -442,6 +455,10 @@ pub(crate) struct Gates {
     pub invasion: Option<u8>,
     pub siege: Option<SiegeGate>,
     pub bdw: Option<BdwGate>,
+    /// Nation that won the last Lunar War (0 = none yet). Known 1453 server
+    /// behavior sends it after the position in character selection and zone
+    /// change replies.
+    pub last_victory: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,6 +599,7 @@ struct War {
     next_status: NaiveDateTime,
     nereid_checked: bool,
     half_checked: bool,
+    captains_picked: bool,
     /// Banish notice and final clear once closed.
     closing: Option<(Option<NaiveDateTime>, NaiveDateTime)>,
 }
@@ -631,6 +649,8 @@ pub(crate) struct Controller {
     pub schedule: Vec<Entry>,
     pub waves: HashMap<u8, Vec<Wave>>,
     pub castle_owner: Option<(u16, String)>,
+    /// Winner of the last Lunar War or Dark Lunar War (0 = none yet).
+    pub last_winner: u8,
     last: Option<NaiveDateTime>,
     temple: Option<Temple>,
     war: Option<War>,
@@ -706,6 +726,7 @@ impl Controller {
                 owner: self.castle_owner.as_ref().map_or(0, |(id, _)| *id),
             }),
             bdw: self.bdw_gate(),
+            last_victory: self.last_winner,
         }
     }
 
@@ -938,6 +959,7 @@ impl Controller {
             next_status: now,
             nereid_checked: false,
             half_checked: false,
+            captains_picked: false,
             closing: None,
             rule,
         };
@@ -1009,7 +1031,7 @@ impl Controller {
         let decisive = war.killed[usize::from(npc_nation - 1)] >= 3;
         self.push(notice(text));
         if decisive {
-            self.war_result(3 - npc_nation, now, true);
+            self.war_result(3 - npc_nation, now, true, Some(killer.to_string()));
         }
     }
 
@@ -1046,7 +1068,7 @@ impl Controller {
 
     /// `flag` marks a keeper victory, the only result that pays the 1453
     /// victory bonus (to winners standing in their own homeland).
-    fn war_result(&mut self, winner: u8, now: NaiveDateTime, flag: bool) {
+    fn war_result(&mut self, winner: u8, now: NaiveDateTime, flag: bool, killer: Option<String>) {
         let Some(war) = self.war.as_mut() else {
             return;
         };
@@ -1055,6 +1077,9 @@ impl Controller {
         }
         war.winner = Some(winner);
         war.next_status = now + war.status_interval();
+        self.last_winner = winner;
+        self.push(Action::RecordWinner { winner, killer });
+        let war = self.war.as_mut().unwrap();
         let [karus_dead, elmorad_dead] = war.deaths;
         let (kind, rule) = (war.kind, war.rule.clone());
         let loser = 3 - winner;
@@ -1142,10 +1167,19 @@ impl Controller {
                 }
                 self.war = None;
                 self.push(Action::Despawn(EventTag::War));
+                self.push(Action::ClearCaptains);
             }
             return;
         }
         let elapsed = (now - war.start).num_seconds();
+        // Known 1453 behavior: captains are chosen once, at 1/24 of the war
+        // (5 minutes of 120), while it has no result yet.
+        if war.winner.is_none() && !war.captains_picked && elapsed >= war.rule.duration_s / 24 {
+            war.captains_picked = true;
+            let zone = war.zone;
+            self.push(Action::SelectCaptains { zone });
+        }
+        let war = self.war.as_mut().unwrap();
         if war.winner.is_none()
             && war.zone == 64
             && !war.nereid_checked
@@ -1161,7 +1195,7 @@ impl Controller {
                 None
             };
             if let Some(winner) = winner {
-                self.war_result(winner, now, false);
+                self.war_result(winner, now, false, None);
                 return;
             }
         }
@@ -1169,7 +1203,7 @@ impl Controller {
         if war.winner.is_none() && !war.half_checked && elapsed >= war.rule.duration_s / 2 {
             war.half_checked = true;
             match Self::decide(war) {
-                Some(winner) => self.war_result(winner, now, false),
+                Some(winner) => self.war_result(winner, now, false, None),
                 None => self.close_war(now),
             }
             return;
@@ -1324,6 +1358,7 @@ impl Controller {
                 }
                 self.war = None;
                 self.push(Action::Despawn(EventTag::War));
+                self.push(Action::ClearCaptains);
                 self.push(notice("Lunar Gate is closing."));
             }
             Kind::Siege => {
@@ -1472,8 +1507,8 @@ impl Controller {
             return Err("The war already has a result.".into());
         }
         match name.map(str::to_ascii_lowercase).as_deref() {
-            Some("karus") => self.war_result(1, now, false),
-            Some("elmorad") => self.war_result(2, now, false),
+            Some("karus") => self.war_result(1, now, false, None),
+            Some("elmorad") => self.war_result(2, now, false, None),
             Some("draw") => self.close_war(now),
             _ => return Err("Use op event result karus|elmorad|draw.".into()),
         }
