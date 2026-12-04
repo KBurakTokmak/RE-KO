@@ -257,6 +257,19 @@ and the computed reflection value. This is a documented source correction,
 not proof of untouched retail reflection balance. Reflection currently uses
 actual incoming HP damage; player and monster-spell reflection remain separate.
 
+Control success against players follows the known 1453 roll for enemy-cast
+slow and stun (Cold Wave uses cold resistance, other speed curses and stun use
+lightning): resistance under 125 counts as 110, the roll is 0..=(250 or
+resistance) minus resistance, and the effect is resisted when resistance is at
+least the roll. That is about 21% at low resistance and nothing from 125
+upward; it replaces the earlier approximated percentages. Freeze (category 22)
+has no roll in the known source, Shock Stun keeps its fixed owner-approved
+stun, and monster targets keep the lightning formula above. Open questions: the
+source gates lightning stun by the spell's own success rate before the
+resistance roll, which is not yet modelled, and no known 1453 evidence exists
+for a distinct sleep wake-on-damage rule or a root state, so monster sleep and
+stun share one suspension of movement, swings and casts.
+
 Absolute Power, Instantly Magic, Bright Dew regeneration and
 Absoluteness/Matchless damage reduction already work and are retained. Ice
 category6 NPC slow continues to use original duration/speed; full retail slow

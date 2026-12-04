@@ -128,9 +128,24 @@ pub(crate) fn damage(amount: i16, resistance: u16, roll: impl FnOnce(u32) -> u32
     (spread / 3).clamp(1, 32000) as u16
 }
 
-/// Known 1453 lightning stun: about 21% below 125 lightning resistance, none above.
-pub(crate) fn stuns(lightning_resistance: u16, roll: u32) -> bool {
-    lightning_resistance < 125 && roll < 21
+/// Known 1453 resistance roll for player-targeted slow (Cold Wave uses cold,
+/// other speed curses and stun use lightning): resistance below 125 counts as
+/// 110, the roll ceiling is 250 (or the resistance when higher), and the effect
+/// is resisted when the resistance is at least a roll of 0..=ceiling-resistance.
+/// `roll(max)` returns a value in 0..=max.
+pub(crate) fn control_resisted(resistance: u16, roll: impl FnOnce(u32) -> u32) -> bool {
+    let mut resistance = u32::from(resistance);
+    if resistance < 125 {
+        resistance = 110;
+    }
+    let ceiling = resistance.max(250);
+    resistance >= roll(ceiling - resistance)
+}
+
+/// Known 1453 lightning stun against a player: about 21% at low resistance,
+/// none from 125 upward.
+pub(crate) fn stuns(lightning_resistance: u16, roll: impl FnOnce(u32) -> u32) -> bool {
+    !control_resisted(lightning_resistance, roll)
 }
 
 /// Resistance index for an element (1 fire .. 6 poison); 0 has none.
@@ -173,5 +188,18 @@ mod tests {
         assert_eq!(damage(0, 0, |max| max), 0);
         assert_eq!(damage(-32767, 0, |max| max), 11_555);
         assert!(damage(-1, 500, |_| 0) >= 1);
+    }
+
+    #[test]
+    fn control_resistance_matches_known_1453_roll() {
+        // Low resistance counts as 110 of a 0..=140 roll: 31 of 141 rolls land.
+        let landed = (0..=140).filter(|r| !control_resisted(0, |_| *r)).count();
+        assert_eq!(landed, 30);
+        assert!(control_resisted(110, |_| 110));
+        assert!(!control_resisted(110, |_| 111));
+        // From 125 the roll ceiling equals the resistance, so nothing lands.
+        assert!((0..=125).all(|r| control_resisted(125, |_| r)));
+        assert!(control_resisted(300, |_| 0));
+        assert!(stuns(0, |max| max) && !stuns(200, |max| max));
     }
 }

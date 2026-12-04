@@ -417,7 +417,7 @@ fn cast_effect(
         let mut result = 1i16;
         if spell.element == 3 && spell.direct == 1 && amount > 0 {
             // Lightning stuns unless the victim's lightning resistance wins the roll.
-            if npc_magic::stuns(player.stats.resistance[2], random(rng, 99)) {
+            if npc_magic::stuns(player.stats.resistance[2], |max| random(rng, max)) {
                 hit.stun_ms = 2000;
             } else {
                 result = 0;

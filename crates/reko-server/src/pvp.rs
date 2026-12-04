@@ -807,17 +807,14 @@ pub(crate) fn hit_player(
                 && !(matches!(skill_id, 105520 | 106520 | 205520 | 206520)
                     && next.slowed(lobby.skills.as_ref(), now))
             {
-                let resisted = if cat == 6 && attack.magic.is_some_and(|m| m.element == 2) {
-                    let cold_r = u32::from(target_player.s.combat.resistance[1]);
-                    let chance = 100u32.saturating_sub(cold_r * 100 / 250).clamp(15, 75);
-                    next_rand(&mut seed, 99) >= chance
-                } else if cat == 47
-                    && !matches!(skill_id, 106820 | 206820)
-                    && attack.magic.is_some_and(|m| m.element == 3)
+                // Known 1453: enemy-cast slow and stun on a player roll the
+                // resistance formula (Cold Wave cold, other speed/stun
+                // lightning). Shock Stun keeps its fixed owner-approved stun.
+                let resisted = if matches!(cat, 6 | 40 | 47) && !matches!(skill_id, 106820 | 206820)
                 {
-                    let light_r = u32::from(target_player.s.combat.resistance[2]);
-                    let chance = 100u32.saturating_sub(light_r * 100 / 250).clamp(10, 45);
-                    next_rand(&mut seed, 99) >= chance
+                    let index = if cat == 40 { 1 } else { 2 };
+                    let resistance = target_player.s.combat.resistance[index];
+                    crate::npc_magic::control_resisted(resistance, |max| next_rand(&mut seed, max))
                 } else {
                     false
                 };
