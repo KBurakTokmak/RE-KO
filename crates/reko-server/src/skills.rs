@@ -54,6 +54,9 @@ pub(crate) struct Spell {
     pub required_quest: u16,
     pub passive_defence: u16,
     pub passive_resistance: u16,
+    /// Group-0 item skill with a server route in `item_skills` (set while the
+    /// catalog loads, from the effect rows).
+    pub item_use: bool,
 }
 
 impl Spell {
@@ -89,9 +92,10 @@ impl Spell {
     pub fn learned_by(&self, class: u16, level: u8, points: &[u8; 9]) -> bool {
         if self.skill_group == 0 {
             return self.use_item != 0
-                && (self.moral == 1 || self.types == [4, 0] && matches!(self.moral, 2 | 4))
-                && matches!(self.types, [3, 0] | [4, 0])
-                && u16::from(level) >= self.required_points;
+                && u16::from(level) >= self.required_points
+                && (self.item_use
+                    || (self.moral == 1 || self.types == [4, 0] && matches!(self.moral, 2 | 4))
+                        && matches!(self.types, [3, 0] | [4, 0]));
         }
         SpeedSkill {
             mana: self.mana,
@@ -217,6 +221,7 @@ impl Catalog {
                 required_quest: get(29) as u16,
                 passive_defence: passive_amount(&row, "defense"),
                 passive_resistance: passive_amount(&row, "resistance"),
+                item_use: false,
             };
             if spell.types == [4, 0]
                 && matches!(spell.moral, 1 | 2 | 6)
@@ -238,6 +243,9 @@ impl Catalog {
             spells.insert(id, spell);
         }
         anyhow::ensure!(!spells.is_empty(), "no skill definitions");
+        for spell in spells.values_mut() {
+            spell.item_use = crate::item_skills::supported(spell, &effects);
+        }
         Ok(Self {
             speeds,
             spells,

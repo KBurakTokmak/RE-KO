@@ -260,7 +260,9 @@ impl Book {
             })
             .unwrap_or_else(|| vec![owner.to_ascii_lowercase()]);
         let mut inner = self.inner.lock().unwrap();
-        // TODO(re): Source cleanup lifetime is unverified; keep bundles until emptied/restart.
+        // Known 1453 server behavior: a bundle has no expiry. The drop time is
+        // stored but never read; a bundle leaves its region only when its last
+        // item is taken (or the server restarts), so bundles live until emptied.
         let mut items = Vec::new();
         let money = money * roll(&mut inner.rng, 70, 100) / 100;
         let money = if money >= 32767 { 32000 } else { money } as u16;

@@ -259,7 +259,7 @@ pub(crate) async fn handle(
         &session.progress.points,
     ) {
         Some("This skill's class or learning requirements are not met.")
-    } else if session.skills.hp == 0 {
+    } else if session.skills.hp == 0 && !crate::item_skills::usable_while_dead(spell) {
         Some("You cannot use skills while dead.")
     } else if spell.skill_group == 0
         && !lobby
@@ -271,6 +271,7 @@ pub(crate) async fn handle(
     } else if spell.skill_group == 0
         && target != caster
         && !(target == u16::MAX && spell.moral == 4 && spell.types == [4, 0])
+        && !crate::item_skills::targets_other(spell, target)
     {
         Some("This consumable must target your own character.")
     } else if !crate::quests::completed(
@@ -589,6 +590,14 @@ pub(crate) async fn handle(
     }
     if let Some(result) =
         crate::friendly::handle(sock, peer, lobby, account, session, spell, target).await
+    {
+        if let Err(reason) = result {
+            refused(sock, peer, session, id, reason).await;
+        }
+        return true;
+    }
+    if let Some(result) =
+        crate::item_skills::handle(sock, peer, lobby, account, session, spell, payload).await
     {
         if let Err(reason) = result {
             refused(sock, peer, session, id, reason).await;

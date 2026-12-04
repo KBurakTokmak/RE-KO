@@ -178,7 +178,10 @@ impl Session {
         put_u16(&mut packet, self.player_id);
         packet.push(self.character.name.len() as u8);
         packet.extend_from_slice(self.character.name.as_bytes());
-        // TODO(re): Establish the original spawn, HP/MP, weight, and combat formulas.
+        // Field order follows the known 1453 login info (position, identity, level,
+        // experience, clan, HP/MP, weight, stats with item bonuses, attack/defence,
+        // resistances, coins, ranks, skill points, item slots). The values come from
+        // the combat catalog and persisted state, not from this packet builder.
         for value in [self.position.x, self.position.z, self.position.y as u16] {
             put_u16(&mut packet, value);
         }

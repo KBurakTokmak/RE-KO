@@ -1451,10 +1451,47 @@ pub(crate) fn break_armor(lobby: &Lobby, target_id: u16, amount: u16) {
     break_armor_on_roll(lobby, target_id, amount, skills::now_ms());
 }
 
+/// Armor slots: helmet(1), pauldron(4), pads(10), gauntlets(12), boots(13).
+const ARMOR_SLOTS: [usize; 5] = [1, 4, 10, 12, 13];
+
 fn break_armor_on_roll(lobby: &Lobby, target_id: u16, amount: u16, roll: u64) {
     if !is_player_id(target_id) || roll.is_multiple_of(2) {
         return;
     }
+    wear_armor(lobby, target_id, amount, |gear| {
+        let equipped: Vec<usize> = ARMOR_SLOTS
+            .into_iter()
+            .filter(|&s| gear[s].id != 0 && gear[s].durability > 0)
+            .collect();
+        if equipped.is_empty() {
+            return Vec::new();
+        }
+        vec![equipped[(roll as usize / 2) % equipped.len()]]
+    });
+}
+
+/// Known 1453 acid items (`ItemWoreOut(ACID_ALL)`): every worn, unbroken
+/// armor piece loses `amount` durability.
+pub(crate) fn acid_armor(lobby: &Lobby, target_id: u16, amount: u16) {
+    if !is_player_id(target_id) {
+        return;
+    }
+    wear_armor(lobby, target_id, amount, |gear| {
+        ARMOR_SLOTS
+            .into_iter()
+            .filter(|&s| gear[s].id != 0 && gear[s].durability > 0)
+            .collect()
+    });
+}
+
+/// Reduces the durability of the armor slots picked by `select`, saving the
+/// target's gear atomically and refreshing looks, attributes and durability.
+fn wear_armor(
+    lobby: &Lobby,
+    target_id: u16,
+    amount: u16,
+    select: impl FnOnce(&[crate::starter::Item]) -> Vec<usize>,
+) {
     let mut db = lobby.db.lock().unwrap();
     let mut hub = lobby.social.lock().unwrap();
     let Some(target_player) = hub.players.get(&target_id).cloned() else {
@@ -1468,54 +1505,57 @@ fn break_armor_on_roll(lobby: &Lobby, target_id: u16, amount: u16, roll: u64) {
     else {
         return;
     };
-    // Armor slots: helmet(1), pauldron(4), pads(10), gauntlets(12), boots(13)
-    const ARMOR_SLOTS: [usize; 5] = [1, 4, 10, 12, 13];
-    let equipped: Vec<usize> = ARMOR_SLOTS
-        .into_iter()
-        .filter(|&s| gear[s].id != 0 && gear[s].durability > 0)
-        .collect();
-    if equipped.is_empty() {
+    let slots = select(&gear);
+    if slots.is_empty() {
         return;
     }
-    let slot = equipped[(roll as usize / 2) % equipped.len()];
-    let next_dur = gear[slot].durability.saturating_sub(amount);
-    if tx
+    let before = gear;
+    let mut worn = Vec::new();
+    for slot in slots {
+        let next_dur = gear[slot].durability.saturating_sub(amount);
+        if tx
             .execute(
                 "UPDATE character_equipment SET durability=?1 WHERE account=?2 AND slot=?3 AND equipment_slot=?4 AND item_id=?5",
                 params![next_dur, &target_player.account, target_player.s.character.slot, slot as u8, gear[slot].id],
             )
             .is_ok_and(|rows| rows == 1)
-        && tx.commit().is_ok()
-    {
-        let before = gear;
-        gear[slot].durability = next_dur;
-        if let Some(items) = lobby.combat.as_ref() {
-            let looks = crate::durability::look_changes(items, &before, &gear);
-            crate::durability::broadcast_looks(&mut hub, target_id, &gear, &looks);
+        {
+            gear[slot].durability = next_dur;
+            worn.push((slot, next_dur));
+        } else {
+            return;
         }
-        let attr_pkt = hub.players.get_mut(&target_id).map(|p| {
-            p.s.equipment = gear;
-            if let Some(items) = lobby.combat.as_ref()
-                && let Ok(mut base) =
-                    items.calculate(&p.s.character, &p.s.progress, &p.s.equipment)
-            {
-                base.weight = base.weight.saturating_add(items.bag_weight(&p.s.inventory));
-                p.s.base_combat = base;
-            }
-            p.s.combat = utility::effective(
-                &p.s,
-                &p.s.skills,
-                lobby.skills.as_ref(),
-                lobby.combat.as_ref(),
-            );
-            crate::inventory::attributes(&p.s.combat, 2)
-        });
-        if let Some(pkt) = attr_pkt {
-            hub.send(target_id, pkt);
+    }
+    if tx.commit().is_err() {
+        return;
+    }
+    if let Some(items) = lobby.combat.as_ref() {
+        let looks = crate::durability::look_changes(items, &before, &gear);
+        crate::durability::broadcast_looks(&mut hub, target_id, &gear, &looks);
+    }
+    let attr_pkt = hub.players.get_mut(&target_id).map(|p| {
+        p.s.equipment = gear;
+        if let Some(items) = lobby.combat.as_ref()
+            && let Ok(mut base) = items.calculate(&p.s.character, &p.s.progress, &p.s.equipment)
+        {
+            base.weight = base.weight.saturating_add(items.bag_weight(&p.s.inventory));
+            p.s.base_combat = base;
         }
-        hub.refresh.insert(target_id);
+        p.s.combat = utility::effective(
+            &p.s,
+            &p.s.skills,
+            lobby.skills.as_ref(),
+            lobby.combat.as_ref(),
+        );
+        crate::inventory::attributes(&p.s.combat, 2)
+    });
+    if let Some(pkt) = attr_pkt {
+        hub.send(target_id, pkt);
+    }
+    hub.refresh.insert(target_id);
+    for (slot, durability) in worn {
         let mut dur_pkt = vec![0x38, slot as u8];
-        dur_pkt.extend(next_dur.to_le_bytes());
+        dur_pkt.extend(durability.to_le_bytes());
         hub.send(target_id, dur_pkt);
     }
 }
@@ -1855,6 +1895,35 @@ mod tests {
         assert_eq!(gear[4].durability, 2500);
         let packets = lobby.social.lock().unwrap().take_queue(defender.player_id);
         assert!(packets.contains(&vec![0x38, 4, 0xc4, 0x09]));
+    }
+
+    #[test]
+    fn acid_wears_every_unbroken_armor_piece_and_skips_weapons_and_broken_gear() {
+        let lobby = test_lobby();
+        let defender = spawn(&lobby, "acid", "AcidTarget", 2, 48, 1900, 1900);
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO character_equipment VALUES ('acid',0,4,210001008,3500);
+                 INSERT INTO character_equipment VALUES ('acid',0,1,210001008,500);
+                 INSERT INTO character_equipment VALUES ('acid',0,10,210001008,0);
+                 INSERT INTO character_equipment VALUES ('acid',0,6,110110001,900);",
+            )
+            .unwrap();
+        acid_armor(&lobby, defender.player_id, 2000);
+        let gear = crate::starter::equipment(&lobby.db.lock().unwrap(), "acid", 0).unwrap();
+        assert_eq!(gear[4].durability, 1500);
+        assert_eq!(gear[1].durability, 0, "saturates at zero");
+        assert_eq!(gear[10].durability, 0);
+        assert_eq!(gear[6].durability, 900, "weapons are untouched");
+        let packets = lobby.social.lock().unwrap().take_queue(defender.player_id);
+        assert!(packets.contains(&vec![0x38, 4, 0xdc, 0x05]));
+        assert!(packets.contains(&vec![0x38, 1, 0, 0]));
+        assert!(!packets.iter().any(|p| p.starts_with(&[0x38, 10])));
+        // Monsters and unknown ids are ignored.
+        acid_armor(&lobby, 10000, 2000);
     }
 
     #[test]

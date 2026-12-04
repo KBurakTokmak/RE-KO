@@ -347,7 +347,7 @@ fn apply(
 }
 
 /// Friendly skills never help a player the caster may fight here.
-fn friendly(hub: &social::Hub, caster: &Session, target: &Session) -> bool {
+pub(crate) fn friendly(hub: &social::Hub, caster: &Session, target: &Session) -> bool {
     if caster.player_id == target.player_id {
         return true;
     }
@@ -374,7 +374,7 @@ pub(crate) async fn handle(
     spell: &skills::Spell,
     target: u16,
 ) -> Option<Result<(), &'static str>> {
-    if spell.skill_group == 0
+    if (spell.skill_group == 0 && !(spell.item_use && spell.types == [3, 0]))
         || !matches!(spell.moral, 2 | 3 | 4 | 6 | 11 | 25)
         || !supported(lobby, spell)
     {

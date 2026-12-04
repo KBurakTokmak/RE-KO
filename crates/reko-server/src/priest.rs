@@ -14,7 +14,7 @@ pub(crate) async fn handle(
     spell: &skills::Spell,
     payload: &[u8],
 ) -> Option<Result<(), &'static str>> {
-    if !matches!(session.character.class % 100, 4 | 11 | 12)
+    if !(matches!(session.character.class % 100, 4 | 11 | 12) || spell.item_use)
         || spell.types != [4, 0]
         || !matches!(spell.moral, 7 | 10)
     {
@@ -38,7 +38,8 @@ async fn execute(
         .and_then(|c| c.effects.get(&(4, spell.id)))
         .ok_or("Curse data unavailable.")?;
     let category = combat::integer(row, 1);
-    if !matches!(category, 1 | 2 | 4 | 5 | 7) {
+    // Speed curses are only item skills (Net, Prayer of Earth, ...).
+    if !matches!(category, 1 | 2 | 4 | 5 | 7) && !(category == 6 && spell.item_use) {
         return Err(
             "This curse needs player attributes or active NPC behavior, which is not available yet.",
         );
@@ -48,6 +49,7 @@ async fn execute(
         2 => combat::integer(row, 7).clamp(1, 100) as u16,
         4 => combat::integer(row, 8).clamp(1, 100) as u16,
         5 => combat::integer(row, 4).clamp(1, 100) as u16,
+        6 => combat::integer(row, 5).clamp(1, 200) as u16,
         _ => 100,
     };
     let curse = monsters::Curse {

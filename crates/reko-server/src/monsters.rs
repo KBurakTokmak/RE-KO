@@ -1474,7 +1474,11 @@ impl World {
         {
             return Err("The target is too far away.");
         }
-        if !matches!(curse.category, 1 | 2 | 4 | 5 | 7) || !(1..=100).contains(&curse.percent) {
+        // Category 6 (item speed curses) carries a speed percent up to 200.
+        let max_percent = if curse.category == 6 { 200 } else { 100 };
+        if !matches!(curse.category, 1 | 2 | 4 | 5 | 6 | 7)
+            || !(1..=max_percent).contains(&curse.percent)
+        {
             return Err("Unsupported NPC curse.");
         }
         // Superior Parasite (30% HP reduction) does not apply to unique/boss monsters.
@@ -1488,13 +1492,20 @@ impl World {
             return Err("This skill does not apply to unique monsters.");
         }
         pay()?;
-        mob.modifiers.insert(
-            curse.category,
-            Modifier {
-                percent: curse.percent,
-                until: skills::now_ms() + curse.duration_ms,
-            },
-        );
+        if curse.category == 6 {
+            // Speed curse: the same slow state as the Type 1/3 slow riders.
+            let now = skills::now_ms();
+            mob.speed_percent = curse.percent;
+            mob.slow_until = now + curse.duration_ms;
+        } else {
+            mob.modifiers.insert(
+                curse.category,
+                Modifier {
+                    percent: curse.percent,
+                    until: skills::now_ms() + curse.duration_ms,
+                },
+            );
+        }
         let before = mob.hp;
         mob.hp = mob.hp.min(mob.maximum());
         let event = Event {
@@ -1518,6 +1529,12 @@ impl World {
             .collect();
         out.sort_unstable();
         out
+    }
+    #[cfg(test)]
+    pub(crate) fn slow_state(&self, id: u16) -> (u16, bool) {
+        let inner = self.inner.lock().unwrap();
+        let mob = &inner.mobs[&id];
+        (mob.speed_percent, skills::now_ms() < mob.slow_until)
     }
     pub fn stun(&self, id: u16, duration_ms: u64, nation: u8) {
         let mut inner = self.inner.lock().unwrap();

@@ -174,7 +174,7 @@ fn gate_destination(
     }
 }
 
-fn transport(
+pub(crate) fn transport(
     lobby: &Lobby,
     account: &str,
     s: &Session,
@@ -204,18 +204,31 @@ fn transport(
             111700 | 112700 | 211700 | 212700 => (1, 100),
             105650 | 106650 | 205650 | 206650 => (25, 30),
             107770 | 108770 | 207770 | 208770 => (25, 40),
+            // Known 1453 MAGIC_TYPE8 rows of the Call Party / Call Clan Members,
+            // Bind and Teleport Friend scrolls (500106 has no row in the known data; it is the second Teleport
+            // Friend item, enabled as a local owner-side inference).
+            490042 | 490050 => (12, 10000),
+            500022 => (1, 10000),
+            500038 | 500106 => (25, 10000),
             _ => return Err("Original 1453 transport rules have not been imported."),
         },
     };
     if !matches!(kind, 1 | 12 | 20 | 25) || radius == 0 {
         return Err("Unsupported transport rule.");
     }
-    if active(s, 22) || s.position.zone == 55 || spell.moral == 6 && s.position.zone > 31 {
+    if active(s, 22)
+        || s.position.zone == 55
+        || matches!(spell.moral, 6 | 15) && s.position.zone > 31
+        || spell.id > 500000 && kind == 25 && s.position.zone > 21
+    {
         return Err("Teleport is unavailable in this state or zone.");
     }
     // Lock order: the monster world before the database and the social hub
     // (see AGENTS.md), so the database lock is released for the target check.
-    let monster = if kind == 25 && spell.moral != 4 && !crate::pvp::is_player_id(target) {
+    let monster = if kind == 25
+        && !matches!(spell.moral, 3 | 4)
+        && !crate::pvp::is_player_id(target)
+    {
         drop(db);
         let world = lobby
             .monsters
@@ -233,7 +246,24 @@ fn transport(
     let mut recipients = Vec::new();
     if kind == 25 {
         // 1453 MagicInstance.cpp:2461-2476: Warrior Descent (moral=4, party member) & Rogue Wild Advent (moral=7, enemy).
-        let destination = if spell.moral == 4 {
+        let destination = if spell.moral == 3 {
+            // Scroll of Teleport Friend: any friendly player in this zone.
+            let player = hub
+                .players
+                .get(&target)
+                .filter(|_| target != s.player_id)
+                .ok_or("Select a friendly player in this zone.")?;
+            if !player.s.entered
+                || player.s.zone_loading
+                || player.s.skills.hp == 0
+                || player.s.position.zone != s.position.zone
+                || crate::pvp::is_hostile(&hub, s, &player.s)
+                || !social::near(s.position, player.s.position, radius)
+            {
+                return Err("The selected friend cannot be reached.");
+            }
+            player.s.position
+        } else if spell.moral == 4 {
             if target == s.player_id || !group.contains(&target) {
                 return Err("Select a living party member in this zone.");
             }
@@ -272,6 +302,43 @@ fn transport(
             },
             destination,
         ));
+    } else if kind == 12 && target == u16::MAX && matches!(spell.moral, 6 | 15) {
+        // Call Party / Call Clan Members: every living member of this zone.
+        let members: Vec<u16> = if spell.moral == 15 {
+            if s.clan.id == 0 {
+                return Err("You do not belong to a clan.");
+            }
+            hub.players
+                .values()
+                .filter(|p| p.s.clan.id == s.clan.id)
+                .map(|p| p.s.player_id)
+                .collect()
+        } else {
+            group.clone()
+        };
+        let destination = s
+            .movement
+            .current_position(s.position, std::time::Instant::now());
+        for id in members {
+            if id == s.player_id || hub.transfers.contains_key(&id) {
+                continue;
+            }
+            let Some(player) = hub.players.get(&id) else {
+                continue;
+            };
+            if player.s.entered
+                && !player.s.zone_loading
+                && player.s.skills.hp > 0
+                && !active(&player.s, 22)
+                && player.s.position.zone == s.position.zone
+                && player.s.position.zone != 55
+            {
+                recipients.push((player.clone(), destination));
+            }
+        }
+        if recipients.is_empty() {
+            return Err("No member can be summoned; the scroll was not used.");
+        }
     } else if kind == 12 {
         if target == s.player_id || !group.contains(&target) {
             return Err("Select a living party member in this zone.");

@@ -574,7 +574,7 @@ impl Catalog {
         self.item(spell.use_item).is_some_and(|(base, ext)| {
             let kind = integer(base, 10);
             ext.is_some()
-                && matches!(kind, 97 | 255)
+                && matches!(kind, 95 | 97 | 255)
                 && integer(base, 24) as u32 == spell.id
                 && (kind != 255 || {
                     let (minimum, maximum) =

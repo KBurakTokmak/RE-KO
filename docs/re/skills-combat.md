@@ -197,6 +197,48 @@ Source evidence: original1453 tables, primary User::CanUseItem and
 MagicInstance::CheckType4Prerequisites/CheckType6Prerequisites/ExecuteType6.
 Open-KO1298 ExecuteType6 is empty and is not used to invent NPC behavior.
 
+### Item-cast skills and the coverage audit
+
+Audit of the original main table (568 class skill rows per nation): 540 reach a
+working handler, and the 28 `[0,0]` rows are passives (Hinder, resist, Arrest,
+endure, Bulwark, immunity, evading, Iron Skin, iron linker, boldness, valor,
+Daring, Absoluteness, Matchless, Bright Dew) that the client never casts; they
+apply through `utility::effective`/damage reduction. No class skill ends in the
+"not implemented" fallbacks; those messages now only remain for items. The
+group-0 item skills (466 rows with an item, including monster/siege/transformation
+rows) split into 192 earlier potion/buff-scroll routes, 40 new routes and the rest
+below.
+
+Known 1453 `ExecuteType3` skips the class damage formula for ids above 400000, so
+item skills subtract the table's first damage as is; `item_skills.rs` mirrors that
+with raw first/over-time damage (element from the attribute column) against
+monsters and hostile players, with a ground area for moral 10 and a caster-centered
+area for moral 13. Direct type 2 (Styx) drains player MP and hurts monsters; type 4
+(Acid Potion, durability shells) wears every worn armor piece of an enemy player by
+the table amount and does nothing to monsters. Arrow items (item group 7) still need
+a bow. Enemy debuff items reuse the priest curse path for any class; the speed curse
+(category 6, Net/Prayer of Earth/Madness/Diffusal) sets the monster slow state or the
+player category-6 buff.
+
+Type 8 scrolls use `mage_special::transport` with the known MAGIC_TYPE8 rows (Call
+Party/Call Clan Members summon every living member in the caster's zone, one scroll
+per use; Bind returns to the resurrection spot; Teleport Friend moves to any friendly
+player in the same Moradon-or-lower zone). Call scrolls refuse above zone 31 and in
+the Forgotten Temple, as in the known source. Self-resurrection scrolls (480002-
+480009) work only on a dead caster with a kept experience loss: revive in place with
+zero MP and the table share of the loss, one scroll per use, all in one transaction. The known source also lets the scroll revive after a PvP death without returning experience; RE-KO keeps a refundable loss only for monster deaths, so it refuses then. Madness Scroll (L) is an enemy-targeted speed curse with speed 170 in the table and is applied as data says.
+Laying on of Hands heals a friendly player through the friendly route, Abyss Eye grants
+the Cat's Eye detection state (category 92) for its table duration, and the Lunar New
+Year fireworks are an effect-only ground item.
+
+Still unsupported (refused before payment): Chamber "Piece of ..." transport scrolls
+(no MAGIC_TYPE8 row in the known data), siege weapon scrolls (moral 31, needs a siege
+transformation), MP/HP shells (direct types 3/5 with ambiguous signs), Chief/Vice Chief
+Guardian and pet summons (Type 9 event NPC spawns), Monster Summons Staff (summon list
+data absent), Maximize/basic scrolls (size curse), Continuance Item (Type 4 duration
+extension), Abyss Lullaby and Abyss Fire (no usable effect data), Stat Scroll, Suicide
+Bomber (monster only), Cancel Life, Destination Scroll and Corps healing rows.
+
 ### Mage integration and original1453 constraints
 
 The original1453 main table has332 Mage records across classes103/109/110 and

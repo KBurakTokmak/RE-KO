@@ -56,6 +56,7 @@ mod inventory_service_tests;
 mod item_drain;
 #[cfg(test)]
 mod item_scroll_tests;
+mod item_skills;
 mod king;
 #[cfg(test)]
 mod king_tests;
@@ -1558,14 +1559,18 @@ async fn handle_game_payload_inner(
                 send_response(sock, peer, &None, &packet, "CHAT_NOTICE").await;
             } else {
                 if channel == 5 {
-                    // TODO(re): Verify the original shout cost and eligibility rules.
+                    // Known 1453 server behavior: a shout needs current MP of at
+                    // least max MP / 5 and spends exactly that (integer division, so
+                    // a tiny pool shouts free). Its coin requirement for low levels is
+                    // commented out, and there is no other eligibility rule. The text
+                    // reaches the sender's region only.
                     let Some(account) = account else {
                         return;
                     };
                     let result = {
                         let db = lobby.db.lock().unwrap();
                         skills::load(&db, account, session.character.slot).and_then(|mut next| {
-                            let cost = (next.max_mana / 5).max(1);
+                            let cost = next.max_mana / 5;
                             if next.mana < cost {
                                 return Ok(None);
                             }
@@ -1691,7 +1696,12 @@ async fn handle_game_payload_inner(
         }
         0x41 => {
             tracing::debug!(%peer, dump = %format_hex(payload), "handling game server WIZ_SPEEDHACK_CHECK (0x41)");
-            // TODO(re): Recover the response semantics of this periodic timestamp packet.
+            // Known 1453 server behavior: this periodic client check sends no reply.
+            // The server only compares the position with the last checked one and
+            // warps the player back when the squared distance / 100 reaches the
+            // class speed limit (45 default, 67 warrior/mage/priest, 90 rogue/captain,
+            // plus 10 tolerance), else it records the position. RE-KO validates
+            // movement per packet instead (see movement), so nothing is answered.
         }
         _ => {
             tracing::warn!(%peer, opcode = %format!("0x{opcode:02X}"), dump = %format_hex(payload), "unhandled game server opcode; no response implemented; client may wait indefinitely");
