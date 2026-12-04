@@ -548,6 +548,15 @@ def armour_set_bonuses(db, historical, template):
         db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SET_ITEM',?,?)",
                    (row[0], json.dumps(dict(zip(data.SET_COLUMNS, row[1:])), sort_keys=True)))
 
+LETTERS_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "letters.sql"
+
+
+def letters(db, historical, template):
+    """Creates the mailbox table for a save made before letters existed (idempotent)."""
+    for statement in LETTERS_SQL.read_text(encoding="utf-8").split(";"):
+        if statement.strip():
+            db.execute(statement)
+
 
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
@@ -564,7 +573,7 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('019-border-defence-monument-hp-4x', border_defence_monument_hp_4x),
               ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x),
               ('021-patrol-routes', patrol_routes),
-              ('022-armour-set-bonuses', armour_set_bonuses))
+              ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters))
 
 
 def migrate_content(db, historical, template=None):

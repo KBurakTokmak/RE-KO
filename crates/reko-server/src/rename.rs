@@ -163,6 +163,17 @@ fn change(
         "UPDATE character_friends SET friend=?2 WHERE friend=?1 COLLATE NOCASE",
         params![old, new],
     )?;
+    let letters: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_letters')",
+        [],
+        |r| r.get(0),
+    )?;
+    if letters {
+        tx.execute(
+            "UPDATE character_letters SET sender=?3 WHERE sender_account=?1 AND sender_slot=?2",
+            params![account, slot, new],
+        )?;
+    }
     let changed = inventory::consume(&tx, account, slot, SCROLL_OF_IDENTITY, 1)?;
     tx.commit()?;
     Ok(changed)

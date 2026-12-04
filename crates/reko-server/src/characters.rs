@@ -387,6 +387,19 @@ pub(crate) fn delete(
             params![name],
         )?;
     }
+    // Letters the character sent stay with their recipients but lose the
+    // reference, so a later character in this slot cannot receive the returns.
+    let letters: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_letters')",
+        [],
+        |r| r.get(0),
+    )?;
+    if letters {
+        tx.execute(
+            "UPDATE character_letters SET sender_account=NULL,sender_slot=NULL WHERE sender_account=?1 AND sender_slot=?2",
+            params![account, slot],
+        )?;
+    }
     tx.execute(
         "DELETE FROM lobby_characters WHERE account=?1 AND slot=?2",
         params![account, slot],

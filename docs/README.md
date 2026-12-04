@@ -12,6 +12,7 @@ generated exports, account lists and deployment history do not belong here.
 | [Feature backlog](design/1453-feature-backlog.md) | Selectable missing/partial systems with source pointers |
 | [Protocol](re/protocol.md) | Native packet layouts and UI ownership requirements |
 | [Parties and clans](re/social.md) | Online players, party rewards/loot, nation-specific clan membership |
+| [Letters](re/letters.md) | Mailbox packets, postage, attachments, expiry and persistence |
 | [Accounts](re/accounts.md) | First-login password registration and permanent server faction |
 | [Chat commands](re/admin-commands.md) | All admin and player chat commands with usage |
 | [Admin testing](re/admin-testing.md) | Fixed damage, monster protection, GM collision, monster summoning and coordinate teleport |

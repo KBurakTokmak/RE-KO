@@ -55,6 +55,7 @@ mod inventory_service_tests;
 mod item_drain;
 #[cfg(test)]
 mod item_scroll_tests;
+mod letters;
 mod lobby;
 mod logos;
 mod loot;
@@ -1354,6 +1355,13 @@ async fn handle_game_payload_inner(
             if let (Some(session), Some(account)) = (world.as_ref(), account) {
                 for reply in friends::process(lobby, account, session, payload) {
                     send_response(sock, peer, &None, &reply, "FRIEND_PROCESS").await;
+                }
+            }
+        }
+        0x6A => {
+            if let (Some(session), Some(account)) = (world.as_mut(), account) {
+                for reply in letters::process(lobby, account, session, payload) {
+                    send_response(sock, peer, &None, &reply, "LETTER_SYSTEM").await;
                 }
             }
         }

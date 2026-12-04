@@ -430,6 +430,16 @@ class DatabaseTests(unittest.TestCase):
             row = json.loads(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=1110514").fetchone()[0])
             self.assertEqual((row['hp'], row['mp'], row['str'], row['sta'], row['fire'], row['lightning']), (150, 50, 1, 2, 5, 5))
 
+    def test_letters_migration_creates_mailbox_once_and_keeps_mail(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            for _ in range(2):
+                manager.letters(db, self.historical, None)
+            db.execute("INSERT INTO character_letters(account,slot,sender,subject,body,sent_at) VALUES('a',0,'s',x'01',x'02',1)")
+            manager.letters(db, self.historical, None)
+            self.assertEqual(db.execute("SELECT count(*) FROM character_letters").fetchone()[0], 1)
+            names = {r[1] for r in db.execute("PRAGMA table_info(character_letters)")}
+            self.assertLessEqual({'account', 'slot', 'status', 'claimed', 'returned', 'sent_at'}, names)
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])
