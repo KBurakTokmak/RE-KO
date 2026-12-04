@@ -14,8 +14,8 @@ fn read_saved(path: &Path) -> Option<PathBuf> {
     (!line.is_empty()).then(|| PathBuf::from(line))
 }
 
-/// Optional folder of NPC quest scripts (`REKO_QUEST_SCRIPTS`, else
-/// `local-data/quest-scripts`, found like the client folder). Empty when absent.
+/// NPC quest scripts: `REKO_QUEST_SCRIPTS`, else the tracked `data/quest-scripts`
+/// (current dir, then the repository root for `cargo test`). Empty when absent.
 pub fn quest_scripts_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("REKO_QUEST_SCRIPTS").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
@@ -23,7 +23,7 @@ pub fn quest_scripts_dir() -> PathBuf {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     [PathBuf::from("."), repo_root]
         .iter()
-        .map(|base| base.join("local-data/quest-scripts"))
+        .map(|base| base.join("data/quest-scripts"))
         .find(|dir| dir.is_dir())
         .unwrap_or_default()
 }

@@ -26,9 +26,9 @@ configured folder, asset loading fails and names the missing files.
 The client executable is found by its SHA256 (or `REKO_CLIENT_EXE` names it); an
 arbitrary client build is not interchangeable with the verified executable.
 
-NPC quest scripts (Lua) are optional local content: put them in
-`local-data/quest-scripts/` (or point `REKO_QUEST_SCRIPTS` at a folder). NPC
-services whose script is not built in report "script unavailable" without them.
+NPC quest scripts (Lua) are tracked in `data/quest-scripts/`: the server runs them
+for quest conditions, branching, exchanges and rewards. Only scripts named by the
+world's quest rules are kept; `REKO_QUEST_SCRIPTS` can point at another folder.
 
 ## Database
 
