@@ -315,9 +315,16 @@ zone/room change; promotion moves a leader's listing. Visibility: same nation
 (any nation in Moradon/Forgotten Temple), the party level rule, no hidden GMs;
 the requester's own entry is always listed (the client looks for it).
 Unverified: whether `4` and `5` differ in the retail server (e.g. update vs
-register), and the exact meaning of the leading `i32`. Block/Allow party-request
-commands and the client's "Auto Entry" button (client-side; it only uses list
-and invite requests) are not specially handled.
+register), and the exact meaning of the leading `i32`. The client's "Auto Entry"
+button is client-side (it only uses list and invite requests).
+
+Block/Allow party requests (`/Block_Party`, `/Allow_Party`) are purely
+client-side in the native client: the commands only flip a local flag and print
+a message, no packet is sent. While blocked, the client answers an incoming
+`0x2F 2` invite itself with the ordinary refusal `2F 02 00` (and prints "Has
+blocked party requests"), so the inviter gets the usual `2F 03 FFFF` reply and
+no server state or persistence is needed (known 1453 server has none either).
+The flag is not consulted for party board invites (`4F 8`).
 
 Member poison/curse: when a member's periodic damage status changes (and on
 joining) members receive native `0x2F 9` `[id, kind 1|2, on]`. Party member

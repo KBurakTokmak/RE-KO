@@ -643,6 +643,49 @@ fn party_loot_rotation_follows_the_next_member_across_promotion_removal_and_disb
 }
 
 #[test]
+fn own_myinfo_carries_the_king_mark_in_the_rank_byte_after_hair() {
+    let lobby = lobby();
+    let king = player(&lobby, "TheKing", 1, 80);
+    let other = player(&lobby, "NotKing", 1, 80);
+    lobby.social.lock().unwrap().kings[0] = "theking".to_string();
+    let h = lobby.social.lock().unwrap();
+    // id, name, x/z/y, nation, race, class, face, hair, then rank, title, level.
+    let rank_at = |s: &Session| 1 + 2 + 1 + s.character.name.len() + 6 + 2 + 2 + 2;
+    for (s, expected) in [(&king, 1), (&other, 0)] {
+        let packet = s.my_info_ranked(&lobby.bootstrap, h.is_king(s));
+        assert_eq!(packet[rank_at(s)], expected);
+        assert_eq!(packet[rank_at(s) + 2], s.progress.level);
+    }
+}
+
+#[test]
+fn declined_party_invite_such_as_the_clients_block_party_auto_refusal_notifies_the_inviter() {
+    // The native client has no server packet for Block/Allow party requests:
+    // while blocked it answers an invite with the ordinary `2F 02 00` refusal.
+    let lobby = lobby();
+    let a = player(&lobby, "BlockInviter", 1, 80);
+    let b = player(&lobby, "BlockTarget", 1, 80);
+    let mut h = lobby.social.lock().unwrap();
+    h.queues.clear();
+    invite(&mut h, a.player_id, b.player_id);
+    assert_eq!(&h.queues[&b.player_id][0][..2], &[0x2f, 2]);
+    party::process(&mut h, b.player_id, &[0x2f, 2, 0]);
+    assert!(
+        h.queues[&a.player_id]
+            .iter()
+            .any(|p| p[..] == [0x2f, 3, 0xff, 0xff])
+    );
+    assert!(h.party(a.player_id).is_none());
+    assert!(h.party(b.player_id).is_none());
+    assert!(!h.party_invites.contains_key(&b.player_id));
+    // A second reply is a replayed packet and changes nothing.
+    let before = h.queues[&a.player_id].len();
+    party::process(&mut h, b.player_id, &[0x2f, 2, 1]);
+    assert_eq!(h.queues[&a.player_id].len(), before);
+    assert!(h.party(b.player_id).is_none());
+}
+
+#[test]
 fn party_consent_capacity_leadership_chat_status_region_and_disconnect() {
     let lobby = lobby();
     let a = player(&lobby, "PartyLeader", 1, 80);
