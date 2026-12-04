@@ -533,7 +533,7 @@ appearance atomically online and on login, and migrate existing permanent items
 under an explicit policy. No hidden30-day timer or inactive timed-mode switch is
 present. Other later Peddler services remain outside this bounded implementation.
 
-KC Hemes27011 references27011_KC.lua, which is absent from the supplied packages.
+KC Hemes27011 references27011_KC.lua, which is absent from the supplied packages (a greeting-only script covers the rule).
 The owner prefers existing Power-Up Store access over adding a KC economy.
 Its local service therefore opens the already supported Sundries255000 catalog,
 with existing coin prices and atomic shop transactions. No cash balance, unlimited

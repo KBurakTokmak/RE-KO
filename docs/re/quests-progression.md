@@ -415,6 +415,33 @@ These owner-approved local rules make every resolvable quest obtainable:
   so does cancelling inside zone 81. Unlike 82/83, Rabuma's death does not close
   the shared zone, so later players can still enter and finish 600.
 
+## Helper rules without a supplied script
+
+Six helper-rule file names had no Lua in any supplied package; the known 1453
+rules and tables define what each NPC does.
+
+- **`21611_delaga.lua`** (rule 4153, quest 415): a misspelling of the Karus
+  Knight Clerk's file. It runs the tracked clerk script (event 240 menu).
+- **`18010_cabal.lua`** (Warden Kabal, clan arena zone): the rules hold only
+  the greeting, so the script is a greeting. The later package's Warden quests
+  use other rules and are not applied.
+- **`27011_KC.lua`** (KC Hemes): greeting only. The NPC keeps its owner-approved
+  Power-Up Store service ([world services](world-services.md)).
+- **`25000_Prisia.lua`** (Prasia, Valentine chocolates): the greeting is a file;
+  the six exchange rows (flags 574-578, shared event 105) are generated per row
+  from their exchange (`chocolate_script`), repeatable, with the two scroll rows
+  of 575 restricted to their nation. The original client item table has none of
+  the chocolate items, so the exchanges cannot pay until those items exist.
+- **`18017_Nusram.lua` / `18018_Clasras.lua`** (spring-festival love-letter
+  chain, quests 537-544): hand-written scripts; generic synthesis is disabled
+  for both NPCs. Each nation's giver offers the letter quest (letter item on
+  accept), the other NPC swaps it for the reply (state 3), and the giver pays
+  the reply's exchange. The ring-ingredient, ring-delivery and necklace quests
+  then follow, each offered only after the previous one is complete (inferred
+  from the dialog order), with the ring paid at the delivery NPC. Dialog line
+  assignment is inferred from speaker and wording. Neither NPC has a spawn in
+  the imported world.
+
 ## Remaining quest gaps
 
 These need evidence or an owner decision before they can be implemented:

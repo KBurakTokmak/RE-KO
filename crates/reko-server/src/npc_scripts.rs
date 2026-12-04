@@ -277,6 +277,49 @@ fn suppression_zone(npc: u16, flag: u16) -> Option<u8> {
     }
 }
 
+/// Prasia's Valentine chocolate exchanges: every row shares event 105 and
+/// names its own repeatable exchange; the Karus and El Morad scroll rows of
+/// flag 575 pay only their own nation.
+fn chocolate_script(h: &Helper) -> String {
+    let nation = match h.exchange {
+        2321 => 1,
+        2322 => 2,
+        _ => 0,
+    };
+    format!(
+        r#"
+local NPC={npc}
+local nation={nation}
+if EVENT==2147483002 then
+    if (nation==0 or CheckNation(UID)==nation) and CheckQuestExchange(UID,{exchange}) then
+        RunQuestExchange(UID,{exchange}); SaveEvent(UID,{id})
+        SelectMsg(UID,2,{flag},6722,NPC,10,2147483003)
+    end
+elseif EVENT~=2147483003 then
+    if (nation==0 or CheckNation(UID)==nation) and CheckQuestExchange(UID,{exchange}) then
+        SelectMsg(UID,4,{flag},6720,NPC,22,2147483002,23,2147483003)
+    else
+        SelectMsg(UID,2,{flag},6719,NPC,10,2147483003)
+    end
+end
+"#,
+        npc = h.npc,
+        exchange = h.exchange,
+        id = h.id,
+        flag = h.flag
+    )
+}
+
+/// The Karus clerk's 1453 rules name a misspelled `21611` file; it is the
+/// same Delaga menu (event 240) as the tracked clerk script.
+fn script_file(file: &str) -> &str {
+    if file == "21611_delaga.lua" {
+        "21610_delaga.lua"
+    } else {
+        file
+    }
+}
+
 fn database_quest_script(all: &[Helper], context: &Context) -> Option<Vec<u8>> {
     let h = all.iter().find(|h| h.id == context.helper)?;
     if h.flag == 0
@@ -333,6 +376,14 @@ end
             )
             .into_bytes(),
         );
+    }
+    // The Nusram/Clasras letter chain hands items between two NPCs; its
+    // tracked scripts own every event.
+    if matches!(h.npc, 18017 | 18018) {
+        return None;
+    }
+    if h.npc == 25000 && h.flag != 0 && h.event == 105 && h.exchange != 0 {
+        return Some(chocolate_script(h).into_bytes());
     }
     if h.flag == 0 || h.kind != 1 || h.exchange == 0 || h.talk <= 0 {
         return None;
@@ -1919,7 +1970,7 @@ pub(crate) async fn handle(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')),
             "invalid script path"
         );
-        let path = reko_common::quest_scripts_dir().join(&context.file);
+        let path = reko_common::quest_scripts_dir().join(script_file(&context.file));
         let script = if let Some(script) = crate::event_runtime::iris_script(&context.file) {
             anyhow::ensure!(
                 merchant.prototype == 13015 && s.position.zone == 21,
@@ -2101,6 +2152,10 @@ mod bifrost_tests;
 #[cfg(test)]
 #[path = "chests_tests.rs"]
 mod chests_tests;
+
+#[cfg(test)]
+#[path = "quest_gap_tests.rs"]
+mod gap_tests;
 
 #[cfg(test)]
 mod tests {
