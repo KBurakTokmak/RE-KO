@@ -395,6 +395,7 @@ fn apply(
                 h.send(s.player_id, p);
             }
         }
+        0x13..=0x15 => return crate::clan_war::handle(db, h, s, sub, args),
         0x1c..=0x20 | 0x22 => return crate::clan_alliance::handle(db, h, s, sub, args),
         _ => return Err(6),
     }
@@ -412,6 +413,7 @@ fn disband(db: &Connection, h: &mut Hub, account: &str, s: &mut Session) -> Resu
     tx.execute("DELETE FROM clans WHERE id=?1", [s.clan.id])
         .map_err(|_| 0)?;
     tx.commit().map_err(|_| 0)?;
+    crate::clan_war::forget(h, s.clan.id);
     h.clan_invites.retain(|_, (_, clan, _)| *clan != s.clan.id);
     h.alliance_invites
         .retain(|_, (_, alliance, _)| *alliance != s.clan.id);

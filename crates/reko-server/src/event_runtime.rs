@@ -155,6 +155,7 @@ pub(crate) async fn run(lobby: std::sync::Arc<Lobby>) {
         tick(&lobby, chrono::Local::now().naive_local());
         // Not an event duty, but the same once-a-second server pass.
         crate::quest_rewards::settle_offline(&lobby);
+        crate::clan_war::tick(&lobby);
     }
 }
 

@@ -24,6 +24,12 @@ pub(crate) struct Hub {
     pub clan_invites: HashMap<u16, (u16, u16, u64)>,
     /// Invited chief -> (inviting chief, alliance id, expiry ms).
     pub alliance_invites: HashMap<u16, (u16, u16, u64)>,
+    /// Clan battles, both directions (clan -> enemy clan).
+    pub clan_wars: HashMap<u16, u16>,
+    /// Challenged chief -> pending clan battle challenge.
+    pub war_challenges: HashMap<u16, crate::clan_war::Challenge>,
+    /// Enemy clan each client was last told about (absent = none).
+    pub war_client: HashMap<u16, u16>,
     pub chat_mutes: HashMap<String, std::time::Instant>,
     whisper_targets: HashMap<u16, u16>,
     whisper_blocked: HashSet<u16>,
@@ -1042,3 +1048,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "clan_alliance_tests.rs"]
 mod alliance_tests;
+
+#[cfg(test)]
+#[path = "clan_war_tests.rs"]
+mod war_tests;

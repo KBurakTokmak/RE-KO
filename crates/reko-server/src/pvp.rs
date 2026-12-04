@@ -73,6 +73,11 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
     {
         return false;
     }
+    if hub.at_war(caster.clan.id, target.clan.id)
+        && crate::clan_war::zone_allowed(caster.position.zone)
+    {
+        return true;
+    }
     use crate::zone_rules::Pvp;
     match crate::zone_rules::rule(caster.position.zone).pvp {
         Pvp::None => false,

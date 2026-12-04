@@ -29,6 +29,7 @@ mod chests;
 mod clan_alliance;
 mod clan_promotion;
 mod clan_ranking;
+mod clan_war;
 mod clans;
 mod combat;
 #[cfg(test)]

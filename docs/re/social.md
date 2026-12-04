@@ -426,10 +426,35 @@ one list; per-nation is an owner choice). It is carried in MYINFO/player IN afte
 the grade, stored in `clan_ranks`, recomputed on the NP rank cadence and pushed
 as `0C count:u16 (clan:u16 grade:u8 ranking:u8)*`. The member-join broadcast
 `02` now carries the native `type, alliance, cape, mark version` fields. The
-native client has no clan NP donation UI or packet (no `0x3B..0x40` traffic) and
-no sender for the clan list page `0C [page]`, whose server reply layout cannot be
-parsed by the client's `0C` receiver; neither is implemented. Clan banks, wars and
-symbols remain unimplemented.
+native client has no clan NP donation UI or packet (no `0x3B..0x40` traffic).
+
+Clan list page, bank and battles, checked against the native dispatcher
+(`006B8580`; the `3C` subcode table is bytes at `006B8D80`):
+- Clan list page: the join-clan UI (`btn_up/btn_down`, `List_Knights`) sends
+  `3C 0C [page:u16]`, but subcode `0C` is routed only to the ranking parser
+  `006BCE90`. No parser for a page reply exists, and the public Open-KO client
+  (`CUIKnightsOperation::MsgRecv_KnightsList`, `Open`) never calls either, so the
+  UI is unreachable. The known server's page reply would also be misparsed as
+  a ranking packet. Not implemented. The `3E` id/name cache feed is parsed
+  but nothing displays it, so it is not sent.
+- Clan bank: subcode `0F` has no sender and no dispatcher case (default), and
+  there are no bank texts or UI. Not implemented.
+- Clan battles (`clan_war.rs`): the client supports them (texts 6900..6915,
+  `/Clan_War` on a clicked chief, `/Surrender`). Client to server: `13
+  [target:u16]`, `14 [answer:u8][challenger:u16]`, `15`. Server to client: `13 01
+  challenger:u16 clan:u16 name` (box), `13 kind` (2 offline, 3 dead, 4 nation,
+  5 not chief, 6 declined, 7 no clan, 8 zone, 9 in progress, 16 not in
+  progress), `16 enemy:i16` (battle begun, enemy stored), `17 02` (clear), `17
+  flag wins:i16 losses:i16 name` (flag 1 enemy surrendered, 3 we surrendered).
+  `18` (result record) is unused. No known 1453/Open-KO server handles these
+  subcodes (only a commented remark: suspended in war zones and Moradon), so
+  rules are RE-KO's: both are chiefs of different unallied clans of one nation in
+  a field PvP zone (not war/arena/event/Moradon), 60-second challenge, one battle
+  per clan, ended by surrender or disbanding, in memory only. Members are hostile
+  to each other in such zones (`pvp::is_hostile`), no NP changes. Wins/losses
+  persist in `clan_war_records`. A once-a-second pass resends the enemy after
+  login, zone change or clan change. Wars and the `/Clan_War` commands are client
+  commands, not server chat commands.
 
 ## National point rank symbols and knight stipends
 
