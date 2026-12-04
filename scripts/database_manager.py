@@ -1,4 +1,5 @@
-"""Offline save preparation. World templates are private local inputs, never Git data."""
+"""Offline save preparation. The tracked world template (data/world-template.json) holds only
+world rules, never accounts or characters; a missing save is created from it."""
 import argparse
 import csv
 from contextlib import closing, contextmanager
@@ -79,7 +80,7 @@ def delos(db, template=None):
         if {r["id"] for r in rows} != DELOS_IDS:
             raise ValueError("Local template is missing the five Delos routes; refresh the world template.")
     else:
-        raise ValueError("Delos migration needs an updated local world template.")
+        raise ValueError("Delos migration needs the current world template (data/world-template.json).")
     for row in rows:
         old = present.get(row["id"])
         # Provenance path separators do not affect gameplay. Preserve customized routes.
@@ -531,6 +532,23 @@ def letters(db, template):
             db.execute(statement)
 
 
+NEUTRAL_SOURCES = (("\\assets\\Server\\MAP\\", "Open-KO map "), ("\\lCAFILES\\Map\\", "2086 map "))
+
+
+def neutral_sources(db, template):
+    """Rewrites provenance notes that named local reference folders (never read at runtime)."""
+    rows = db.execute("SELECT table_name, rule_id, data FROM world_reference_rules WHERE table_name='HISTORICAL_WARP'").fetchall()
+    for table, rule, data in rows:
+        value = json.loads(data)
+        source = value.get("source")
+        for marker, label in NEUTRAL_SOURCES:
+            if isinstance(source, str) and marker in source:
+                value["source"] = label + source.split(marker, 1)[1]
+                db.execute("UPDATE world_reference_rules SET data=? WHERE table_name=? AND rule_id=?",
+                           (json.dumps(value, sort_keys=True), table, rule))
+                break
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -547,7 +565,7 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x),
               ('021-patrol-routes', patrol_routes),
               ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters),
-              ('024-monster-evasion', monster_evasion))
+              ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources))
 
 
 def migrate_content(db, template=None):
@@ -563,7 +581,7 @@ def migrate_content(db, template=None):
 
 def status(path):
     if not path.exists():
-        return ["No save: a new database and local world template are required."]
+        return ["No save yet: update creates it from data/world-template.json."]
     with connect(path, True) as db:
         verify(db)
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -586,16 +604,21 @@ def status(path):
         return issues
 
 
-def export_template(source, output):
-    if source.resolve() == output.resolve() or output.exists():
-        raise ValueError("Template output must be a new file, separate from the save.")
+def export_template(source, output, replace=False):
+    if source.resolve() == output.resolve() or (output.exists() and not replace):
+        raise ValueError("Template output must be a new file (or pass --replace), separate from the save.")
     with connect(source, True) as db:
         db.execute("BEGIN")
         verify(db)
         issues = readiness(db)
         if issues:
             raise ValueError("Cannot export incomplete world: " + "; ".join(issues))
-        tables = {name: {"columns": columns(db, name), "rows": list(db.execute(f'SELECT * FROM "{name}"'))} for name in TABLES}
+        tables = {}
+        for name in TABLES:
+            names = columns(db, name)
+            order = ", ".join(f'"{column}"' for column in names)
+            # A stable row order keeps template diffs limited to real changes.
+            tables[name] = {"columns": names, "rows": list(db.execute(f'SELECT * FROM "{name}" ORDER BY {order}'))}
         # Never select account, character, clan, grant, password or migration tables.
         inputs = {}
         for name in INPUTS:
@@ -606,7 +629,22 @@ def export_template(source, output):
             raise ValueError("Combat coefficients are required for a usable world template.")
         payload = dict(format=1, schema=SCHEMA, tables=tables, inputs=inputs)
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(dict(payload=payload, sha256=digest(payload))), encoding="utf-8")
+        output.write_text(template_text(payload), encoding="utf-8", newline="\n")
+
+
+def template_text(payload):
+    """Valid JSON with one table row per line, so Git diffs of template changes stay readable."""
+    dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    lines = ['{"sha256":' + dump(digest(payload)) + ',"payload":{"format":' + dump(payload["format"]) +
+             ',"schema":' + dump(payload["schema"]) + ',"inputs":' + dump(payload["inputs"]) + ',"tables":{']
+    for t, name in enumerate(payload["tables"]):
+        table = payload["tables"][name]
+        lines.append(dump(name) + ':{"columns":' + dump(table["columns"]) + ',"rows":[')
+        rows = table["rows"]
+        lines += [dump(list(row)) + ("," if i + 1 < len(rows) else "") for i, row in enumerate(rows)]
+        lines.append("]}" + ("," if t + 1 < len(payload["tables"]) else ""))
+    lines.append("}}}")
+    return "\n".join(lines) + "\n"
 
 
 def template_data(path):
@@ -647,7 +685,7 @@ def prepare(path, template, server, reset=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.exists()
     if (not existed or reset) and not template.is_file():
-        raise ValueError(f"Fresh creation needs local world data: {template}. Export a world-only template from a provisioned installation; see docs/setup.md.")
+        raise ValueError(f"Fresh creation needs the world template: {template} (tracked in the repository; restore it with git).")
     if existed:
         status(path)  # Includes future-version and integrity guards even on explicit reset.
     handle, name = tempfile.mkstemp(prefix=".reko-update-", suffix=".db", dir=path.parent)
@@ -706,7 +744,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "update", "export-template", "reset"))
     parser.add_argument("--db", type=Path, default=ROOT / "reko.db")
-    parser.add_argument("--template", type=Path, default=ROOT / "local-data/world-template.json")
+    parser.add_argument("--template", type=Path, default=ROOT / "data/world-template.json")
+    parser.add_argument("--replace", action="store_true", help="For export-template only: overwrite the template file.")
     parser.add_argument("--server", type=Path, default=ROOT / "target/debug/reko-serverd.exe")
     parser.add_argument("--confirm-reset", help="For reset only: exact database filename; all players will be removed.")
     args = parser.parse_args()
@@ -715,8 +754,8 @@ def main():
         print("\n".join(issues) if issues else "Database schema/content are current.")
         return 2 if issues else 0
     if args.command == "export-template":
-        export_template(args.db, args.template)
-        print("World-only template exported; keep it outside Git:", args.template)
+        export_template(args.db, args.template, args.replace)
+        print("World-only template exported (no accounts or characters):", args.template)
         return 0
     ensure_stopped()
     reset = args.command == "reset"

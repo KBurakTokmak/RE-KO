@@ -66,14 +66,16 @@ King events are among the remaining systems. See the [feature backlog](docs/desi
 ## Run and develop
 
 The supported target is **Windows 11 x64** with PowerShell and Python 3; building
-needs Rust stable (edition 2024/MSVC). A clone alone does not contain the client,
-a world template or a save; see the [setup guide](docs/setup.md).
+needs Rust stable (edition 2024/MSVC). The repository contains the world template
+(`data/world-template.json`: server world rules only, no players), so a fresh
+`reko.db` is created automatically; you bring only the client. See the
+[setup guide](docs/setup.md).
 
 1. Install the KO 1453 client anywhere. The server asks for that folder on first
    start (or use `REKO_GAME_DIR` / `-ClientDir <path>`) and remembers it in the
    ignored `local-data/client-dir.txt`.
-2. Put the world template at `local-data/world-template.json`, or reuse an
-   existing `reko.db`. World data provisioning tools are not part of this repository.
+2. Nothing else: a missing `reko.db` is created from the tracked world template
+   on first start (or keep an existing `reko.db`).
 3. Double-click `server_starter.bat` (or run `.\scripts\Start-ServerWatch.ps1`).
    `server_stopper.bat` stops it.
 4. Connect with the client, optionally via `scripts/Start-LocalClient.cmd`.
@@ -86,7 +88,7 @@ The server runs in the background with login on TCP 15100 and game traffic
 on TCP 15001. For an attached terminal session, use `cargo run -p reko-serverd`.
 The daemon stores characters and rules in local `reko.db`.
 Startup checks and migrates that save while preserving players. A missing save
-is created from the local world-only template; see [database setup](docs/setup.md).
+is created from the tracked world template; see [database setup](docs/setup.md).
 
 **Trusted networks only:** passwords are validated, but the legacy game-session
 handoff still uses a temporary IP association and the default listeners bind

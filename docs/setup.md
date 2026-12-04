@@ -5,8 +5,6 @@
 - Windows 11 x64, PowerShell and Python 3.
 - Rust stable with the MSVC toolchain and Visual Studio C++ build tools.
 - Your own compatible KO 1453 client installation, in any folder.
-- A world template (`local-data/world-template.json`, from whoever provides your
-  world data) or an existing `reko.db` save.
 
 Nothing is assumed about where the repository or the client lives.
 
@@ -34,11 +32,14 @@ services whose script is not built in report "script unavailable" without them.
 
 ## Database
 
-No game content or populated database is distributed. An empty database cannot
-provide the documented world and combat features, so a fresh install needs a
-world template, and world data provisioning tools are not part of this repository.
+`reko.db` is the save. A missing save is created automatically from the tracked
+world template `data/world-template.json`, which holds only server world rules
+(spawns, drops, AI, upgrade/economy/skill rules and the combat coefficients),
+never accounts, passwords, characters, clans or grants. Owner balance rules such
+as the cheaper potions (`config/item-balance.json`) are applied on top by the
+database manager, so a fresh world and an existing one end up the same.
 
-### Updates and fresh installs
+### Updates
 
 Code, schema and world content have separate versions. After pulling, run:
 
@@ -46,44 +47,29 @@ Code, schema and world content have separate versions. After pulling, run:
 python scripts/database_manager.py check
 ```
 
-Exit code2 means preparation is needed; it does not modify the save. With players
+Exit code 2 means preparation is needed; it does not modify the save. With players
 logged out normally and the daemon stopped, run `python scripts/database_manager.py update`.
-`Start-ServerWatch.ps1` also runs this update after building and before opening
-the ports. Existing characters/accounts stay local to each installation.
-Schema initialization uses the same Rust code as the runtime. Named content
-migrations apply once; ordered migrations cover Delos/CZ/Ardream travel, combat-zone population and boss
-pools, transformations, the bounded suppression repair, zone metadata,
-owner-defined potion economy defaults from tracked `config/item-balance.json`,
-skill Type1 flat damage, monster casting modes and accessory compound recipes.
-These migrations read their rows from the world template.
-An update is staged on a disposable database, validated and published only on
-success, with the prior save backed up under `logs/`. Missing inputs, conflicting
-local routes, damaged saves and newer unsupported versions stop startup with an
-error. They never trigger an automatic reset.
+`Start-ServerWatch.ps1` runs the same update after building and before opening the
+ports, and creates the save when it does not exist. An update is staged on a
+disposable copy, validated and published only on success, with the prior save
+backed up under `logs/`. Damaged saves, conflicting local rule edits and newer
+unsupported versions stop startup with an error; they never trigger a reset.
 
-For a machine without a database, first export a **world-only template** from a
-provisioned installation:
+### Changing world rules
+
+Every world-rule change is a named, ordered migration in
+`scripts/database_manager.py` (data embedded in tracked files such as
+`config/item-balance.json` or `scripts/set_item_data.py`, never read from outside
+the repository). Migrations run once on existing saves and on freshly created
+ones, so players keep their characters. After adding one, refresh the tracked
+template from an updated save so new installs start current:
 
 ```powershell
-python scripts/database_manager.py export-template
+python scripts/database_manager.py export-template --replace
 ```
 
-Copy the resulting ignored `local-data/world-template.json` to the same relative
-location on the other machine, alongside its separately obtained compatible
-client. Then run the normal server starter. An absent database is created with
-the current schema and template world rules; account registration and ordinary
-creation defaults remain in code (level1,20,000Noah,300NP and the starter kit).
-Templates select only an explicit list of world tables and required local combat
-CSV inputs. They contain no accounts, passwords, characters, clans, privileges,
-personal inventory, skillbars or grants. Imported world/training entities remain
-world content. Keep templates/private source data out of Git. A clone without
-a template cannot reconstruct that data; creation stops with instructions
-rather than opening an empty world.
-
-An existing database never has its world tables replaced by a template. Refresh the template after adding imported content: export to a new
-`--template` path, review it, then replace the previous local template intentionally.
-The export command refuses to overwrite an existing file.
-
+The export writes one table row per line with a stable order, so the Git diff
+shows exactly which rules changed. Review it before committing.
 
 An intentional factory reset is available, with a backup of the old save:
 
@@ -91,7 +77,7 @@ An intentional factory reset is available, with a backup of the old save:
 python scripts/database_manager.py reset --confirm-reset reko.db
 ```
 
-This removes **all** accounts, characters and clans and rebuilds from the local
+This removes **all** accounts, characters and clans and rebuilds from the
 world template. It is never part of pulling or normal startup. `--db`, `--template` and `--server` select other paths. Do not use a save database as a
 template. A template checksum detects damage; accept templates only from trusted
 sources, and use a matching client version.

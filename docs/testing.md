@@ -45,8 +45,8 @@ cargo clippy --all-targets -- -D warnings
 Database-manager regressions use synthetic world rows and no private fixtures.
 They exercise preservation, repeat application, rollback, fresh creation,
 world-only template filtering, explicit reset backups and future-version rejection.
-Also test a disposable fresh database using a real local template before sharing
-it; verify empty account tables and normal registration/creation defaults.
+After refreshing `data/world-template.json`, create a disposable fresh database from it
+(`update --db <temp path>`); verify empty account tables and that its world tables equal the source save.
 
 Some tests skip without the client assets (`REKO_GAME_DIR`), a populated `reko.db` or
 the local `logs/` inputs. A clean clone passing tests without those inputs does

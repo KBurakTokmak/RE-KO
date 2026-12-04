@@ -449,6 +449,29 @@ class DatabaseTests(unittest.TestCase):
             names = {r[1] for r in db.execute("PRAGMA table_info(character_letters)")}
             self.assertLessEqual({'account', 'slot', 'status', 'claimed', 'returned', 'sent_at'}, names)
 
+    def test_neutral_sources_rewrite_reference_paths_once(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
+            rows = {1: 'X\\assets\\Server\\MAP\\karus.smd', 2: 'Y\\lCAFILES\\Map\\freezone_a.smd', 3: 'Open-KO map a.smd'}
+            for rule, source in rows.items():
+                db.execute("INSERT INTO world_reference_rules VALUES('HISTORICAL_WARP',?,?)",
+                           (rule, json.dumps({'source': source, 'zone': 71})))
+            for _ in range(2):
+                manager.neutral_sources(db, None)
+            result = {r: json.loads(d) for r, d in db.execute("SELECT rule_id,data FROM world_reference_rules")}
+            self.assertEqual({r: v['source'] for r, v in result.items()},
+                             {1: 'Open-KO map karus.smd', 2: '2086 map freezone_a.smd', 3: 'Open-KO map a.smd'})
+            self.assertTrue(all(v['zone'] == 71 for v in result.values()))
+
+    def test_template_text_is_line_per_row_json_with_valid_digest(self):
+        payload = dict(format=1, schema=manager.SCHEMA, inputs={'a.csv': 'x\n'},
+                       tables={'t1': {'columns': ['a', 'b'], 'rows': [[1, 'é'], [2, None]]}, 't2': {'columns': ['c'], 'rows': []}})
+        text = manager.template_text(payload)
+        bundle = json.loads(text)
+        self.assertEqual(bundle['payload'], payload)
+        self.assertEqual(bundle['sha256'], manager.digest(payload))
+        self.assertIn('\n[1,"é"],\n', text)
+
     def run(self, result=None):
         def initialize(arguments, **kwargs):
             path = Path(arguments[-1])
