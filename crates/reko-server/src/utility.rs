@@ -416,11 +416,7 @@ pub(crate) async fn npc_strikes(
             let _ = world.reflect(strike.npc, s.position, amount, element, &s.character.name);
             super::send_response(sock, peer, &None, &[0x31, 5, 25], "MAGE_ARMOR_CONSUMED").await;
         }
-        // Equipment mirror returns a share of the damage taken to the monster.
-        let mirror = crate::combat::mirror_share(u32::from(amount), s.combat.mirror);
-        if mirror > 0 && reflectable {
-            let _ = world.reflect_flat(strike.npc, s.position, mirror, &s.character.name);
-        }
+        // Equipment mirror reflects only onto players (owner decision), never monsters.
         let mut attack = vec![
             0x08,
             1,

@@ -550,7 +550,7 @@ physical hits, archery and staff (non-raw) skill hits on monsters
 server also adds it on a missed basic hit; RE-KO does not. Mirror returns that
 percent of the damage taken to the attacker: player attackers (added to the
 Mage Armor reflection; a reflection kill uses the same kill credit as Mage
-Armor) and monsters via `World::reflect_flat`. The supplied server applies the
+Armor) only; monster attackers take nothing (owner decision 2026-12-04). The supplied server applies the
 mirror to the wearer's own hits (an apparent bug); RE-KO follows the item
 description. Item tables have no XP bonus column: 1453 XP bonuses come only
 from set items and buffs; Valkyrie costumes keep their own monster EXP bonus.
