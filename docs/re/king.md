@@ -74,5 +74,6 @@ fugitive event (04) has no known behavior and is ignored.
 - Nation introduction (`78 06`) has no known server behavior; MYINFO is not
   changed (its king byte position was not confirmed against the native
   parser); the remote player IN packet carries the king flag.
-- War levers stay as in RE-KO today (captains); known 1453 also allows the
-  king. Hook: `social`'s `kings` names / `king::is_king`.
+- War levers stay open to any player of their nation (owner decision
+  2026-12-04); known 1453 limits them to captains and the king. Hook if that
+  changes: `social`'s `kings` names / `king::is_king`.

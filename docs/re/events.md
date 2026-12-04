@@ -137,7 +137,7 @@ against the native client dispatch):
 - Commander chat: the native client sends `WIZ_CHAT` type 13 only while its own
   fame is 100 (it colors incoming type 13 green). The server relays it to every
   online player of the nation, sender included; anyone else is ignored.
-  Not copied: levers stay open to any player of their nation (the original
+  Not copied: levers stay open to any player of their nation (owner decision; the original
   needs a captain or king), and captains do not get the 90 speed limit (the
   client moves them at class speed anyway).
 - No war ranking and no result window exist for the Lunar War. The original keeps
