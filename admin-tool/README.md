@@ -65,7 +65,15 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   (multiplier above 0, at most 100; results clamp to 2,000,000,000). Applying twice compounds, and
   rounding means 0.5 then 2.0 may not restore the originals: the session backup is the way back.
 
-Drop and experience edits live in the save. `export-template --replace` from a save that has them bakes
+- **Monster hit points and defences** (same tab): the monster editor shows and sets hit points
+  (1..=2,000,000,000), defence and the six resistances (0..=65,535 each; the server stores u32 and u16).
+  A save writes only the fields you changed, to every spawn of the monster in the world, its spawn
+  template (used by GM spawns; other keys kept) and, as strings, the informational `iHpPoint`/`sAc`
+  of its reward row. If the spawns disagree the page lists the fields and a save sets them all. A monster
+  with no spawn shows that and cannot be changed (a template-only monster still updates the template).
+  The server reads these at startup, so restart it, unlike experience.
+
+Drop, experience, hit point and defence edits live in the save. `export-template --replace` from a save that has them bakes
 them into the tracked world template, so export only from a clean save.
 
 ## Safety

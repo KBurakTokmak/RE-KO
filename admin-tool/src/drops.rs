@@ -385,7 +385,132 @@ pub fn monster_json(conn: &Connection, items: &Items, prototype: u16) -> Result<
         "sharers": sharers.into_iter().take(200).collect::<Vec<_>>(),
         "slots": slots, "any_item": 1.0 - miss, "any_item_upper": generated,
         "reward": reward(conn, prototype)?.map(|(e, n)| json!({"exp": e, "np": n})),
+        "stats": stats_json(conn, prototype)?,
     }))
+}
+
+/// Largest hit points an edit may set (the server stores a u32).
+pub const HP_MAX: u32 = 2_000_000_000;
+/// Largest defence or resistance an edit may set (the server stores a u16).
+pub const DEFENCE_MAX: u32 = 65_535;
+const RESIST_COLUMNS: [&str; 6] = [
+    "fire_r",
+    "cold_r",
+    "lightning_r",
+    "magic_r",
+    "disease_r",
+    "poison_r",
+];
+
+/// Hit points, defence and resistances of a monster as the live spawns hold
+/// them. `null` when the monster has no spawn row (nothing to change in the
+/// world). `mixed` lists fields whose spawns disagree (the first is shown).
+fn stats_json(conn: &Connection, prototype: u16) -> Result<Value> {
+    if !table_present(conn, "world_spawns")? {
+        return Ok(Value::Null);
+    }
+    let mut q = conn.prepare(
+        "SELECT hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r \
+         FROM world_spawns WHERE monster=1 AND prototype=?1 ORDER BY id",
+    )?;
+    let rows: Vec<[i64; 8]> = q
+        .query_map([prototype], |r| {
+            let mut a = [0i64; 8];
+            for (i, v) in a.iter_mut().enumerate() {
+                *v = r.get(i)?;
+            }
+            Ok(a)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(first) = rows.first() else {
+        return Ok(Value::Null);
+    };
+    let names = [
+        "hp",
+        "armor",
+        "fire",
+        "cold",
+        "lightning",
+        "magic",
+        "disease",
+        "poison",
+    ];
+    let mixed: Vec<&str> = (0..8)
+        .filter(|&i| rows.iter().any(|r| r[i] != first[i]))
+        .map(|i| names[i])
+        .collect();
+    Ok(json!({
+        "spawns": rows.len(), "hp": first[0], "armor": first[1],
+        "resistance": first[2..].to_vec(), "mixed": mixed,
+    }))
+}
+
+/// Writes the edited stats to every spawn of the prototype, its template and
+/// its reward row (strings there), in the caller's transaction.
+fn set_stats(conn: &Connection, req: &MonsterSave) -> Result<()> {
+    const PATHS: [&str; 6] = [
+        "$.resistance[0]",
+        "$.resistance[1]",
+        "$.resistance[2]",
+        "$.resistance[3]",
+        "$.resistance[4]",
+        "$.resistance[5]",
+    ];
+    let mut edits: Vec<(&str, &str, u32)> = Vec::new(); // (column, json path, value)
+    if let Some(v) = req.hp {
+        ensure!((1..=HP_MAX).contains(&v), "Hit points must be 1..={HP_MAX}");
+        edits.push(("hp", "$.hp", v));
+    }
+    if let Some(v) = req.armor {
+        ensure!(v <= DEFENCE_MAX, "Defence must be 0..={DEFENCE_MAX}");
+        edits.push(("armor", "$.armor", v));
+    }
+    for (i, v) in req.resistance.iter().enumerate() {
+        if let Some(v) = *v {
+            ensure!(v <= DEFENCE_MAX, "Resistances must be 0..={DEFENCE_MAX}");
+            edits.push((RESIST_COLUMNS[i], PATHS[i], v));
+        }
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        table_present(conn, "world_spawns")?,
+        "This save has no monster spawns"
+    );
+    let rules = table_present(conn, "world_reference_rules")?;
+    let mut spawns = 0;
+    let mut templates = 0;
+    for (col, path, v) in &edits {
+        spawns = conn.execute(
+            &format!("UPDATE world_spawns SET {col}=?1 WHERE monster=1 AND prototype=?2"),
+            params![v, req.prototype],
+        )?;
+        if rules {
+            templates = conn.execute(
+                "UPDATE world_reference_rules SET data=json_set(data,?1,?2) \
+                 WHERE table_name='MONSTER_TEMPLATE' AND rule_id=?3",
+                params![path, v, req.prototype],
+            )?;
+        }
+    }
+    ensure!(
+        spawns + templates > 0,
+        "This monster has no spawns or spawn template to change"
+    );
+    if rules {
+        // Informational copies; the server reads only experience from here.
+        for (col, key) in [("hp", "$.iHpPoint"), ("armor", "$.sAc")] {
+            if let Some((_, _, v)) = edits.iter().find(|e| e.0 == col) {
+                conn.execute(
+                    "UPDATE world_reference_rules SET data=json_set(data,?1,CAST(?2 AS TEXT)) \
+                     WHERE table_name='MONSTER_REWARD' AND rule_id=?3",
+                    params![key, v, req.prototype],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Largest experience or national points value an edit may set.
@@ -612,6 +737,14 @@ pub struct MonsterSave {
     pub exp: Option<u32>,
     #[serde(default)]
     pub np: Option<u32>,
+    /// New hit points for every spawn of the monster (restart needed).
+    #[serde(default)]
+    pub hp: Option<u32>,
+    #[serde(default)]
+    pub armor: Option<u32>,
+    /// Fire, cold, lightning, magic, disease, poison; null entries stay.
+    #[serde(default)]
+    pub resistance: [Option<u32>; 6],
 }
 
 /// Entries must be 30 and known to the client; unchanged entries of an
@@ -814,6 +947,7 @@ pub fn save_monster(conn: &Connection, items: &Items, req: &MonsterSave) -> Resu
     if let Some(np) = req.np {
         set_reward_key(conn, req.prototype, "iLoyalty", np)?;
     }
+    set_stats(conn, req)?;
     Ok(
         json!({"drop_id": drop_id, "created_table": created_table, "created_groups": created_groups}),
     )
@@ -841,7 +975,7 @@ mod tests {
              CREATE TABLE world_drop_rules (drop_id INTEGER NOT NULL, slot INTEGER NOT NULL, item INTEGER NOT NULL, chance INTEGER NOT NULL, PRIMARY KEY(drop_id,slot));
              CREATE TABLE world_drop_groups (group_id INTEGER NOT NULL, slot INTEGER NOT NULL, item INTEGER NOT NULL, PRIMARY KEY(group_id,slot));
              CREATE TABLE world_reference_rules (table_name TEXT, rule_id INTEGER, data TEXT);
-             CREATE TABLE world_spawns (id INT, monster INT, zone INT, prototype INT, name TEXT, level INT);
+             CREATE TABLE world_spawns (id INT, monster INT, zone INT, prototype INT, name TEXT, level INT, hp INT DEFAULT 100, armor INT DEFAULT 10, fire_r INT DEFAULT 1, cold_r INT DEFAULT 2, lightning_r INT DEFAULT 3, magic_r INT DEFAULT 4, disease_r INT DEFAULT 5, poison_r INT DEFAULT 6);
              INSERT INTO world_reference_rules VALUES ('MONSTER_TEMPLATE',100,'{\"name\":\"Kecoon\",\"level\":6}');
              INSERT INTO world_reference_rules VALUES ('MONSTER_TEMPLATE',101,'{\"name\":\"Kecoon-Warrior\",\"level\":8}');
              INSERT INTO world_reference_rules VALUES ('MONSTER_TEMPLATE',102,'{\"name\":\"Bandit\",\"level\":9}');
@@ -886,6 +1020,9 @@ mod tests {
             groups: vec![],
             exp: None,
             np: None,
+            hp: None,
+            armor: None,
+            resistance: [None; 6],
         }
     }
     fn rule(db: &Connection, d: u32, s: u8) -> Option<(u32, u32)> {
@@ -1392,5 +1529,148 @@ mod tests {
             )
             .unwrap();
         assert_eq!(coins, 2000);
+    }
+
+    fn stat_db() -> Connection {
+        let db = db();
+        db.execute_batch(
+            "INSERT INTO world_spawns(id,monster,zone,prototype,name,level) VALUES (1,1,1,100,'Kecoon',6),(2,1,1,100,'Kecoon',6),(3,1,1,101,'W',8),(4,0,1,100,'Npc',1);
+             UPDATE world_reference_rules SET data='{\"name\":\"Kecoon\",\"hp\":100,\"armor\":10,\"level\":6,\"resistance\":[1,2,3,4,5,6]}' WHERE table_name='MONSTER_TEMPLATE' AND rule_id=100;
+             INSERT INTO world_reference_rules VALUES ('MONSTER_REWARD',100,'{\"iExp\":\"5\",\"iHpPoint\":\"100\",\"sAc\":\"10\"}');",
+        )
+        .unwrap();
+        db
+    }
+    fn spawn_stats(db: &Connection, id: i64) -> Vec<i64> {
+        db.query_row(
+            "SELECT hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r FROM world_spawns WHERE id=?1",
+            [id],
+            |r| (0..8).map(|i| r.get(i)).collect(),
+        )
+        .unwrap()
+    }
+    fn data_of(db: &Connection, t: &str, p: u16) -> Value {
+        let s: String = db
+            .query_row(
+                "SELECT data FROM world_reference_rules WHERE table_name=?1 AND rule_id=?2",
+                params![t, p],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&s).unwrap()
+    }
+
+    #[test]
+    fn stats_edit_updates_spawns_template_and_reward() {
+        let db = stat_db();
+        let mut r = req(100);
+        r.hp = Some(5000);
+        r.armor = Some(77);
+        r.resistance[3] = Some(900);
+        save_monster(&db, &ITEMS, &r).unwrap();
+        for id in [1, 2] {
+            assert_eq!(spawn_stats(&db, id), vec![5000, 77, 1, 2, 3, 900, 5, 6]);
+        }
+        assert_eq!(
+            spawn_stats(&db, 3),
+            vec![100, 10, 1, 2, 3, 4, 5, 6],
+            "other prototype"
+        );
+        assert_eq!(spawn_stats(&db, 4)[0], 100, "non-monster row");
+        let t = data_of(&db, "MONSTER_TEMPLATE", 100);
+        assert_eq!(t["hp"], json!(5000));
+        assert_eq!(t["armor"], json!(77));
+        assert_eq!(t["resistance"], json!([1, 2, 3, 900, 5, 6]));
+        assert_eq!(
+            (t["name"].as_str(), t["level"].as_i64()),
+            (Some("Kecoon"), Some(6))
+        );
+        let w = data_of(&db, "MONSTER_REWARD", 100);
+        assert_eq!(w["iHpPoint"], json!("5000"));
+        assert_eq!(w["sAc"], json!("77"));
+        assert_eq!(w["iExp"], json!("5"));
+        let s = monster_json(&db, &ITEMS, 100).unwrap()["stats"].clone();
+        assert_eq!(
+            (s["hp"].clone(), s["spawns"].clone()),
+            (json!(5000), json!(2))
+        );
+        assert_eq!(s["mixed"], json!([]));
+    }
+
+    #[test]
+    fn unchanged_stats_are_not_written_and_mixed_is_reported() {
+        let db = stat_db();
+        db.execute("UPDATE world_spawns SET armor=99 WHERE id=2", [])
+            .unwrap();
+        let s = monster_json(&db, &ITEMS, 100).unwrap()["stats"].clone();
+        assert_eq!(s["mixed"], json!(["armor"]));
+        let mut r = req(100);
+        r.hp = Some(1);
+        save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(spawn_stats(&db, 2)[..2], [1, 99], "armor untouched");
+        assert_eq!(data_of(&db, "MONSTER_TEMPLATE", 100)["armor"], json!(10));
+        assert_eq!(data_of(&db, "MONSTER_REWARD", 100)["sAc"], json!("10"));
+        // setting all spawns to one value resolves the disagreement
+        let mut r = req(100);
+        r.armor = Some(10);
+        save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(
+            monster_json(&db, &ITEMS, 100).unwrap()["stats"]["mixed"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn stat_bounds_are_refused_and_write_nothing() {
+        let db = stat_db();
+        let edits: [fn(&mut MonsterSave); 4] = [
+            |r| r.hp = Some(0),
+            |r| r.hp = Some(HP_MAX + 1),
+            |r| r.armor = Some(DEFENCE_MAX + 1),
+            |r| r.resistance[5] = Some(DEFENCE_MAX + 1),
+        ];
+        for f in edits {
+            let mut r = req(100);
+            f(&mut r);
+            assert!(save_monster(&db, &ITEMS, &r).is_err());
+        }
+        assert_eq!(spawn_stats(&db, 1), vec![100, 10, 1, 2, 3, 4, 5, 6]);
+        let mut r = req(100);
+        r.hp = Some(HP_MAX);
+        r.armor = Some(DEFENCE_MAX);
+        r.resistance[0] = Some(0);
+        save_monster(&db, &ITEMS, &r).unwrap();
+        // negative and fractional values do not deserialize
+        assert!(serde_json::from_str::<MonsterSave>(r#"{"prototype":100,"hp":-1}"#).is_err());
+        assert!(serde_json::from_str::<MonsterSave>(r#"{"prototype":100,"armor":1.5}"#).is_err());
+        assert_eq!(spawn_stats(&db, 3)[0], 100);
+    }
+
+    #[test]
+    fn a_monster_without_spawns_is_refused_and_shown_as_such() {
+        let db = stat_db();
+        let mut r = req(102);
+        r.hp = Some(5);
+        // 102 has a template but no spawns: the template alone is edited
+        save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(data_of(&db, "MONSTER_TEMPLATE", 102)["hp"], json!(5));
+        assert!(monster_json(&db, &ITEMS, 102).unwrap()["stats"].is_null());
+        db.execute("DELETE FROM world_reference_rules WHERE rule_id=102", [])
+            .unwrap();
+        assert!(save_monster(&db, &ITEMS, &r).is_err());
+    }
+
+    #[test]
+    fn a_failing_save_rolls_stat_edits_back() {
+        let mut db = stat_db();
+        let tx = db.transaction().unwrap();
+        let mut r = req(100);
+        r.hp = Some(4242);
+        set_stats(&tx, &r).unwrap();
+        r.slots = vec![slot(4, 7, 1)]; // refused: item not in the client table
+        assert!(save_monster(&tx, &ITEMS, &r).is_err());
+        drop(tx); // rolled back
+        assert_eq!(spawn_stats(&db, 1)[0], 100);
+        assert_eq!(data_of(&db, "MONSTER_TEMPLATE", 100)["hp"], json!(100));
     }
 }

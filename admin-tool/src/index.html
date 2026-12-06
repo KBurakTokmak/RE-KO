@@ -565,7 +565,7 @@ async function dropSearch() {
 async function openMonster(id) {
   const d = await act(() => api('GET', '/api/drops/monster?id=' + id)); if (!d) return;
   dsel = id; dd = d;
-  draft = { coins: d.coins, copyTable: false, groups: {}, exp: d.reward ? d.reward.exp : null, np: d.reward ? d.reward.np : null, slots: d.slots.map((s) => ({ kind: s.kind, item: s.item, name: s.name || '', chance: s.chance })) };
+  draft = { coins: d.coins, copyTable: false, groups: {}, exp: d.reward ? d.reward.exp : null, np: d.reward ? d.reward.np : null, hp: d.stats ? d.stats.hp : null, armor: d.stats ? d.stats.armor : null, res: d.stats ? d.stats.resistance.slice() : [], slots: d.slots.map((s) => ({ kind: s.kind, item: s.item, name: s.name || '', chance: s.chance })) };
   for (const tr of $('#dropRes').children) tr.classList.toggle('sel', tr.children[1].textContent === String(id));
   renderDrops();
 }
@@ -627,7 +627,7 @@ function renderDrops() {
   if (!dd) return;
   const d = dd; const own = !d.has_loot || d.drop_id === 0;
   ed.append(el('div', { class: d.server_running ? 'err' : 'dim', style: 'margin-bottom:10px;' + (d.server_running ? 'border:1px solid var(--warn);padding:6px 10px' : '') },
-    d.server_running ? 'A server is running. Edits are saved, but the server reads loot only at startup: restart the server for drop changes to take effect.'
+    d.server_running ? 'A server is running. Edits are saved, but the server reads loot, hit points and defences only at startup: restart the server for drop, hit point and defence changes to take effect.'
       : 'Restart the server for drop changes to take effect (it reads loot at startup). Edits live in this save, not in the tracked world template.'));
   ed.append(el('h2', { style: 'margin:0 0 4px' }, d.name, el('span', { class: 'dim' }, `  #${d.prototype}` + (d.level ? ` · level ${d.level}` : ''))));
   ed.append(el('div', { class: 'dim' }, own ? 'This monster has no drop table yet: saving creates one.' : `Drop table ${d.drop_id}` + (d.sharing ? `, shared with ${d.sharing} other monster(s).` : ', used by this monster only.')));
@@ -650,6 +650,18 @@ function renderDrops() {
       field('National points (iLoyalty)', el('input', { type: 'number', min: 0, max: 2000000000, value: draft.np ?? '', oninput: (e) => { draft.np = e.target.value.trim() === '' ? null : Math.floor(Number(e.target.value)); } })))
       : el('p', { class: 'dim' }, 'This monster has no experience row: it gives no experience or national points, and none is created here.'),
     el('p', { class: 'dim', style: 'white-space:normal;margin:0' }, 'Saved with "Save drops" and read by the server on every kill: no restart needed for experience. The server\'s live XP rate, buffs and the level-difference scaling stack on top of this base value.')));
+  const st = d.stats;
+  const numBox = (get, set, max, min = 0) => el('input', { type: 'number', min, max, step: 1, value: get() ?? '', style: 'width:110px', oninput: (e) => { set(e.target.value.trim() === '' ? null : Number(e.target.value)); } });
+  const RES = ['Fire', 'Cold', 'Lightning', 'Magic', 'Disease', 'Poison'];
+  ed.append(el('div', { class: 'section' }, el('h3', {}, 'Hit points and defences'),
+    st ? el('div', {},
+      el('div', { class: 'row' },
+        field('Hit points', numBox(() => draft.hp, (v) => { draft.hp = v; }, 2000000000, 1)),
+        field('Defence', numBox(() => draft.armor, (v) => { draft.armor = v; }, 65535))),
+      el('div', { class: 'row' }, RES.map((n, i) => field(n + ' resist', numBox(() => draft.res[i], (v) => { draft.res[i] = v; }, 65535)))),
+      el('p', { class: 'dim', style: 'white-space:normal;margin:6px 0' }, `Applies to all ${st.spawns} spawn(s) of this monster, plus its spawn template.` + (st.mixed.length ? ` Its spawns currently disagree on: ${st.mixed.join(', ')} (the first spawn's value is shown); saving a changed field sets every spawn to it.` : '')))
+      : el('p', { class: 'dim' }, 'This monster has no spawn in the world, so there are no hit points or defences to change here.'),
+    el('p', { class: 'dim', style: 'white-space:normal;margin:0' }, 'Hit points and defences are read by the server at startup: restart it for them to take effect (experience does not need a restart).')));
   const rows = [];
   for (let i = 0; i < 5; i++) rows.push(el('tr', { style: 'cursor:default' }, el('td', {}, 'Slot ' + i), el('td', {}, slotKindSelect(i)), el('td', { style: 'white-space:normal' }, slotBody(i)), el('td', {}, chanceBox(i)), el('td', { class: 'dim' }, effective(i))));
   ed.append(el('div', { class: 'section' }, el('h3', {}, 'Loot slots (each rolls on its own)'),
@@ -666,6 +678,18 @@ function addItemQuick() {
     { label: 'Add to loot', onCancel: closeModal });
 }
 async function saveDrops() {
+  const stats = {};
+  if (dd.stats) {
+    const o = dd.stats;
+    const bad = (v, lo, hi, label) => { if (v === null || v === undefined || !Number.isInteger(v) || v < lo || v > hi) { toast(`${label} must be a whole number from ${lo} to ${hi.toLocaleString('en-US')} (the box is empty or invalid)`, 'e'); return true; } return false; };
+    if (draft.hp !== o.hp) { if (bad(draft.hp, 1, 2000000000, 'Hit points')) return; stats.hp = draft.hp; }
+    if (draft.armor !== o.armor) { if (bad(draft.armor, 0, 65535, 'Defence')) return; stats.armor = draft.armor; }
+    const res = [];
+    for (let i = 0; i < 6; i++) {
+      if (draft.res[i] !== o.resistance[i]) { if (bad(draft.res[i], 0, 65535, 'Resistance')) return; res.push(draft.res[i]); } else res.push(null);
+    }
+    if (res.some((v) => v !== null)) stats.resistance = res;
+  }
   if (dd.reward) for (const [k, label] of [['exp', 'Experience'], ['np', 'National points']]) {
     const v = draft[k];
     if (v === null || v === undefined || !Number.isInteger(v) || v < 0 || v > 2000000000) return toast(`${label} must be a whole number from 0 to 2,000,000,000 (the box is empty or invalid)`, 'e');
@@ -679,9 +703,9 @@ async function saveDrops() {
   const used = new Set(draft.slots.filter((s) => s.kind === 'group').map((s) => s.item));
   // groups edited for a slot that no longer points at them are dropped
   const groups = Object.entries(draft.groups).filter(([id]) => used.has(Number(id))).map(([id, g]) => ({ group_id: Number(id), entries: g.entries, copy: g.copy }));
-  const r = await act(() => api('POST', '/api/drops/monster/save', { prototype: dsel, coins: draft.coins, copy_table: draft.copyTable, slots, groups, exp: dd.reward && draft.exp !== dd.reward.exp ? draft.exp : undefined, np: dd.reward && draft.np !== dd.reward.np ? draft.np : undefined }));
+  const r = await act(() => api('POST', '/api/drops/monster/save', { prototype: dsel, coins: draft.coins, copy_table: draft.copyTable, slots, groups, exp: dd.reward && draft.exp !== dd.reward.exp ? draft.exp : undefined, np: dd.reward && draft.np !== dd.reward.np ? draft.np : undefined, ...stats }));
   if (!r) return;
-  toast('Saved (table ' + r.drop_id + '). Restart the server for drop changes to take effect; experience changes apply from the next kill.');
+  toast('Saved (table ' + r.drop_id + '). Restart the server for drop, hit point and defence changes to take effect; experience changes apply from the next kill.');
   await openMonster(dsel); await dropSearch();
 }
 async function newGroup(slotIndex) {
