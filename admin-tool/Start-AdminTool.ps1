@@ -17,7 +17,7 @@ try {
     # The item tables (names, limits, slots) come from the client's Data folder.
     $null = Resolve-ClientDir $projectRoot $ClientDir
 
-    $cargoBin = Join-Path $env:USERPROFILE '.cargoin'
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
     $rustupExe = Join-Path $cargoBin 'rustup.exe'
     $hasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
 
@@ -58,7 +58,7 @@ try {
     }
 
     # 3. The MSVC linker that Rust needs on Windows.
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installerswhere.exe'
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $msvc = $null
     if (Test-Path $vswhere) {
         $msvc = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
