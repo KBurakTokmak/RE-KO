@@ -97,6 +97,10 @@ For development: `cargo build --workspace`, `cargo test --workspace` and
 `cargo clippy --all-targets -- -D warnings`, with `REKO_GAME_DIR` set; several
 integration tests skip when local inputs are absent. See [testing](docs/testing.md).
 
+Tools: `admin-tool/Start-AdminTool.cmd` edits a save while the server is stopped;
+`drop-tool/Start-DropTool.cmd` shows drop rates (monster to drops, item to monsters) and
+exports them to CSV/PDF, read-only (see the [drop tool](drop-tool/README.md)).
+
 The server runs in the background with login on TCP 15100 and game traffic
 on TCP 15001. For an attached terminal session, use `cargo run -p reko-serverd`.
 The daemon stores characters and rules in local `reko.db`.
@@ -118,6 +122,7 @@ See [accounts](docs/re/accounts.md) for first-login registration and migration.
 | `crates/reko-assets` | Original table reader and cipher |
 | `crates/reko-tools` | Asset inventory/table inspection CLI and local startup helper |
 | `admin-tool` | Local web admin and database editor for characters and accounts (`admin-tool/Start-AdminTool.cmd`) |
+| `drop-tool` | Read-only drop rate browser and CSV/PDF exporter (`drop-tool/Start-DropTool.cmd`) |
 | `scripts` | Server/client launch, offline imports, diagnostics and test setup |
 | `docs` | Current setup, architecture, protocol findings and feature backlog |
 

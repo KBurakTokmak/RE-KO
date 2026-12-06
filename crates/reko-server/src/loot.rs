@@ -154,6 +154,17 @@ pub(super) fn roll(seed: &mut u64, lo: u32, hi: u32) -> u32 {
         .wrapping_add(1442695040888963407);
     lo + (*seed >> 16) as u32 % (hi - lo + 1)
 }
+/// Coins of a bundle: the table's base amount times `percent` (70..=100), and
+/// amounts that no longer fit the client's field become 32000.
+pub(crate) fn coin_amount(base: u32, percent: u32) -> u16 {
+    let money = base * percent / 100;
+    (if money >= 32767 { 32000 } else { money }) as u16
+}
+/// Chance (0..=1) that one drop slot with this table value fires: the slot
+/// drops when a roll of 1..=10000 is not above the value.
+pub(crate) fn slot_probability(chance: u16) -> f64 {
+    f64::from(chance.min(10000)) / 10000.0
+}
 impl Book {
     pub fn load(db: &Connection, catalog: &combat::Catalog) -> anyhow::Result<Self> {
         let mut monsters = HashMap::new();
@@ -265,8 +276,7 @@ impl Book {
         // stored but never read; a bundle leaves its region only when its last
         // item is taken (or the server restarts), so bundles live until emptied.
         let mut items = Vec::new();
-        let money = money * roll(&mut inner.rng, 70, 100) / 100;
-        let money = if money >= 32767 { 32000 } else { money } as u16;
+        let money = coin_amount(money, roll(&mut inner.rng, 70, 100));
         if money > 0 {
             items.push((GOLD, money));
         }

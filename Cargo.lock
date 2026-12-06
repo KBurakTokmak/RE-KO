@@ -701,6 +701,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "reko-drops"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reko-common",
+ "reko-server",
+ "rusqlite",
+ "serde_json",
+ "tiny_http",
+]
+
+[[package]]
 name = "reko-server"
 version = "0.1.0"
 dependencies = [

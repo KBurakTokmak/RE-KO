@@ -183,9 +183,227 @@ impl Generator {
     }
 }
 
+/// Probability distribution of a stochastic outcome, merged by value.
+fn spread<T: Ord>(lo: u32, hi: u32, f: impl Fn(u32) -> T) -> Vec<(T, f64)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for v in lo..=hi {
+        *counts.entry(f(v)).or_insert(0u32) += 1;
+    }
+    let n = f64::from(hi - lo + 1);
+    counts
+        .into_iter()
+        .map(|(k, c)| (k, f64::from(c) / n))
+        .collect()
+}
+fn pair<T: Copy>(first: T, second: T, first_count: u32, total: u32) -> Vec<(T, f64)> {
+    let p = f64::from(first_count) / f64::from(total);
+    vec![(first, p), (second, 1.0 - p)]
+}
+impl Generator {
+    /// Rarity digit distribution of `rarity`; `None` when the table is missing
+    /// (the generator then yields no item).
+    fn rarity_distribution(&self, level: u32, kind: u8) -> Option<Vec<(u32, f64)>> {
+        let weights = self.weights.get(&(3, level))?;
+        let mut out: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+        for (rarity, p) in spread(0, 1000, |v| choose(weights, v).unwrap_or(0)) {
+            let sub: Vec<(u32, f64)> = match (rarity, kind) {
+                (1, 1) => spread(16, 24, |v| v),
+                (1, 2) => spread(12, 24, |v| v),
+                (2, 1) => spread(6, 15, |v| v),
+                (2, 2) => spread(6, 11, |v| v),
+                (1..=3, 3) => spread(0, 10, |v| v),
+                (3, 1 | 2) => vec![(5, 1.0)],
+                _ => vec![(0, 1.0)],
+            };
+            for (value, q) in sub {
+                *out.entry(value).or_default() += p * q;
+            }
+        }
+        Some(out.into_iter().collect())
+    }
+
+    /// Exact distribution of `generate(group, level, nation, ..)`: every item
+    /// number it can return with its probability. Item 0 (no item, from missing
+    /// tables or an unknown nation) is left out, so the probabilities sum to
+    /// at most 1. Mirrors `generate` step by step; a test compares both.
+    pub fn distribution(&self, group: u32, level: u8, nation: u8) -> Vec<(u32, f64)> {
+        let mut out: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+        let grades = spread(1, 1000, |v| self.weighted(0, group, v));
+        let level = u32::from(level);
+        let mut add = |id: u32, p: f64| *out.entry(id).or_default() += p;
+        for (grade, pg) in grades {
+            let Some(grade) = grade else { continue };
+            // category <= 4000: weapon
+            if let (Some(rarities), true) = (
+                self.rarity_distribution(level / 5, 1),
+                self.weights.contains_key(&(1, level / 10)),
+            ) {
+                let weapons = spread(0, 9999, |v| {
+                    choose(&[700, 700, 700, 700, 700, 2000, 1000, 2000, 1500], v).unwrap()
+                });
+                let classes = spread(0, 1000, |v| self.weighted(1, level / 10, v));
+                let nations = pair(10000, 50000, 4999, 10000);
+                let hands = pair(0, 5_000_000, 4999, 10000);
+                for (weapon, pw) in &weapons {
+                    for (class, pc) in &classes {
+                        let Some(class) = class else { continue };
+                        for (n, pn) in &nations {
+                            for (h, ph) in &hands {
+                                for (r, pr) in &rarities {
+                                    add(
+                                        100_000_000
+                                            + class * 100_000
+                                            + weapon * 10_000_000
+                                            + n
+                                            + h
+                                            + r * 10
+                                            + grade,
+                                        0.4 * pg * pw * pc * pn * ph * pr,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // category <= 8000: armour
+            if matches!(nation, 1 | 2)
+                && self.weights.contains_key(&(2, level / 10))
+                && let Some(rarities) = self.rarity_distribution(level / 5, 2)
+            {
+                let classes = spread(0, 1000, |v| self.weighted(2, level / 10, v));
+                let mut job_race: std::collections::BTreeMap<(u32, u32), f64> =
+                    std::collections::BTreeMap::new();
+                let mut put =
+                    |job: u32, race: u32, p: f64| *job_race.entry((job, race)).or_default() += p;
+                let r_total = 10001.0;
+                for r in 0..=10000u32 {
+                    let pr = 1.0 / r_total;
+                    if nation == 1 {
+                        match r {
+                            0..2000 => put(0, 10000, pr),
+                            2000..4000 => put(40_000_000, 20000, pr),
+                            4000..6000 => put(60_000_000, 30000, pr),
+                            _ => {
+                                for (race, q) in pair(20000, 40000, 5000, 10001) {
+                                    put(80_000_000, race, pr * q);
+                                }
+                            }
+                        }
+                    } else {
+                        let half = |job: u32, put: &mut dyn FnMut(u32, u32, f64)| {
+                            for (race, q) in pair(120000, 130000, 5000, 10001) {
+                                put(job, race, pr * q);
+                            }
+                        };
+                        match r {
+                            0..3300 => {
+                                let third = spread(0, 10000, |v| match v {
+                                    0..3333 => 110000,
+                                    3333..6666 => 120000,
+                                    _ => 130000,
+                                });
+                                for (race, q) in third {
+                                    put(0, race, pr * q);
+                                }
+                            }
+                            3300..5600 => half(40_000_000, &mut put),
+                            5600..7800 => half(60_000_000, &mut put),
+                            _ => half(80_000_000, &mut put),
+                        }
+                    }
+                }
+                let parts = spread(0, 10000, |v| (v / 2000 + 1).min(5) * 1000);
+                for (class, pc) in &classes {
+                    let Some(class) = class else { continue };
+                    for ((job, race), pj) in &job_race {
+                        for (part, pp) in &parts {
+                            for (r, pr) in &rarities {
+                                add(
+                                    200_000_000
+                                        + job
+                                        + class * 1_000_000
+                                        + race
+                                        + part
+                                        + r * 10
+                                        + grade,
+                                    0.4 * pg * pc * pj * pp * pr,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // otherwise: accessory
+            if let Some(rarities) = self.rarity_distribution(level / 5, 3) {
+                let kinds = spread(0, 10000, |v| (v / 2500 + 1).min(4) * 10_000_000);
+                let nations = pair(110000, 150000, 4999, 10000);
+                for (kind, pk) in &kinds {
+                    for (n, pn) in &nations {
+                        for (r, pr) in &rarities {
+                            add(
+                                300_000_000 + kind + n + r * 10 + grade,
+                                0.2 * pg * pk * pn * pr,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        out.into_iter().filter(|(id, _)| *id != 0).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn synthetic() -> Generator {
+        let mut weights = HashMap::new();
+        weights.insert((0, 1), vec![500, 300, 200, 0, 0, 0, 0, 0, 0]);
+        weights.insert(
+            (1, 2),
+            vec![100, 100, 200, 300, 100, 100, 50, 50, 0, 0, 0, 0],
+        );
+        weights.insert((2, 2), vec![200, 200, 200, 100, 100, 100, 100]);
+        weights.insert((3, 4), vec![400, 300, 200]);
+        Generator { weights }
+    }
+
+    #[test]
+    fn distribution_matches_generate() {
+        let generator = synthetic();
+        for nation in [0u8, 1, 2] {
+            let exact: HashMap<u32, f64> =
+                generator.distribution(1, 24, nation).into_iter().collect();
+            let total: f64 = exact.values().sum();
+            assert!(total <= 1.0 + 1e-9, "probabilities sum to {total}");
+            let mut seed = 0x1234_5678_9abc_def0u64;
+            let samples = 400_000u32;
+            let mut seen: HashMap<u32, u32> = HashMap::new();
+            for _ in 0..samples {
+                let id = generator.generate(1, 24, nation, &mut seed);
+                *seen.entry(id).or_default() += 1;
+            }
+            let nothing = f64::from(seen.get(&0).copied().unwrap_or(0)) / f64::from(samples);
+            assert!(
+                (nothing - (1.0 - total)).abs() < 0.01,
+                "nation {nation}: no-item share {nothing} vs {}",
+                1.0 - total
+            );
+            for (id, p) in &exact {
+                let observed = f64::from(seen.get(id).copied().unwrap_or(0)) / f64::from(samples);
+                let sigma = (p * (1.0 - p) / f64::from(samples)).sqrt();
+                assert!(
+                    (observed - p).abs() < 6.0 * sigma + 2e-5,
+                    "nation {nation} item {id}: observed {observed} expected {p}"
+                );
+            }
+            for id in seen.keys().filter(|id| **id != 0) {
+                assert!(exact.contains_key(id), "generated unknown item {id}");
+            }
+        }
+    }
+
     #[test]
     fn reference_intervals_are_half_open_and_keep_empty_weight() {
         assert_eq!(choose(&[800, 200, 0], 0), Some(1));

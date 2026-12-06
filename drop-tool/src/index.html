@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RE-KO Drop Rates</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#14171c; --panel:#1c2128; --panel2:#232a33; --line:#333c48; --text:#dbe2ea; --dim:#8b97a6;
+  --accent:#4f9cf0; --good:#52b788; --bad:#e5645b; --warn:#e0a93b; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:13px/1.4 "Segoe UI",system-ui,sans-serif; height:100vh; display:flex; flex-direction:column; }
+header { display:flex; gap:8px; align-items:center; padding:8px 12px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+header h1 { font-size:15px; margin:0 12px 0 0; }
+main { flex:1; display:flex; min-height:0; }
+#left { width:44%; min-width:420px; display:flex; flex-direction:column; border-right:1px solid var(--line); min-height:0; }
+#right { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
+input, select, button { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 7px; font:inherit; }
+input[type=checkbox] { padding:0; }
+input[type=number] { width:80px; }
+button { cursor:pointer; } button:hover { border-color:var(--accent); }
+button.primary { background:var(--accent); border-color:var(--accent); color:#06121f; font-weight:600; }
+button.on { background:var(--accent); color:#06121f; }
+label { color:var(--dim); font-size:12px; display:flex; flex-direction:column; gap:2px; }
+label.inline { flex-direction:row; align-items:center; gap:5px; }
+.filters { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:flex-end; padding:8px 12px; border-bottom:1px solid var(--line); background:var(--panel); }
+.tablewrap { flex:1; overflow:auto; }
+table { border-collapse:collapse; width:100%; }
+th, td { padding:4px 8px; text-align:left; border-bottom:1px solid var(--line); }
+td.nw, th { white-space:nowrap; }
+th { position:sticky; top:0; background:var(--panel2); font-weight:600; }
+tbody tr.click { cursor:pointer; } tbody tr.click:hover { background:var(--panel2); } tr.sel { background:#25364a !important; }
+td.num { text-align:right; font-variant-numeric:tabular-nums; }
+.dim { color:var(--dim); } .badge { display:inline-block; padding:0 6px; border-radius:8px; font-size:11px; background:var(--panel2); color:var(--dim); }
+.badge.on { background:var(--good); color:#06200f; }
+.bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 12px; background:var(--panel); border-bottom:1px solid var(--line); }
+#detail { flex:1; overflow:auto; padding:0 0 12px; }
+#detail h2 { margin:10px 12px 4px; font-size:15px; }
+#detail h3 { margin:14px 12px 4px; font-size:13px; color:var(--accent); }
+#detail .meta { margin:0 12px 6px; color:var(--dim); }
+#toast { position:fixed; bottom:14px; right:14px; max-width:520px; z-index:20; display:flex; flex-direction:column; gap:6px; }
+#toast div { padding:8px 12px; border-radius:6px; background:var(--panel2); border:1px solid var(--line); }
+#toast .e { border-color:var(--bad); }
+.note { margin:4px 12px; color:var(--dim); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>RE-KO Drop Rates</h1>
+  <label class="inline">Database <select id="dbSelect" style="min-width:240px"></select></label>
+  <input id="dbPath" placeholder="or type a path to a .db file" style="width:280px">
+  <button class="primary" id="dbLoad">Load</button>
+  <span id="dbInfo" class="dim"></span>
+  <span style="flex:1"></span>
+  <button id="modeMon" class="on">Monsters</button>
+  <button id="modeItem">Items</button>
+</header>
+<main>
+  <section id="left">
+    <div class="filters" id="filters"></div>
+    <div class="tablewrap"><table><thead id="listHead"></thead><tbody id="listBody"></tbody></table></div>
+    <div id="listCount" class="dim" style="padding:4px 12px"></div>
+  </section>
+  <section id="right">
+    <div class="bar" id="actions"></div>
+    <div id="detail"><p class="dim" style="padding:12px">Load a database, then pick a monster or an item.</p></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'value') e.value = v; else if (v !== false && v !== null && v !== undefined) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return e;
+}
+async function api(url, method = 'GET') {
+  const res = await fetch(url, { method });
+  const data = await res.json().catch(() => ({ error: 'Bad response from the tool' }));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+function toast(msg, kind = 'g') { const t = el('div', { class: kind }, msg); $('#toast').append(t); setTimeout(() => t.remove(), kind === 'e' ? 9000 : 3500); }
+async function act(fn) { try { return await fn(); } catch (e) { toast(e.message, 'e'); return null; } }
+const qs = (o) => Object.entries(o).filter(([, v]) => v !== '' && v !== null && v !== undefined && v !== false).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v === true ? '1' : v)).join('&');
+
+// ------------------------------------------------------------------ state
+let mode = 'mon';
+let loaded = false;
+let zones = [];
+let monsters = [];          // monster list rows
+let families = [];          // item search results
+let selMon = null, selItem = null;
+let desc = true;            // sort high to low
+let fullGenerated = false;
+const F = { q: '', spawned: true, zone: '', level_min: '', level_max: '', with_drops: true, min_chance: '', item: '' };
+
+const monFilters = () => ({ q: F.q, spawned: F.spawned ? 1 : 0, zone: F.zone, level_min: F.level_min, level_max: F.level_max, with_drops: F.with_drops ? 1 : 0 });
+const zoneText = (m) => m.zones.map((z) => z.name + ' x' + z.count).join(', ');
+
+// ------------------------------------------------------------- database
+async function refreshState() {
+  const s = await api('/api/state');
+  const sel = $('#dbSelect'); sel.replaceChildren(el('option', { value: '' }, '(choose a database)'));
+  for (const p of s.candidates) sel.append(el('option', { value: p, selected: s.current && s.current.path === p }, p));
+  $('#dbInfo').textContent = s.current ? 'Loaded read-only (' + s.current.monsters + ' monsters)' : '';
+  return s;
+}
+async function loadDb() {
+  const path = $('#dbPath').value.trim() || $('#dbSelect').value;
+  const r = await act(() => api('/api/open?' + qs({ path }), 'POST'));
+  if (!r) return;
+  toast('Loaded ' + r.path);
+  await afterLoad();
+}
+async function afterLoad() {
+  await refreshState();
+  loaded = true;
+  zones = await act(() => api('/api/zones')) || [];
+  buildFilters();
+  selMon = null; selItem = null;
+  $('#detail').replaceChildren(el('p', { class: 'dim', style: 'padding:12px' }, 'Pick a monster or an item.'));
+  refreshList();
+}
+
+// -------------------------------------------------------------- filters
+function buildFilters() {
+  const box = $('#filters'); box.replaceChildren();
+  const inp = (key, label, attrs = {}) => el('label', {}, label, el('input', { ...attrs, value: F[key], oninput: (e) => { F[key] = e.target.value; debounce(); } }));
+  if (mode === 'item') {
+    box.append(inp('item', 'Item name (e.g. elf metal, Kekuri)', { style: 'width:240px' }));
+  }
+  box.append(inp('q', mode === 'item' ? 'Monster name contains' : 'Monster name (or prototype id)', { style: 'width:200px' }));
+  const zone = el('select', { onchange: (e) => { F.zone = e.target.value; refreshList(); } }, el('option', { value: '' }, 'any zone'));
+  for (const z of zones) zone.append(el('option', { value: z.zone, selected: String(z.zone) === String(F.zone) }, z.name + ' (' + z.monsters + ')'));
+  box.append(el('label', {}, 'Zone', zone));
+  box.append(inp('level_min', 'Level min', { type: 'number', min: 0, max: 255 }), inp('level_max', 'Level max', { type: 'number', min: 0, max: 255 }));
+  if (mode === 'item') box.append(inp('min_chance', 'Min chance %', { type: 'number', step: 'any', min: 0 }));
+  box.append(el('label', { class: 'inline' }, el('input', { type: 'checkbox', checked: F.spawned, onchange: (e) => { F.spawned = e.target.checked; refreshList(); } }), 'Spawned in the world only'));
+  if (mode === 'mon') box.append(el('label', { class: 'inline' }, el('input', { type: 'checkbox', checked: F.with_drops, onchange: (e) => { F.with_drops = e.target.checked; refreshList(); } }), 'Only monsters with drops'));
+}
+let timer = null;
+function debounce() { clearTimeout(timer); timer = setTimeout(refreshList, 250); }
+
+function setMode(m) {
+  mode = m;
+  $('#modeMon').className = m === 'mon' ? 'on' : ''; $('#modeItem').className = m === 'item' ? 'on' : '';
+  buildFilters();
+  $('#detail').replaceChildren(el('p', { class: 'dim', style: 'padding:12px' }, m === 'mon' ? 'Pick a monster.' : 'Search an item and pick it.'));
+  $('#actions').replaceChildren();
+  if (loaded) refreshList();
+}
+
+async function refreshList() {
+  if (!loaded) return;
+  if (mode === 'mon') {
+    const r = await act(() => api('/api/monsters?' + qs(monFilters())));
+    if (!r) return;
+    monsters = r; renderMonsterList();
+    if (!selMon) renderMonsterActions();
+  } else {
+    const r = await act(() => api('/api/items?' + qs({ q: F.item })));
+    if (!r) return;
+    families = r; renderItemList();
+    if (selItem) showItem(selItem); else renderItemActions(null);
+  }
+}
+
+// ---------------------------------------------------------- monster view
+function renderMonsterList() {
+  $('#listHead').replaceChildren(el('tr', {}, ['Monster', 'Id', 'Lv', 'Drops', 'Spawns'].map((h) => el('th', {}, h))));
+  const body = $('#listBody'); body.replaceChildren();
+  for (const m of monsters) {
+    body.append(el('tr', { class: 'click' + (selMon === m.prototype ? ' sel' : ''), onclick: () => showMonster(m.prototype) },
+      el('td', {}, m.name, m.spawned ? '' : el('span', { class: 'badge', style: 'margin-left:6px' }, 'unspawned')),
+      el('td', { class: 'num dim' }, m.prototype), el('td', { class: 'num' }, m.level ?? ''), el('td', { class: 'num' }, m.drop_count),
+      el('td', { class: 'dim' }, zoneText(m))));
+  }
+  $('#listCount').textContent = monsters.length + ' monsters';
+}
+
+function exportButtons(filteredCount) {
+  const bar = $('#actions');
+  const url = (kind, all) => '/api/export/monsters.' + kind + '?' + (all ? 'all=1' : qs(monFilters()));
+  const dl = (u) => { window.location.href = u; };
+  bar.append(el('span', { class: 'dim' }, 'Export monster list'),
+    el('button', { onclick: () => dl(url('csv', false)) }, 'Current filter CSV (' + filteredCount + ')'),
+    el('button', { onclick: () => dl(url('pdf', false)) }, 'Current filter PDF'),
+    el('button', { onclick: () => { if (confirm('Export every monster, ignoring the filters?')) dl(url('csv', true)); } }, 'All monsters CSV'),
+    el('button', { onclick: () => { if (confirm('Export every monster, ignoring the filters?')) dl(url('pdf', true)); } }, 'All monsters PDF'));
+}
+function renderMonsterActions() {
+  const bar = $('#actions'); bar.replaceChildren();
+  exportButtons(monsters.length);
+  if (selMon) {
+    bar.append(el('span', { style: 'flex:1' }),
+      el('button', { onclick: () => { desc = !desc; showMonster(selMon); } }, desc ? 'Sorted: high to low' : 'Sorted: low to high'));
+  }
+}
+
+function dropsTable(rows) {
+  return el('table', {},
+    el('thead', {}, el('tr', {}, ['Item', 'Chance', '1 in N', 'Source'].map((h) => el('th', {}, h)))),
+    el('tbody', {}, rows.map((d) => el('tr', {},
+      el('td', {}, d.name, d.qty > 1 ? ' x' + d.qty : '', d.nation ? el('span', { class: 'badge', style: 'margin-left:6px' }, d.nation === 1 ? 'Karus only' : 'El Morad only') : ''),
+      el('td', { class: 'num nw' }, d.pct), el('td', { class: 'num nw dim' }, d.one_in),
+      el('td', { class: 'dim' }, d.sources.join(' | '))))));
+}
+
+async function showMonster(id) {
+  selMon = id; renderMonsterList(); renderMonsterActions();
+  const r = await act(() => api('/api/monster?' + qs({ id, sort: desc ? 'desc' : 'asc', full: fullGenerated })));
+  if (!r) return;
+  const m = r.monster, d = $('#detail'); d.replaceChildren();
+  d.append(el('h2', {}, m.name, el('span', { class: 'dim' }, '  #' + m.prototype)));
+  d.append(el('div', { class: 'meta' }, 'Level ' + (m.level ?? '?') + ' | ' + (m.spawned ? 'spawned x' + m.spawn_count + ': ' + zoneText(m) : 'not spawned in the world') +
+    ' | coins ' + (m.coins || 'none') + (m.has_table ? '' : ' | no loot table')));
+  d.append(el('h3', {}, 'Drops (' + r.drops.length + ')'));
+  d.append(r.drops.length ? dropsTable(r.drops) : el('p', { class: 'note' }, 'No item drops.'));
+  if (r.generated.length) {
+    d.append(el('h3', {}, 'Generated items'));
+    d.append(el('p', { class: 'note' }, 'These slots create a random item from the killer\'s level and nation. The chance is the slot\'s chance; the item is then picked from the list below, so each single item is far rarer. Yield is how often the generator gives a client item.'));
+    d.append(el('table', {}, el('thead', {}, el('tr', {}, ['Slot', 'Chance', '1 in N', 'Yield Karus / El Morad', 'Different items'].map((h) => el('th', {}, h)))),
+      el('tbody', {}, r.generated.map((g) => el('tr', {}, el('td', {}, g.label + ' (slot ' + g.slot + ', level ' + g.level + ')'), el('td', { class: 'num nw' }, g.pct),
+        el('td', { class: 'num nw dim' }, g.one_in), el('td', { class: 'nw' }, g.yield_karus + ' / ' + g.yield_el_morad), el('td', { class: 'num' }, g.items))))));
+    if (r.generated_items.length) {
+      d.append(el('h3', {}, 'Possible generated items (' + r.generated_items_total + ')'));
+      d.append(dropsTable(r.generated_items));
+      if (r.generated_items_total > r.generated_items.length) d.append(el('p', { class: 'note' }, el('button', { onclick: () => { fullGenerated = true; showMonster(id); } }, 'Show all ' + r.generated_items_total)));
+    }
+  }
+}
+
+// ------------------------------------------------------------- item view
+function renderItemList() {
+  $('#listHead').replaceChildren(el('tr', {}, ['Item', 'Variants'].map((h) => el('th', {}, h))));
+  const body = $('#listBody'); body.replaceChildren();
+  for (const f of families) {
+    body.append(el('tr', { class: 'click' + (selItem === f.family ? ' sel' : ''), onclick: () => showItem(f.family) },
+      el('td', {}, f.family), el('td', { class: 'num dim' }, f.variants)));
+  }
+  $('#listCount').textContent = families.length + ' droppable items' + (families.length >= 300 ? ' (first 300; narrow the search)' : '');
+}
+function itemQuery(family) { return { family, ...monFilters(), min_chance: F.min_chance, sort: desc ? 'desc' : 'asc' }; }
+function renderItemActions(family) {
+  const bar = $('#actions'); bar.replaceChildren();
+  if (!family) return;
+  bar.append(el('button', { onclick: () => { window.location.href = '/api/export/item.csv?' + qs(itemQuery(family)); } }, 'Export this list CSV'),
+    el('span', { style: 'flex:1' }),
+    el('button', { onclick: () => { desc = !desc; showItem(family); } }, desc ? 'Sorted: high to low' : 'Sorted: low to high'));
+}
+async function showItem(family) {
+  selItem = family; renderItemList(); renderItemActions(family);
+  const r = await act(() => api('/api/item_drops?' + qs(itemQuery(family))));
+  if (!r) return;
+  const d = $('#detail'); d.replaceChildren();
+  d.append(el('h2', {}, family), el('div', { class: 'meta' }, r.length + ' monster drops'));
+  d.append(el('table', {},
+    el('thead', {}, el('tr', {}, ['Monster', 'Lv', 'Item', 'Chance', '1 in N', 'Zones', 'Source'].map((h) => el('th', {}, h)))),
+    el('tbody', {}, r.map((x) => el('tr', { class: 'click', onclick: () => { setMode('mon'); F.q = x.monster.name; buildFilters(); refreshList().then(() => showMonster(x.monster.prototype)); } },
+      el('td', {}, x.monster.name, x.monster.spawned ? '' : el('span', { class: 'badge', style: 'margin-left:6px' }, 'unspawned')),
+      el('td', { class: 'num' }, x.monster.level ?? ''), el('td', {}, x.name, x.qty > 1 ? ' x' + x.qty : ''),
+      el('td', { class: 'num nw' }, x.pct), el('td', { class: 'num nw dim' }, x.one_in),
+      el('td', { class: 'dim' }, zoneText(x.monster)), el('td', { class: 'dim' }, x.sources.join(' | ')))))));
+  d.append(el('p', { class: 'note' }, 'Chances are per kill for a killer who can receive the item. Click a row to open the monster.'));
+}
+
+// ----------------------------------------------------------------- start
+$('#dbLoad').addEventListener('click', loadDb);
+$('#modeMon').addEventListener('click', () => setMode('mon'));
+$('#modeItem').addEventListener('click', () => setMode('item'));
+(async () => {
+  const s = await act(refreshState);
+  buildFilters();
+  if (s && s.current) await afterLoad();
+})();
+</script>
+</body>
+</html>

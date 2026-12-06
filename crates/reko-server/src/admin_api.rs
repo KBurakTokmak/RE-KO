@@ -290,6 +290,12 @@ impl ItemCatalog {
         durability::maximum(&self.inner, id)
     }
 
+    /// Item numbers the loot rules may hand out: every base row with each
+    /// extension row of its group (the server's `valid` set for drops).
+    pub fn loot_item_ids(&self) -> std::collections::HashSet<u32> {
+        self.inner.item_ids().collect()
+    }
+
     /// Whether an id exists as a placeable item (base row and extension row).
     pub fn exists(&self, id: u32) -> bool {
         id < 900_000_000 && matches!(self.inner.item(id), Some((_, Some(_))))

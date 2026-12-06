@@ -40,6 +40,7 @@ mod costumes;
 pub mod crypto;
 pub mod database;
 mod death;
+pub mod drop_api;
 mod durability;
 mod environment;
 mod event_runtime;

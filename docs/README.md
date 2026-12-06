@@ -14,6 +14,7 @@ generated exports, account lists and deployment history do not belong here.
 | [Letters](re/letters.md) | Mailbox packets, postage, attachments, expiry and persistence |
 | [Accounts](re/accounts.md) | First-login password registration and permanent server faction |
 | [Admin tool](../admin-tool/README.md) | Local web editor for saves: character search, stats, items, inn, accounts |
+| [Drop tool](../drop-tool/README.md) | Read-only drop rates: what a monster drops, which monsters drop an item, CSV/PDF export |
 | [Chat commands](re/admin-commands.md) | Admin chat commands with usage |
 | [Player commands](player_commands.md) | Player chat commands with usage |
 | [Admin testing](re/admin-testing.md) | Fixed damage, monster protection, GM collision, monster summoning and coordinate teleport |
