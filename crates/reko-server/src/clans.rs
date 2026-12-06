@@ -17,6 +17,7 @@ pub(crate) struct Info {
     pub alliance: u16,
     /// Top-five clan ranking symbol (1..=5), 0 when unranked.
     pub ranking: u8,
+    pub mark_version: u16,
 }
 impl Info {
     /// Same clan or same alliance (known 1453 `CheckAlliance`).
@@ -27,6 +28,7 @@ impl Info {
 }
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("clans.sql"))?;
+    db.execute_batch(include_str!("clan_marks.sql"))?;
     crate::clan_fund::initialize(db)
 }
 pub(crate) fn load(db: &Connection, account: &str, slot: u8) -> rusqlite::Result<Info> {
@@ -34,12 +36,13 @@ pub(crate) fn load(db: &Connection, account: &str, slot: u8) -> rusqlite::Result
         (SELECT COALESCE(SUM(COALESCE(r.loyalty,300)),0) FROM clan_members members
          LEFT JOIN character_quest_rewards r USING(account,slot) WHERE members.clan_id=c.id)
          +COALESCE((SELECT balance FROM clan_funds WHERE clan_id=c.id),0),
-        COALESCE(am.alliance_id,0),COALESCE(k.position,0)
+        COALESCE(am.alliance_id,0),COALESCE(k.position,0),COALESCE(cm.version,0)
         FROM clan_members m JOIN clans c ON c.id=m.clan_id LEFT JOIN clan_progress p ON p.clan_id=c.id
         LEFT JOIN clan_alliance_members am ON am.clan_id=c.id
         LEFT JOIN clan_progress ap ON ap.clan_id=am.alliance_id
         LEFT JOIN clan_ranks k ON k.clan_id=c.id
-        WHERE m.account=?1 AND m.slot=?2",params![account,slot],|r|Ok(Info{id:r.get(0)?,name:r.get(1)?,fame:r.get(2)?,rank:r.get(3)?,cape:r.get(4)?,grade:grade(r.get(5)?),alliance:r.get(6)?,ranking:r.get(7)?})).optional()?.unwrap_or_default())
+        LEFT JOIN clan_marks cm ON cm.clan_id=c.id
+        WHERE m.account=?1 AND m.slot=?2",params![account,slot],|r|Ok(Info{id:r.get(0)?,name:r.get(1)?,fame:r.get(2)?,rank:r.get(3)?,cape:r.get(4)?,grade:grade(r.get(5)?),alliance:r.get(6)?,ranking:r.get(7)?,mark_version:r.get(8)?})).optional()?.unwrap_or_default())
 }
 pub(crate) fn grade_of(points: u64) -> u8 {
     grade(points)
@@ -127,6 +130,10 @@ fn apply(
     sub: u8,
     args: &[u8],
 ) -> Result<(), u8> {
+    if matches!(sub, 0x19 | 0x1a | 0x23 | 0x25) {
+        crate::clan_marks::handle(db, h, account, s, sub, args);
+        return Ok(());
+    }
     if s.skills.hp == 0 || s.zone_loading {
         return Err(3);
     }
@@ -208,6 +215,7 @@ fn apply(
                 cape: u16::MAX,
                 alliance: 0,
                 ranking: 0,
+                mark_version: 0,
             };
             let mut p = vec![0x3c, 1, 1];
             p.extend(s.player_id.to_le_bytes());

@@ -1270,31 +1270,102 @@ async fn pvp_quest_credit_follows_zone_rules_and_counts_damage_over_time_kills()
 }
 
 #[tokio::test]
-async fn helena_and_murka_brew_holy_water_from_shop_ingredients() {
+async fn helena_and_murka_brew_every_tier_from_both_native_entry_routes() {
     let Some(mut h) = harness().await else {
         return;
     };
     h.seeding = false;
-    for (nation, npc) in [(2u16, 11810u16), (1, 21810)] {
+    for (nation, npc, list) in [(2u16, 11810u16, 4002u32), (1, 21810, 4141)] {
+        for via_list in [false, true] {
+            for (tier, required, offer, confirm) in [
+                (0, 30, 4007, 4008),
+                (1, 40, 4010, 4011),
+                (2, 50, 4013, 4014),
+                (3, 60, 4016, 4017),
+            ] {
+                h.prepare(class_for(nation, 4, false), 60);
+                h.s.progress.points[5] = required - 1;
+                crate::progress::save(&h.db(), "test", 0, &h.s.progress).unwrap();
+                h.click(npc).await.unwrap();
+                assert!(
+                    !h.s.npc_dialog.as_ref().unwrap().choices.contains(&offer),
+                    "locked tier {tier}"
+                );
+                h.s.progress.points[5] = required;
+                crate::progress::save(&h.db(), "test", 0, &h.s.progress).unwrap();
+                h.buy(389010000, 3).unwrap();
+                h.buy(379001000 + tier * 1000, 2).unwrap();
+                if via_list {
+                    h.go_to(npc).unwrap();
+                    h.quest(3, list).await;
+                } else {
+                    h.click(npc).await.unwrap();
+                }
+                h.choose(offer).await.unwrap();
+                h.choose(confirm).await.unwrap();
+                assert_eq!(
+                    h.count(389011000 + tier * 1000),
+                    2,
+                    "tier {tier}, nation {nation}, list {via_list}"
+                );
+                assert_eq!(h.count(389010000), 1);
+                assert_eq!(h.count(379001000 + tier * 1000), 0);
+                let before = h.wallet();
+                assert!(h.choose(confirm).await.is_err(), "confirmation replay");
+                assert_eq!(h.wallet(), before);
+            }
+        }
+    }
+}
+
+async fn wait_for_brewing_talk(h: &Harness, talk: u32) {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if h.received
+                .lock()
+                .unwrap()
+                .windows(4)
+                .any(|v| v == talk.to_le_bytes())
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("native brewing feedback was not received");
+}
+
+#[tokio::test]
+async fn priest_brewing_rejects_other_jobs_and_explains_missing_materials() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.seeding = false;
+    for (nation, npc, water_talk, prayer_talk) in
+        [(1u16, 21810u16, 4148u32, 4149u32), (2, 11810, 4010, 4011)]
+    {
+        for job in [1, 2, 3] {
+            h.prepare(class_for(nation, job, false), 60);
+            h.s.progress.points[5] = 60;
+            crate::progress::save(&h.db(), "test", 0, &h.s.progress).unwrap();
+            h.click(npc).await.unwrap();
+            assert!(!h.s.npc_dialog.as_ref().unwrap().choices.contains(&4007));
+        }
         h.prepare(class_for(nation, 4, false), 60);
         h.s.progress.points[5] = 60;
         crate::progress::save(&h.db(), "test", 0, &h.s.progress).unwrap();
-        h.buy(389010000, 5).unwrap();
-        h.buy(379004000, 3).unwrap();
-        h.buy(379001000, 1).unwrap();
-        // 412 / Water of Favors: the 2086 menu checks exchange 162 (read as 403).
-        h.click(npc).await.unwrap();
-        h.choose(4016).await.unwrap();
-        h.choose(4017).await.unwrap();
-        assert_eq!(h.count(389014000), 3, "one water per prayer");
-        assert_eq!(h.count(379004000), 0);
-        assert_eq!(h.count(389010000), 2);
-        // 400 / Water of Life.
         h.click(npc).await.unwrap();
         h.choose(4007).await.unwrap();
-        h.choose(4008).await.unwrap();
-        assert_eq!(h.count(389011000), 1);
+        wait_for_brewing_talk(&h, water_talk).await;
+        assert_eq!(h.count(389011000), 0);
+        h.buy(389010000, 1).unwrap();
+        h.received.lock().unwrap().clear();
+        h.click(npc).await.unwrap();
+        h.choose(4007).await.unwrap();
+        wait_for_brewing_talk(&h, prayer_talk).await;
         assert_eq!(h.count(389010000), 1);
+        assert_eq!(h.count(389011000), 0);
     }
 }
 

@@ -602,7 +602,7 @@ impl Hub {
         p.push(s.clan.name.len() as u8);
         p.extend(s.clan.name.as_bytes());
         p.extend([s.clan.grade, s.clan.ranking]);
-        p.extend(0u16.to_le_bytes());
+        p.extend(s.clan.mark_version.to_le_bytes());
         p.extend(s.clan.cape.to_le_bytes());
         p.extend([s.progress.level, s.character.race]);
         p.extend(s.character.class.to_le_bytes());

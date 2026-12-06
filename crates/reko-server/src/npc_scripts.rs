@@ -237,7 +237,10 @@ fn entry_helper<'a>(all: &'a [Helper], h: &'a Helper, s: &Session, state: u8) ->
 fn entry_helper_special<'a>(all: &'a [Helper], h: &'a Helper, s: &Session) -> &'a Helper {
     if h.status == 255
         && (castle_quest_greeting(h.npc).is_some()
-            || matches!((h.npc, h.flag), (24406, 813 | 836) | (14406, 814 | 835)))
+            || matches!(
+                (h.npc, h.flag),
+                (24406, 813 | 836) | (14406, 814 | 835) | (11810 | 21810, 400)
+            ))
     {
         return all
             .iter()
@@ -1673,6 +1676,14 @@ fn execute(
 /// Player-facing reason for an atomically refused NPC request. Capacity
 /// failures name the bag (1453 scripts show message 832) instead of blaming
 /// missing content.
+fn silent_quest_probe(request: &[u8], error: &anyhow::Error) -> bool {
+    request.len() == 6
+        && request[..2] == [0x64, 3]
+        && error
+            .chain()
+            .any(|cause| cause.to_string() == "quest NPC out of range")
+}
+
 fn refusal_message(error: &anyhow::Error) -> &'static str {
     let text = format!("{error:#}");
     if text.contains("quest log is full") {
@@ -2136,6 +2147,9 @@ pub(crate) async fn handle(
         }
         Err(error) => {
             tracing::warn!(%peer,%error,"NPC script request refused atomically");
+            if silent_quest_probe(p, &error) {
+                return;
+            }
             let message = refusal_message(&error);
             let p = crate::chat::packet(7, s.character.nation(), u16::MAX, "", message.as_bytes());
             super::send_response(sock, peer, &None, &p, "NPC_SCRIPT_UNAVAILABLE").await;
@@ -3697,3 +3711,18 @@ mod tests {
 #[cfg(test)]
 #[path = "quest_walkthrough_tests.rs"]
 mod quest_walkthrough_tests;
+
+#[cfg(test)]
+#[test]
+fn automatic_out_of_range_quest_probe_is_silent_but_actions_and_other_errors_are_not() {
+    let error = anyhow::anyhow!("quest NPC out of range");
+    assert!(silent_quest_probe(&[0x64, 3, 1, 0, 0, 0], &error));
+    for sub in [4, 6, 7, 12] {
+        assert!(!silent_quest_probe(&[0x64, sub, 1, 0, 0, 0], &error));
+    }
+    assert!(!silent_quest_probe(&[0x20, 0, 0], &error));
+    assert!(!silent_quest_probe(
+        &[0x64, 3, 1, 0, 0, 0],
+        &anyhow::anyhow!("quest log is full")
+    ));
+}

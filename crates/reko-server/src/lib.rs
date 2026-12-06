@@ -29,6 +29,7 @@ mod chat;
 mod chests;
 mod clan_alliance;
 mod clan_fund;
+mod clan_marks;
 mod clan_promotion;
 mod clan_ranking;
 mod clan_war;

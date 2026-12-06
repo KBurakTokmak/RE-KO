@@ -93,6 +93,7 @@ pub(crate) struct Session {
     /// Last client yaw (radians x 100) from the native rotate packet.
     pub heading: i16,
     pub last_rotate: Option<std::time::Instant>,
+    pub last_clan_mark_relay: Option<std::time::Instant>,
 }
 
 impl Session {
@@ -146,6 +147,7 @@ impl Session {
             last_stun_snap: None,
             heading: 0,
             last_rotate: None,
+            last_clan_mark_relay: None,
         })
     }
 
@@ -216,7 +218,7 @@ impl Session {
         packet.extend_from_slice(&[self.clan.rank, self.clan.name.len() as u8]);
         packet.extend_from_slice(self.clan.name.as_bytes());
         packet.extend_from_slice(&[self.clan.grade, self.clan.ranking]);
-        put_u16(&mut packet, 0);
+        put_u16(&mut packet, self.clan.mark_version);
         put_u16(&mut packet, self.clan.cape);
         for value in [
             self.skills.max_hp,
@@ -387,6 +389,7 @@ mod tests {
             last_stun_snap: None,
             heading: 0,
             last_rotate: None,
+            last_clan_mark_relay: None,
         }
     }
 
@@ -418,11 +421,12 @@ mod tests {
             cape: 4,
             alliance: 0,
             ranking: 0,
+            mark_version: 0x1234,
         };
         let p = s.my_info(&Bootstrap { next_level_exp: 50 });
         assert_eq!(
             &p[48..66],
-            b"\x2a\x00\x01\x00\x00\x02\x05Capes\x03\x00\x00\x00\x04\x00"
+            b"\x2a\x00\x01\x00\x00\x02\x05Capes\x03\x00\x34\x12\x04\x00"
         );
     }
 

@@ -47,7 +47,7 @@ renderer/client and an in-process game host have not been implemented.
 - Eight-member parties with invitations, chat, shared XP/quest kills and loot routing.
 - Private messages with the client’s whisper target and block controls.
 - Persistent nation-specific clans: creation, invitations, member roles and clan chat.
-- Source-based clan grades, Caitharos knight promotion and persistent cape purchases.
+- Source-based clan grades, Caitharos knight promotion, persistent capes and clan emblems.
 - Private quest journal chat commands to list, inspect and abandon active quests.
 - Nearby player presence, movement/equipment, skill/attack/level-up visuals and target HP bars.
 - Native player trading with two-party confirmation, inventory/weight checks and atomic item/Noah exchange.

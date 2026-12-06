@@ -479,6 +479,22 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT clan_id,balance,auto_contribution FROM clan_funds").fetchall(), [(1, 70, 1)])
             self.assertEqual(db.execute("SELECT count(*) FROM clan_donations").fetchone()[0], 0)
 
+    def test_clan_marks_migration_preserves_data_and_constraints(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('CREATE TABLE clans(id INTEGER PRIMARY KEY)')
+            db.execute('INSERT INTO clans VALUES(1)')
+            manager.clan_marks(db, None)
+            db.execute("INSERT INTO clan_marks VALUES(1,7,x'01')")
+            manager.clan_marks(db, None)
+            self.assertEqual(db.execute('SELECT version,image FROM clan_marks').fetchall(), [(7,b'\x01')])
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute('UPDATE clan_marks SET version=32768')
+            manager.clan_marks(db, None)
+            db.execute('DELETE FROM clans WHERE id=1')
+            self.assertEqual(db.execute('SELECT count(*) FROM clan_marks').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT clan_id,version FROM clan_mark_versions').fetchall(), [(1,7)])
+
     def test_armour_shop_tiers_migration_adds_exclusions_once_and_keeps_owner_edits(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")

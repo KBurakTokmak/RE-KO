@@ -6,6 +6,11 @@ QUEST_MONSTER requirements/rewards. States are0/unset,1/accepted,2/completed,
 actions. Rewards, costs, items and progression commit atomically; replaying a
 completed menu cannot pay again. Specialist quests remain partial.
 
+The native client can send a passive `64 03 helper:u32` query immediately after
+login for an NPC outside interaction range. The server logs and refuses it
+without a chat warning or state change. Explicit quest actions and other errors
+retain their normal feedback; no distance or quest validation is bypassed.
+
 ## Capital quest lists
 
 Luferson's Melverick (24427) and Shymer (24435), and El Morad's Zalk (14427)
@@ -362,9 +367,16 @@ same NPC and flag helper for the saved state: offer (0/4), active (1/3) or done
   the imported rules, before running Water of Favors; it is read as 403 (1453 helper 4136).
   The El Morad spy saves Karus helper 4191 after the quest-63 scroll; it is read
   as 4197, the El Morad 63 ready state.
-- **Holy water (400, 410-412):** priests with 30+ points in branch 5 brew at
-  Helena (El Morad) or Murka (Karus). Holy water and the prayers are sold at
-  RE-KO shops (see below).
+- **Holy water (400, 410-412):** level-30+ priests brew at Helena (El Morad) or
+  Murka (Karus). Healing points 30/40/50/60 unlock Water of life/love/grace/favors
+  (90/180/360/720 HP). Every potion consumes one Holy water plus the matching
+  Prayer; Holy water is sold by the healing-potion merchant, prayers by Sundries.
+  Both direct NPC clicks and native quest-list helpers reach the same menu:
+  list event 4004 maps to its original event-4000 offer. Missing material and
+  capacity checks show the existing English client dialogs before confirmation;
+  recipes, class/level/skill gates and transactional batch exchange remain intact.
+  Confirmation consumes only the matched ingredient pairs, obeys bag capacity
+  and weight, and cannot be replayed. No extra Noah fee or cooldown is added.
 - **Spies (63/64):** after accepting at the councilor, the nation's spy in the
   Lunar War zones 61-63 gives the Secret Scroll and sets the ready state. The
   zones are open only during the war.

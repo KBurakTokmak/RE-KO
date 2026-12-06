@@ -404,6 +404,41 @@ read grade/ranking after the name and006A03C8 passes them to KnightsInfoSet.
 The previous MYINFO grade/type labels were reversed. They now match original
 native consumption and supplied1453 User::SendMyInfo; player IN has no type byte.
 
+## Clan emblems
+
+Promoted clan chiefs can register an emblem through the native clan symbol
+window in their own homeland. `3C 19` replies with a 16-bit result (1 success,
+11 not a promoted chief, 12 wrong zone) and, on success, the current 16-bit
+version. `3C 1A size:u16 texture` registers for 5,000,000 Noah. The texture is
+the client's serialized 32x32 A1R5G5B5 NTF3/NTF4 data, not the input BMP; the
+server checks dimensions, format, mip flag, exact header/pixel length and the
+2400-byte maximum before any debit. NTF4 has eight extra header bytes. Upload
+replies have 16-bit result and version fields (13 bad data/version exhaustion,
+14 insufficient Noah, 0 database failure). Versions stay in 1..32767 because
+the native client reads them as signed. No client modification is required.
+
+`clan_marks` (migration `034-clan-marks`) stores one texture/version per clan and
+cascades on disband. `clan_mark_versions` retains only the highest version for
+each clan ID after disband, so a recreated clan never reuses a native disk-cache
+key. Its editor query starts at that watermark; presence stays version 0 until
+an emblem is registered. The wallet debit, texture and version commit in one
+transaction. An exact repeat of the current upload returns the existing version
+without another charge; a new upload, including changed filename metadata, is a
+new purchase. Cached client/session values never authorize a payment. The mark
+version is sent in MYINFO and player IN after clan grade/ranking. New textures
+reach loaded clan members and visible observers of any online member, including
+members in another region; ordinary session refresh reloads the version.
+
+`3C 23 clan:u16` returns `3C 23 1:u16 nation:u16 clan:u16 version:u16 size:u16
+texture` for registered promoted clans. `3C 25 bytes:u16 sid:u16*` uses a list
+**byte length**, unlike the known server's count field (native sender 005B9BC0).
+It relays only the requester's own clan emblem to loaded visible players in the
+same region/room; IDs are deduplicated, at most 100 processed and relays limited
+to once per second. Registration also publishes updates server-side, so a
+client cannot force delivery across unrelated zones or hidden GM boundaries.
+The native editor senders/receivers are 005B94F0..005B97A0; texture cache receiver
+006C6C90, reader 0044FF40 and writer 00450BC0 establish these widths and formats.
+
 ## Clan alliances and rankings
 
 Alliances (`clan_alliance.rs`) follow the native client's `0x3C` subcodes. An

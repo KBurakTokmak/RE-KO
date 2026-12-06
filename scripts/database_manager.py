@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+CLAN_MARKS_SQL = ROOT / "crates/reko-server/src/clan_marks.sql"
 SCHEMA = 1
 REVISION = "001-delos-travel"
 TABLES = (
@@ -676,6 +677,13 @@ def orc_talisman_drop(db, template):
                ORC_TALISMAN_DROP_TABLES)
 
 
+def clan_marks(db, template):
+    """Creates persistent clan emblems without changing existing clan/player rows."""
+    for statement in CLAN_MARKS_SQL.read_text(encoding='utf-8').split(';'):
+        if statement.strip():
+            db.execute(statement)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -698,7 +706,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('029-clan-fund', clan_fund), ('030-weapon-shop-grades', weapon_shop_grades),
               ('031-kecoon-kekuri-ring', kecoon_kekuri_ring),
               ('032-sundries-shop-items', sundries_shop_items),
-              ('033-orc-talisman-drop', orc_talisman_drop))
+              ('033-orc-talisman-drop', orc_talisman_drop),
+              ('034-clan-marks', clan_marks))
 
 
 def migrate_content(db, template=None):
