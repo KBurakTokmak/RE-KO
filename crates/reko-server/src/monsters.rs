@@ -1148,7 +1148,10 @@ impl Mob {
             .get(&1)
             .filter(|m| skills::now_ms() < m.until)
             .map_or(self.max_hp, |m| {
-                (self.max_hp * u32::from(m.percent) / 100).max(1)
+                // u64: owner-edited HP can exceed u32::MAX / 100.
+                ((u64::from(self.max_hp) * u64::from(m.percent) / 100).min(u64::from(u32::MAX))
+                    as u32)
+                    .max(1)
             })
     }
     /// Active curse percentage for a category (100 when absent or expired).
@@ -1171,7 +1174,7 @@ impl Mob {
             .get(&2)
             .filter(|m| skills::now_ms() < m.until)
             .map_or(u32::from(self.armor), |m| {
-                u32::from(self.armor) * u32::from(m.percent) / 100
+                (u64::from(self.armor) * u64::from(m.percent) / 100).min(u64::from(u32::MAX)) as u32
             })
     }
     fn spawn(&self) -> Vec<u8> {

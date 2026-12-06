@@ -659,7 +659,7 @@ function renderDrops() {
         field('Hit points', numBox(() => draft.hp, (v) => { draft.hp = v; }, 2000000000, 1)),
         field('Defence', numBox(() => draft.armor, (v) => { draft.armor = v; }, 65535))),
       el('div', { class: 'row' }, RES.map((n, i) => field(n + ' resist', numBox(() => draft.res[i], (v) => { draft.res[i] = v; }, 65535)))),
-      el('p', { class: 'dim', style: 'white-space:normal;margin:6px 0' }, `Applies to all ${st.spawns} spawn(s) of this monster, plus its spawn template.` + (st.mixed.length ? ` Its spawns currently disagree on: ${st.mixed.join(', ')} (the first spawn's value is shown); saving a changed field sets every spawn to it.` : '')))
+      el('p', { class: 'dim', style: 'white-space:normal;margin:6px 0' }, `Applies to all ${st.spawns} spawn(s) of this monster, plus its spawn template.` + (st.mixed.length ? ` Its spawns currently disagree on: ${st.mixed.join(', ')} (the first spawn's value is shown); saving sets every spawn to the value in the box.` : '')))
       : el('p', { class: 'dim' }, 'This monster has no spawn in the world, so there are no hit points or defences to change here.'),
     el('p', { class: 'dim', style: 'white-space:normal;margin:0' }, 'Hit points and defences are read by the server at startup: restart it for them to take effect (experience does not need a restart).')));
   const rows = [];
@@ -681,12 +681,14 @@ async function saveDrops() {
   const stats = {};
   if (dd.stats) {
     const o = dd.stats;
+    // A field whose spawns disagree is always sent, so saving the shown value unifies them.
+    const mixed = new Set(o.mixed || []);
     const bad = (v, lo, hi, label) => { if (v === null || v === undefined || !Number.isInteger(v) || v < lo || v > hi) { toast(`${label} must be a whole number from ${lo} to ${hi.toLocaleString('en-US')} (the box is empty or invalid)`, 'e'); return true; } return false; };
-    if (draft.hp !== o.hp) { if (bad(draft.hp, 1, 2000000000, 'Hit points')) return; stats.hp = draft.hp; }
-    if (draft.armor !== o.armor) { if (bad(draft.armor, 0, 65535, 'Defence')) return; stats.armor = draft.armor; }
+    if (draft.hp !== o.hp || mixed.has('hp')) { if (bad(draft.hp, 1, 2000000000, 'Hit points')) return; stats.hp = draft.hp; }
+    if (draft.armor !== o.armor || mixed.has('armor')) { if (bad(draft.armor, 0, 65535, 'Defence')) return; stats.armor = draft.armor; }
     const res = [];
     for (let i = 0; i < 6; i++) {
-      if (draft.res[i] !== o.resistance[i]) { if (bad(draft.res[i], 0, 65535, 'Resistance')) return; res.push(draft.res[i]); } else res.push(null);
+      if (draft.res[i] !== o.resistance[i] || mixed.has(['fire', 'cold', 'lightning', 'magic', 'disease', 'poison'][i])) { if (bad(draft.res[i], 0, 65535, 'Resistance')) return; res.push(draft.res[i]); } else res.push(null);
     }
     if (res.some((v) => v !== null)) stats.resistance = res;
   }

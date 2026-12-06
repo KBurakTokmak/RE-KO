@@ -1647,7 +1647,7 @@ mod tests {
     }
 
     #[test]
-    fn a_monster_without_spawns_is_refused_and_shown_as_such() {
+    fn a_template_only_monster_updates_its_template_and_one_without_either_is_refused() {
         let db = stat_db();
         let mut r = req(102);
         r.hp = Some(5);
@@ -1663,13 +1663,22 @@ mod tests {
     #[test]
     fn a_failing_save_rolls_stat_edits_back() {
         let mut db = stat_db();
+        // One request: a valid loot edit plus an out-of-range HP. The whole
+        // transaction fails and neither the loot nor the stats change.
         let tx = db.transaction().unwrap();
         let mut r = req(100);
-        r.hp = Some(4242);
-        set_stats(&tx, &r).unwrap();
-        r.slots = vec![slot(4, 7, 1)]; // refused: item not in the client table
+        r.slots = vec![slot(2, 389010000, 9000)];
+        r.hp = Some(2_000_000_001);
         assert!(save_monster(&tx, &ITEMS, &r).is_err());
-        drop(tx); // rolled back
+        drop(tx); // rolled back, as SaveFile::write does on error
+        let chance: u32 = db
+            .query_row(
+                "SELECT chance FROM world_drop_rules WHERE drop_id=7 AND slot=2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chance, 2500);
         assert_eq!(spawn_stats(&db, 1)[0], 100);
         assert_eq!(data_of(&db, "MONSTER_TEMPLATE", 100)["hp"], json!(100));
     }
