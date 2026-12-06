@@ -295,6 +295,22 @@ impl App {
                 v["server_running"] = json!(running);
                 v
             }
+            ("GET", "/api/drops/xp/preview") => {
+                let m: f64 = param("m")
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("The multiplier must be a number"))?;
+                self.with_save(|s| drops::multiplier_preview(&s.conn, m))?
+            }
+            ("POST", "/api/drops/xp/multiply") => {
+                // Read by the server on every kill: no restart needed.
+                let v = json_body()?;
+                let m = v["multiplier"]
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("The multiplier must be a number"))?;
+                let changed = self.with_save(|s| s.write(|c| drops::apply_multiplier(c, m)))?;
+                json!({"ok": true, "changed": changed})
+            }
             ("GET", "/api/drops/group") => {
                 let id: u32 = param("id").parse().map_err(|_| anyhow!("Bad group id"))?;
                 let catalog = catalog.lock().unwrap();

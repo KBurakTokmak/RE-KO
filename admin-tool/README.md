@@ -52,6 +52,14 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   item tables. One save is one transaction. The server reads loot only at startup, so the page always says
   to restart it; edits are allowed while a server runs (world rules, not live characters) with a stronger
   notice. Edits live in the save, not in the tracked world template.
+- **Monster experience** (same tab): the monster editor shows and sets the experience and national
+  points per kill (0..=2,000,000,000). They live in the monster reward rows of the save as JSON strings,
+  which the edit keeps; a monster without a reward row gives no experience and no row is created. The
+  server reads them on every kill, so no restart is needed (unlike drops). The server's live XP rate,
+  buffs and level-difference scaling stack on top. "Multiply all monster experience" (above the monster
+  list) previews and applies new = round(old x multiplier) to every monster in one transaction
+  (multiplier above 0, at most 100; results clamp to 2,000,000,000). Applying twice compounds, and
+  rounding means 0.5 then 2.0 may not restore the originals: the session backup is the way back.
 
 ## Safety
 

@@ -370,7 +370,122 @@ pub fn monster_json(conn: &Connection, items: &Items, prototype: u16) -> Result<
         "drop_id": drop_id, "sharing": sharers.len(),
         "sharers": sharers.into_iter().take(200).collect::<Vec<_>>(),
         "slots": slots, "any_item": 1.0 - miss,
+        "reward": reward(conn, prototype)?.map(|(e, n)| json!({"exp": e, "np": n})),
     }))
+}
+
+/// Largest experience or national points value an edit may set.
+pub const REWARD_MAX: u32 = 2_000_000_000;
+
+fn rewards_present(conn: &Connection) -> Result<bool> {
+    table_present(conn, "world_reference_rules")
+}
+
+/// Experience and national points of a monster (`MONSTER_REWARD`); the values
+/// are JSON strings, which the server parses as u32 on every kill.
+fn reward(conn: &Connection, prototype: u16) -> Result<Option<(Option<u32>, Option<u32>)>> {
+    if !rewards_present(conn)? {
+        return Ok(None);
+    }
+    let data: Option<String> = conn
+        .query_row(
+            "SELECT data FROM world_reference_rules WHERE table_name='MONSTER_REWARD' AND rule_id=?1",
+            [prototype],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(data) = data else { return Ok(None) };
+    let v: Value = serde_json::from_str(&data)?;
+    let num = |k: &str| v[k].as_str().and_then(|t| t.parse::<u32>().ok());
+    Ok(Some((num("iExp"), num("iLoyalty"))))
+}
+
+/// Writes one reward value as a JSON string, keeping every other key.
+fn set_reward_key(conn: &Connection, prototype: u16, key: &str, value: u32) -> Result<()> {
+    ensure!(
+        value <= REWARD_MAX,
+        "Experience and national points must be 0..={REWARD_MAX}"
+    );
+    let n = conn.execute(
+        "UPDATE world_reference_rules SET data=json_set(data,?1,CAST(?2 AS TEXT)) \
+         WHERE table_name='MONSTER_REWARD' AND rule_id=?3",
+        params![format!("$.{key}"), value, prototype],
+    )?;
+    ensure!(
+        n == 1,
+        "This monster has no experience row (it gives no experience); none is created here"
+    );
+    Ok(())
+}
+
+fn check_multiplier(m: f64) -> Result<()> {
+    ensure!(
+        m.is_finite() && m > 0.0 && m <= 100.0,
+        "The multiplier must be a number above 0 and at most 100"
+    );
+    Ok(())
+}
+
+fn scaled(old: u32, m: f64) -> u32 {
+    (f64::from(old) * m)
+        .round()
+        .clamp(0.0, f64::from(REWARD_MAX)) as u32
+}
+
+/// Every monster reward row with a readable experience value.
+fn reward_rows(conn: &Connection) -> Result<Vec<(u16, u32)>> {
+    if !rewards_present(conn)? {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::new();
+    for row in conn
+        .prepare("SELECT rule_id,data FROM world_reference_rules WHERE table_name='MONSTER_REWARD' ORDER BY rule_id")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+    {
+        let (id, data) = row?;
+        let exp = serde_json::from_str::<Value>(&data)
+            .ok()
+            .and_then(|v| v["iExp"].as_str().and_then(|t| t.parse::<u32>().ok()));
+        if let (Ok(id), Some(exp)) = (u16::try_from(id), exp) {
+            out.push((id, exp));
+        }
+    }
+    Ok(out)
+}
+
+/// Before/after of a multiplier over all monster experience, without writing.
+pub fn multiplier_preview(conn: &Connection, m: f64) -> Result<Value> {
+    check_multiplier(m)?;
+    let rows = reward_rows(conn)?;
+    let names = monsters(conn).unwrap_or_default();
+    let total_before: u64 = rows.iter().map(|r| u64::from(r.1)).sum();
+    let total_after: u64 = rows.iter().map(|r| u64::from(scaled(r.1, m))).sum();
+    let mut examples: Vec<&(u16, u32)> = rows.iter().filter(|r| r.1 > 0).collect();
+    examples.sort_by_key(|r| std::cmp::Reverse(r.1));
+    let step = (examples.len() / 6).max(1);
+    let examples: Vec<Value> = examples
+        .into_iter()
+        .step_by(step)
+        .take(6)
+        .map(|r| {
+            json!({"prototype": r.0,
+                   "name": names.get(&r.0).map_or(format!("Monster {}", r.0), |n| n.name.clone()),
+                   "before": r.1, "after": scaled(r.1, m)})
+        })
+        .collect();
+    Ok(json!({"monsters": rows.len(), "total_before": total_before,
+              "total_after": total_after, "examples": examples}))
+}
+
+/// Multiplies the experience of every monster in the caller's transaction:
+/// new = round(old x m), clamped to 0..=REWARD_MAX. Values stay JSON strings.
+pub fn apply_multiplier(conn: &Connection, m: f64) -> Result<usize> {
+    check_multiplier(m)?;
+    let rows = reward_rows(conn)?;
+    for (id, old) in &rows {
+        set_reward_key(conn, *id, "iExp", scaled(*old, m))?;
+    }
+    Ok(rows.len())
 }
 
 fn max_of(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<i64> {
@@ -456,6 +571,11 @@ pub struct MonsterSave {
     pub slots: Vec<SlotEdit>,
     #[serde(default)]
     pub groups: Vec<GroupEdit>,
+    /// New experience per kill; the monster must already have a reward row.
+    #[serde(default)]
+    pub exp: Option<u32>,
+    #[serde(default)]
+    pub np: Option<u32>,
 }
 
 /// Entries must be 30 and known to the client; unchanged entries of an
@@ -616,6 +736,12 @@ pub fn save_monster(conn: &Connection, items: &Items, req: &MonsterSave) -> Resu
             params![drop_id, s.slot, item, s.chance],
         )?;
     }
+    if let Some(exp) = req.exp {
+        set_reward_key(conn, req.prototype, "iExp", exp)?;
+    }
+    if let Some(np) = req.np {
+        set_reward_key(conn, req.prototype, "iLoyalty", np)?;
+    }
     Ok(
         json!({"drop_id": drop_id, "created_table": created_table, "created_groups": created_groups}),
     )
@@ -671,6 +797,8 @@ mod tests {
             copy_table: false,
             slots: vec![],
             groups: vec![],
+            exp: None,
+            np: None,
         }
     }
     fn rule(db: &Connection, d: u32, s: u8) -> Option<(u32, u32)> {
@@ -896,6 +1024,98 @@ mod tests {
         let mut r = req(103);
         r.slots = vec![slot(2, 389_010_000, 1)];
         assert_eq!(save_monster(&db, &ITEMS, &r).unwrap()["drop_id"], 9);
+    }
+
+    fn add_rewards(db: &Connection) {
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES ('MONSTER_REWARD',100,'{\"iExp\":\"593\",\"iLoyalty\":\"7\",\"sName\":\"Kecoon\"}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES ('MONSTER_REWARD',101,'{\"iExp\":\"3\",\"iLoyalty\":\"0\"}')",
+            [],
+        )
+        .unwrap();
+    }
+    fn exp_of(db: &Connection, p: u16) -> String {
+        db.query_row(
+            "SELECT json_extract(data,'$.iExp') FROM world_reference_rules WHERE table_name='MONSTER_REWARD' AND rule_id=?1",
+            [p],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn single_experience_edit_keeps_keys_and_string_type() {
+        let db = db();
+        add_rewards(&db);
+        let mut r = req(100);
+        r.exp = Some(1234);
+        r.np = Some(9);
+        save_monster(&db, &ITEMS, &r).unwrap();
+        let data: String = db
+            .query_row(
+                "SELECT data FROM world_reference_rules WHERE table_name='MONSTER_REWARD' AND rule_id=100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&data).unwrap();
+        // the server's parse: a string that is a u32
+        assert_eq!(v["iExp"].as_str().unwrap().parse::<u32>().unwrap(), 1234);
+        assert_eq!(v["iLoyalty"], "9");
+        assert_eq!(v["sName"], "Kecoon");
+        assert_eq!(
+            monster_json(&db, &ITEMS, 100).unwrap()["reward"]["exp"],
+            1234
+        );
+        // too large, and no reward row: refused, nothing created
+        let mut r = req(100);
+        r.exp = Some(REWARD_MAX + 1);
+        assert!(save_monster(&db, &ITEMS, &r).is_err());
+        let mut r = req(102);
+        r.exp = Some(5);
+        assert!(save_monster(&db, &ITEMS, &r).is_err());
+        assert!(monster_json(&db, &ITEMS, 102).unwrap()["reward"].is_null());
+    }
+
+    #[test]
+    fn multiplier_rounds_clamps_and_refuses_bad_values() {
+        let db = db();
+        add_rewards(&db);
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES ('MONSTER_REWARD',102,'{\"iExp\":\"1900000000\",\"iLoyalty\":\"1\"}')",
+            [],
+        )
+        .unwrap();
+        let p = multiplier_preview(&db, 0.5).unwrap();
+        assert_eq!(p["monsters"], 3);
+        assert_eq!(exp_of(&db, 101), "3", "preview writes nothing");
+        assert_eq!(apply_multiplier(&db, 0.5).unwrap(), 3);
+        assert_eq!(exp_of(&db, 100), "297"); // 296.5 rounds up
+        assert_eq!(exp_of(&db, 101), "2"); // 1.5 rounds up
+        assert_eq!(exp_of(&db, 102), "950000000");
+        apply_multiplier(&db, 2.0).unwrap();
+        assert_eq!(exp_of(&db, 100), "594"); // not 593: rounding is lossy
+        assert_eq!(exp_of(&db, 101), "4");
+        apply_multiplier(&db, 100.0).unwrap();
+        assert_eq!(exp_of(&db, 102), "2000000000", "clamped");
+        let data: String = db
+            .query_row(
+                "SELECT data FROM world_reference_rules WHERE rule_id=100 AND table_name='MONSTER_REWARD'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&data).unwrap();
+        assert!(v["iExp"].as_str().unwrap().parse::<u32>().is_ok());
+        assert_eq!(v["iLoyalty"], "7");
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 100.5] {
+            assert!(apply_multiplier(&db, bad).is_err(), "{bad}");
+            assert!(multiplier_preview(&db, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

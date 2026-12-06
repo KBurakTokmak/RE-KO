@@ -416,6 +416,10 @@ item group id (100 and up, exactly 30 entries, one picked uniformly per kill, en
 = nothing); slots 2-4 hold the item itself. A slot with a plain item id below slot 2
 is read as a group id and drops nothing. Loot is read at server start only.
 
+Monster experience and national points are the `iExp` and `iLoyalty` strings of the
+monster reward rule, read on every kill (no restart); the admin tool edits one monster
+or multiplies all of them. The server's live rate stacks on top.
+
 - Coins are random70..100percent of iMoney; values>=32767 become32000.
 - Five independent1..10000 rolls use imported source chances. First two slots
   select among30-entry groups, including empty entries; low group IDs support
