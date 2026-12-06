@@ -15,7 +15,7 @@ The starter:
 3. builds `reko-admin` in release mode and starts it.
 
 The tool binds a free port on `127.0.0.1` only and opens your default browser. Choose the save in
-the page (the repository's `reko.db` is preselected, other `.db` files can be typed in) and it loads.
+the page (the repository's `reko.db` is preselected, other `.db` files can be typed in or picked with **Browse…**, which opens the system file dialog) and it loads.
 Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the console window to stop it.
 
 ## What it does

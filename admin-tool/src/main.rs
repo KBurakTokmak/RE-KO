@@ -7,6 +7,7 @@
 mod app;
 mod drops;
 mod ops;
+mod picker;
 
 use std::{
     io::Read,

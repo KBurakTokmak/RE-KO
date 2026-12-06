@@ -68,6 +68,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <label style="flex-direction:row;align-items:center;gap:6px">Database
     <select id="dbSelect" style="min-width:260px"></select></label>
   <input id="dbPath" placeholder="or type a path to a .db file" style="width:300px">
+  <button id="dbBrowse" title="Choose a .db file with the system file dialog">Browse…</button>
   <button class="primary" id="dbLoad">Load</button>
   <span id="dbInfo" class="dim"></span>
   <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeDrops">Monster drops</button></span>
@@ -154,6 +155,12 @@ async function loadDb() {
   renderTabs(); await refreshState(); await buildFilters(); await search();
 }
 $('#dbLoad').onclick = loadDb;
+$('#dbBrowse').onclick = async () => {
+  const button = $('#dbBrowse'); button.disabled = true;
+  const r = await act(() => api('POST', '/api/browse'), null);
+  button.disabled = false;
+  if (r && r.path) { $('#dbPath').value = r.path; await loadDb(); }
+};
 $('#dbSelect').onchange = () => { $('#dbPath').value = ''; if ($('#dbSelect').value) loadDb(); };
 
 // -------------------------------------------------------------- search

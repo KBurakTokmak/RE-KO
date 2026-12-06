@@ -230,6 +230,17 @@ impl App {
                 }
                 self.open(Path::new(p))?
             }
+            ("POST", "/api/browse") => {
+                // Start beside the loaded save, else in the repository.
+                let start = self
+                    .save
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|s| s.path.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| self.repo.clone());
+                json!({"path": crate::picker::choose_database(&start)?})
+            }
             ("GET", "/api/filters") => self.with_save(|s| ops::filter_options(&s.conn))?,
             ("POST", "/api/search") => {
                 let f: Filters = parse(json_body()?)?;
