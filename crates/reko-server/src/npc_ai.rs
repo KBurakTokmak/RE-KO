@@ -196,7 +196,43 @@ struct Agent {
     assisting: Option<u16>,
     /// Target this monster last called help for.
     shouted: Option<u16>,
+    /// Target the chase state below belongs to.
+    engaged: Option<u16>,
+    /// Whether the target was inside melee reach on the previous tick.
+    in_reach: bool,
+    /// No swing or chase step before this time (reaction delay).
+    act_at: u64,
+    /// No movement before this time (freeze after a swing or instant spell).
+    move_at: u64,
+    /// Time the current chase step ends and the next one may begin.
+    step_end: u64,
+    /// Committed leg of the current chase step.
+    leg: Option<ChaseLeg>,
+    /// When each player last added damage (direct or over time).
+    hit_at: HashMap<String, u64>,
 }
+/// One committed chase step: the monster walks toward a goal fixed when the
+/// step began and does not re-aim until the next step.
+#[derive(Clone, Copy)]
+struct ChaseLeg {
+    from: (f32, f32),
+    goal: Position,
+    started: u64,
+}
+/// Interval between chase steps (known 1453 server NPC step cadence).
+const CHASE_STEP_MS: u64 = 1500;
+/// Pause before a monster acts on a new target, arrival or after a freeze.
+const REACTION_MS: u64 = 250;
+/// A swing slightly outside melee reach while chasing (known 1453 server
+/// tracing attack); it sets the cooldown but never freezes movement.
+const CHASE_HIT_MARGIN_M: f32 = 1.0;
+/// Owner rule: a target this far away drops aggro once it stops damaging.
+const AGGRO_RANGE_M: f32 = 30.0;
+/// Owner rule: how long a far target keeps aggro after its last damage. The
+/// known 1453 server has no such timer.
+const AGGRO_DAMAGE_TIMEOUT_MS: u64 = 10_000;
+/// Hard bound on pursuit of a damaging target (the old attacked-target range).
+const HARD_PURSUIT_M: f32 = 100.0;
 /// A call for help from an engaged group monster or boss.
 struct Shout {
     from: u16,
@@ -1139,6 +1175,13 @@ impl Brain {
                 cast: None,
                 assisting: None,
                 shouted: None,
+                engaged: None,
+                in_reach: false,
+                act_at: 0,
+                move_at: 0,
+                step_end: 0,
+                leg: None,
+                hit_at: HashMap::new(),
             });
             let elapsed = now.saturating_sub(agent.last).min(500) as f32 / 1000.0;
             agent.last = now;
@@ -1154,6 +1197,10 @@ impl Brain {
                 agent.cast = None;
                 agent.assisting = None;
                 agent.shouted = None;
+                agent.engaged = None;
+                agent.leg = None;
+                agent.hit_at.clear();
+                agent.in_reach = false;
                 continue;
             }
             if !agent.alive {
@@ -1166,10 +1213,18 @@ impl Brain {
                 agent.roam = None;
                 agent.next_roam = now.saturating_add(rule.stand);
                 agent.moving = false;
+                agent.engaged = None;
+                agent.leg = None;
+                agent.act_at = 0;
+                agent.move_at = 0;
+                agent.step_end = 0;
+                agent.hit_at.clear();
+                agent.in_reach = false;
             }
             if now < mob.stunned_until {
-                // A stun interrupts a cast in progress.
+                // A stun interrupts a cast in progress and the chase step.
                 agent.cast = None;
+                agent.leg = None;
                 if agent.moving {
                     events.push(movement_event(mob, 0.0, mob.position));
                     agent.moving = false;
@@ -1181,6 +1236,12 @@ impl Brain {
             if new_damage_detected {
                 agent.returning = false;
                 agent.chase_start = mob.position;
+                // Direct hits and damage-over-time ticks both grow `damage_by`.
+                for (name, &dealt) in &mob.damage_by {
+                    if dealt > agent.last_damage_by.get(name).copied().unwrap_or(0) {
+                        agent.hit_at.insert(name.clone(), now);
+                    }
+                }
             }
             agent.damage_seen = damage;
             // War keepers and warders only fight the enemy nation.
@@ -1207,24 +1268,38 @@ impl Brain {
                     .saturating_sub(agent.damage_floor.get(&p.name).copied().unwrap_or(0))
             };
             let assisting = agent.assisting;
-            let attacked = |p: &Player| threat(p) > 0;
             if let Some(id) = agent.target {
                 let keep = self.players.get(&id).is_some_and(|p| {
-                    let attacked = |p: &Player| attacked(p) || assisting == Some(id);
-                    let range = if attacked(p) {
-                        rule.trace
+                    let dist = distance(mob.position, p.position);
+                    if threat(p) > 0 {
+                        // Owner rule: a damaging target keeps aggro within
+                        // 30 m, and beyond that for a timeout after its last
+                        // damage; a hard bound still applies.
+                        let recent = agent
+                            .hit_at
+                            .get(&p.name)
+                            .is_some_and(|t| now.saturating_sub(*t) < AGGRO_DAMAGE_TIMEOUT_MS);
+                        valid(p)
+                            && distance(agent.chase_start, mob.position) <= HARD_PURSUIT_M
+                            && dist < HARD_PURSUIT_M
+                            && (dist < AGGRO_RANGE_M || recent)
                     } else {
-                        rule.search + 2.0
-                    };
-                    valid(p)
-                        && (!p.disguised || attacked(p))
-                        && distance(agent.chase_start, mob.position) <= range
-                        && distance(mob.position, p.position)
-                            < if attacked(p) {
-                                100.0
-                            } else {
-                                range.max(rule.range)
-                            }
+                        let assisted = assisting == Some(id);
+                        let range = if assisted {
+                            rule.trace
+                        } else {
+                            rule.search + 2.0
+                        };
+                        valid(p)
+                            && (!p.disguised || assisted)
+                            && distance(agent.chase_start, mob.position) <= range
+                            && dist
+                                < if assisted {
+                                    100.0
+                                } else {
+                                    range.max(rule.range)
+                                }
+                    }
                 });
                 if !keep {
                     agent.target = None;
@@ -1332,6 +1407,15 @@ impl Brain {
             }
             let speed = rule.run * f32::from(mob.speed_percent) / 100.0;
             let event_start = events.len();
+            let mut mid_step = false;
+            if agent.target != agent.engaged {
+                agent.engaged = agent.target;
+                agent.leg = None;
+                agent.in_reach = false;
+                if agent.target.is_some() {
+                    agent.act_at = now.saturating_add(REACTION_MS);
+                }
+            }
             if let Some(cast) = agent.cast {
                 // Casting roots the monster until the spell lands or fails.
                 if now >= cast.at {
@@ -1379,30 +1463,46 @@ impl Brain {
                     cast_reach = cast_reach.min(spell.range);
                 }
                 let reach = if long_cast { cast_reach } else { melee };
+                // Advance the committed chase leg: the monster walks toward the
+                // goal fixed when the step began, never re-aiming mid-step.
+                if let Some(leg) = agent.leg {
+                    let t =
+                        (now.saturating_sub(leg.started) as f32 / CHASE_STEP_MS as f32).min(1.0);
+                    mob.position.x = (leg.from.0 + (f32::from(leg.goal.x) - leg.from.0) * t)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                    mob.position.z = (leg.from.1 + (f32::from(leg.goal.z) - leg.from.1) * t)
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                    if t >= 1.0 {
+                        agent.leg = None;
+                    }
+                }
+                mid_step = agent.leg.is_some();
                 let dist = distance(mob.position, target.position);
                 // Positions round to 0.1 m per axis. The final diagonal step
                 // can land just outside reach with no further representable move.
-                let in_reach = dist <= reach + std::f32::consts::FRAC_1_SQRT_2 / 10.0;
-                if !in_reach && s.move_type != 4 {
-                    if let Some(e) = move_toward(
-                        mob,
-                        target.position,
-                        (speed * elapsed).min((dist - reach).max(0.0)),
-                        speed,
-                        reach,
-                    ) {
-                        events.push(e);
-                    }
-                } else if in_reach
-                    && now >= agent.next_attack
-                    && let Some(spell) = spell.filter(|_| {
-                        long_cast
-                            && (rule.direct == 1
-                                || dist > melee + std::f32::consts::FRAC_1_SQRT_2 / 10.0)
-                    })
+                let fudge = std::f32::consts::FRAC_1_SQRT_2 / 10.0;
+                let in_reach = dist <= reach + fudge;
+                if !in_reach {
+                    agent.in_reach = false;
+                } else if !agent.in_reach {
+                    // Arriving in reach: a short reaction before the first swing.
+                    agent.in_reach = true;
+                    agent.act_at = agent.act_at.max(now.saturating_add(REACTION_MS));
+                }
+                if in_reach {
+                    agent.leg = None;
+                    mid_step = false;
+                }
+                let ready = now >= agent.next_attack && now >= agent.act_at;
+                if in_reach
+                    && ready
+                    && let Some(spell) =
+                        spell.filter(|_| long_cast && (rule.direct == 1 || dist > melee + fudge))
                 {
                     agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
-                    if spell.cast_ms > 0 {
+                    let landed = if spell.cast_ms > 0 {
                         let mut casting = skills::effect(spell.id, mob.id);
                         casting[1] = 1;
                         casting[8..10].copy_from_slice(&id.to_le_bytes());
@@ -1411,10 +1511,9 @@ impl Brain {
                             zone: mob.position.zone,
                             packet: casting,
                         });
-                        agent.cast = Some(Cast {
-                            target: id,
-                            at: now.saturating_add(spell.cast_ms),
-                        });
+                        let at = now.saturating_add(spell.cast_ms);
+                        agent.cast = Some(Cast { target: id, at });
+                        at
                     } else {
                         events.extend(cast_effect(
                             &self.players,
@@ -1425,8 +1524,11 @@ impl Brain {
                             id,
                             false,
                         ));
-                    }
-                } else if in_reach && now >= agent.next_attack {
+                        now
+                    };
+                    // Frozen for the attack delay, then a short reaction.
+                    agent.move_at = agent.next_attack.max(landed).saturating_add(REACTION_MS);
+                } else if in_reach && ready {
                     agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
                     // byMagicAttack 2/4/5: about 10% of melee swings become an instant spell.
                     let instant = spell.filter(|_| {
@@ -1456,6 +1558,81 @@ impl Brain {
                                 amount,
                                 spell: None,
                             });
+                        }
+                    }
+                    agent.move_at = agent.next_attack.saturating_add(REACTION_MS);
+                } else if !in_reach
+                    && ready
+                    && s.move_type != 4
+                    && rule.direct == 0
+                    && !long_cast
+                    && dist <= reach + CHASE_HIT_MARGIN_M + fudge
+                {
+                    // Known 1453 server tracing attack: a melee monster slightly
+                    // outside reach still swings while chasing. It sets the
+                    // cooldown but does not freeze movement.
+                    agent.next_attack = now.saturating_add(mob.attack_delay(rule.delay, now));
+                    let percent = mob.damage_percent(now);
+                    let amount = physical(rule, target, percent, &mut self.rng);
+                    let queue = self.strikes.entry(id).or_default();
+                    if queue.len() < 32 {
+                        queue.push_back(Strike {
+                            npc: mob.id,
+                            zone: mob.position.zone,
+                            amount,
+                            spell: None,
+                        });
+                    }
+                }
+                if !in_reach
+                    && s.move_type != 4
+                    && agent.cast.is_none()
+                    && agent.leg.is_none()
+                    && now >= agent.act_at
+                    && now >= agent.move_at
+                    && now >= agent.step_end
+                {
+                    // New step: snapshot the target and commit to a goal.
+                    let from = (f32::from(mob.position.x), f32::from(mob.position.z));
+                    let dx = f32::from(target.position.x) - from.0;
+                    let dz = f32::from(target.position.z) - from.1;
+                    let length = dx.hypot(dz);
+                    let metres =
+                        (speed * CHASE_STEP_MS as f32 / 1000.0).min((dist - reach).max(0.0));
+                    if length >= 0.5 && metres * 10.0 >= 0.5 {
+                        let unit = (dx / length, dz / length);
+                        let goal = Position {
+                            x: (from.0 + unit.0 * metres * 10.0)
+                                .round()
+                                .clamp(0.0, 65535.0) as u16,
+                            z: (from.1 + unit.1 * metres * 10.0)
+                                .round()
+                                .clamp(0.0, 65535.0) as u16,
+                            ..mob.position
+                        };
+                        let leg_length =
+                            (f32::from(goal.x) - from.0).hypot(f32::from(goal.z) - from.1);
+                        if leg_length >= 0.5 {
+                            // The client renders distance*0.85/1.5 per second, so
+                            // aim 1/0.85 beyond the goal and stop it on arrival.
+                            let lead = leg_length / 0.85;
+                            let destination = Position {
+                                x: (from.0 + unit.0 * lead).round().clamp(0.0, 65535.0) as u16,
+                                z: (from.1 + unit.1 * lead).round().clamp(0.0, 65535.0) as u16,
+                                ..mob.position
+                            };
+                            events.push(movement_event(
+                                mob,
+                                leg_length / 10.0 / (CHASE_STEP_MS as f32 / 1000.0),
+                                destination,
+                            ));
+                            agent.leg = Some(ChaseLeg {
+                                from,
+                                goal,
+                                started: now,
+                            });
+                            agent.step_end = now.saturating_add(CHASE_STEP_MS);
+                            mid_step = true;
                         }
                     }
                 }
@@ -1519,7 +1696,7 @@ impl Brain {
             }
             if let Some(moving) = last_movement(&events[event_start..]) {
                 agent.moving = moving;
-            } else if agent.moving {
+            } else if agent.moving && !mid_step {
                 events.push(movement_event(mob, 0.0, mob.position));
                 agent.moving = false;
             }
@@ -1691,7 +1868,7 @@ mod tests {
         }
     }
     #[test]
-    fn ranged_retaliation_refreshes_leash_and_forgets_threat_without_erasing_damage_credit() {
+    fn ranged_attackers_hold_aggro_within_30m_or_while_damaging_and_lose_it_after_the_timeout() {
         let game = reko_common::game_dir();
         if !game.join("Data/NPC_Looks.tbl").exists() {
             return;
@@ -1737,6 +1914,9 @@ mod tests {
             .insert(p.name.clone(), 10);
         brain.tick(mobs, 1250);
         assert_eq!(brain.agents[&12000].target, Some(1));
+        // Reaction delay, then a committed step the monster walks on the next tick.
+        brain.tick(mobs, 1500);
+        brain.tick(mobs, 1750);
         assert!(
             mobs[&12000].position.x > home.x,
             "ranged attacker must be pursued"
@@ -1745,14 +1925,36 @@ mod tests {
             brain.take(1).is_empty(),
             "must approach before dealing melee damage"
         );
-        mobs.get_mut(&12000).unwrap().position.x = home.x + 360;
-        p.position.x = home.x + 650;
-        p.at = 1500;
-        brain.players.insert(1, p.clone());
-        brain.tick(mobs, 1500);
+        // Tests teleport the monster, so drop the committed step first.
+        let place = |brain: &mut Brain,
+                     mobs: &mut HashMap<u16, Mob>,
+                     who: &Player,
+                     player_x: u16,
+                     mob_x: u16,
+                     at: u64| {
+            brain.agents.get_mut(&12000).unwrap().leg = None;
+            mobs.get_mut(&12000).unwrap().position.x = mob_x;
+            let mut who = who.clone();
+            who.position.x = player_x;
+            who.at = at;
+            brain.players.insert(1, who);
+            brain.tick(mobs, at);
+        };
+        // Within 30 m the target keeps aggro, and so does a farther one that
+        // damaged the monster within the timeout.
+        place(&mut brain, mobs, &p, home.x + 650, home.x + 360, 2000);
+        assert_eq!(brain.agents[&12000].target, Some(1));
+        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 2250);
+        assert_eq!(
+            brain.agents[&12000].target,
+            Some(1),
+            "34 m target damaged 1 s ago keeps aggro"
+        );
+        // Far away and silent for the timeout: the monster gives up.
+        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 12000);
         assert_eq!(
             brain.agents[&12000].target, None,
-            "35m leash expires without fresh attacks"
+            "far target without damage for the timeout loses aggro"
         );
         assert!(brain.agents[&12000].returning);
         assert_eq!(
@@ -1763,41 +1965,42 @@ mod tests {
             .unwrap()
             .damage_by
             .insert(p.name.clone(), 11);
-        brain.tick(mobs, 1750);
+        p.at = 12250;
+        brain.players.insert(1, p.clone());
+        brain.tick(mobs, 12250);
         assert_eq!(
             brain.agents[&12000].target,
             Some(1),
             "a fresh attack interrupts the return"
         );
-        let next = Position {
-            x: brain.agents[&12000].chase_start.x + 360,
-            ..home
-        };
-        let mob = mobs.get_mut(&12000).unwrap();
-        mob.position = next;
-        mob.damage_by.insert(p.name.clone(), 12);
-        p.position.x = next.x + 300;
-        p.at = 2000;
-        brain.players.insert(1, p.clone());
-        brain.tick(mobs, 2000);
+        // A damage-over-time tick (credited to the caster in `damage_by`) refreshes
+        // the timestamp the same way a direct hit does.
+        mobs.get_mut(&12000)
+            .unwrap()
+            .damage_by
+            .insert(p.name.clone(), 12);
+        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 15000);
+        assert_eq!(brain.agents[&12000].target, Some(1));
+        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 24000);
         assert_eq!(
             brain.agents[&12000].target,
             Some(1),
-            "continued damage renews pursuit"
+            "9 s after the last damage the far target still holds aggro"
         );
-        assert_eq!(brain.agents[&12000].chase_start, next);
-        mobs.get_mut(&12000).unwrap().position.x = next.x + 360;
-        p.position.x = next.x + 650;
-        p.at = 2250;
-        brain.players.insert(1, p.clone());
-        brain.tick(mobs, 2250);
+        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 25100);
+        assert_eq!(
+            brain.agents[&12000].target, None,
+            "more than the timeout after the last damage the far target is dropped"
+        );
         assert!(brain.agents[&12000].returning);
+        let agent = brain.agents.get_mut(&12000).unwrap();
+        agent.leg = None;
         mobs.get_mut(&12000).unwrap().position = home;
         p.position.x = home.x + 300;
-        p.at = 2500;
+        p.at = 25500;
         brain.players.insert(1, p.clone());
-        brain.tick(mobs, 2500);
-        brain.tick(mobs, 2750);
+        brain.tick(mobs, 25500);
+        brain.tick(mobs, 25750);
         assert_eq!(
             brain.agents[&12000].target, None,
             "old damage credit must not restart retaliation"
@@ -1806,12 +2009,12 @@ mod tests {
             .unwrap()
             .damage_by
             .insert(p.name.clone(), 13);
-        brain.tick(mobs, 3000);
+        brain.tick(mobs, 26000);
         assert_eq!(brain.agents[&12000].target, Some(1));
         p.invisible = true;
-        p.at = 3250;
+        p.at = 26250;
         brain.players.insert(1, p.clone());
-        brain.tick(mobs, 3250);
+        brain.tick(mobs, 26250);
         assert_eq!(brain.agents[&12000].target, None);
     }
 
@@ -1952,8 +2155,10 @@ mod tests {
         // byDirectAttack 1 casters chase until within 5 m, then cast.
         brain.players.insert(1, player("Caster", 40));
         let mut inner = world.inner.lock().unwrap();
+        // The first tick acquires the target; the cast follows the reaction delay.
+        brain.tick(&mut inner.mobs, now);
         let events = {
-            let at = now;
+            let at = now + REACTION_MS;
             for p in brain.players.values_mut() {
                 p.at = at;
             }
@@ -1971,7 +2176,7 @@ mod tests {
         );
         // The cast lands after its cast time with a queued spell hit.
         let events = {
-            let at = now + lightning.cast_ms;
+            let at = now + REACTION_MS + lightning.cast_ms;
             for p in brain.players.values_mut() {
                 p.at = at;
             }
@@ -2167,7 +2372,11 @@ mod tests {
         assert_eq!(inner.mobs[&12000].position, position);
         assert!(brain.take(1).is_empty());
         brain.players.get_mut(&1).unwrap().at = until + 250;
+        // The first tick after the stun commits to a new chase step; the monster
+        // walks it on the following ticks.
         brain.tick(&mut inner.mobs, until + 250);
+        brain.players.get_mut(&1).unwrap().at = until + 500;
+        brain.tick(&mut inner.mobs, until + 500);
         assert!(inner.mobs[&12000].position.x > position.x);
     }
 
@@ -2563,44 +2772,52 @@ mod tests {
         brain.players.insert(1, player.clone());
         brain.tick(&mut mobs.mobs, 1000);
         assert_eq!(brain.agents[&12000].target, Some(1));
+        // A reaction delay precedes the first chase step, which only sends its
+        // packet; the monster walks the committed leg on the following ticks.
         assert_eq!(brain.tick(&mut mobs.mobs, 1250)[0].packet[0], 0x0b);
+        brain.tick(&mut mobs.mobs, 1500);
         assert!(mobs.mobs[&12000].position.x > home.x);
         player.position = mobs.mobs[&12000].position;
-        player.at = 1500;
+        player.at = 1750;
         brain.players.insert(1, player.clone());
-        let stopped = brain.tick(&mut mobs.mobs, 1500);
+        let stopped = brain.tick(&mut mobs.mobs, 1750);
         assert!(
             stopped
                 .iter()
                 .any(|e| e.packet[0] == 0x0b && e.packet[9..11] == [0, 0]),
             "entering attack range must cancel the last forecast destination"
         );
+        assert!(
+            brain.take(1).is_empty(),
+            "a short reaction precedes the first swing on arrival"
+        );
+        brain.tick(&mut mobs.mobs, 2000);
         assert_eq!(brain.take(1).len(), 1);
-        brain.tick(&mut mobs.mobs, 1750);
+        brain.tick(&mut mobs.mobs, 2250);
         assert!(brain.take(1).is_empty());
         player.invisible = true;
-        player.at = 2000;
+        player.at = 2500;
         brain.players.insert(1, player.clone());
-        brain.tick(&mut mobs.mobs, 2000);
+        brain.tick(&mut mobs.mobs, 2500);
         assert!(brain.agents[&12000].target.is_none());
         assert!(brain.take(1).is_empty());
         brain.rules.get_mut(&100).unwrap().act = 1;
         brain.agents.clear();
         player.invisible = false;
         player.position = mobs.mobs[&12000].position;
-        player.at = 2250;
+        player.at = 2750;
         brain.players.insert(1, player.clone());
-        brain.tick(&mut mobs.mobs, 2250);
+        brain.tick(&mut mobs.mobs, 2750);
         assert!(brain.agents[&12000].target.is_none());
         mobs.mobs
             .get_mut(&12000)
             .unwrap()
             .damage_by
             .insert(player.name.clone(), 1);
-        brain.tick(&mut mobs.mobs, 2500);
+        brain.tick(&mut mobs.mobs, 3000);
         assert_eq!(brain.agents[&12000].target, Some(1));
         mobs.mobs.get_mut(&12000).unwrap().hp = 0;
-        brain.tick(&mut mobs.mobs, 2750);
+        brain.tick(&mut mobs.mobs, 3250);
         assert!(!brain.agents[&12000].alive);
         let respawn = Position {
             x: home.x + 200,
@@ -2610,7 +2827,7 @@ mod tests {
         mob.hp = 100;
         mob.position = respawn;
         mob.damage_by.clear();
-        brain.tick(&mut mobs.mobs, 3000);
+        brain.tick(&mut mobs.mobs, 3500);
         assert_eq!(brain.agents[&12000].home, respawn);
         brain.take(1);
         let size = f32::from(mobs.mobs[&12000].definition.as_ref().unwrap().size);
@@ -2622,14 +2839,16 @@ mod tests {
             z: respawn.z + 4,
             ..respawn
         };
-        player.at = 3250;
+        player.at = 3750;
         brain.players.insert(1, player.clone());
         mobs.mobs
             .get_mut(&12000)
             .unwrap()
             .damage_by
             .insert(player.name.clone(), 1);
-        brain.tick(&mut mobs.mobs, 3250);
+        brain.tick(&mut mobs.mobs, 3750);
+        brain.players.get_mut(&1).unwrap().at = 4000;
+        brain.tick(&mut mobs.mobs, 4000);
         assert_eq!(mobs.mobs[&12000].position, respawn);
         assert_eq!(
             brain.take(1).len(),
@@ -2637,16 +2856,248 @@ mod tests {
             "the final rounded diagonal step must allow a strike"
         );
 
-        player.position.x += 1;
-        player.at = 4250;
+        // Beyond rounding tolerance and the chase-hit margin, a strike still
+        // requires chase movement.
+        player.position.x += 12;
+        player.at = 5250;
         brain.players.insert(1, player.clone());
-        brain.tick(&mut mobs.mobs, 4250);
+        brain.tick(&mut mobs.mobs, 5250);
         assert!(
             brain.take(1).is_empty(),
             "a player beyond rounding tolerance still requires chase movement"
         );
         brain.remove(1);
         assert!(!brain.players.contains_key(&1));
+    }
+    fn chase_fixture(
+        magic: u32,
+        catalog: Option<&skills::Catalog>,
+    ) -> Option<(super::super::World, Brain, Position)> {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return None;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        db.execute_batch(include_str!("npc_ai.sql")).unwrap();
+        // Run speed 4 m/s, attack range 5 m, delay 1000 ms, melee.
+        db.execute(
+            "INSERT INTO world_monster_ai VALUES(100,3,100,100,1000,1,4,5,20,30,100,0,?1,0,0,1,1000)",
+            [magic],
+        )
+        .unwrap();
+        let world = super::super::World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let mut brain = Brain::default();
+        brain.load(&db, catalog).unwrap();
+        let home = world.inner.lock().unwrap().mobs[&12000].position;
+        Some((world, brain, home))
+    }
+    /// Moves the lone target to `x` and runs one monster tick at `now`.
+    fn chase_tick(
+        brain: &mut Brain,
+        mobs: &mut HashMap<u16, Mob>,
+        target: &mut Player,
+        z_offset: u16,
+        x: u16,
+        now: u64,
+    ) -> Vec<Event> {
+        target.position.x = x;
+        let base = brain
+            .agents
+            .get(&12000)
+            .map_or(mobs[&12000].position.z, |a| a.home.z);
+        target.position.z = base + z_offset;
+        target.at = now;
+        brain.players.insert(1, target.clone());
+        brain.tick(mobs, now)
+    }
+    fn chase_target(home: Position, dx: u16) -> Player {
+        Player {
+            name: "Chase".into(),
+            nation: 1,
+            position: Position {
+                x: home.x + dx,
+                ..home
+            },
+            hp: 100,
+            invisible: false,
+            disguised: false,
+            is_admin: false,
+            stats: combat::Stats::default(),
+            at: 1000,
+        }
+    }
+    fn goal_of(brain: &Brain) -> Option<Position> {
+        brain.agents[&12000].leg.map(|leg| leg.goal)
+    }
+    #[test]
+    fn chase_steps_commit_to_a_leg_and_do_not_reaim_until_the_next_step() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 150);
+        let z = home.z;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1000);
+        // Reaction delay: no step before 250 ms after acquiring the target.
+        assert!(goal_of(&brain).is_none());
+        let events = chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1250);
+        assert_eq!(events[0].packet[0], 0x0b);
+        let goal = goal_of(&brain).expect("a step starts after the reaction");
+        let run_step = 4.0 * 1.5;
+        assert!(
+            distance(home, goal) <= run_step + 0.1,
+            "a step covers at most run speed * 1.5 s"
+        );
+        assert_eq!(goal.z, z, "the target was straight ahead at the snapshot");
+        // The target strafes sideways mid-step: the leg does not change.
+        let mut now = 1250;
+        while now < 2500 {
+            now += 250;
+            let events = chase_tick(&mut brain, mobs, &mut target, 120, home.x + 150, now);
+            assert!(
+                events.iter().all(|e| e.packet[0] != 0x0b),
+                "no new movement packet before the step ends"
+            );
+            assert_eq!(goal_of(&brain), Some(goal), "committed leg at {now}");
+            assert_eq!(mobs[&12000].position.z, z, "no sideways drift mid-step");
+        }
+        // The next step starts when the first one ends, aimed at the new position.
+        let events = chase_tick(&mut brain, mobs, &mut target, 120, home.x + 150, 2750);
+        assert_eq!(mobs[&12000].position.x, goal.x);
+        assert_eq!(mobs[&12000].position.z, z);
+        assert!(events.iter().any(|e| e.packet[0] == 0x0b));
+        let second = goal_of(&brain).expect("second step");
+        assert!(second.z > z, "second step re-aims at the strafed target");
+        assert!(distance(mobs[&12000].position, second) <= run_step + 0.1);
+    }
+    #[test]
+    fn monster_stands_still_after_a_swing_until_the_attack_delay_and_a_reaction_pass() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 10);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 10, 1000);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 10, 1250);
+        assert_eq!(brain.take(1).len(), 1, "first swing after the reaction");
+        // The target steps out of reach and the monster is damaged meanwhile.
+        mobs.get_mut(&12000)
+            .unwrap()
+            .damage_by
+            .insert(target.name.clone(), 5);
+        for now in [1500, 2000, 2249, 2250, 2499] {
+            let events = chase_tick(&mut brain, mobs, &mut target, 0, home.x + 100, now);
+            assert!(
+                events.iter().all(|e| e.packet[0] != 0x0b),
+                "frozen until the attack delay plus a reaction ({now})"
+            );
+            assert_eq!(mobs[&12000].position, home);
+        }
+        let events = chase_tick(&mut brain, mobs, &mut target, 0, home.x + 100, 2500);
+        assert!(events.iter().any(|e| e.packet[0] == 0x0b));
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 100, 2750);
+        assert!(mobs[&12000].position.x > home.x);
+    }
+    #[test]
+    fn stationary_target_in_reach_is_hit_once_per_attack_delay() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 10);
+        let mut swings = Vec::new();
+        for now in (1000..=6000).step_by(250) {
+            chase_tick(&mut brain, mobs, &mut target, 0, home.x + 10, now);
+            for _ in brain.take(1) {
+                swings.push(now);
+            }
+        }
+        assert_eq!(swings, [1250, 2250, 3250, 4250, 5250]);
+    }
+    #[test]
+    fn magic_modes_four_and_five_freeze_a_second_longer_after_an_instant_spell() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists()
+            || !game.join("Data/Skill_Magic_Main_us.tbl").exists()
+        {
+            return;
+        }
+        let catalog = skills::Catalog::load(&game).unwrap();
+        for mode in [4u8, 5] {
+            let Some((world, mut brain, home)) = chase_fixture(300123, Some(&catalog)) else {
+                return;
+            };
+            // Spells load only for prototypes with a casting mode, so attach it.
+            let rule = brain.rules.get_mut(&100).unwrap();
+            rule.mode = mode;
+            rule.magic = 300123;
+            brain
+                .spells
+                .insert(300123, npc_magic::Spell::resolve(&catalog, 300123).unwrap());
+            let mut inner = world.inner.lock().unwrap();
+            let mobs = &mut inner.mobs;
+            let mut target = chase_target(home, 10);
+            let (mut now, mut instants, mut melee) = (1000, 0, 0);
+            while now < 400_000 && (instants < 2 || melee < 2) {
+                let before = brain.agents.get(&12000).map_or(0, |a| a.next_attack);
+                chase_tick(&mut brain, mobs, &mut target, 0, home.x + 10, now);
+                brain.take(1);
+                let agent = &brain.agents[&12000];
+                if now > 1000 && agent.next_attack != before {
+                    // A melee swing waits the 1000 ms attack delay; an instant
+                    // spell adds one more second.
+                    let swing = agent.next_attack - now;
+                    assert!(matches!(swing, 1000 | 2000), "mode {mode} swing {swing}");
+                    assert_eq!(agent.move_at, agent.next_attack + REACTION_MS);
+                    if swing == 2000 {
+                        instants += 1;
+                    } else {
+                        melee += 1;
+                    }
+                }
+                now += 250;
+            }
+            assert!(
+                instants >= 2 && melee >= 2,
+                "mode {mode} saw both swings {instants} {melee} {now}"
+            );
+        }
+    }
+    #[test]
+    fn chase_hits_land_within_one_metre_of_reach_without_freezing_movement() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let size = f32::from(mobs[&12000].definition.as_ref().unwrap().size);
+        let reach = 1.0 + brain.rules[&100].bulk * size / 100.0;
+        let near = ((reach + CHASE_HIT_MARGIN_M) * 10.0).floor() as u16;
+        let far = ((reach + CHASE_HIT_MARGIN_M + 0.5) * 10.0).ceil() as u16;
+        let mut target = chase_target(home, near);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + near, 1000);
+        let events = chase_tick(&mut brain, mobs, &mut target, 0, home.x + near, 1250);
+        assert_eq!(brain.take(1).len(), 1, "swing at reach + 1 m while chasing");
+        assert!(
+            events.iter().any(|e| e.packet[0] == 0x0b),
+            "the chase hit does not stop the monster"
+        );
+        assert!(brain.agents[&12000].move_at <= 1250, "no freeze");
+        assert_eq!(brain.agents[&12000].next_attack, 2250);
+        // Beyond the margin there is no swing, only the approach.
+        let (world, mut brain, home) = chase_fixture(0, None).unwrap();
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, far);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + far, 1000);
+        let events = chase_tick(&mut brain, mobs, &mut target, 0, home.x + far, 1250);
+        assert!(brain.take(1).is_empty(), "no swing at reach + 1.5 m");
+        assert!(events.iter().any(|e| e.packet[0] == 0x0b));
     }
     #[test]
     fn engaged_group_monsters_call_same_family_idle_monsters_only() {

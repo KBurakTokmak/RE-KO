@@ -54,8 +54,37 @@ as actual instantaneous travel or dropping valid direction changes.
 AI uses imported aggression, damage, reach, speeds, search/leash and stand time.
 Act types1/2 remain passive until attacked. Damage contributors can trigger
 retaliation beyond the smaller proximity-search radius, subject to the source
-reaction guard. Fresh damage renews pursuit; escaping without attacking permits
-return. Threat reset is separate from XP/loot damage contribution history.
+reaction guard. Threat reset is separate from XP/loot damage contribution history.
+
+Chase pacing (`npc_ai.rs`; step cadence, post-swing wait and tracing attack follow
+known 1453 server behavior and [Open-KO](https://github.com/Open-KO) AIServer,
+the leash is an owner rule):
+
+- Chase is discrete: every 1500 ms (`CHASE_STEP_MS`) the monster snapshots the
+  target position and commits to a leg toward it, at most `run * 1.5` m (scaled
+  by speed percent and slow) and never past `reach`. One move packet is sent per
+  leg (speed = leg / 1.5 s, destination 1/0.85 ahead so the native client's
+  distance*0.85/1.5 rendering matches); the server position follows the fixed
+  goal and is not re-aimed until the next step, so strafing gains distance.
+- A swing or instant spell freezes movement until `next_attack` (attack delay,
+  +1000 ms for byMagicAttack 4/5 instant spells) plus a 250 ms reaction
+  (`REACTION_MS`); cast roots keep blocking and get the same post-freeze. A
+  250 ms reaction also precedes the first chase step after acquiring or switching
+  target and the first swing after arriving in reach. Damage taken never shortens
+  a wait. The known servers freeze for the whole attack delay with no range check.
+- Tracing attack: a melee monster (byDirectAttack 0, not move type 4) whose attack
+  is ready may swing while chasing when the target is within reach + 1.0 m
+  (`CHASE_HIT_MARGIN_M`, owner-chosen small margin). It sets the cooldown but
+  does not freeze movement.
+- Aggro and leash (owner rule): a monster keeps its target while that target has
+  damaged it (direct or damage over time, per player timestamp) and is within
+  30 m (`AGGRO_RANGE_M`); beyond 30 m the target must have damaged it within 10 s
+  (`AGGRO_DAMAGE_TIMEOUT_MS`), otherwise the monster resets home. The known
+  servers have no damage timer, so 10 s is an owner rule. A hard bound of 100 m
+  (`HARD_PURSUIT_M`, the old attacked-target range) still ends pursuit. Existing
+  aggro switching to a higher-threat attacker is unchanged. Targets that never
+  damaged the monster keep the search/tracing-range leash from the chase origin.
+  Guards, roaming, return-home and movement type 4 are unchanged.
 Native1453 NPC_MOVE dispatch006A7DD0 calls MoveTo00477F10. That method sets
 rendered speed to the distance to its destination times0.85/1.5, corroborating
 Open-KO PlayerNPC::MoveTo/Tick. Sending only each250ms simulated step as the
