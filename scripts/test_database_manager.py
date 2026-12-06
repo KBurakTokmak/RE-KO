@@ -509,7 +509,8 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(len(rows), 68)
             self.assertEqual(rows[379007000], '{"name": "edited"}')
             self.assertIn(910165000, rows)
-            # Kept on sale: prayers, class stones, coins, transformation scroll, enchant scrolls, arrows.
+            # Kept on sale: prayers, class stones, Silver bar, Transformation Gem, Firecracker, coins,
+            # transformation scroll, enchant scrolls, arrows.
             self.assertFalse({379001000, 379059000, 379067000, 379091000, 379094000, 379107000, 381001000, 389155000, 391010000} & set(rows))
 
     def test_orc_talisman_drop_migration_swaps_only_dusk_orc(self):

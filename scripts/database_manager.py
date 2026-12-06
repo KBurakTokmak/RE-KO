@@ -670,7 +670,7 @@ ORC_TALISMAN_DROP_TABLES = (1672,)
 
 
 def orc_talisman_drop(db, template):
-    """Swaps the unused Ork Talisman drop for the quest one (owner-edited rows are kept)."""
+    """Swaps the unused Ork Talisman drop for the quest one (rows whose item was changed are kept)."""
     marks = ",".join("?" * len(ORC_TALISMAN_DROP_TABLES))
     db.execute(f"UPDATE world_drop_rules SET item=379277000, chance=2500 WHERE item=910021000 AND slot>=2 AND drop_id IN ({marks})",
                ORC_TALISMAN_DROP_TABLES)
