@@ -80,8 +80,13 @@ the leash is an owner rule):
   chased 30 m (`CHASE_GIVE_UP_M`; search range + 2 m for monsters that search
   farther, so they reach a target they picked up) without being damaged. The count restarts at the
   monster's position whenever it takes damage (direct or over time) and when it
-  picks a target, so a player who keeps damaging it keeps the chase. There is no
-  distance-to-player cut-off. Known 1453 server behavior differs: a tracing
+  picks a target, so a player who keeps damaging it keeps the chase. A monster
+  that no player has hit during the chase gives up after 10 m instead
+  (`UNHIT_GIVE_UP_M`, owner rule), unless the target is still within the
+  monster's search range of its home or of where the chase started (a player
+  standing still is reached; a monster that gave up would only pick the target
+  again on the way back). Monsters recruited by a help call keep their own
+  pursuit rule, so a boss may turn back while its helpers keep chasing. There is no other distance-to-player cut-off. Known 1453 server behavior differs: a tracing
   monster drops its target and stands still (no walk home) once it is farther
   from where the chase started, or the target is farther from it, than its
   tracing range (if that player has damaged it) or its search range + 2 m
@@ -390,6 +395,10 @@ NPC service/anvil context to avoid changing icons owned by that window; moving
 away resumes it. The command and its status reply are private.
 
 The former opt-in command `cmd autoloot ranged` is an alias for `cmd autoloot on`.
+
+Owner drop-rate rule (migration 031): ordinary Kecoon drop tables drop the
+Kekuri Ring at 10/10000 (1 in 1000) instead of the source 200/10000 (2%); the
+Kekurikekukaka boss tables keep 7500/10000.
 
 Supplied AIServer/Npc.cpp GiveNpcHaveItem/ItemProdution and GameServer delivery
 handlers are the reference. Each death generates once; the largest credited

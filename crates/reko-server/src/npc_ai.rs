@@ -228,6 +228,10 @@ const CHASE_HIT_MARGIN_M: f32 = 1.0;
 /// gives up and returns home. Monsters that search farther use search + 2 m,
 /// or they would turn back before reaching a target they picked up and loop.
 const CHASE_GIVE_UP_M: f32 = 30.0;
+/// Owner rule: a monster no player has hit in this chase gives up after
+/// chasing 10 m, unless the target is still inside its search range from home
+/// or from where the chase started.
+const UNHIT_GIVE_UP_M: f32 = 10.0;
 /// Distance a help-call recruit pursues the called-on player.
 const ASSIST_PURSUIT_M: f32 = 100.0;
 /// Half a monster tick: timer jitter must not push a step into the next tick.
@@ -1272,10 +1276,22 @@ impl Brain {
                         // 30 m without being damaged. `chase_start` moves to
                         // the monster's position whenever it takes damage (or
                         // picks a target), so damage keeps the chase going.
+                        // A monster nobody has hit this chase gives up after
+                        // 10 m once the target is outside its search range
+                        // from home and from where the chase started (so a
+                        // roaming monster still reaches a player standing
+                        // still, and cannot loop on re-acquiring).
+                        let chased = distance(agent.chase_start, mob.position);
+                        let hit = mob.damage_by.iter().any(|(name, done)| {
+                            *done > agent.damage_floor.get(name).copied().unwrap_or(0)
+                        });
                         valid(p)
                             && (threat(p) > 0 || !p.disguised)
-                            && distance(agent.chase_start, mob.position)
-                                < CHASE_GIVE_UP_M.max(rule.search + 2.0)
+                            && chased < CHASE_GIVE_UP_M.max(rule.search + 2.0)
+                            && (hit
+                                || chased < UNHIT_GIVE_UP_M
+                                || distance(agent.home, p.position) <= rule.search
+                                || distance(agent.chase_start, p.position) <= rule.search)
                     }
                 });
                 if !keep {
@@ -3010,7 +3026,8 @@ mod tests {
         assert!(hit, "the monster reaches and attacks the target");
     }
     #[test]
-    fn proximity_aggro_ends_after_chasing_30_m() {
+    fn an_unhit_monster_gives_up_after_chasing_10_m() {
+        // Fixture search range is 20 m.
         let Some((world, mut brain, home)) = chase_fixture(0, None) else {
             return;
         };
@@ -3019,15 +3036,67 @@ mod tests {
         let mut target = chase_target(home, 150);
         chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1000);
         assert_eq!(brain.agents[&12000].target, Some(1), "proximity aggro");
-        // Chased 28 m from where it picked the target: still chasing.
+        // Chased 9 m, target fled out of the search range: still chasing.
+        brain.agents.get_mut(&12000).unwrap().leg = None;
+        mobs.get_mut(&12000).unwrap().position.x = home.x + 90;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 300, 1250);
+        assert_eq!(brain.agents[&12000].target, Some(1), "held after 9 m");
+        // 12 m while the target is still inside the search range from home:
+        // it would aggro again on the way back, so it keeps chasing.
+        brain.agents.get_mut(&12000).unwrap().leg = None;
+        mobs.get_mut(&12000).unwrap().position.x = home.x + 120;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 190, 1500);
+        assert_eq!(brain.agents[&12000].target, Some(1), "target near home");
+        // 12 m and the target is 30 m from home: never hit, so it gives up.
+        brain.agents.get_mut(&12000).unwrap().leg = None;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 300, 1750);
+        assert_eq!(
+            brain.agents[&12000].target, None,
+            "dropped after 10 m unhit"
+        );
+    }
+    #[test]
+    fn an_unhit_monster_reaches_a_still_target_it_spotted_while_roaming() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        // The monster roamed 8 m from home and spots a player 15 m further on.
+        mobs.get_mut(&12000).unwrap().position.x = home.x + 80;
+        let mut target = chase_target(home, 230);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 230, 1000);
+        assert_eq!(brain.agents[&12000].target, Some(1), "proximity aggro");
+        // 12 m later the player (23 m from home) has not moved: keep chasing.
+        brain.agents.get_mut(&12000).unwrap().leg = None;
+        mobs.get_mut(&12000).unwrap().position.x = home.x + 200;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 230, 1250);
+        assert_eq!(brain.agents[&12000].target, Some(1), "still target reached");
+    }
+    #[test]
+    fn a_monster_that_was_hit_keeps_the_30_m_leash() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 150);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1000);
+        assert_eq!(brain.agents[&12000].target, Some(1), "proximity aggro");
+        mobs.get_mut(&12000)
+            .unwrap()
+            .damage_by
+            .insert(target.name.clone(), 5);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1250);
+        // Chased 28 m since the hit with the target far away: still chasing.
         brain.agents.get_mut(&12000).unwrap().leg = None;
         mobs.get_mut(&12000).unwrap().position.x = home.x + 280;
-        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 430, 1250);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 430, 1500);
         assert_eq!(brain.agents[&12000].target, Some(1), "held after 28 m");
-        // 31 m without damage: it gives up even though the target is close.
+        // 31 m without new damage: it gives up.
         brain.agents.get_mut(&12000).unwrap().leg = None;
         mobs.get_mut(&12000).unwrap().position.x = home.x + 310;
-        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 360, 1500);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 460, 1750);
         assert_eq!(brain.agents[&12000].target, None, "dropped after 31 m");
     }
     #[test]

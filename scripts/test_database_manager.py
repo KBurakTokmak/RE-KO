@@ -499,6 +499,17 @@ class DatabaseTests(unittest.TestCase):
             rows = dict(db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='SHOP_MAX_GRADE'"))
             self.assertEqual(rows, {101: '{"max_grade": 3}', 201: '{"max_grade": 1}'})
 
+    def test_kecoon_kekuri_ring_migration_lowers_only_ordinary_kecoons(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+            db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [
+                (150, 4, 330310014, 200), (159, 4, 330310014, 200), (161, 3, 330310014, 7500),
+                (111, 3, 330310014, 7500), (152, 4, 330310014, 500), (150, 3, 379251000, 200)])
+            for _ in range(2):
+                manager.kecoon_kekuri_ring(db, None)
+            self.assertEqual(db.execute("SELECT drop_id,slot,chance FROM world_drop_rules ORDER BY drop_id,slot").fetchall(),
+                             [(111, 3, 7500), (150, 3, 200), (150, 4, 10), (152, 4, 500), (159, 4, 10), (161, 3, 7500)])
+
     def test_neutral_sources_rewrite_reference_paths_once(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")

@@ -609,6 +609,21 @@ def weapon_shop_grades(db, template):
                    (group, json.dumps({"max_grade": grade}, sort_keys=True)))
 
 
+# Owner rule: ordinary Kecoon drop tables (every Kecoon variant except the
+# Kekurikekukaka boss tables 111/116/117/161) drop the Kekuri Ring at 1 in 1000
+# instead of the source 200/10000 (2%). Only rows still at the source value change.
+KEKURI_RING = 330310014
+KECOON_DROP_TABLES = (100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 112, 113, 114, 115,
+                      150, 151, 152, 153, 154, 155, 156, 157, 158, 159)
+
+
+def kecoon_kekuri_ring(db, template):
+    """Lowers the Kekuri Ring chance of ordinary Kecoons (owner-edited rows are kept)."""
+    marks = ",".join("?" * len(KECOON_DROP_TABLES))
+    db.execute(f"UPDATE world_drop_rules SET chance=10 WHERE item=? AND chance=200 AND drop_id IN ({marks})",
+               (KEKURI_RING, *KECOON_DROP_TABLES))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -628,7 +643,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources),
               ('026-item-seal', item_seal), ('027-online-characters', online_characters),
               ('028-armour-shop-tiers', armour_shop_tiers),
-              ('029-clan-fund', clan_fund), ('030-weapon-shop-grades', weapon_shop_grades))
+              ('029-clan-fund', clan_fund), ('030-weapon-shop-grades', weapon_shop_grades),
+              ('031-kecoon-kekuri-ring', kecoon_kekuri_ring))
 
 
 def migrate_content(db, template=None):
