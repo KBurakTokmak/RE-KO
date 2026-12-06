@@ -1292,8 +1292,9 @@ impl Brain {
                                 && dist < ASSIST_PURSUIT_M
                         } else {
                             // Proximity aggro: the owner rule with no damage
-                            // to refresh it, so the chase ends at 30 m.
-                            valid(p) && !p.disguised && dist < AGGRO_RANGE_M
+                            // to refresh it, so the chase ends at 30 m (or just
+                            // past a wider search range, so pickup never drops).
+                            valid(p) && !p.disguised && dist < AGGRO_RANGE_M.max(rule.search + 2.0)
                         }
                     }
                 });
@@ -2995,6 +2996,34 @@ mod tests {
         assert_eq!(mobs[&12000].position.x, goal.x);
         assert!(events.iter().any(|e| e.packet[0] == 0x0b), "next step sent");
         assert_ne!(goal_of(&brain), Some(goal), "a new leg began");
+    }
+    #[test]
+    fn wide_search_monsters_keep_a_target_they_pick_up_beyond_30_m() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        db.execute_batch(include_str!("npc_ai.sql")).unwrap();
+        // Search range 50 m.
+        db.execute(
+            "INSERT INTO world_monster_ai VALUES(100,3,100,100,1000,1,4,5,50,60,100,0,0,0,0,1,1000)",
+            [],
+        )
+        .unwrap();
+        let world = super::super::World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let mut brain = Brain::default();
+        brain.load(&db, None).unwrap();
+        let home = world.inner.lock().unwrap().mobs[&12000].position;
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 400);
+        for now in [1000, 1250, 1500, 1750] {
+            chase_tick(&mut brain, mobs, &mut target, 0, home.x + 400, now);
+            assert_eq!(brain.agents[&12000].target, Some(1), "kept at {now}");
+        }
     }
     #[test]
     fn proximity_aggro_holds_within_30_m_and_ends_beyond_it() {
