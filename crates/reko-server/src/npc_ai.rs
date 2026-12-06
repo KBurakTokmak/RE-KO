@@ -226,13 +226,16 @@ const REACTION_MS: u64 = 250;
 /// A swing slightly outside melee reach while chasing (known 1453 server
 /// tracing attack); it sets the cooldown but never freezes movement.
 const CHASE_HIT_MARGIN_M: f32 = 1.0;
-/// Owner rule: a target this far away drops aggro once it stops damaging.
+/// Owner rule: a target this far away drops aggro once it stops damaging
+/// (proximity aggro, which no damage refreshes, ends here).
 const AGGRO_RANGE_M: f32 = 30.0;
 /// Owner rule: how long a far target keeps aggro after its last damage. The
 /// known 1453 server has no such timer.
 const AGGRO_DAMAGE_TIMEOUT_MS: u64 = 10_000;
-/// Hard bound on pursuit of a damaging target (the old attacked-target range).
-const HARD_PURSUIT_M: f32 = 100.0;
+/// Distance a help-call recruit pursues the called-on player.
+const ASSIST_PURSUIT_M: f32 = 100.0;
+/// Half a monster tick: timer jitter must not push a step into the next tick.
+const TICK_SLACK_MS: u64 = 125;
 /// A call for help from an engaged group monster or boss.
 struct Shout {
     from: u16,
@@ -1279,26 +1282,19 @@ impl Brain {
                             .hit_at
                             .get(&p.name)
                             .is_some_and(|t| now.saturating_sub(*t) < AGGRO_DAMAGE_TIMEOUT_MS);
-                        valid(p)
-                            && distance(agent.chase_start, mob.position) <= HARD_PURSUIT_M
-                            && dist < HARD_PURSUIT_M
-                            && (dist < AGGRO_RANGE_M || recent)
+                        valid(p) && (dist < AGGRO_RANGE_M || recent)
                     } else {
-                        let assisted = assisting == Some(id);
-                        let range = if assisted {
-                            rule.trace
+                        if assisting == Some(id) {
+                            // Recruited by a help call, possibly from beyond
+                            // 30 m: pursue within tracing range of the call.
+                            valid(p)
+                                && distance(agent.chase_start, mob.position) <= rule.trace
+                                && dist < ASSIST_PURSUIT_M
                         } else {
-                            rule.search + 2.0
-                        };
-                        valid(p)
-                            && (!p.disguised || assisted)
-                            && distance(agent.chase_start, mob.position) <= range
-                            && dist
-                                < if assisted {
-                                    100.0
-                                } else {
-                                    range.max(rule.range)
-                                }
+                            // Proximity aggro: the owner rule with no damage
+                            // to refresh it, so the chase ends at 30 m.
+                            valid(p) && !p.disguised && dist < AGGRO_RANGE_M
+                        }
                     }
                 });
                 if !keep {
@@ -1466,8 +1462,14 @@ impl Brain {
                 // Advance the committed chase leg: the monster walks toward the
                 // goal fixed when the step began, never re-aiming mid-step.
                 if let Some(leg) = agent.leg {
-                    let t =
-                        (now.saturating_sub(leg.started) as f32 / CHASE_STEP_MS as f32).min(1.0);
+                    let elapsed = now.saturating_sub(leg.started);
+                    // Ticks land a few ms late; a step within half a tick of
+                    // its end is finished rather than held for another tick.
+                    let t = if elapsed.saturating_add(TICK_SLACK_MS) >= CHASE_STEP_MS {
+                        1.0
+                    } else {
+                        elapsed as f32 / CHASE_STEP_MS as f32
+                    };
                     mob.position.x = (leg.from.0 + (f32::from(leg.goal.x) - leg.from.0) * t)
                         .round()
                         .clamp(0.0, 65535.0) as u16;
@@ -1590,7 +1592,7 @@ impl Brain {
                     && agent.leg.is_none()
                     && now >= agent.act_at
                     && now >= agent.move_at
-                    && now >= agent.step_end
+                    && now.saturating_add(TICK_SLACK_MS) >= agent.step_end
                 {
                     // New step: snapshot the target and commit to a goal.
                     let from = (f32::from(mob.position.x), f32::from(mob.position.z));
@@ -2972,6 +2974,45 @@ mod tests {
         let second = goal_of(&brain).expect("second step");
         assert!(second.z > z, "second step re-aims at the strafed target");
         assert!(distance(mobs[&12000].position, second) <= run_step + 0.1);
+    }
+    #[test]
+    fn a_late_tick_does_not_delay_the_next_chase_step() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 150);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1000);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1250);
+        let goal = goal_of(&brain).expect("first step");
+        for now in [1500, 1750, 2000, 2250, 2500] {
+            chase_tick(&mut brain, mobs, &mut target, 120, home.x + 150, now);
+        }
+        // The sixth tick lands 1 ms short of the step's end (timer jitter):
+        // the step still finishes and the next one starts on this tick.
+        let events = chase_tick(&mut brain, mobs, &mut target, 120, home.x + 150, 2749);
+        assert_eq!(mobs[&12000].position.x, goal.x);
+        assert!(events.iter().any(|e| e.packet[0] == 0x0b), "next step sent");
+        assert_ne!(goal_of(&brain), Some(goal), "a new leg began");
+    }
+    #[test]
+    fn proximity_aggro_holds_within_30_m_and_ends_beyond_it() {
+        let Some((world, mut brain, home)) = chase_fixture(0, None) else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 150);
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1000);
+        assert_eq!(brain.agents[&12000].target, Some(1), "proximity aggro");
+        // Past the search range but within 30 m of the monster: still chased.
+        let at = mobs[&12000].position.x;
+        chase_tick(&mut brain, mobs, &mut target, 0, at + 280, 1250);
+        assert_eq!(brain.agents[&12000].target, Some(1), "held at 28 m");
+        let at = mobs[&12000].position.x;
+        chase_tick(&mut brain, mobs, &mut target, 0, at + 310, 1500);
+        assert_eq!(brain.agents[&12000].target, None, "dropped at 31 m");
     }
     #[test]
     fn monster_stands_still_after_a_swing_until_the_attack_delay_and_a_reaction_pass() {

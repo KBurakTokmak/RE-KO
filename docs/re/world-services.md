@@ -80,11 +80,14 @@ the leash is an owner rule):
   damaged it (direct or damage over time, per player timestamp) and is within
   30 m (`AGGRO_RANGE_M`); beyond 30 m the target must have damaged it within 10 s
   (`AGGRO_DAMAGE_TIMEOUT_MS`), otherwise the monster resets home. The known
-  servers have no damage timer, so 10 s is an owner rule. A hard bound of 100 m
-  (`HARD_PURSUIT_M`, the old attacked-target range) still ends pursuit. Existing
-  aggro switching to a higher-threat attacker is unchanged. Targets that never
-  damaged the monster keep the search/tracing-range leash from the chase origin.
+  servers have no damage timer, so 10 s is an owner rule. There is no other
+  distance cut-off. Proximity aggro (the target never damaged it) ends at 30 m.
+  Help-call recruits pursue within the monster's tracing range of the call and
+  100 m of the player (`ASSIST_PURSUIT_M`), since they may be called from beyond
+  30 m. Existing aggro switching to a higher-threat attacker is unchanged.
   Guards, roaming, return-home and movement type 4 are unchanged.
+- Ticks land a few ms late; a step within 125 ms (`TICK_SLACK_MS`) of its end
+  counts as finished so the next step is not held a whole tick (rubber-banding).
 Native1453 NPC_MOVE dispatch006A7DD0 calls MoveTo00477F10. That method sets
 rendered speed to the distance to its destination times0.85/1.5, corroborating
 Open-KO PlayerNPC::MoveTo/Tick. Sending only each250ms simulated step as the
