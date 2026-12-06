@@ -28,19 +28,22 @@ pub const DEFAULT_GAME_PORT: u16 = crate::DEFAULT_GAME_PORT;
 pub const PASSWORD_MAX: usize = 28;
 
 /// Equipment slot names, indexed like `character_equipment.equipment_slot`.
+/// The index order is the native inventory panel read row by row, three per
+/// row; "left"/"right" name the screen side (index 0 is the character's right
+/// earring, drawn on the left). Slot 5 (shoulder) takes no 1453 item.
 pub const EQUIPMENT_SLOTS: [&str; 14] = [
-    "Right earring",
+    "Earring (left)",
     "Helmet",
-    "Left earring",
+    "Earring (right)",
     "Necklace",
-    "Chest (pauldron)",
-    "Shoulder (unused)",
-    "Right hand",
+    "Pauldron",
+    "Shoulder",
+    "Main hand",
     "Belt",
-    "Left hand",
-    "Right ring",
-    "Lower body",
-    "Left ring",
+    "Off hand",
+    "Ring (left)",
+    "Pads",
+    "Ring (right)",
     "Gloves",
     "Boots",
 ];
@@ -89,7 +92,7 @@ pub fn slot_label(slot: i32) -> &'static str {
         2 => "Left hand",
         3 => "Two-handed",
         4 => "Bow (two-handed)",
-        5 => "Chest (pauldron)",
+        5 => "Pauldron",
         6 => "Lower body",
         7 => "Helmet",
         8 => "Gloves",

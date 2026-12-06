@@ -25,8 +25,8 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
 - **Overview** edits level, experience, Noah, national points, base stats, free stat points, skill
   points per tree, HP/MP and position (with "move to home town").
 - **Equipment, Bag, Inn, Costumes** show every slot with the item's display name, upgrade level,
-  count, durability and a sealed marker. Equipment slot 5 (shoulder) is hidden unless filled: no 1453
-  item is worn there; chest armour ("pauldron") is slot 4. Click a slot to change the upgrade level
+  count, durability and a sealed marker. Equipment is laid out like the in-game inventory panel
+  (left/right as seen on screen); the shoulder slot takes no 1453 item. Click a slot to change the upgrade level
   (for example `Dark Vane(+7)` to `Dark Vane(+10)`), count, durability and seal flag, replace
   the item through the item picker, clear it, move it, or swap it with an occupied slot. The inn is shared
   by every character of the account.
