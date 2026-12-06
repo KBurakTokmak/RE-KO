@@ -38,7 +38,7 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
         )
         .unwrap();
         db.execute(
-            "INSERT INTO character_equipment VALUES ('mage',0,6,180110001,4000)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('mage',0,6,180110001,4000)",
             [],
         )
         .unwrap();
@@ -295,12 +295,12 @@ async fn mage_projectiles_areas_dots_staff_buffs_and_payment_are_authoritative()
         let db = lobby.db.lock().unwrap();
         skills::save(&db, "mage", 0, &session.skills).unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES ('mage',0,20,389020000,1,2)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('mage',0,20,389020000,1,2)",
             [],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES ('mage',0,21,389014000,1,1)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('mage',0,21,389014000,1,1)",
             [],
         )
         .unwrap();

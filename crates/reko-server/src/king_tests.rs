@@ -312,7 +312,7 @@ fn scepter_is_given_once_to_the_king_and_needs_room() {
             .unwrap();
         for i in 0..28 {
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',?1,?2,110110001,100,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',?1,?2,110110001,100,1)",
                 rusqlite::params![slot, i],
             )
             .unwrap();

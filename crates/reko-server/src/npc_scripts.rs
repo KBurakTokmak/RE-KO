@@ -1593,14 +1593,15 @@ fn execute(
         )?;
         if item.id != 0 {
             tx.execute(
-                "INSERT INTO character_inventory VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 params![
                     account,
                     s.character.slot,
                     i,
                     item.id,
                     item.durability,
-                    item.count
+                    item.count,
+                    item.flag
                 ],
             )?;
         }
@@ -2188,7 +2189,7 @@ mod tests {
                 .unwrap();
             for (slot, id, count) in [(0, 910138000, 3), (1, 910135000, 1), (2, 391010000, 99)] {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES('test',0,?1,?2,1,?3)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,?2,1,?3)",
                     params![slot, id, count],
                 )
                 .unwrap();
@@ -2796,7 +2797,7 @@ mod tests {
             db.execute("INSERT INTO character_quests VALUES('test',0,102,1)", [])
                 .unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES('test',0,0,391010000,0,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,391010000,0,1)",
                 [],
             )
             .unwrap();

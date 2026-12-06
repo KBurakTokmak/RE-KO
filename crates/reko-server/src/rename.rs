@@ -229,7 +229,7 @@ mod tests {
         .unwrap();
         if count > 0 {
             db.execute(
-                "INSERT INTO character_inventory VALUES('test',0,0,?1,1,?2)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,1,?2)",
                 params![SCROLL_OF_IDENTITY, count],
             )
             .unwrap();

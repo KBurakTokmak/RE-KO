@@ -57,7 +57,7 @@ fn item(lobby: &Lobby, s: &mut Session, id: u32, count: u16) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO character_inventory VALUES('test',0,0,?1,1,?2)",
+        "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,1,?2)",
         params![id, count],
     )
     .unwrap();
@@ -83,7 +83,7 @@ async fn captured_fragment_request_uses_its_selected_slot_and_rejects_malformed_
         let db = lobby.db.lock().unwrap();
         db.execute("UPDATE character_inventory SET inventory_slot=5 WHERE account='test' AND slot=0 AND inventory_slot=0",[]).unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES('test',0,0,389160000,1,3)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,389160000,1,3)",
             [],
         )
         .unwrap();
@@ -204,13 +204,13 @@ fn fragment_rewards_prefer_existing_stacks_before_empty_slots_and_respect_stack_
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES('test',0,10,?1,123,?2)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,10,?1,123,?2)",
                 params![reward, existing],
             )
             .unwrap();
             if earlier_full {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES('test',0,2,?1,123,9999)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,2,?1,123,9999)",
                     [reward],
                 )
                 .unwrap();
@@ -241,7 +241,7 @@ fn fragment_rewards_prefer_existing_stacks_before_empty_slots_and_respect_stack_
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO character_inventory VALUES('test',0,10,?1,123,1)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,10,?1,123,1)",
             [reward],
         )
         .unwrap();
@@ -351,7 +351,7 @@ fn fragment_exchange_rejects_full_bags_foreign_npcs_distance_and_database_failur
         let db = lobby.db.lock().unwrap();
         for index in 1..28 {
             db.execute(
-                "INSERT INTO character_inventory VALUES('test',0,?1,111210001,1000,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,111210001,1000,1)",
                 [index],
             )
             .unwrap();
@@ -415,7 +415,7 @@ async fn all_eight_valkyrie_choices_use_english_native_menus_and_one_owned_certi
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO character_inventory VALUES('test',0,?1,111210001,1000,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,111210001,1000,1)",
                 [index],
             )
             .unwrap();
@@ -484,7 +484,7 @@ async fn special_item_exchange_has_no_1453_data_and_forged_requests_change_nothi
         .unwrap();
         for slot in 0..5 {
             db.execute(
-                "INSERT INTO character_inventory VALUES('test',0,?1,389160000,1,5)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,389160000,1,5)",
                 [slot],
             )
             .unwrap();

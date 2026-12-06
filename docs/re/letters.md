@@ -44,4 +44,4 @@ refused. A non-stacking item is never split. Overweight is never allowed. Whethe
 list is an in-game check. Recipient deletion removes the mailbox;
 sender deletion clears the return address; rename updates the sender name.
 Only the acting player's own save and session change, so nothing needs the remote
-refresh flags. Not covered: premium 20-letter mailbox, item flags (sealed/rented).
+refresh flags. Sealed items cannot be attached ([sealing](world-services.md#item-sealing-0x5b-08)). Not covered: premium 20-letter mailbox, rented items.

@@ -298,7 +298,35 @@ reagent multisets, item classes and valid original-client result items. Preview
 consumes nothing; failure burns the origin. Reverse Scroll conversion uses source
 recipes plus the owner-requested plain-weapon compatibility rule. Accessory
 compounding is described in [rates](upgrade-rates.md#accessory-compounding);
-sealing and remaining specialist branches are separate. See [rates](upgrade-rates.md).
+remaining specialist branches are separate. See [rates](upgrade-rates.md).
+
+### Item sealing (`0x5B 08`)
+
+Request: `5B 08 type i16(-1) item:u32 bag_pos:u8 len:u16 password` (type 1 seal,
+2 unseal, 3 Krowaz bind). Reply: `5B 08 type result` plus `item:u32 pos:u8` on
+success and on a wrong password (result 1 ok, 2 failed, 3 not enough Noah, 4
+invalid code). Known 1453 server behavior: the flag byte of the native item record
+is 4 for a sealed item (MYINFO bag/equipment records, bag refresh `0x3D`, inn
+list); it is a per-item column (`flag`) on `character_inventory`,
+`character_equipment` and `account_storage`, so it follows an item between bag,
+equipment and inn.
+
+Rules: bag positions 0..27 only; the item must match the request; an already
+sealed item cannot be sealed again, only sealed items unseal; password 1..8 bytes;
+sealing costs 1,000,000 Noah (wallet packet sent), unsealing is free; the check
+and the write are one transaction, so a replay is refused without a second charge.
+The known 1453 server compares the code with a pre-set account seal password; RE-KO
+has no way to set one, so (owner decision) the first successful seal of an account
+stores its password (Argon2id, `account_seal_passwords`) and later seals/unseals
+must give the same one. Krowaz binding is answered "Seal Failed" (no client data).
+
+Blocked for sealed items (known 1453 behavior): trade offers, NPC sale, selling
+stall listing, letter attachments, anvil upgrade origin, and item destroy/drop
+(`0x3F`); stacks never merge into or out of a sealed stack (purchase, loot, mail
+claim, inn). Inn deposit/withdrawal and equipping are allowed and keep the flag.
+Not verified against the native client: the exact success handling of the window
+and the sealed-item tooltip; the client's password field may accept more than 8
+characters, which the server refuses with result 4.
 
 ## Loot
 

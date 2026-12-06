@@ -823,7 +823,7 @@ mod tests {
             .unwrap();
         }
         db.execute(
-            "INSERT INTO character_inventory VALUES('MageFixture',0,20,379061000,1,20)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('MageFixture',0,20,379061000,1,20)",
             [],
         )
         .unwrap();

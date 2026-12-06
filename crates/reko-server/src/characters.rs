@@ -577,21 +577,25 @@ mod tests {
         let character = Character::parse(&captured()).unwrap();
         let mut items = [crate::starter::Item::default(); 14];
         items[6] = crate::starter::Item {
+            flag: 0,
             id: 110110001,
             durability: 4000,
             count: 1,
         };
         items[10] = crate::starter::Item {
+            flag: 0,
             id: 206002001,
             durability: 2000,
             count: 1,
         };
         items[11] = crate::starter::Item {
+            flag: 0,
             id: 330110002,
             durability: 1,
             count: 1,
         };
         items[8] = crate::starter::Item {
+            flag: 0,
             id: 170150001,
             durability: 5000,
             count: 1,

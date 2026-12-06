@@ -239,7 +239,7 @@ impl Harness {
         for (i, entry) in bag.bag.iter().enumerate() {
             if entry.id != 0 {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES ('test',0,?1,?2,?3,?4)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,?1,?2,?3,?4)",
                     params![i, entry.id, entry.durability, entry.count],
                 )?;
             }
@@ -1035,7 +1035,7 @@ async fn full_or_heavy_bag_refuses_quest_items_atomically_with_a_bag_message() {
         let db = h.db();
         for pos in 0..28 {
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,?1,110110001,4000,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,?1,110110001,4000,1)",
                 [pos],
             )
             .unwrap();

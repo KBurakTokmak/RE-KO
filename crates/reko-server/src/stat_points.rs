@@ -563,7 +563,7 @@ mod tests {
             reset_fee(40) - 1
         );
         db.execute(
-            "INSERT INTO character_equipment VALUES (?1,0,6,120050001,100)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES (?1,0,6,120050001,100)",
             [account],
         )
         .unwrap();

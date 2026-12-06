@@ -295,9 +295,9 @@ pub(crate) fn write_bag(
             )?;
         } else {
             tx.execute(
-                "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-                params![account, slot, index, new.id, new.durability, new.count],
+                "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![account, slot, index, new.id, new.durability, new.count, new.flag],
             )?;
         }
     }
@@ -369,10 +369,9 @@ fn place(
     let mut left = u32::from(item.count).min(room);
     let mut placed = 0u32;
     {
-        for held in bag
-            .iter_mut()
-            .filter(|i| i.id == item.id && i.durability == item.durability && i.count < limit)
-        {
+        for held in bag.iter_mut().filter(|i| {
+            i.id == item.id && i.durability == item.durability && i.count < limit && !i.sealed()
+        }) {
             let add = left.min(u32::from(limit - held.count));
             held.count += add as u16;
             left -= add;
@@ -414,6 +413,7 @@ fn take(
             |r| {
                 Ok((
                     starter::Item {
+                        flag: 0,
                         id: r.get(0)?,
                         count: r.get(1)?,
                         durability: r.get(2)?,
@@ -595,7 +595,8 @@ fn send(lobby: &Lobby, account: &str, session: &mut Session, rest: &[u8]) -> (u8
             let Some(held) = bag.get_mut(usize::from(m.slot)).filter(|i| i.id == m.item) else {
                 return Ok(Err(FAILED));
             };
-            if m.item >= ITEM_GOLD || trade::tradable(catalog, m.item).is_err() {
+            // Known 1453 behavior: sealed items cannot be mailed.
+            if m.item >= ITEM_GOLD || held.sealed() || trade::tradable(catalog, m.item).is_err() {
                 return Ok(Err(UNTRADEABLE));
             }
             attached = std::mem::take(held);

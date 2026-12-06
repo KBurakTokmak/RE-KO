@@ -21,7 +21,7 @@ fn setup() -> Option<(Lobby, Session)> {
             .unwrap();
         }
         db.execute(
-            "INSERT INTO character_inventory VALUES('test',0,0,381001000,1,2)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,381001000,1,2)",
             [],
         )
         .unwrap();

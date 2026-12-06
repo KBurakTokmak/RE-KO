@@ -234,6 +234,8 @@ fn add(
                 .any(|line| line.source == usize::from(source)),
         "Invalid or occupied merchant slot."
     );
+    // Known 1453 behavior: sealed items cannot be put on sale in a stall.
+    anyhow::ensure!(!original.sealed(), "Sealed items cannot be sold.");
     let stackable = trade::tradable(catalog, item)?;
     anyhow::ensure!(
         original.id == item
@@ -316,17 +318,18 @@ fn save_slot(db: &Connection, player: &Player, slot: usize, item: Item) -> rusql
         )?;
     } else {
         db.execute(
-            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count)
-             VALUES (?1,?2,?3,?4,?5,?6)
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(account,slot,inventory_slot) DO UPDATE
-             SET item_id=excluded.item_id,durability=excluded.durability,count=excluded.count",
+             SET item_id=excluded.item_id,durability=excluded.durability,count=excluded.count,flag=excluded.flag",
             params![
                 account,
                 character,
                 slot,
                 item.id,
                 item.durability,
-                item.count
+                item.count,
+                item.flag
             ],
         )?;
     }
@@ -372,7 +375,10 @@ fn buy(
     let stack = trade::tradable(catalog, item)?;
     anyhow::ensure!(
         previous.id == 0
-            || stack && previous.id == item && previous.durability == listing.original.durability,
+            || stack
+                && previous.id == item
+                && previous.durability == listing.original.durability
+                && !previous.sealed(),
         "The destination slot is occupied."
     );
     let total = previous

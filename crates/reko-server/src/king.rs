@@ -960,6 +960,7 @@ fn scepter(lobby: &Lobby, db: &Connection, account: &str, s: &mut Session) -> Ve
             return Ok(Err(-2));
         };
         bag[free] = starter::Item {
+            flag: 0,
             id: KING_SCEPTER,
             durability,
             count: 1,

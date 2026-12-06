@@ -124,7 +124,8 @@ pub(crate) async fn auto_tick(
     }
 }
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("world_services.sql"))
+    db.execute_batch(include_str!("world_services.sql"))?;
+    crate::starter::ensure_flag_columns(db)
 }
 struct Bundle {
     owners: Vec<String>,
@@ -542,12 +543,16 @@ fn pickup(
         let pos = bag
             .iter()
             .position(|i| {
-                stackable && i.id == item && u32::from(i.count) + u32::from(count) <= 9999
+                stackable
+                    && i.id == item
+                    && !i.sealed()
+                    && u32::from(i.count) + u32::from(count) <= 9999
             })
             .or_else(|| bag.iter().position(|i| i.id == 0))
             .ok_or_else(|| anyhow::anyhow!("inventory full"))?;
         if bag[pos].id == 0 {
             bag[pos] = starter::Item {
+                flag: 0,
                 id: item,
                 count: 0,
                 durability: (combat::integer(base, 19) + combat::integer(extension, 12))
@@ -929,7 +934,7 @@ mod tests {
             db.execute("DELETE FROM character_inventory", []).unwrap();
             for pos in 0..28 {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES('test',0,?1,110110001,4000,1)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,110110001,4000,1)",
                     [pos],
                 )
                 .unwrap();
@@ -1202,11 +1207,13 @@ mod tests {
         };
         s.costumes = [
             starter::Item {
+                flag: 0,
                 id: 508013321,
                 durability: 3000,
                 count: 1,
             },
             starter::Item {
+                flag: 0,
                 id: 508011444,
                 durability: 3000,
                 count: 1,
@@ -1340,7 +1347,7 @@ mod tests {
             let db = lobby.db.lock().unwrap();
             for pos in 0..28 {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES ('test',0,?1,110110001,4000,1)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,?1,110110001,4000,1)",
                     [pos],
                 )
                 .unwrap();

@@ -40,11 +40,11 @@ async fn warrior_combat_recovery_buffs_and_shared_admin_authorization() {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO character_equipment VALUES ('testing',0,6,120150001,5000)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('testing',0,6,120150001,5000)",
             [],
         )
         .unwrap();
-        db.execute("INSERT INTO character_inventory VALUES ('testing',0,0,379063000,1,1),('testing',0,1,379059000,1,5)",[]).unwrap();
+        db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('testing',0,0,379063000,1,1),('testing',0,1,379059000,1,5)",[]).unwrap();
         for quest in [51, 510, 511] {
             db.execute(
                 "INSERT INTO character_quests VALUES ('testing',0,?1,2)",
@@ -250,7 +250,7 @@ async fn warrior_combat_recovery_buffs_and_shared_admin_authorization() {
         let db = lobby.db.lock().unwrap();
         skills::save(&db, "testing", 0, &s.skills).unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES ('testing',0,20,389014000,1,2)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('testing',0,20,389014000,1,2)",
             [],
         )
         .unwrap();

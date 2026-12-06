@@ -36,8 +36,8 @@ fn account(lobby: &crate::lobby::Lobby, name: &str, password: &str, slots: &[(u8
         );
         for sql in [
             "INSERT INTO character_wallets VALUES(?1,?2,500)",
-            "INSERT INTO character_inventory VALUES(?1,?2,0,379006000,1,10)",
-            "INSERT INTO character_equipment VALUES(?1,?2,6,110110001,100)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES(?1,?2,0,379006000,1,10)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES(?1,?2,6,110110001,100)",
             "INSERT INTO character_death_experience VALUES(?1,?2,10)",
             "INSERT INTO character_binds VALUES(?1,?2,1,101)",
         ] {

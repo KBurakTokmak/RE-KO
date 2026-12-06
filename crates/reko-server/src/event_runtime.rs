@@ -1506,7 +1506,7 @@ pub(crate) fn deliver(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::
         if *item == before[index] {
             continue;
         }
-        tx.execute("INSERT INTO character_inventory VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,slot,inventory_slot) DO UPDATE SET item_id=excluded.item_id,durability=excluded.durability,count=excluded.count", params![account, slot, index, item.id, item.durability, item.count])?;
+        tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,slot,inventory_slot) DO UPDATE SET item_id=excluded.item_id,durability=excluded.durability,count=excluded.count", params![account, slot, index, item.id, item.durability, item.count])?;
     }
     if coins != coins_before {
         tx.execute(

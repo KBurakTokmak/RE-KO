@@ -142,6 +142,7 @@ mod tests {
         let empty = [Item::default(); 14];
         let mut gear = empty;
         gear[9] = Item {
+            flag: 0,
             id: 330310001,
             durability: 0,
             count: 1,
@@ -200,6 +201,7 @@ mod tests {
         ] {
             let mut gear = [Item::default(); 14];
             gear[if id / 1000000 == 170 { 8 } else { 6 }] = Item {
+                flag: 0,
                 id,
                 durability: 100,
                 count: 1,
@@ -233,6 +235,7 @@ mod tests {
             points: [0; 9],
         };
         let piece = |id| Item {
+            flag: 0,
             id,
             durability: 100,
             count: 1,
@@ -304,6 +307,7 @@ mod tests {
         };
         let mut gear = [Item::default(); 14];
         gear[6] = Item {
+            flag: 0,
             id: 110110001,
             durability: 4000,
             count: 1,
@@ -329,6 +333,7 @@ mod tests {
             points: [0; 9],
         };
         gear[9] = Item {
+            flag: 0,
             id: 330310014,
             durability: 1,
             count: 1,

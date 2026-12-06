@@ -600,11 +600,13 @@ mod tests {
         s.progress.level = 60;
         s.costumes = [
             crate::starter::Item {
+                flag: 0,
                 id: 508013320,
                 durability: 3000,
                 count: 1,
             },
             crate::starter::Item {
+                flag: 0,
                 id: 508011443,
                 durability: 3000,
                 count: 1,

@@ -154,7 +154,7 @@ impl Fixture {
             })
             .unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES ('test',0,?1,?2,0,?3)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,?1,?2,0,?3)",
             params![slot, item, count],
         )
         .unwrap();

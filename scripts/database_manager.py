@@ -549,6 +549,16 @@ def neutral_sources(db, template):
                 break
 
 
+def item_seal(db, template):
+    """Adds the per-item flag byte (4 = sealed) to saved bags, equipment and the inn, and the
+    account seal password table. Player tables are skipped when a save has none (idempotent)."""
+    db.execute("CREATE TABLE IF NOT EXISTS account_seal_passwords (account TEXT PRIMARY KEY COLLATE NOCASE, password_hash TEXT NOT NULL)")
+    for table in ("character_inventory", "character_equipment", "account_storage"):
+        columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        if columns and "flag" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN flag INTEGER NOT NULL DEFAULT 0")
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -565,7 +575,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('020-border-defence-monument-hp-2x', border_defence_monument_hp_2x),
               ('021-patrol-routes', patrol_routes),
               ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters),
-              ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources))
+              ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources),
+              ('026-item-seal', item_seal))
 
 
 def migrate_content(db, template=None):

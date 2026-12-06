@@ -76,7 +76,7 @@ fn key(lobby: &Lobby, account: &str, id: u32, count: u16) {
     .unwrap();
     if count > 0 {
         db.execute(
-            "INSERT INTO character_inventory VALUES(?1,0,0,?2,1,?3)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES(?1,0,0,?2,1,?3)",
             params![account, id, count],
         )
         .unwrap();

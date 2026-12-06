@@ -308,7 +308,7 @@ fn attachments_move_in_one_transaction_and_are_claimed_once() {
             .lock()
             .unwrap()
             .execute(
-                "INSERT OR REPLACE INTO character_inventory VALUES (?1,0,?2,?3,100,?4)",
+                "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,0,?2,?3,100,?4)",
                 params![account, slot, id, count],
             )
             .unwrap();
@@ -316,11 +316,13 @@ fn attachments_move_in_one_transaction_and_are_claimed_once() {
     put("test", 3, stack, 7);
     put("test", 4, bound, 1);
     a.inventory[3] = starter::Item {
+        flag: 0,
         id: stack,
         durability: 100,
         count: 7,
     };
     a.inventory[4] = starter::Item {
+        flag: 0,
         id: bound,
         durability: 100,
         count: 1,
@@ -350,6 +352,40 @@ fn attachments_move_in_one_transaction_and_are_claimed_once() {
         UNTRADEABLE
     );
     assert_eq!(a.coins, 1_000_000);
+    // A sealed item cannot be mailed; unsealing it makes the same mail work.
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE character_inventory SET flag=4 WHERE account='test' AND inventory_slot=3",
+            [],
+        )
+        .unwrap();
+    a.inventory[3].flag = starter::FLAG_SEALED;
+    assert_eq!(
+        code(
+            &go(
+                &mut a,
+                "test",
+                mail("MailPeer", "s", "t", Some((stack, 3, 0)))
+            ),
+            SEND
+        ),
+        UNTRADEABLE
+    );
+    assert_eq!(a.coins, 1_000_000);
+    assert_eq!(a.inventory[3].id, stack);
+    lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE character_inventory SET flag=0 WHERE account='test' AND inventory_slot=3",
+            [],
+        )
+        .unwrap();
+    a.inventory[3].flag = 0;
     // Item plus coins: whole stack leaves the bag, postage 10000.
     let sent = go(
         &mut a,
@@ -384,6 +420,7 @@ fn attachments_move_in_one_transaction_and_are_claimed_once() {
     for slot in 0..28 {
         put("peer", slot, single, 1);
         b.inventory[slot] = starter::Item {
+            flag: 0,
             id: single,
             durability: 100,
             count: 1,
@@ -413,6 +450,7 @@ fn attachments_move_in_one_transaction_and_are_claimed_once() {
     assert_eq!(
         b.inventory[5],
         starter::Item {
+            flag: 0,
             id: stack,
             durability: 100,
             count: 7

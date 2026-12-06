@@ -9,6 +9,17 @@ pub(crate) struct Item {
     pub id: u32,
     pub durability: u16,
     pub count: u16,
+    /// Item type flag byte sent in native item records (0 none, 4 sealed).
+    pub flag: u8,
+}
+
+/// Native item flag of a sealed item (known 1453 `ITEM_FLAG_SEALED`).
+pub(crate) const FLAG_SEALED: u8 = 4;
+
+impl Item {
+    pub(crate) fn sealed(&self) -> bool {
+        self.id != 0 && self.flag == FLAG_SEALED
+    }
 }
 
 pub(crate) struct Catalog {
@@ -63,6 +74,7 @@ impl Catalog {
             items.insert(
                 id,
                 Item {
+                    flag: 0,
                     id: id + 1,
                     durability,
                     count: 1,
@@ -108,6 +120,7 @@ impl Catalog {
                 (
                     id,
                     Item {
+                        flag: 0,
                         id: id + 1,
                         durability,
                         count: 1,
@@ -154,12 +167,34 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     if !has_count {
         db.execute_batch("ALTER TABLE character_inventory ADD COLUMN count INTEGER NOT NULL DEFAULT 1 CHECK(count BETWEEN 1 AND 9999)")?;
     }
+    ensure_flag_columns(db)?;
+    Ok(())
+}
+
+/// Adds the per-item `flag` column (native item type flag: 4 = sealed) to the
+/// bag and equipment tables, and to the inn table when it exists (idempotent).
+pub(crate) fn ensure_flag_columns(db: &Connection) -> rusqlite::Result<()> {
+    for table in [
+        "character_inventory",
+        "character_equipment",
+        "account_storage",
+    ] {
+        let columns = db
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.is_empty() && !columns.iter().any(|name| name == "flag") {
+            db.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN flag INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
+    }
     Ok(())
 }
 
 pub(crate) fn inventory(db: &Connection, account: &str, slot: u8) -> rusqlite::Result<[Item; 28]> {
     let mut items = [Item::default(); 28];
-    let mut statement=db.prepare("SELECT inventory_slot,item_id,durability,count FROM character_inventory WHERE account=?1 AND slot=?2")?;
+    let mut statement=db.prepare("SELECT inventory_slot,item_id,durability,count,flag FROM character_inventory WHERE account=?1 AND slot=?2")?;
     for row in statement.query_map(params![account, slot], |row| {
         Ok((
             row.get::<_, usize>(0)?,
@@ -167,6 +202,7 @@ pub(crate) fn inventory(db: &Connection, account: &str, slot: u8) -> rusqlite::R
                 id: row.get(1)?,
                 durability: row.get(2)?,
                 count: row.get(3)?,
+                flag: row.get(4)?,
             },
         ))
     })? {
@@ -199,11 +235,12 @@ pub(crate) fn grant_missing(db: &mut Connection, catalog: &Catalog) -> anyhow::R
 
 pub(crate) fn equipment(db: &Connection, account: &str, slot: u8) -> rusqlite::Result<[Item; 14]> {
     let mut items = [Item::default(); 14];
-    let mut statement = db.prepare("SELECT equipment_slot,item_id,durability FROM character_equipment WHERE account=?1 AND slot=?2")?;
+    let mut statement = db.prepare("SELECT equipment_slot,item_id,durability,flag FROM character_equipment WHERE account=?1 AND slot=?2")?;
     for row in statement.query_map(params![account, slot], |row| {
         Ok((
             row.get::<_, usize>(0)?,
             Item {
+                flag: row.get(3)?,
                 id: row.get(1)?,
                 durability: row.get(2)?,
                 count: 1,

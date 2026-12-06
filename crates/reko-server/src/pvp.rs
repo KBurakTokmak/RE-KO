@@ -1716,7 +1716,7 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_equipment VALUES ('wd',0,1,?1,?2)",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('wd',0,1,?1,?2)",
                 params![cap, normal],
             )
             .unwrap();
@@ -1885,7 +1885,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO character_equipment VALUES ('armor',0,4,210001008,3500)",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('armor',0,4,210001008,3500)",
                 [],
             )
             .unwrap();
@@ -1906,10 +1906,10 @@ mod tests {
             .lock()
             .unwrap()
             .execute_batch(
-                "INSERT INTO character_equipment VALUES ('acid',0,4,210001008,3500);
-                 INSERT INTO character_equipment VALUES ('acid',0,1,210001008,500);
-                 INSERT INTO character_equipment VALUES ('acid',0,10,210001008,0);
-                 INSERT INTO character_equipment VALUES ('acid',0,6,110110001,900);",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('acid',0,4,210001008,3500);
+                 INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('acid',0,1,210001008,500);
+                 INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('acid',0,10,210001008,0);
+                 INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('acid',0,6,110110001,900);",
             )
             .unwrap();
         acid_armor(&lobby, defender.player_id, 2000);
@@ -2550,6 +2550,7 @@ mod tests {
             y: 0,
         };
         mage.equipment[6] = crate::starter::Item {
+            flag: 0,
             id: 189101308,
             durability: 13500,
             count: 1,

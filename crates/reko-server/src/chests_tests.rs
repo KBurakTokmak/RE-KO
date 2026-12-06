@@ -108,7 +108,7 @@ fn put(l: &Lobby, slot: usize, item: u32, count: u16) {
     l.db.lock()
         .unwrap()
         .execute(
-            "INSERT OR REPLACE INTO character_inventory VALUES('test',0,?1,?2,1,?3)",
+            "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,?2,1,?3)",
             params![slot, item, count],
         )
         .unwrap();

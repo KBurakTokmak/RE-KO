@@ -75,6 +75,7 @@ fn give(
     let item = &mut bag[slot];
     if item.id == 0 {
         *item = starter::Item {
+            flag: 0,
             id,
             durability: (combat::integer(row, 19) + combat::integer(ext, 12)).clamp(0, 65535)
                 as u16,
@@ -158,7 +159,7 @@ fn attempt(
         "Reward exceeds your weight limit"
     );
     let item = bag[destination];
-    tx.execute("INSERT INTO character_inventory VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,slot,inventory_slot) DO UPDATE SET item_id=excluded.item_id,durability=excluded.durability,count=excluded.count",rusqlite::params![account,s.character.slot,destination,item.id,item.durability,item.count])?;
+    tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(account,slot,inventory_slot) DO UPDATE SET item_id=excluded.item_id,durability=excluded.durability,count=excluded.count",rusqlite::params![account,s.character.slot,destination,item.id,item.durability,item.count])?;
     let class: u8 = tx
         .query_row(
             "SELECT item_class FROM world_upgrade_item_types WHERE item_id=?1",

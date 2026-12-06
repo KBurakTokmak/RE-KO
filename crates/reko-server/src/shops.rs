@@ -391,7 +391,7 @@ pub(crate) fn trade(
                 "item not sold here"
             );
             anyhow::ensure!(
-                bag[pos].id == 0 || (stackable && bag[pos].id == id),
+                bag[pos].id == 0 || (stackable && bag[pos].id == id && !bag[pos].sealed()),
                 "inventory slot occupied"
             );
             let count = bag[pos]
@@ -404,6 +404,7 @@ pub(crate) fn trade(
             transferred = price as u32;
             crate::castle_tax::credit(&tx, session.position.zone, tax)?;
             bag[pos] = starter::Item {
+                flag: 0,
                 id,
                 durability: u16::try_from(
                     combat::integer(row, 19) + combat::integer(extension, 12),
@@ -422,6 +423,8 @@ pub(crate) fn trade(
                 bag[pos].id == id && bag[pos].count >= quantity,
                 "item ownership mismatch"
             );
+            // Known 1453 behavior: sealed items cannot be sold to an NPC.
+            anyhow::ensure!(!bag[pos].sealed(), "item is sealed");
             // Full-price sale flag is 1; ordinary shop sales return a quarter.
             let value = if combat::integer(row, 21) == 1 {
                 price
@@ -445,7 +448,7 @@ pub(crate) fn trade(
         )?;
         let item = bag[pos];
         if item.id != 0 {
-            tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,?2,?3,?4,?5,?6)",params![account,session.character.slot,pos,item.id,item.durability,item.count])?;
+            tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![account,session.character.slot,pos,item.id,item.durability,item.count,item.flag])?;
         }
     }
     let wallet_rows = tx.execute(
@@ -958,13 +961,22 @@ mod tests {
         let (bag, coins, _, received) = trade(&db, &merchant, &catalog, "test", &s, &sell).unwrap();
         assert_eq!((bag[0].count, coins), (8, 933500));
         assert_eq!(received, 3500);
+        // A sealed stack can neither be sold to the NPC nor merged into by a purchase.
+        db.execute("UPDATE character_inventory SET flag=4", [])
+            .unwrap();
+        assert!(trade(&db, &merchant, &catalog, "test", &s, &sell).is_err());
+        assert!(trade(&db, &merchant, &catalog, "test", &s, &buy(389014000, 1)).is_err());
+        assert_eq!(starter::inventory(&db, "test", 0).unwrap()[0].count, 8);
+        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 933500);
+        db.execute("UPDATE character_inventory SET flag=0", [])
+            .unwrap();
         let tinker = Merchant {
             kind: 22,
             ..merchant
         };
         let id = 110110001u32;
         db.execute(
-            "INSERT INTO character_equipment VALUES ('test',0,6,?1,0)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('test',0,6,?1,0)",
             [id],
         )
         .unwrap();
@@ -987,7 +999,7 @@ mod tests {
             repair(&db, &tinker, &catalog, "test", &s, &request).unwrap();
         assert_eq!((repeated_coins, repeated_cost), (coins, 0));
         db.execute(
-            "INSERT INTO character_inventory VALUES ('test',0,1,?1,0,1)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,1,?1,0,1)",
             [id],
         )
         .unwrap();

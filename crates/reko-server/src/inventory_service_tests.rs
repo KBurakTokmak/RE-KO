@@ -51,7 +51,7 @@ async fn trina_upgrade_then_bank_transfers_leave_icon_ownership_with_the_native_
             (3, 379021000, 5),
         ] {
             db.execute(
-                "INSERT INTO character_inventory VALUES('test',0,?1,?2,1,?3)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,?2,1,?3)",
                 params![pos, id, count],
             )
             .unwrap();

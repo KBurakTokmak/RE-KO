@@ -163,7 +163,10 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
     }
     let (origin, origin_pos) = entries[0];
     anyhow::ensure!(
-        origin_pos < 28 && bag[usize::from(origin_pos)].count == 1,
+        origin_pos < 28
+            && bag[usize::from(origin_pos)].count == 1
+            // Known 1453 behavior: a sealed item cannot be upgraded.
+            && !bag[usize::from(origin_pos)].sealed(),
         "invalid origin"
     );
     let catalog = lobby
@@ -308,6 +311,7 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
     let pos = usize::from(origin_pos);
     bag[pos] = if success {
         starter::Item {
+            flag: 0,
             id: upgraded,
             count: 1,
             durability: (combat::integer(newbase, 19) + combat::integer(newext, 12)).clamp(0, 65535)
@@ -333,7 +337,7 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
             params![account, s.character.slot, pos],
         )?;
         if i.id != 0 {
-            tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,?2,?3,?4,?5,?6)",params![account,s.character.slot,pos,i.id,i.durability,i.count])?;
+            tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![account,s.character.slot,pos,i.id,i.durability,i.count,i.flag])?;
         }
     }
     let coins = coins - recipe.coins;
@@ -358,6 +362,12 @@ pub(crate) async fn handle(
 ) {
     if p.starts_with(&[0x5b, 5]) {
         crate::chaotic::handle(sock, peer, lobby, account, s, p).await;
+        return;
+    }
+    if p.starts_with(&[0x5b, 8]) {
+        for packet in crate::seal::process(lobby, account, s, p) {
+            super::send_response(sock, peer, &None, &packet, "ITEM_SEAL").await;
+        }
         return;
     }
     if p.first() == Some(&0x33) {
@@ -452,13 +462,6 @@ pub(crate) async fn handle(
                 crate::durability::attributes(sock, peer, s).await;
             }
         }
-        Err(_) if p.get(1) == Some(&8) => {
-            // ITEM_SEAL (known 1453 `ItemSealProcess`): sealing is not implemented
-            // (no per-item seal flag yet); answer "Seal Failed" (2) under the
-            // request's seal type so the client window closes.
-            let mode = p.get(2).copied().unwrap_or(1);
-            super::send_response(sock, peer, &None, &[0x5b, 8, mode, 2], "SEAL_REFUSED").await;
-        }
         Err(code) => {
             // Each upgrade window waits for a reply with its own subtype.
             let (subtype, mode) = match p.get(1) {
@@ -505,7 +508,7 @@ mod tests {
                     params![origin / 1000 * 1000, result / 1000 * 1000],
                 )
                 .unwrap();
-                db.execute("INSERT INTO character_inventory VALUES('test',0,0,?1,100,1),('test',0,1,379256000,1,2)",[origin]).unwrap();
+                db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,100,1),('test',0,1,379256000,1,2)",[origin]).unwrap();
                 let mut row = serde_json::json!({"nIndex":101722,"nNPCNum":5001,"nOriginType":-1,"nOriginItem":10047,"nReqItem1":379256000,"nReqNoah":100,"bRateType":4,"nGenRate":10000,"nGiveItem":984});
                 for i in 2..=8 {
                     row[format!("nReqItem{i}")] = 0.into();
@@ -554,7 +557,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            db.execute("INSERT INTO character_inventory VALUES('test',0,0,111010007,100,1),('test',0,1,379256000,1,1)",[]).unwrap();
+            db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,111010007,100,1),('test',0,1,379256000,1,1)",[]).unwrap();
             let mut row = serde_json::json!({"nIndex":101722,"nNPCNum":5001,"nOriginType":-1,"nOriginItem":10047,"nReqItem1":379256000,"nReqNoah":0,"bRateType":4,"nGenRate":10000,"nGiveItem":984});
             for i in 2..=8 {
                 row[format!("nReqItem{i}")] = 0.into();
@@ -644,7 +647,7 @@ mod tests {
         s.anvil = Some((5001, 0, s.position));
         {
             let db = lobby.db.lock().unwrap();
-            db.execute("INSERT INTO character_inventory VALUES ('test',0,0,110110001,100,1),('test',0,1,379021000,1,2)",[]).unwrap();
+            db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,110110001,100,1),('test',0,1,379021000,1,2)",[]).unwrap();
             db.execute(
                 "INSERT INTO world_upgrade_item_types VALUES (110110000,1,0)",
                 [],
@@ -718,7 +721,7 @@ mod tests {
             db.execute("DELETE FROM character_inventory", []).unwrap();
             for &(pos, id, count) in items {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES('test',0,?1,?2,5,?3)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,?2,5,?3)",
                     rusqlite::params![pos, id, count],
                 )
                 .unwrap();
@@ -811,7 +814,7 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,0,170250267,100,1),('test',0,1,379256000,1,1),('test',0,2,379257000,1,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,170250267,100,1),('test',0,1,379256000,1,1),('test',0,2,379257000,1,1)",
                 [],
             )
             .unwrap();
@@ -861,7 +864,7 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT OR REPLACE INTO character_inventory VALUES ('test',0,0,170250270,100,1),('test',0,1,379256000,1,1),('test',0,2,379257000,1,2),('test',0,3,310150211,100,1),('test',0,4,110111070,100,1)",
+                "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,170250270,100,1),('test',0,1,379256000,1,1),('test',0,2,379257000,1,2),('test',0,3,310150211,100,1),('test',0,4,110111070,100,1)",
                 [],
             )
             .unwrap();

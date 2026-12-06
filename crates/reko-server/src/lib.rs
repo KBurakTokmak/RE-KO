@@ -98,6 +98,7 @@ mod rename;
 mod resources;
 #[cfg(test)]
 mod rogue_tests;
+mod seal;
 mod shops;
 mod siege_registration;
 mod skills;

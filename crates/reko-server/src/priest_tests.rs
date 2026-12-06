@@ -39,10 +39,10 @@ async fn priest_healing_buffs_cures_attacks_and_npc_curses() {
             [c.stats.as_slice()],
         )
         .unwrap();
-        db.execute("INSERT INTO character_equipment VALUES ('priest',0,6,190250001,5000),('priest',0,8,170150001,5000)",[]).unwrap();
+        db.execute("INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('priest',0,6,190250001,5000),('priest',0,8,170150001,5000)",[]).unwrap();
         db.execute("INSERT INTO character_privileges VALUES ('priest',0,1)", [])
             .unwrap();
-        db.execute("INSERT INTO character_inventory VALUES ('priest',0,0,379066000,1,1),('priest',0,1,379062000,1,5)",[]).unwrap();
+        db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('priest',0,0,379066000,1,1),('priest',0,1,379062000,1,5)",[]).unwrap();
         for q in [54, 518, 519, 520, 521, 522, 523] {
             db.execute("INSERT INTO character_quests VALUES ('priest',0,?1,2)", [q])
                 .unwrap();
@@ -336,7 +336,7 @@ async fn priest_curses_hit_enemy_players_and_elysian_web_covers_allies() {
         db.execute("INSERT INTO character_privileges VALUES ('priest',0,1)", [])
             .unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES ('priest',0,0,379062000,1,5)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('priest',0,0,379062000,1,5)",
             [],
         )
         .unwrap();

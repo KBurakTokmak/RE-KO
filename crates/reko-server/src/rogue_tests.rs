@@ -863,6 +863,7 @@ async fn utility_attributes_healing_and_item_rollbacks() {
     let changed = [(
         0,
         starter::Item {
+            flag: 0,
             id: 391010000,
             durability: 1,
             count: 97,

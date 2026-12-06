@@ -1034,6 +1034,7 @@ fn event_chests_arrive_as_single_non_countable_items_and_np_as_loyalty() {
     assert_eq!(bag, s.inventory);
     let chests: Vec<_> = bag.iter().filter(|i| i.id != 0).copied().collect();
     let one = |id| crate::starter::Item {
+        flag: 0,
         id,
         durability: 1,
         count: 1,

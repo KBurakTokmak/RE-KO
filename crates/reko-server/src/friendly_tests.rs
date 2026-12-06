@@ -117,7 +117,7 @@ fn resurrection_refunds_the_kept_death_loss_share_once() {
         .unwrap();
         // Only the dead player carries enough stones: the priest must pay.
         db.execute(
-            "INSERT INTO character_inventory VALUES('Fallen',0,0,379006000,1,40)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('Fallen',0,0,379006000,1,40)",
             [],
         )
         .unwrap();
@@ -139,7 +139,7 @@ fn resurrection_refunds_the_kept_death_loss_share_once() {
             .lock()
             .unwrap()
             .execute(
-                "INSERT OR REPLACE INTO character_inventory VALUES('test',0,0,379006000,1,?1)",
+                "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,379006000,1,?1)",
                 [count],
             )
             .unwrap();
@@ -217,7 +217,7 @@ fn supply(lobby: &Lobby, spell: &skills::Spell) {
             .lock()
             .unwrap()
             .execute(
-                "INSERT OR REPLACE INTO character_inventory VALUES('test',0,0,?1,1,5)",
+                "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,1,5)",
                 [spell.consumed_item()],
             )
             .unwrap();

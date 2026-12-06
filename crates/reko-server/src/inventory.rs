@@ -135,9 +135,9 @@ fn move_items(
         )?;
         for (slot, item) in items.iter().enumerate().filter(|(_, item)| item.id != 0) {
             if table == "character_inventory" {
-                tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,?2,?3,?4,?5,?6)",params![account,session.character.slot,slot,item.id,item.durability,item.count])?;
+                tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![account,session.character.slot,slot,item.id,item.durability,item.count,item.flag])?;
             } else {
-                tx.execute(&format!("INSERT INTO {table}(account,slot,{column},item_id,durability) VALUES (?1,?2,?3,?4,?5)"),params![account,session.character.slot,slot,item.id,item.durability])?;
+                tx.execute(&format!("INSERT INTO {table}(account,slot,{column},item_id,durability,flag) VALUES (?1,?2,?3,?4,?5,?6)"),params![account,session.character.slot,slot,item.id,item.durability,item.flag])?;
             }
         }
     }
@@ -195,7 +195,7 @@ pub(crate) fn count_packet(changed: &[(usize, starter::Item)]) -> Vec<u8> {
         packet.extend([1, *index as u8]);
         packet.extend(item.id.to_le_bytes());
         packet.extend(u32::from(item.count).to_le_bytes());
-        packet.push(0);
+        packet.push(item.flag);
         packet.extend(item.durability.to_le_bytes());
         packet.extend([0; 8]);
     }
@@ -385,6 +385,8 @@ pub(crate) fn remove(
         };
         let item = item.ok_or_else(|| anyhow::anyhow!("invalid item slot"))?;
         anyhow::ensure!(id != 0 && item.id == id, "item ownership mismatch");
+        // Known 1453 behavior: sealed items cannot be destroyed or dropped.
+        anyhow::ensure!(!item.sealed(), "item is sealed");
         *item = starter::Item::default();
         let changed = tx.execute(
             &format!(
@@ -434,6 +436,38 @@ pub(crate) fn remove(
 mod tests {
     use super::*;
     #[test]
+    fn sealed_items_cannot_be_destroyed_or_dropped() {
+        let Some((lobby, mut session)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES ('test',0,13,205001001,100,7,4)",
+                [],
+            )
+            .unwrap();
+        let request = [0x3f, 2, 13, 0x29, 0x11, 0x38, 0x0c];
+        assert_eq!(
+            remove(&lobby, Some("test"), Some(&mut session), &request),
+            vec![vec![0x3f, 0]]
+        );
+        let kept = starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap()[13];
+        assert_eq!((kept.id, kept.count, kept.flag), (205001001, 7, 4));
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE character_inventory SET flag=0", [])
+            .unwrap();
+        assert_eq!(
+            remove(&lobby, Some("test"), Some(&mut session), &request)[0],
+            vec![0x3f, 1]
+        );
+    }
+    #[test]
     fn deletion_acknowledges_native_request_and_preserves_unrelated_state() {
         let Some((lobby, mut session)) = crate::world_service_tests::setup() else {
             return;
@@ -441,12 +475,12 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,13,205001001,100,7)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,13,205001001,100,7)",
                 [],
             )
             .unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,14,391010000,1,99)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,14,391010000,1,99)",
                 [],
             )
             .unwrap();
@@ -496,7 +530,7 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_equipment VALUES ('test',0,6,110110001,4000)",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('test',0,6,110110001,4000)",
                 [],
             )
             .unwrap();
@@ -609,11 +643,13 @@ mod tests {
         for &(existing_id, existing_slot, existing_mask) in &candidates {
             for &(incoming_id, destination, incoming_mask) in &candidates {
                 let existing = starter::Item {
+                    flag: 0,
                     id: existing_id,
                     durability: 137,
                     count: 1,
                 };
                 let incoming = starter::Item {
+                    flag: 0,
                     id: incoming_id,
                     durability: 251,
                     count: 1,
@@ -634,6 +670,7 @@ mod tests {
         }
         let mut gear = [starter::Item::default(); 14];
         let stacked = starter::Item {
+            flag: 0,
             id: 110110001,
             durability: 137,
             count: 2,
@@ -650,7 +687,7 @@ mod tests {
         };
         {
             let db = lobby.db.lock().unwrap();
-            db.execute("INSERT INTO character_inventory VALUES ('test',0,0,246002001,2000,1),('test',0,1,330110002,1,1),('test',0,2,330110002,1,1)",[]).unwrap();
+            db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,246002001,2000,1),('test',0,1,330110002,1,1),('test',0,2,330110002,1,1)",[]).unwrap();
             s.inventory = starter::inventory(&db, "test", 0).unwrap();
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -715,7 +752,7 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,0,206002001,2000,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,206002001,2000,1)",
                 [],
             )
             .unwrap();
@@ -741,7 +778,7 @@ mod tests {
         {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,0,379006000,1,500),('test',0,1,379006000,1,20),('test',0,3,379256000,1,7)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,379006000,1,500),('test',0,1,379006000,1,20),('test',0,3,379256000,1,7)",
                 [],
             )
             .unwrap();
@@ -843,7 +880,7 @@ mod tests {
         session.progress.level = 80;
         for slot in [6, 8] {
             db.execute(
-                "INSERT INTO character_equipment VALUES ('admin',0,?1,110110001,4000)",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('admin',0,?1,110110001,4000)",
                 [slot],
             )
             .unwrap();
@@ -872,12 +909,12 @@ mod tests {
         assert_eq!(attributes(&dual, 1).len(), 34);
         assert!(move_items(&mut db, "admin", &session, &catalog, 0, &request(4, 8, 7)).is_err());
         db.execute(
-            "INSERT INTO character_inventory VALUES ('admin',0,1,160100001,5000,1)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('admin',0,1,160100001,5000,1)",
             [],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES ('admin',0,2,391010000,1,99)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('admin',0,2,391010000,1,99)",
             [],
         )
         .unwrap();

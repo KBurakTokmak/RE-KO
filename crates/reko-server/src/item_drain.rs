@@ -149,6 +149,7 @@ mod tests {
 
     fn item(id: u32) -> Item {
         Item {
+            flag: 0,
             id,
             durability: 100,
             count: 1,

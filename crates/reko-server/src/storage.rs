@@ -7,12 +7,13 @@ use tokio::net::TcpStream;
 fn contents(db: &Connection, account: &str) -> rusqlite::Result<([starter::Item; 192], u32)> {
     let mut items = [starter::Item::default(); 192];
     let mut q = db.prepare(
-        "SELECT position,item_id,durability,count FROM account_storage WHERE account=?1",
+        "SELECT position,item_id,durability,count,flag FROM account_storage WHERE account=?1",
     )?;
     for r in q.query_map([account], |r| {
         Ok((
             r.get::<_, usize>(0)?,
             starter::Item {
+                flag: r.get(4)?,
                 id: r.get(1)?,
                 durability: r.get(2)?,
                 count: r.get(3)?,
@@ -142,7 +143,11 @@ fn transfer(
             "source ownership/count mismatch"
         );
         anyhow::ensure!(
-            to.id == 0 || (stack && to.id == id && to.durability == from.durability),
+            to.id == 0
+                || (stack
+                    && to.id == id
+                    && to.durability == from.durability
+                    && to.flag == from.flag),
             "destination occupied"
         );
         // Source WarehouseProcess preserves existing counts even for skill-scroll
@@ -182,8 +187,8 @@ fn save(
     tx.execute("DELETE FROM account_storage WHERE account=?1", [account])?;
     for (p, i) in store.iter().enumerate().filter(|(_, i)| i.id != 0) {
         tx.execute(
-            "INSERT INTO account_storage VALUES (?1,?2,?3,?4,?5)",
-            params![account, p, i.id, i.durability, i.count],
+            "INSERT INTO account_storage(account,position,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![account, p, i.id, i.durability, i.count, i.flag],
         )?;
     }
     tx.execute("INSERT INTO account_bank VALUES (?1,?2) ON CONFLICT(account) DO UPDATE SET coins=excluded.coins",params![account,bank])?;
@@ -192,7 +197,7 @@ fn save(
         params![account, s.character.slot],
     )?;
     for (p, i) in bag.iter().enumerate().filter(|(_, i)| i.id != 0) {
-        tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,?2,?3,?4,?5,?6)",params![account,s.character.slot,p,i.id,i.durability,i.count])?;
+        tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![account,s.character.slot,p,i.id,i.durability,i.count,i.flag])?;
     }
     anyhow::ensure!(
         tx.execute(
@@ -224,7 +229,7 @@ pub(crate) async fn handle(
                 reply.extend(i.id.to_le_bytes());
                 reply.extend(i.durability.to_le_bytes());
                 reply.extend(i.count.to_le_bytes());
-                reply.push(0);
+                reply.push(i.flag);
                 reply.extend([0; 8]);
             }
             super::send_response(sock, peer, &None, &reply, "WAREHOUSE_OPEN").await;
@@ -266,12 +271,12 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,0,389014000,1,10)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,389014000,1,10)",
                 [],
             )
             .unwrap();
             db.execute(
-                "INSERT INTO character_inventory VALUES ('test',0,3,379064000,1,18),('test',0,4,379064000,1,2)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,3,379064000,1,18),('test',0,4,379064000,1,2)",
                 [],
             )
             .unwrap();

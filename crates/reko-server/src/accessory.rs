@@ -198,6 +198,7 @@ pub(crate) fn attempt(
     }
     bag[usize::from(accessories[0].1)] = if success {
         starter::Item {
+            flag: 0,
             id: upgraded,
             count: 1,
             durability: (combat::integer(new_base, 19) + combat::integer(new_ext, 12))
@@ -222,7 +223,7 @@ pub(crate) fn attempt(
                 params![account, s.character.slot, pos],
             )?;
             if i.id != 0 {
-                tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,?2,?3,?4,?5,?6)",params![account,s.character.slot,pos,i.id,i.durability,i.count])?;
+                tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![account,s.character.slot,pos,i.id,i.durability,i.count,i.flag])?;
             }
         }
         let left = coins - recipe.coins;
@@ -287,7 +288,7 @@ mod tests {
             db.execute("DELETE FROM character_inventory", []).unwrap();
             for &(pos, id, count) in items {
                 db.execute(
-                    "INSERT INTO character_inventory VALUES('test',0,?1,?2,1000,?3)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,?2,1000,?3)",
                     params![pos, id, count],
                 )
                 .unwrap();

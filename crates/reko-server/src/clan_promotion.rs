@@ -605,7 +605,7 @@ mod tests {
             INSERT INTO clan_members VALUES ('Chief',0,1,1),('Member',0,1,4);
             UPDATE character_quest_rewards SET loyalty=72000;
             UPDATE character_wallets SET coins=20000000;
-            INSERT INTO character_inventory VALUES ('Chief',0,0,910045000,1,1);
+            INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('Chief',0,0,910045000,1,1);
             INSERT INTO world_town_starts VALUES (54,150,150,150,150,0,0,'test');
             INSERT INTO world_town_starts VALUES (1,368,1688,0,0,0,0,'test');",
         )

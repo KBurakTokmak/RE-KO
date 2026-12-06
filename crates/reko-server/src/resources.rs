@@ -191,7 +191,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .execute(
-                        "INSERT INTO character_inventory VALUES ('mage',0,0,?1,1,1)",
+                        "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('mage',0,0,?1,1,1)",
                         [spell.use_item],
                     )
                     .unwrap();
@@ -231,7 +231,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO character_inventory VALUES ('mage',0,0,?1,1,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('mage',0,0,?1,1,1)",
                 [spell.use_item],
             )
             .unwrap();
@@ -241,7 +241,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO character_inventory VALUES ('mage',0,1,379061000,1,2)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('mage',0,1,379061000,1,2)",
                 [],
             )
             .unwrap();

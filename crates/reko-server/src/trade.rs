@@ -148,6 +148,7 @@ fn offered(
     anyhow::ensure!(o.coins <= coins, "Not enough Noah");
     for l in &o.lines {
         tradable(c, l.original.id)?;
+        anyhow::ensure!(!l.original.sealed(), "Item is sealed");
         let item = &mut bag[l.slot];
         anyhow::ensure!(
             *item == l.original && l.count > 0 && l.count <= item.count,
@@ -174,7 +175,11 @@ fn receive(
             if remaining == 0 {
                 break;
             }
-            if stack && item.id == line.original.id && item.durability == line.original.durability {
+            if stack
+                && item.id == line.original.id
+                && item.durability == line.original.durability
+                && !item.sealed()
+            {
                 let n = remaining.min(limit.saturating_sub(item.count));
                 if n == 0 {
                     continue;
@@ -277,7 +282,7 @@ fn commit(
             params![p.account, slot],
         )?;
         for (pos, item) in bags[side].iter().enumerate().filter(|(_, i)| i.id != 0) {
-            tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,?2,?3,?4,?5,?6)",params![p.account,slot,pos,item.id,item.durability,item.count])?;
+            tx.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![p.account,slot,pos,item.id,item.durability,item.count,item.flag])?;
         }
         anyhow::ensure!(
             tx.execute(
@@ -332,6 +337,8 @@ fn add(
             item.id == id && count <= u32::from(item.count),
             "Item ownership or quantity mismatch"
         );
+        // Known 1453 behavior: sealed items cannot be traded.
+        anyhow::ensure!(!item.sealed(), "Item is sealed");
         // Native UI moves the whole nonstackable icon and sends unit count1,
         // including packs whose saved count represents remaining charges.
         if !stack {
@@ -532,7 +539,7 @@ mod tests {
     }
     fn put(db: &Connection, account: &str, slot: usize, id: u32, count: u16, durability: u16) {
         db.execute(
-            "INSERT OR REPLACE INTO character_inventory VALUES (?1,0,?2,?3,?4,?5)",
+            "INSERT OR REPLACE INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?1,0,?2,?3,?4,?5)",
             params![account, slot, id, durability, count],
         )
         .unwrap();
@@ -557,6 +564,35 @@ mod tests {
     }
     fn saved(lobby: &Lobby) -> Vec<(String, usize, u32, u16, u16)> {
         lobby.db.lock().unwrap().prepare("SELECT account,inventory_slot,item_id,durability,count FROM character_inventory ORDER BY account,inventory_slot").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap().collect::<Result<_,_>>().unwrap()
+    }
+    #[test]
+    fn sealed_items_cannot_be_offered() {
+        let Some((lobby, players)) = setup() else {
+            return;
+        };
+        {
+            let db = lobby.db.lock().unwrap();
+            put(&db, "test", 0, 110110001, 1, 4000);
+            db.execute("UPDATE character_inventory SET flag=4", [])
+                .unwrap();
+        }
+        request(&lobby, &players);
+        let id = players[0].s.player_id;
+        let lines = |lobby: &Lobby| {
+            lobby.social.lock().unwrap().exchanges[&id].offers[0]
+                .lines
+                .len()
+        };
+        offer(&lobby, id, 0, 110110001, 1);
+        assert_eq!(lines(&lobby), 0, "a sealed item is refused");
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE character_inventory SET flag=0", [])
+            .unwrap();
+        offer(&lobby, id, 0, 110110001, 1);
+        assert_eq!(lines(&lobby), 1, "the same item is offered once unsealed");
     }
     #[test]
     fn competing_requests_reserve_each_player_once_pending_and_active() {

@@ -334,6 +334,7 @@ fn durability_changes_do_not_reemit_user_in_out() {
     let mut a = player(&lobby, "WearActor", 1, 80);
     let b = player(&lobby, "WearObserver", 1, 80);
     a.equipment[6] = crate::starter::Item {
+        flag: 0,
         id: 189101308,
         durability: 1000,
         count: 1,
@@ -937,11 +938,13 @@ async fn three_loaded_clients_receive_complete_regions_and_can_request_each_othe
     let mut a = player(&lobby, "FirstClient", 1, 80);
     let mut b = player(&lobby, "SecondClient", 1, 80);
     b.equipment[12] = crate::starter::Item {
+        flag: 0,
         id: 245004290,
         durability: 100,
         count: 1,
     };
     b.equipment[13] = crate::starter::Item {
+        flag: 0,
         id: 243005282,
         durability: 200,
         count: 1,

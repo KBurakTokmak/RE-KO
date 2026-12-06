@@ -2352,6 +2352,7 @@ mod tests {
         s.progress.level = 30;
         s.max_exp = crate::quest_rewards::maximum(30).unwrap();
         s.equipment[4] = crate::starter::Item {
+            flag: 0,
             id: 201001001,
             durability: 4000,
             count: 1,
@@ -2369,7 +2370,7 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT OR REPLACE INTO character_equipment VALUES('test',0,4,201001001,4000)",
+                "INSERT OR REPLACE INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES('test',0,4,201001001,4000)",
                 [],
             )
             .unwrap();

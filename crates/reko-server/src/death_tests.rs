@@ -302,11 +302,12 @@ fn enemy_homeland_pvp_death_takes_one_percent_once_and_basic_hits_wear_armour() 
         .lock()
         .unwrap()
         .execute(
-            "INSERT INTO character_equipment VALUES('victim',0,4,201001001,4000)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES('victim',0,4,201001001,4000)",
             [],
         )
         .unwrap();
     victim.equipment[4] = crate::starter::Item {
+        flag: 0,
         id: 201001001,
         durability: 4000,
         count: 1,

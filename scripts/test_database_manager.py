@@ -449,6 +449,18 @@ class DatabaseTests(unittest.TestCase):
             names = {r[1] for r in db.execute("PRAGMA table_info(character_letters)")}
             self.assertLessEqual({'account', 'slot', 'status', 'claimed', 'returned', 'sent_at'}, names)
 
+    def test_item_seal_migration_adds_flag_columns_once_and_keeps_items(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            manager.item_seal(db, None)  # a save without player tables is fine
+            db.execute("CREATE TABLE character_inventory(account TEXT,slot INTEGER,inventory_slot INTEGER,item_id INTEGER,durability INTEGER,count INTEGER)")
+            db.execute("CREATE TABLE account_storage(account TEXT,position INTEGER,item_id INTEGER,durability INTEGER,count INTEGER)")
+            db.execute("INSERT INTO character_inventory VALUES('a',0,3,110110001,100,1)")
+            for _ in range(2):
+                manager.item_seal(db, None)
+            self.assertEqual(db.execute("SELECT item_id,flag FROM character_inventory").fetchall(), [(110110001, 0)])
+            self.assertIn('flag', {r[1] for r in db.execute("PRAGMA table_info(account_storage)")})
+            self.assertEqual(db.execute("SELECT count(*) FROM account_seal_passwords").fetchone()[0], 0)
+
     def test_neutral_sources_rewrite_reference_paths_once(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")

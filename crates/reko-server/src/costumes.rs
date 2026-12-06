@@ -65,6 +65,7 @@ pub(crate) fn load(
         Ok((
             r.get::<_, usize>(0)?,
             starter::Item {
+                flag: 0,
                 id: r.get(1)?,
                 durability: r.get(2)?,
                 count: 1,
@@ -152,7 +153,7 @@ fn move_item(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Res
     let item = bag[bag_slot];
     if item.id != 0 {
         tx.execute(
-            "INSERT INTO character_inventory VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 account,
                 s.character.slot,
@@ -230,7 +231,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .execute(
-                        "INSERT INTO character_inventory VALUES('test',0,0,?1,3000,1)",
+                        "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,3000,1)",
                         [id],
                     )
                     .unwrap();
@@ -335,7 +336,7 @@ mod tests {
         };
         let base = s.combat;
         s.skills.hp = 100;
-        lobby.db.lock().unwrap().execute("INSERT INTO character_inventory VALUES('test',0,0,508011441,3000,1),('test',0,1,508013318,3000,1),('test',0,2,391010000,1,99)",[]).unwrap();
+        lobby.db.lock().unwrap().execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,508011441,3000,1),('test',0,1,508013318,3000,1),('test',0,2,391010000,1,99)",[]).unwrap();
         s.inventory = starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
         let bag = s.inventory;
         for p in [
@@ -379,7 +380,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO character_inventory VALUES('test',0,3,110110001,4000,1)",
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,3,110110001,4000,1)",
                 [],
             )
             .unwrap();

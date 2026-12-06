@@ -34,7 +34,7 @@ fn give(lobby: &Lobby, s: &mut Session, item: u32, count: u16) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO character_inventory VALUES('test',0,0,?1,?2,?3)",
+        "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,?2,?3)",
         rusqlite::params![
             item,
             if charged { count } else { 1 },
@@ -118,13 +118,13 @@ async fn magic_hammer_repairs_equipped_items_and_consumes_one_use_atomically() {
         let db = lobby.db.lock().unwrap();
         for (position, id, durability) in gear {
             db.execute(
-                "INSERT INTO character_equipment VALUES('test',0,?1,?2,?3)",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES('test',0,?1,?2,?3)",
                 rusqlite::params![position, id, durability],
             )
             .unwrap();
         }
         db.execute(
-            "INSERT INTO character_inventory VALUES('test',0,1,110110001,11,1)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,1,110110001,11,1)",
             [],
         )
         .unwrap();
@@ -330,6 +330,7 @@ async fn enchant_scroll_variants_apply_equipment_bonuses_and_consume_one_use() {
         return;
     };
     s.equipment[6] = starter::Item {
+        flag: 0,
         id: 110110001,
         durability: 4000,
         count: 1,

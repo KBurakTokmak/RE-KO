@@ -240,7 +240,8 @@ impl Session {
             put_u32(&mut packet, item.id);
             put_u16(&mut packet, item.durability);
             put_u16(&mut packet, item.count);
-            packet.extend_from_slice(&[0; 11]);
+            packet.push(item.flag);
+            packet.extend_from_slice(&[0; 10]);
         }
         for item in self.costumes {
             put_u32(&mut packet, item.id);
@@ -252,7 +253,8 @@ impl Session {
             put_u32(&mut packet, item.id);
             put_u16(&mut packet, item.durability);
             put_u16(&mut packet, item.count);
-            packet.extend_from_slice(&[0; 11]);
+            packet.push(item.flag);
+            packet.extend_from_slice(&[0; 10]);
         }
         packet.push(0);
         packet.push(0);
@@ -424,6 +426,7 @@ mod tests {
     fn equipped_weapon_and_noah_are_in_the_full_player_packet() {
         let mut player = session();
         player.equipment[6] = crate::starter::Item {
+            flag: 0,
             id: 110110001,
             durability: 4000,
             count: 1,

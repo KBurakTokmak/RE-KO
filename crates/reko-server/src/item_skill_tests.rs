@@ -56,7 +56,7 @@ fn give(f: &mut Fixture, item: u32, count: u16) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO character_inventory VALUES('test',0,0,?1,?2,?3)",
+        "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,?2,?3)",
         rusqlite::params![
             item,
             if charged { count } else { 1 },
@@ -415,7 +415,7 @@ fn call_party_and_teleport_friend_scrolls_move_members_and_pay_once() {
         db.execute("DELETE FROM character_inventory WHERE account='test'", [])
             .unwrap();
         db.execute(
-            "INSERT INTO character_inventory VALUES('test',0,0,?1,1,?2)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,0,?1,1,?2)",
             rusqlite::params![item, count],
         )
         .unwrap();

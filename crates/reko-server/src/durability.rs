@@ -354,12 +354,12 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO character_equipment VALUES ('test',0,6,110110001,3)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('test',0,6,110110001,3)",
             [],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO character_equipment VALUES ('test',0,8,170150001,100)",
+            "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('test',0,8,170150001,100)",
             [],
         )
         .unwrap();
@@ -401,7 +401,7 @@ mod tests {
                 (8, 170150001, 3000),
             ] {
                 db.execute(
-                    "INSERT INTO character_equipment VALUES ('test',0,?1,?2,?3)",
+                    "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('test',0,?1,?2,?3)",
                     params![pos, id, durability],
                 )
                 .unwrap();
@@ -463,7 +463,7 @@ mod tests {
         let db = lobby.db.lock().unwrap();
         for (pos, id, durability) in [(1, cap, normal), (13, boots, boots_max)] {
             db.execute(
-                "INSERT INTO character_equipment VALUES ('test',0,?1,?2,?3)",
+                "INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES ('test',0,?1,?2,?3)",
                 params![pos, id, durability],
             )
             .unwrap();

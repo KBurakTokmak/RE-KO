@@ -130,7 +130,7 @@ mod tests {
                 db.execute("INSERT INTO character_quests VALUES ('test',0,603,1)", [])
                     .unwrap();
                 db.execute(
-                    "INSERT INTO character_inventory VALUES ('test',0,0,910135000,1,1)",
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,910135000,1,1)",
                     [],
                 )
                 .unwrap();
