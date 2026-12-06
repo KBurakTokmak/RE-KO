@@ -20,6 +20,8 @@ pub struct App {
     rules: Option<Rules>,
     /// Port probed to learn whether a server is running (tests use another).
     probe_port: u16,
+    /// Last probe result; each probe is a real game connection, so reuse it briefly.
+    probed: Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 pub struct Reply {
@@ -110,13 +112,22 @@ impl App {
             save: Mutex::new(None),
             rules: Rules::load(game_dir).ok(),
             probe_port: DEFAULT_GAME_PORT,
+            probed: Mutex::new(None),
         })
     }
 
     /// Whether a server accepts connections on the game port. Online marks are
     /// only believed while it does (a killed server leaves them behind).
     pub fn server_running(&self) -> bool {
-        probe(self.probe_port)
+        let mut probed = self.probed.lock().unwrap();
+        if let Some((at, running)) = *probed
+            && at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return running;
+        }
+        let running = probe(self.probe_port);
+        *probed = Some((std::time::Instant::now(), running));
+        running
     }
 
     fn backup_dir(&self) -> PathBuf {

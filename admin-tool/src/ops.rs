@@ -1037,6 +1037,9 @@ pub fn edit_stats(
     )
     .filter(|p: &Vec<u8>| p.len() == 9)
     .unwrap_or_else(|| vec![0; 9]);
+    // Death XP loss keeps points across a lost level, so stored values above
+    // the current rule stay acceptable as long as an edit does not raise them.
+    let stored = points.clone();
     if let Some(sp) = req.skill_points {
         ensure!(sp[0] <= 255, "Free skill points must be 0..255");
         points[0] = sp[0] as u8;
@@ -1048,7 +1051,7 @@ pub fn edit_stats(
                 u32::from(level)
             };
             ensure!(
-                *value <= cap,
+                *value <= cap || *value <= u32::from(stored[tree]),
                 "Skill tree {} allows at most {cap} points at level {level}",
                 tree - 4
             );
@@ -1064,12 +1067,14 @@ pub fn edit_stats(
         }
         let total: u32 = sp.iter().sum();
         let budget = u32::from(skill_budget(level));
+        let stored_total =
+            u32::from(stored[0]) + stored[5..].iter().map(|p| u32::from(*p)).sum::<u32>();
         ensure!(
-            total <= budget,
+            total <= budget || total <= stored_total,
             "Skill points in total (free plus trees) must be at most {budget} at level {level}, got {total}"
         );
-    } else {
-        // Keep existing points valid for the new level.
+    } else if level < current_level {
+        // Keep existing points valid when the admin lowers the level.
         #[allow(clippy::needless_range_loop)]
         for tree in 5..=8usize {
             let cap = if tree == 8 {

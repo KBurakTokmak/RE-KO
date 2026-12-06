@@ -779,3 +779,36 @@ fn skill_points_follow_the_level_budget_and_adjust_resets_free_points() {
     assert_eq!(skills["spent"], 120);
     assert!(skills["learned"].is_null());
 }
+
+#[test]
+fn delevelled_characters_keep_their_points_editable() {
+    let db = db();
+    character(&db, "alice", 0, "Aria", 12, 208, 59);
+    // Death XP loss from level 60 keeps all 102 points; level 59 allows 100.
+    db.execute(
+        "UPDATE character_progress SET points=?1",
+        params![vec![2u8, 0, 0, 0, 0, 50, 50, 0, 0]],
+    )
+    .unwrap();
+    let t = thresholds();
+    // Unrelated edits and point moves that do not raise the total still save.
+    edit_stats(
+        &db,
+        &t,
+        &StatsRequest {
+            noah: Some(5),
+            ..base()
+        },
+    )
+    .unwrap();
+    let moved = StatsRequest {
+        skill_points: Some([0, 51, 51, 0, 0]),
+        ..base()
+    };
+    edit_stats(&db, &t, &moved).unwrap();
+    let raised = StatsRequest {
+        skill_points: Some([1, 51, 51, 0, 0]),
+        ..base()
+    };
+    assert!(edit_stats(&db, &t, &raised).is_err());
+}

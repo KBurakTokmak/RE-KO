@@ -25,8 +25,8 @@ if ((Test-Path -LiteralPath $database) -and $python) {
     & $python.Source -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1],timeout=5)
 try:
     db.execute('DELETE FROM online_characters'); db.commit()
-except sqlite3.OperationalError:
-    pass
+except sqlite3.OperationalError as error:
+    if 'no such table' not in str(error): raise
 db.close()" $database
     if ($LASTEXITCODE -ne 0) { throw 'Server stopped, but the online character marks could not be cleared; another tool may still have the save open.' }
     & $python.Source -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1],timeout=5); result=db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone(); db.close(); print('Save checkpoint:',result); sys.exit(1 if result[0] else 0)" $database

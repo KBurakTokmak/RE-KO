@@ -762,6 +762,7 @@ async fn handle_game_payload_inner(
             {
                 tracing::error!(%peer, %error, "event zone login relocation failed");
             }
+            let mut inventory_failed = false;
             if let (Some(session), Some(account)) = (world.as_mut(), account) {
                 let items = {
                     let db = lobby.db.lock().unwrap();
@@ -781,24 +782,24 @@ async fn handle_game_payload_inner(
                             account,
                             session.character.slot,
                         ) {
-                            Ok(items) => session.inventory = items,
+                            Ok(items) => {
+                                session.inventory = items;
+                                session.coins = coins;
+                            }
                             Err(error) => {
                                 tracing::error!(%peer,%error,"inventory load failed");
-                                if let Err(error) =
-                                    online::leave(&lobby.db.lock().unwrap(), account)
-                                {
-                                    tracing::warn!(%peer, %error, "could not clear the online character");
-                                }
-                                return;
+                                inventory_failed = true;
                             }
                         }
-                        session.coins = coins;
                     }
                     Err(error) => {
                         tracing::error!(%peer, %error, "failed to load character equipment/wallet");
                         *world = None;
                     }
                 }
+            }
+            if inventory_failed {
+                *world = None;
             }
             if let (Some(session), Some(account), Some(catalog)) =
                 (world.as_mut(), account, lobby.combat.as_ref())
