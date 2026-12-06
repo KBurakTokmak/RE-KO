@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS online_characters (
+    account TEXT PRIMARY KEY COLLATE NOCASE,
+    slot INTEGER NOT NULL,
+    since INTEGER NOT NULL
+)

@@ -126,7 +126,15 @@ fn stored(db: &Connection, account: &str) -> rusqlite::Result<Option<String>> {
     )
     .optional()
 }
-fn verify(hash: &str, password: &[u8]) -> anyhow::Result<bool> {
+/// Argon2id PHC hash with a fresh salt (first login and admin password reset).
+pub(crate) fn hash(password: &[u8]) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Ok(Argon2::default()
+        .hash_password(password, &salt)?
+        .to_string())
+}
+
+pub(crate) fn verify(hash: &str, password: &[u8]) -> anyhow::Result<bool> {
     let parsed = PasswordHash::new(hash)?;
     match Argon2::default().verify_password(password, &parsed) {
         Ok(()) => Ok(true),
@@ -140,10 +148,7 @@ fn authenticate(lobby: &Lobby, account: &str, password: &[u8]) -> anyhow::Result
     if let Some(hash) = existing {
         return verify(&hash, password);
     }
-    let salt = SaltString::generate(&mut OsRng);
-    let candidate = Argon2::default()
-        .hash_password(password, &salt)?
-        .to_string();
+    let candidate = hash(password)?;
     let actual = {
         let db = lobby.db.lock().unwrap();
         let tx = db.unchecked_transaction()?;

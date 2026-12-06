@@ -464,6 +464,13 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT item_id,flag FROM character_costumes").fetchall(), [(508013318, 0)])
             self.assertEqual(db.execute("SELECT count(*) FROM account_seal_passwords").fetchone()[0], 0)
 
+    def test_online_characters_migration_creates_table_once_and_keeps_rows(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            manager.online_characters(db, None)
+            db.execute("INSERT INTO online_characters VALUES('a',1,5)")
+            manager.online_characters(db, None)
+            self.assertEqual(db.execute("SELECT account,slot,since FROM online_characters").fetchall(), [('a', 1, 5)])
+
     def test_neutral_sources_rewrite_reference_paths_once(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")

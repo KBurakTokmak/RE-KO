@@ -735,6 +735,12 @@ impl Catalog {
     }
 
     pub fn load(game: &Path, rules: &Path) -> anyhow::Result<Self> {
+        let mut catalog = Self::load_items(game)?;
+        catalog.coefficients = Self::read_coefficients(rules)?;
+        Ok(catalog)
+    }
+
+    fn read_coefficients(rules: &Path) -> anyhow::Result<HashMap<u16, [f64; 14]>> {
         let mut coefficients = HashMap::new();
         for line in std::fs::read_to_string(rules)?
             .lines()
@@ -753,6 +759,12 @@ impl Catalog {
             }
             coefficients.insert(class, values);
         }
+        Ok(coefficients)
+    }
+
+    /// Item and extension tables only (no combat coefficients), for tools
+    /// that need names, requirements and limits.
+    pub fn load_items(game: &Path) -> anyhow::Result<Self> {
         let table =
             Table::from_encrypted_bytes(&std::fs::read(game.join("Data/item_org_us.tbl"))?)?;
         let items = table
@@ -781,7 +793,7 @@ impl Catalog {
         }
         Ok(Self {
             level_bounds: HashMap::new(),
-            coefficients,
+            coefficients: HashMap::new(),
             items,
             extensions,
             sets: HashMap::new(),
@@ -795,6 +807,24 @@ impl Catalog {
             .get(&(integer(base, 1) as u8))
             .and_then(|table| table.get(&(id % 1000)));
         Some((base, extension.map(Vec::as_slice)))
+    }
+
+    /// Base item ids (rows of the item table).
+    pub(crate) fn base_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.items.keys().copied()
+    }
+
+    /// Rows of one extension table (empty when the group has none).
+    pub(crate) fn extension_rows(&self, group: u8) -> impl Iterator<Item = &[CellValue]> + '_ {
+        self.extensions
+            .get(&group)
+            .into_iter()
+            .flat_map(|table| table.values().map(Vec::as_slice))
+    }
+
+    /// Server-side level bounds of an item id, when the save defines them.
+    pub(crate) fn level_bound(&self, id: u32) -> Option<(u8, u8)> {
+        self.level_bounds.get(&id).copied()
     }
 
     pub(crate) fn item_ids(&self) -> impl Iterator<Item = u32> + '_ {

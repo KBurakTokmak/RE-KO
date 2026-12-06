@@ -12,6 +12,7 @@ use tracing::Instrument;
 mod abyss;
 mod accessory;
 mod admin;
+pub mod admin_api;
 mod archery;
 mod auth;
 mod bans;
@@ -80,6 +81,7 @@ mod np_ranks_tests;
 mod npc_magic;
 mod npc_scripts;
 mod object_events;
+mod online;
 mod operator_chat;
 mod party;
 mod party_board;
@@ -814,6 +816,15 @@ async fn handle_game_payload_inner(
                         *world = None;
                     }
                 }
+            }
+            if let (Some(session), Some(account)) = (world.as_ref(), account)
+                && let Err(error) = online::enter(
+                    &lobby.db.lock().unwrap(),
+                    account,
+                    session.character.slot,
+                )
+            {
+                tracing::warn!(%peer, %error, "could not record the online character");
             }
             let response = if let Some(session) = world {
                 tracing::info!(%peer, name = %session.character.name, player_id = session.player_id, "owned character selected; waiting for client map load");
@@ -2231,6 +2242,13 @@ async fn handle_game_client(mut sock: TcpStream, peer: SocketAddr, lobby: Arc<lo
             tracing::warn!(%peer, %error, "failed to pause scroll buffs on disconnect");
         }
     }
+    if let (Some(_), Some(account)) = (
+        world.as_ref(),
+        lease.as_ref().map(lobby::AccountLease::name),
+    ) && let Err(error) = online::leave(&lobby.db.lock().unwrap(), account)
+    {
+        tracing::warn!(%peer, %error, "could not clear the online character");
+    }
     if let (Some(world), Some(registry)) = (world.as_ref(), lobby.monsters.as_ref()) {
         registry.take_experience(&world.character.name);
         registry.forget(world.player_id);
@@ -2246,6 +2264,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     lobby.advertised_ip = cfg.advertised_ip;
     tracing::info!(advertised_ip=?cfg.advertised_ip, "game address override; None uses each login connection local address");
     quest_rewards::verify_thresholds(&lobby.db.lock().unwrap())?;
+    // Nobody is connected right after a start; drop marks a crash left behind.
+    online::clear(&lobby.db.lock().unwrap())?;
     starter::grant_missing(&mut lobby.db.lock().unwrap(), &catalog)?;
     lobby.starters = Some(catalog);
     let mut skill_catalog = skills::Catalog::load(&cfg.game_dir)?;

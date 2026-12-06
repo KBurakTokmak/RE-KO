@@ -1,0 +1,496 @@
+//! Small public surface for the offline admin tool (`admin-tool/`).
+//!
+//! The tool edits saves while the server is stopped, so it must agree with the
+//! server on what an item is: this module wraps the server's item catalog
+//! (names, extension rows, slot rules, requirements, limits) and its account
+//! password hashing instead of letting the tool copy them. Nothing here is used
+//! by the running server.
+
+use crate::{characters::Character, combat, durability, starter};
+use reko_assets::{CellValue, Table};
+use serde::Serialize;
+use std::{collections::BTreeMap, path::Path};
+
+/// Largest Noah amount the server stores (wallet, inn bank, mail).
+pub const COIN_MAX: u32 = 2_100_000_000;
+/// Largest stack in a bag or inn slot (database `count` check).
+pub const STACK_MAX: u16 = 9999;
+/// Native item flag byte of a sealed item.
+pub const FLAG_SEALED: u8 = starter::FLAG_SEALED;
+/// Highest character level.
+pub const LEVEL_CAP: u8 = crate::progress::LEVEL_CAP;
+/// Longest account password the native login field carries.
+pub const PASSWORD_MAX: usize = 28;
+
+/// Equipment slot names, indexed like `character_equipment.equipment_slot`.
+pub const EQUIPMENT_SLOTS: [&str; 14] = [
+    "Right earring",
+    "Helmet",
+    "Left earring",
+    "Necklace",
+    "Upper body",
+    "Pauldron",
+    "Right hand",
+    "Belt",
+    "Left hand",
+    "Right ring",
+    "Lower body",
+    "Left ring",
+    "Gloves",
+    "Boots",
+];
+
+/// Item table kind code to a readable label (weapon type, armour class, ...).
+pub fn kind_label(kind: i32) -> &'static str {
+    match kind {
+        0 => "Currency",
+        11 => "Dagger",
+        21 => "One-handed sword",
+        22 => "Two-handed sword",
+        31 => "One-handed axe",
+        32 => "Two-handed axe",
+        41 => "One-handed mace",
+        42 => "Two-handed mace",
+        51 => "Spear",
+        52 => "Two-handed spear",
+        60 => "Shield",
+        70 => "Bow",
+        71 => "Crossbow",
+        91 => "Earring",
+        92 => "Necklace",
+        93 => "Ring",
+        94 => "Belt",
+        95 => "Scroll / skill item",
+        97 => "Consumable",
+        98 => "Upgrade / enchant scroll",
+        110 => "Staff",
+        120 => "Arrow",
+        130 => "Throwing spear",
+        160 => "Cypher ring",
+        210 => "Warrior armour",
+        220 => "Rogue armour",
+        230 => "Mage armour",
+        240 => "Priest armour",
+        250 | 255 => "Special scroll",
+        _ => "Other",
+    }
+}
+
+/// Item table slot code to a label (where it is worn).
+pub fn slot_label(slot: i32) -> &'static str {
+    match slot {
+        0 => "Any hand",
+        1 => "Right hand",
+        2 => "Left hand",
+        3 => "Two-handed",
+        4 => "Bow (two-handed)",
+        5 => "Upper body",
+        6 => "Lower body",
+        7 => "Helmet",
+        8 => "Gloves",
+        9 => "Boots",
+        10 => "Earring",
+        11 => "Necklace",
+        12 => "Ring",
+        13 => "Pauldron",
+        14 => "Belt",
+        105..=109 => "Costume",
+        _ => "Not worn",
+    }
+}
+
+/// A base item row of the original item table.
+#[derive(Debug, Clone, Serialize)]
+pub struct BaseInfo {
+    pub base_id: u32,
+    pub name: String,
+    pub kind: i32,
+    pub kind_label: &'static str,
+    pub slot: i32,
+    pub slot_label: &'static str,
+    pub race: i32,
+    pub class: i32,
+    pub min_level: i32,
+    pub attack: i32,
+    pub defence: i32,
+    pub weight: i32,
+    pub stackable: bool,
+    pub max_durability: i32,
+    pub variants: usize,
+}
+
+/// One concrete item id (base plus extension) with its display name.
+#[derive(Debug, Clone, Serialize)]
+pub struct VariantInfo {
+    pub id: u32,
+    pub ext: u32,
+    pub name: String,
+    /// Upgrade or power level shown as `(+n)`; `None` for plain items.
+    pub level: Option<u32>,
+    pub max_durability: u16,
+    pub attack: i32,
+    pub defence: i32,
+}
+
+/// Everything the editor needs to know about one item id.
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemInfo {
+    pub id: u32,
+    pub base_id: u32,
+    pub name: String,
+    pub level: Option<u32>,
+    pub kind: i32,
+    pub kind_label: &'static str,
+    pub slot: i32,
+    pub slot_label: &'static str,
+    pub stackable: bool,
+    pub stack_limit: u16,
+    pub max_durability: u16,
+    pub two_handed: bool,
+    /// Equipment slots (0..14) that accept the item.
+    pub equip_slots: Vec<usize>,
+    pub costume: bool,
+}
+
+/// The server's item catalog, loaded from the client's item tables.
+pub struct ItemCatalog {
+    inner: combat::Catalog,
+}
+
+fn string(row: &[CellValue], column: usize) -> String {
+    match row.get(column) {
+        Some(CellValue::String(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Upgrade level a generic extension row stands for.
+fn extension_level(group: i32, ext: &[CellValue]) -> Option<u32> {
+    let id = combat::integer(ext, 0);
+    let header = string(ext, 1);
+    if let Some(at) = header.rfind("(+") {
+        let digits: String = header[at + 2..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(level) = digits.parse() {
+            return Some(level);
+        }
+    }
+    let remark = string(ext, 3);
+    let trailing: String = remark
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if let Ok(level) = trailing.parse::<u32>()
+        && level > 0
+        && combat::integer(ext, 2) == 0
+    {
+        return Some(level);
+    }
+    if id == 0 {
+        return None;
+    }
+    // Weapon/armour tables list power series in blocks (10 rows early, 30 in
+    // the later groups); accessory tables carry no level in the id.
+    let block = match group {
+        0..=17 => 10,
+        24..=41 => 30,
+        _ => return None,
+    };
+    (combat::integer(ext, 2) == 0).then(|| ((id - 1) % block + 1) as u32)
+}
+
+impl ItemCatalog {
+    /// Loads the item and extension tables from the client's `Data` folder.
+    pub fn load(game_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            inner: combat::Catalog::load_items(game_dir)?,
+        })
+    }
+
+    /// Applies the save's server-side level bounds (`ITEM_LEVEL` rules) so the
+    /// eligibility check matches that save's server.
+    pub fn load_rules(&mut self, db: &rusqlite::Connection) -> anyhow::Result<()> {
+        self.inner.load_level_bounds(db)
+    }
+
+    fn display(&self, base: &[CellValue], ext: Option<&[CellValue]>) -> (String, Option<u32>) {
+        let base_name = string(base, 2).trim().to_string();
+        let Some(ext) = ext else {
+            return (base_name, None);
+        };
+        let header = string(ext, 1).trim().to_string();
+        let group = combat::integer(base, 1);
+        let level = extension_level(group, ext);
+        let full = combat::integer(ext, 2) != 0 || header.contains("(+");
+        let name = if full && !header.is_empty() {
+            header
+        } else {
+            let prefix = if header.is_empty() || header == "Upgrade" {
+                String::new()
+            } else {
+                format!("{header} ")
+            };
+            match level {
+                Some(level) => format!("{prefix}{base_name}(+{level})"),
+                None => format!("{prefix}{base_name}"),
+            }
+        };
+        // Quest weapons are named after their owner in game.
+        (name.replace("<selfname>", "<owner>"), level)
+    }
+
+    /// Display name and upgrade level of an item id, composed from the base
+    /// name and extension row the way the tables lay them out.
+    pub fn display_name(&self, id: u32) -> Option<(String, Option<u32>)> {
+        let (base, ext) = self.inner.item(id)?;
+        Some(self.display(base, ext))
+    }
+
+    /// Maximum durability (base plus extension), as repairs use it.
+    pub fn max_durability(&self, id: u32) -> Option<u16> {
+        durability::maximum(&self.inner, id)
+    }
+
+    /// Whether an id exists as a placeable item (base row and extension row).
+    pub fn exists(&self, id: u32) -> bool {
+        id < 900_000_000 && matches!(self.inner.item(id), Some((_, Some(_))))
+    }
+
+    pub fn info(&self, id: u32) -> Option<ItemInfo> {
+        let (base, ext) = self.inner.item(id)?;
+        ext?;
+        let (name, level) = self.display(base, ext);
+        let slot = combat::integer(base, 12);
+        let kind = combat::integer(base, 10);
+        Some(ItemInfo {
+            id,
+            base_id: id / 1000 * 1000,
+            name,
+            level,
+            kind,
+            kind_label: kind_label(kind),
+            slot,
+            slot_label: slot_label(slot),
+            stackable: combat::integer(base, 23) != 0,
+            stack_limit: if combat::integer(base, 23) != 0 {
+                STACK_MAX
+            } else {
+                1
+            },
+            max_durability: self.max_durability(id).unwrap_or(0),
+            two_handed: self.inner.two_handed(id),
+            equip_slots: (0..14).filter(|s| self.inner.equip_slot(id, *s)).collect(),
+            costume: (105..=109).contains(&slot),
+        })
+    }
+
+    /// Whether the item can be worn in the equipment slot.
+    pub fn fits_slot(&self, id: u32, slot: usize) -> bool {
+        self.inner.equip_slot(id, slot)
+    }
+
+    /// Costume pieces (item slot codes 105..=109) go to the two costume slots.
+    pub fn is_costume(&self, id: u32) -> bool {
+        matches!(self.inner.item(id), Some((base, _)) if (105..=109).contains(&combat::integer(base, 12)))
+    }
+
+    /// Server equip rules (race, class, level, base stats, rank) for a
+    /// character; `Err` carries the reason. The tool warns but may override.
+    pub fn eligibility(
+        &self,
+        id: u32,
+        race: u8,
+        class: u16,
+        level: u8,
+        stats: [u8; 5],
+    ) -> Result<(), String> {
+        let character = Character {
+            slot: 0,
+            name: String::new(),
+            race,
+            class,
+            face: 0,
+            hair: 0,
+            stats,
+        };
+        self.inner
+            .eligible(id, &character, level)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Every base item that has extension rows (so can be placed at all).
+    pub fn bases(&self) -> Vec<BaseInfo> {
+        let mut bases: Vec<BaseInfo> = Vec::new();
+        let mut ids: Vec<u32> = self.inner.base_ids().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let variants = self.variant_ids(id);
+            if variants.is_empty() {
+                continue;
+            }
+            let Some((base, _)) = self.inner.item(id) else {
+                continue;
+            };
+            let kind = combat::integer(base, 10);
+            let slot = combat::integer(base, 12);
+            let min_level = self
+                .inner
+                .level_bound(id + variants[0])
+                .map_or(combat::integer(base, 26), |(low, _)| i32::from(low));
+            bases.push(BaseInfo {
+                base_id: id,
+                name: string(base, 2).trim().to_string(),
+                kind,
+                kind_label: kind_label(kind),
+                slot,
+                slot_label: slot_label(slot),
+                race: combat::integer(base, 13),
+                class: combat::integer(base, 14),
+                min_level,
+                attack: combat::integer(base, 15),
+                defence: combat::integer(base, 22),
+                weight: combat::integer(base, 18),
+                stackable: combat::integer(base, 23) != 0,
+                max_durability: combat::integer(base, 19),
+                variants: variants.len(),
+            });
+        }
+        bases
+    }
+
+    /// Extension ids valid for a base: generic rows plus rows authored for it.
+    fn variant_ids(&self, base_id: u32) -> Vec<u32> {
+        let Some((base, _)) = self.inner.item(base_id) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u32> = self
+            .inner
+            .extension_rows(combat::integer(base, 1) as u8)
+            .filter(|row| {
+                let ext = combat::integer(row, 0);
+                let owner = combat::integer(row, 2);
+                (0..1000).contains(&ext) && (owner == 0 || owner as u32 == base_id)
+            })
+            .map(|row| combat::integer(row, 0) as u32)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// All variants (extension rows) of a base item with their names.
+    pub fn variants(&self, base_id: u32) -> Vec<VariantInfo> {
+        let Some((base, _)) = self.inner.item(base_id) else {
+            return Vec::new();
+        };
+        self.variant_ids(base_id)
+            .into_iter()
+            .filter_map(|ext| {
+                let id = base_id + ext;
+                let (_, row) = self.inner.item(id)?;
+                let row = row?;
+                let (name, level) = self.display(base, Some(row));
+                Some(VariantInfo {
+                    id,
+                    ext,
+                    name,
+                    level,
+                    max_durability: self.max_durability(id).unwrap_or(0),
+                    attack: combat::integer(base, 15) + combat::integer(row, 8),
+                    defence: combat::integer(base, 22) + combat::integer(row, 14),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Experience needed for each level (from the client's experience table).
+pub fn level_thresholds(game_dir: &Path) -> anyhow::Result<BTreeMap<u8, u32>> {
+    let table =
+        Table::from_encrypted_bytes(&std::fs::read(game_dir.join("Data/Player_experience.tbl"))?)?;
+    table
+        .rows
+        .iter()
+        .map(|r| {
+            Ok((
+                u8::try_from(combat::integer(r, 0))?,
+                u32::try_from(combat::integer(r, 1))?,
+            ))
+        })
+        .collect()
+}
+
+/// Hashes an account password exactly as the server does on first login
+/// (Argon2id, PHC string). The password must fit the native login field.
+pub fn hash_password(password: &[u8]) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        (1..=PASSWORD_MAX).contains(&password.len()) && !password.contains(&0),
+        "password must be 1 to {PASSWORD_MAX} bytes"
+    );
+    crate::auth::hash(password)
+}
+
+/// Checks a password against a stored hash with the server's verifier.
+pub fn verify_password(hash: &str, password: &[u8]) -> anyhow::Result<bool> {
+    crate::auth::verify(hash, password)
+}
+
+/// Whether an account name is one the login accepts (stored lower-cased).
+pub fn valid_account_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_hash_like_the_login_and_reject_unusable_input() {
+        let hash = hash_password(b"Secret1").unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(verify_password(&hash, b"Secret1").unwrap());
+        assert!(!verify_password(&hash, b"secret1").unwrap());
+        assert!(hash_password(b"").is_err());
+        assert!(hash_password(&[b'a'; 29]).is_err());
+        assert!(hash_password(b"a\0b").is_err());
+        assert!(valid_account_name("Admin_1"));
+        assert!(!valid_account_name("bad name"));
+    }
+
+    #[test]
+    fn original_item_names_levels_and_variants_when_available() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/item_org_us.tbl").exists() {
+            return;
+        }
+        let catalog = ItemCatalog::load(&game).unwrap();
+        assert_eq!(catalog.display_name(110110000).unwrap().0, "Dagger");
+        assert_eq!(
+            catalog.display_name(110110001).unwrap().0,
+            "Dagger(+1)",
+            "generic Upgrade rows read as base name plus level"
+        );
+        let vane = catalog.display_name(119111130).unwrap();
+        assert_eq!(vane, ("Dark Vane(+10)".to_string(), Some(10)));
+        let variants = catalog.variants(119111000);
+        assert!(variants.iter().any(|v| v.id == 119111127 && v.level == Some(7)));
+        assert!(
+            variants
+                .iter()
+                .all(|v| v.name.starts_with("Dark Vane") || v.ext < 121 || v.ext > 150
+                    || v.name.contains("Dark Vane"))
+        );
+        assert!(catalog.exists(110110001));
+        assert!(!catalog.exists(900000000));
+        let info = catalog.info(110110001).unwrap();
+        assert!(info.equip_slots.contains(&6) && info.equip_slots.contains(&8));
+        assert!(!info.stackable);
+        assert_eq!(info.max_durability, catalog.max_durability(110110001).unwrap());
+        assert!(catalog.bases().len() > 500);
+    }
+}

@@ -559,6 +559,14 @@ def item_seal(db, template):
             db.execute(f"ALTER TABLE {table} ADD COLUMN flag INTEGER NOT NULL DEFAULT 0")
 
 
+ONLINE_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "online.sql"
+
+
+def online_characters(db, template):
+    """Creates the table of logged-in characters the admin tool reads (idempotent; the server clears it at start)."""
+    db.execute(ONLINE_SQL.read_text(encoding="utf-8"))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -576,7 +584,7 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('021-patrol-routes', patrol_routes),
               ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters),
               ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources),
-              ('026-item-seal', item_seal))
+              ('026-item-seal', item_seal), ('027-online-characters', online_characters))
 
 
 def migrate_content(db, template=None):
