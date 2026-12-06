@@ -102,6 +102,8 @@ Do not create a “port everything” ticket from a method name alone:
 
 - GS `RentalHandler.cpp::RentalSystem` reads an opcode and leaves both rental
   branches commented with `TODO`. Rental cannot be faithfully completed from it.
+  Item rental: won't do (owner decision 2026-12-06); 1453 rental tables are empty
+  and its rental NPCs (type 78) are never placed.
 - GS `SealHandler.cpp::CharacterSealProcess` is empty. Character sealing needs
   a separate original-client/source investigation if selected.
 - GS `ItemHandler.cpp::RunSelectExchange` is a placeholder sending an exchange

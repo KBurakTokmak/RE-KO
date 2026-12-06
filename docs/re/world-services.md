@@ -312,7 +312,7 @@ list); it is a per-item column (`flag`) on `character_inventory`,
 equipment and inn.
 
 Rules: bag positions 0..27 only; the item must match the request; an already
-sealed item cannot be sealed again, only sealed items unseal; password 1..8 bytes;
+sealed item cannot be sealed again, only sealed items unseal; password 1..20 bytes (1453 allows 8; the native field accepts more);
 sealing costs 1,000,000 Noah (wallet packet sent), unsealing is free; the check
 and the write are one transaction, so a replay is refused without a second charge.
 The known 1453 server compares the code with a pre-set account seal password; RE-KO

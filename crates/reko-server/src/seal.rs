@@ -17,8 +17,10 @@ use argon2::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(crate) const PRICE: u32 = 1_000_000;
-/// Longest seal password the 1453 server accepts.
-const MAX_PASSWORD: usize = 8;
+/// Longest seal password. The 1453 server allows 8 bytes, but the native seal
+/// field accepts longer input (the owner's 9-character answer reached the
+/// server), so RE-KO accepts up to 20 rather than refusing what the client allows.
+const MAX_PASSWORD: usize = 20;
 const SEAL: u8 = 1;
 const UNSEAL: u8 = 2;
 const OK: u8 = 1;
@@ -266,7 +268,7 @@ mod tests {
         );
         assert_eq!(go(&mut s, request(1, 110110001, 2, ""))[0][3], INVALID_CODE);
         assert_eq!(
-            go(&mut s, request(1, 110110001, 2, "123456789"))[0][3],
+            go(&mut s, request(1, 110110001, 2, "123456789012345678901"))[0][3],
             INVALID_CODE
         );
         assert_eq!((saved_flag(&lobby, 2), coins(&lobby)), (0, 1_000_000));
