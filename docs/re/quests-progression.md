@@ -386,20 +386,28 @@ It also covers the four class chains from novice to every skill quest, crafted
 only from raw drops, plus the key, suffering, reconnaissance and PvP chains.
 The quests in the next section, plus 63/64 and 423/424, are walked without
 seeded items: inputs are bought at RE-KO shops or looted from spawned monsters
-through the real drop rules. The tests read `reko.db` and the game data. They
+through the real drop rules (except the sundries exclusions noted below). The tests read `reko.db` and the game data. They
 fail when `REKO_GAME_DIR` is set and an input is absent, and otherwise print a
 `SKIPPED` line.
 
 ## Quest content repairs and shop rule
 
-These owner-approved local rules make every resolvable quest obtainable:
+These owner-approved local rules make resolvable quests obtainable (see the
+sundries exclusions for the owner-accepted exceptions):
 
 - **Shops:** RE-KO shops sell any item whose client `item_org` selling-group
-  column matches the merchant (`shops.rs`). Sundries (group 255) therefore sell
-  Teeth of Bandicoot (102), Black silk spool (125/225), Rotten Eye (564), Ork
-  Talisman (569) and Prayer of favors (412). The known 1453 server refuses the
-  first four because their `ITEM.SellingGroup` is 0. The owner keeps the client
-  rule.
+  column matches the merchant (`shops.rs`), minus the owner exclusions below.
+  The known 1453 server also refuses items whose `ITEM.SellingGroup` is 0.
+- **Sundries exclusions (migration 032, owner rule):** sundries merchants
+  (group 255) refuse the 70 items kept as `SHOP_EXCLUDED_ITEM` reference rules
+  (keyed by item ID): monster materials, quest items, jewels, the Scream/Magic
+  Shield/Absolute Power/Judgment scrolls, Iron bar, Abyss items, Undying Bone and
+  the Redistribution Item. Potions, prayers, class stones, coins, Silver bar,
+  stat scrolls, enchant scrolls, arrows, guardians and transform scrolls stay on sale. The
+  isolated local client hides them. Consequence: Black silk spool (quests
+  125/225, exchange 51), Rotten Eye (564) and Ork Talisman 379277000 (569) have
+  no monster drop in the 1453 data, so those turn-ins are unobtainable unless
+  a drop is added (for example with the admin tool's Monster drops tab).
 - **Armour tier cap (migration 028, owner rule):** NPC shops refuse every item
   family listed as a `SHOP_EXCLUDED_FAMILY` reference rule (keyed by item ID
   / 1,000,000). These are full plate, chitin and chitin shell for all classes

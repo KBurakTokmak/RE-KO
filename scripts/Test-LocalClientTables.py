@@ -29,8 +29,9 @@ print('English transformation tables passed:46 display names, every other raw ce
 
 items=(client_dir() / 'Data/item_org_us.tbl').read_bytes()
 hidden,count=shop_tier_items(items)
-assert count==144 and shop_tier_items(hidden)==(hidden,0)
-assert shop_tier_items(items,grades=False)[1]==80
+assert count==214 and shop_tier_items(hidden)==(hidden,0)
+assert shop_tier_items(items,grades=False,items=False)[1]==80
+assert shop_tier_items(items,items=False)[1]==144
 header,before=rows(cipher(items))
 _,after=rows(cipher(hidden))
 for old,new in zip(before,after):
@@ -39,4 +40,4 @@ for old,new in zip(before,after):
         if a!=b:
             assert index==SELLING_GROUP_COLUMN and hidden_from_shop(old) and b==b'\x00'
 assert (client_dir() / 'Data/item_org_us.tbl').read_bytes()==items
-print('Shop tier table passed: 80 armour and 64 weapon items hidden, only the selling-group cell changed, idempotent, original file unchanged.')
+print('Shop tier table passed: 80 armour, 64 weapon and 70 sundries items hidden, only the selling-group cell changed, idempotent, original file unchanged.')

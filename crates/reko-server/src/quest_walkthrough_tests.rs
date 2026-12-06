@@ -62,7 +62,7 @@ async fn harness() -> Option<Harness> {
     {
         let db = lobby.db.lock().unwrap();
         let mut q = source
-            .prepare("SELECT table_name,rule_id,data FROM world_reference_rules WHERE table_name IN ('QUEST_HELPER','QUEST_MONSTER','ITEM_EXCHANGE')")
+            .prepare("SELECT table_name,rule_id,data FROM world_reference_rules WHERE table_name IN ('QUEST_HELPER','QUEST_MONSTER','ITEM_EXCHANGE','SHOP_EXCLUDED_FAMILY','SHOP_EXCLUDED_ITEM','SHOP_MAX_GRADE')")
             .unwrap();
         for row in q
             .query_map([], |r| {
@@ -1299,24 +1299,28 @@ async fn helena_and_murka_brew_holy_water_from_shop_ingredients() {
 }
 
 #[tokio::test]
-async fn shop_bought_ingredients_complete_102_125_225_564_and_569() {
+async fn sundries_refuse_owner_excluded_quest_ingredients() {
     let Some(mut h) = harness().await else {
         return;
     };
+    h.require_migration("032-sundries-shop-items");
     h.seeding = false;
-    for (flag, nation, level, item, count) in [
-        (125u16, 2u16, 40u8, 379252000u32, 50u32),
-        (225, 1, 40, 379252000, 50),
-        (564, 1, 37, 379274000, 5),
-        (564, 2, 37, 379274000, 5),
-        (569, 1, 42, 379277000, 7),
-        (569, 2, 42, 379277000, 7),
-        (102, 1, 10, 379078000, 3),
+    // Owner rule (migration 032): Black silk spool (125/225), Rotten Eye (564),
+    // Ork Talisman (569) and Teeth of Bandicoot (102) are no longer sold.
+    for (nation, item) in [
+        (2u16, 379252000u32),
+        (1, 379274000),
+        (2, 379277000),
+        (1, 379078000),
     ] {
-        h.prepare(class_for(nation, 1, false), level);
-        h.buy(item, count).unwrap();
-        assert_eq!(h.walk(flag, 0).await.unwrap(), 2, "quest {flag}/{nation}");
+        h.prepare(class_for(nation, 1, false), 40);
+        assert!(h.buy(item, 1).is_err(), "item {item} still sold");
+        assert_eq!(h.count(item), 0);
     }
+    // Control: an item still on the sundries list sells.
+    h.prepare(class_for(1, 1, false), 40);
+    h.buy(379001000, 1).unwrap();
+    assert_eq!(h.count(379001000), 1);
 }
 
 #[tokio::test]

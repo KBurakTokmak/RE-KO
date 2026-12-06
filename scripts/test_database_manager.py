@@ -499,6 +499,19 @@ class DatabaseTests(unittest.TestCase):
             rows = dict(db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='SHOP_MAX_GRADE'"))
             self.assertEqual(rows, {101: '{"max_grade": 3}', 201: '{"max_grade": 1}'})
 
+    def test_sundries_shop_items_migration_adds_items_once_and_keeps_owner_edits(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
+            db.execute("""INSERT INTO world_reference_rules VALUES('SHOP_EXCLUDED_ITEM',379007000,'{"name": "edited"}')""")
+            for _ in range(2):
+                manager.sundries_shop_items(db, None)
+            rows = dict(db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='SHOP_EXCLUDED_ITEM'"))
+            self.assertEqual(len(rows), 70)
+            self.assertEqual(rows[379007000], '{"name": "edited"}')
+            self.assertIn(910165000, rows)
+            # Kept on sale: prayers, class stones, coins, transformation scroll, enchant scrolls, arrows.
+            self.assertFalse({379001000, 379059000, 379067000, 379107000, 381001000, 389155000, 391010000} & set(rows))
+
     def test_kecoon_kekuri_ring_migration_lowers_only_ordinary_kecoons(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")

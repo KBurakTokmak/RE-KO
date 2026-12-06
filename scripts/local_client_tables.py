@@ -76,17 +76,19 @@ SELLING_GROUP_COLUMN=35
 GRADE_COLUMN=36
 
 
-def hidden_from_shop(row,grades=True):
-    """True when the server refuses this NPC shop item (migrations 028 and 030)."""
-    from database_manager import SHOP_EXCLUDED_FAMILIES,SHOP_MAX_GRADES
+def hidden_from_shop(row,grades=True,items=True):
+    """True when the server refuses this NPC shop item (migrations 028, 030 and 032)."""
+    from database_manager import SHOP_EXCLUDED_FAMILIES,SHOP_MAX_GRADES,SHOP_EXCLUDED_ITEMS
     group=row[SELLING_GROUP_COLUMN][0]
-    if struct.unpack('<I',row[0])[0]//1_000_000 in SHOP_EXCLUDED_FAMILIES and group==ARMOUR_SHOP_GROUP:return True
+    item=struct.unpack('<I',row[0])[0]
+    if item//1_000_000 in SHOP_EXCLUDED_FAMILIES and group==ARMOUR_SHOP_GROUP:return True
+    if items and group and item in SHOP_EXCLUDED_ITEMS:return True
     return grades and group in SHOP_MAX_GRADES and row[GRADE_COLUMN][0]>SHOP_MAX_GRADES[group]
 
 
-def shop_tier_items(encrypted,grades=True):
-    """Owner rules: NPC shops stop listing the items the server refuses (see migrations 028 and 030).
-    grades=False reproduces the earlier armour-only table so an older local copy can be upgraded."""
+def shop_tier_items(encrypted,grades=True,items=True):
+    """Owner rules: NPC shops stop listing the items the server refuses (see migrations 028, 030 and 032).
+    grades=False/items=False reproduce earlier tables so an older local copy can be upgraded."""
     plain=cipher(encrypted)
     header,original=rows(plain)
     for column in (SELLING_GROUP_COLUMN,GRADE_COLUMN):
@@ -94,7 +96,7 @@ def shop_tier_items(encrypted,grades=True):
     result=[]
     for before in original:
         row=list(before)
-        if hidden_from_shop(row,grades):
+        if hidden_from_shop(row,grades,items):
             row[SELLING_GROUP_COLUMN]=b'\x00'
         result.append(row)
     patched=header+b''.join(cell for row in result for cell in row)
@@ -104,7 +106,7 @@ def shop_tier_items(encrypted,grades=True):
     for before,after in zip(original,verified):
         for column,(old,new) in enumerate(zip(before,after)):
             if old!=new:
-                assert column==SELLING_GROUP_COLUMN and new==b'\x00' and hidden_from_shop(before,grades)
+                assert column==SELLING_GROUP_COLUMN and new==b'\x00' and hidden_from_shop(before,grades,items)
                 changed+=1
     output=cipher(patched,encrypt=True)
     assert cipher(output)==patched
@@ -139,7 +141,8 @@ def prepare():
     receipt={'source_sha256':hashlib.sha256(original).hexdigest(),'local_sha256':hashlib.sha256(expected).hexdigest(),'english_forms':46,'changed_column':2}
     (ROOT / 'logs/client-transformation-names.json').write_text(json.dumps(receipt,indent=2))
     original,expected=install('item_org_us.tbl',lambda data:shop_tier_items(data)[0],'client-item-org-original.tbl',
-                              earlier=(lambda data:shop_tier_items(data,grades=False)[0],))
+                              earlier=(lambda data:shop_tier_items(data,grades=False,items=False)[0],
+                                     lambda data:shop_tier_items(data,items=False)[0]))
     hidden=shop_tier_items(original)[1]
     receipt['shop_tier']={'source_sha256':hashlib.sha256(original).hexdigest(),'local_sha256':hashlib.sha256(expected).hexdigest(),'hidden_items':hidden,'changed_column':SELLING_GROUP_COLUMN}
     (ROOT / 'logs/client-shop-tier.json').write_text(json.dumps(receipt['shop_tier'],indent=2))

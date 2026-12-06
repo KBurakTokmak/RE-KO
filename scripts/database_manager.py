@@ -624,6 +624,45 @@ def kecoon_kekuri_ring(db, template):
                (KEKURI_RING, *KECOON_DROP_TABLES))
 
 
+# Owner rule: sundries merchants (selling group 255) stop selling monster materials,
+# quest items, jewels, Iron bar and the listed scrolls; potions, prayers, class stones,
+# coins, Silver bar, stat scrolls, guardians and transform scrolls stay. Keyed by item id;
+# NPC shops refuse these at purchase. Deleting a row re-enables that item.
+SHOP_EXCLUDED_ITEMS = {
+    379007000: "Tooth of Smilodon", 379010000: "Gabolt scales", 379011000: "Bone of Dragon tooth",
+    379014000: "Blood of Glyptodont", 379015000: "Bezoar of Glyptodont", 379040000: "Tail of Shaula",
+    379041000: "Tail of Lesath", 379042000: "Fang of Bakirra", 379043000: "Gavolt wing",
+    379044000: "Zombie Eye", 379045000: "Cursed Bone", 379046000: "Feather of Harpy Queen",
+    379047000: "Holy water of Temple", 379063000: "Scream Scroll", 379064000: "Magic Shield Scroll",
+    379065000: "Absolute Power Scroll", 379066000: "Judgment Scroll",
+    379069000: "Spell of thorn", 379070000: "Spell of impact", 379076000: "Iron bar",
+    379077000: "Silan Bone", 379078000: "Teeth of Bandicoot", 379091000: "Transformation Gem",
+    379094000: "Firecracker", 379098000: "Sweeping Potion", 379099000: "Magic Hammer",
+    379100000: "Wolf's Heart", 379105000: "Abyss Fire", 379112000: "Abyss Eye",
+    379113000: "Abyss Wing", 379114000: "Abyss Lullaby", 379201000: "Tentacle",
+    379202000: "Poison Sack", 379203000: "Bee Sting", 379204000: "Tyon Meat",
+    379236000: "Magic Jewel Powder", 379237000: "Goblin Armor Formalwear", 379238000: "Complete Goblin Armor",
+    379239000: "Proof of Spirit", 379240000: "Proof of Body", 379241000: "Holy Water of Poison",
+    379242000: "Armband of Magic Power", 379243000: "Stamp of Strength", 379244000: "Nostrum of Constitution",
+    379245000: "Nostrum of Speed", 379246000: "Stamp of Dexterity", 379247000: "Nostrum of Magic",
+    379248000: "Stamp of Magic Power", 379249000: "Nostrum of Wisdom", 379250000: "Stamp of Intelligence",
+    379251000: "Kekoon gallbladder", 379252000: "Black silk spool", 379253000: "Skeleton",
+    379254000: "Wolf Hide", 379270000: "Smirdon Meat", 379271000: "Smirdon Hide",
+    379272000: "Silver Feather", 379274000: "Rotten Eye", 379275000: "Coarse Ground Bone",
+    379276000: "Oath of Darkness", 379277000: "Ork Talisman", 389065000: "Low quality jewel",
+    389074000: "Crude Sapphire", 389075000: "Crystal", 389076000: "Opal",
+    392012000: "Undying Bone", 700001000: "Redistribution Item", 910017000: "Bulture Horn",
+    910021000: "Ork Talisman", 910165000: "Wolfman's Toe Nail",
+}
+
+
+def sundries_shop_items(db, template):
+    """Adds the owner's sundries shop exclusions (idempotent; owner-edited rows are kept)."""
+    for item, name in SHOP_EXCLUDED_ITEMS.items():
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SHOP_EXCLUDED_ITEM',?,?)",
+                   (item, json.dumps({"name": name}, sort_keys=True)))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -644,7 +683,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('026-item-seal', item_seal), ('027-online-characters', online_characters),
               ('028-armour-shop-tiers', armour_shop_tiers),
               ('029-clan-fund', clan_fund), ('030-weapon-shop-grades', weapon_shop_grades),
-              ('031-kecoon-kekuri-ring', kecoon_kekuri_ring))
+              ('031-kecoon-kekuri-ring', kecoon_kekuri_ring),
+              ('032-sundries-shop-items', sundries_shop_items))
 
 
 def migrate_content(db, template=None):
