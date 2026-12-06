@@ -452,6 +452,13 @@ pub(crate) async fn handle(
                 crate::durability::attributes(sock, peer, s).await;
             }
         }
+        Err(_) if p.get(1) == Some(&8) => {
+            // ITEM_SEAL (known 1453 `ItemSealProcess`): sealing is not implemented
+            // (no per-item seal flag yet); answer "Seal Failed" (2) under the
+            // request's seal type so the client window closes.
+            let mode = p.get(2).copied().unwrap_or(1);
+            super::send_response(sock, peer, &None, &[0x5b, 8, mode, 2], "SEAL_REFUSED").await;
+        }
         Err(code) => {
             // Each upgrade window waits for a reply with its own subtype.
             let (subtype, mode) = match p.get(1) {
