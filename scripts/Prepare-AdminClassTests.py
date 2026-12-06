@@ -58,7 +58,7 @@ with db:
             supplies.append((scroll,1))
         assert len(empty)>=len(supplies), "Need inventory room: "+name
         for pos,(item,count) in zip(empty,supplies):
-            db.execute("INSERT INTO character_inventory VALUES (?,?,?,?,1,?)", (account,slot,pos,item,count))
+            db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?,?,?,?,1,?)", (account,slot,pos,item,count))
         db.execute("INSERT INTO class_stone_supply_grants VALUES (?,?)", (account,slot))
         print(name, "admin; supplied", [(items[item][2],count) for item,count in supplies])
 assert not db.execute("PRAGMA foreign_key_check").fetchall()

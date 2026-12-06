@@ -571,7 +571,7 @@ impl Changes {
         let durability =
             (combat::integer(row, 19) + combat::integer(ext, 12)).clamp(0, 65535) as u16;
         for item in &mut self.bag {
-            if item.id != 0 && (stack == 1 || item.id != id) {
+            if item.id != 0 && (stack == 1 || item.id != id || item.sealed()) {
                 continue;
             }
             let n = quantity.min(stack - u32::from(item.count));

@@ -124,6 +124,13 @@ pub(crate) fn attempt(
         .map_err(|e| refuse(CANNOT_UPGRADE, &e.to_string()))?;
     let mut slots = HashSet::new();
     let origin = accessories[0].0;
+    // Known 1453 behavior: a sealed origin item cannot be compounded.
+    if bag
+        .get(usize::from(accessories[0].1))
+        .is_some_and(|item| item.sealed())
+    {
+        return Err(refuse(CANNOT_UPGRADE, "sealed origin accessory"));
+    }
     for (id, pos) in accessories {
         let item = bag.get(usize::from(pos)).copied().unwrap_or_default();
         if id != origin || id == 0 || item.id != id || item.count != 1 || !slots.insert(pos) {
@@ -496,5 +503,47 @@ mod tests {
             starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap()[3].count,
             1
         );
+    }
+
+    #[test]
+    fn a_sealed_origin_accessory_cannot_be_compounded() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        s.anvil = Some((5001, 7, s.position));
+        {
+            let db = lobby.db.lock().unwrap();
+            db.execute("DELETE FROM character_inventory", []).unwrap();
+            for (pos, id, flag) in [
+                (0, 310110101u32, 4),
+                (1, 310110101, 0),
+                (2, 310110101, 0),
+                (3, COMPOUND_SCROLL, 0),
+            ] {
+                db.execute(
+                    "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES('test',0,?1,?2,1000,1,?3)",
+                    params![pos, id, flag],
+                )
+                .unwrap();
+            }
+        }
+        let attempt_with = |mode| {
+            attempt(
+                &lobby,
+                "test",
+                &s,
+                &request(
+                    mode,
+                    7,
+                    [(310110101, 0), (310110101, 1), (310110101, 2)],
+                    (COMPOUND_SCROLL, 3),
+                ),
+                0,
+            )
+        };
+        assert_eq!(attempt_with(1).map(|_| ()).unwrap_err().0, CANNOT_UPGRADE);
+        assert_eq!(attempt_with(2).map(|_| ()).unwrap_err().0, CANNOT_UPGRADE);
+        let bag = starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
+        assert_eq!((bag[0].flag, bag[1].id, bag[3].count), (4, 310110101, 1));
     }
 }

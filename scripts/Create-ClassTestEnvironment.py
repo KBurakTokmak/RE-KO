@@ -119,7 +119,7 @@ with db:
                 gear.append((8, 170150001))
             for position, item in gear:
                 durability = int(items[item // 1000 * 1000][19])
-                db.execute("INSERT INTO character_equipment VALUES (?,?,?,?,?)", (account, slot, position, item, durability))
+                db.execute("INSERT INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES (?,?,?,?,?)", (account, slot, position, item, durability))
             db.execute("INSERT INTO starter_grants VALUES (?,?,1)", (account, slot))
             quests = {int(row[29]) for row in skills.values() if len(row) == 31 and int(row[16]) // 10 == klass and int(row[29]) > 0}
             for quest in quests:

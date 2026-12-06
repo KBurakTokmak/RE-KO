@@ -69,7 +69,7 @@ fn give(
     let stackable = combat::integer(row, 23) != 0;
     let slot = bag
         .iter()
-        .position(|i| stackable && i.id == id && i.count < 9999)
+        .position(|i| stackable && i.id == id && i.count < 9999 && !i.sealed())
         .or_else(|| bag.iter().position(|i| i.id == 0))
         .ok_or_else(|| anyhow::anyhow!("Inventory is full"))?;
     let item = &mut bag[slot];

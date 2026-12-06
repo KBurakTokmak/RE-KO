@@ -27,6 +27,9 @@ const OK: u8 = 1;
 const FAILED: u8 = 2;
 const NEED_COINS: u8 = 3;
 const INVALID_CODE: u8 = 4;
+const TOO_SOON: u8 = 7;
+/// Minimum time between seal requests of one session.
+const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
@@ -86,57 +89,90 @@ fn verify(hash: &str, password: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Runs one request against the save. Returns the reply code and the new wallet.
+fn hash(password: &[u8]) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Ok(Argon2::default()
+        .hash_password(password, &salt)
+        .map_err(|e| anyhow::anyhow!("seal password hash: {e}"))?
+        .to_string())
+}
+
+/// What the cheap first pass found.
+enum Prepared {
+    Answer(u8),
+    /// The request is valid so far; the stored hash (if any) must now be checked
+    /// or created outside the database lock.
+    Hash(Option<String>),
+}
+
+fn stored_hash(db: &Connection, account: &str) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT password_hash FROM account_seal_passwords WHERE account=?1",
+        [account],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Cheap validation under the database lock; no hashing happens here.
+fn prepare(
+    db: &Connection,
+    account: &str,
+    slot: u8,
+    request: &Request,
+) -> anyhow::Result<Prepared> {
+    if request.pos >= 28 {
+        return Ok(Prepared::Answer(FAILED));
+    }
+    let bag = starter::inventory(db, account, slot)?;
+    let item = bag[request.pos];
+    let valid = item.id != 0 && item.id == request.item;
+    let wanted = request.kind == SEAL && !item.sealed() || request.kind == UNSEAL && item.sealed();
+    if !valid || !wanted {
+        return Ok(Prepared::Answer(FAILED));
+    }
+    if request.password.is_empty() || request.password.len() > MAX_PASSWORD {
+        return Ok(Prepared::Answer(INVALID_CODE));
+    }
+    if request.kind == SEAL && starter::coins(db, account, slot)? < PRICE {
+        return Ok(Prepared::Answer(NEED_COINS));
+    }
+    let stored = stored_hash(db, account)?;
+    // Unsealing needs an existing password; the first seal defines it.
+    if stored.is_none() && request.kind == UNSEAL {
+        return Ok(Prepared::Answer(INVALID_CODE));
+    }
+    Ok(Prepared::Hash(stored))
+}
+
+/// Re-checks everything in one transaction and writes the result. `seen` is the
+/// stored hash read before hashing; `new_hash` defines the account password on
+/// the first seal. Returns the reply code and the new wallet.
 fn apply(
     db: &mut Connection,
     account: &str,
     slot: u8,
     request: &Request,
+    seen: &Option<String>,
+    new_hash: Option<String>,
 ) -> anyhow::Result<(u8, Option<u32>)> {
-    if request.pos >= 28 {
-        return Ok((FAILED, None));
-    }
     let tx = db.transaction()?;
     let bag = starter::inventory(&tx, account, slot)?;
     let item = bag[request.pos];
     let valid = item.id != 0 && item.id == request.item;
     let wanted = request.kind == SEAL && !item.sealed() || request.kind == UNSEAL && item.sealed();
-    if !valid || !wanted {
+    if !valid || !wanted || stored_hash(&tx, account)? != *seen {
         return Ok((FAILED, None));
-    }
-    if request.password.is_empty() || request.password.len() > MAX_PASSWORD {
-        return Ok((INVALID_CODE, None));
     }
     let coins = starter::coins(&tx, account, slot)?;
     if request.kind == SEAL && coins < PRICE {
         return Ok((NEED_COINS, None));
     }
-    let stored: Option<String> = tx
-        .query_row(
-            "SELECT password_hash FROM account_seal_passwords WHERE account=?1",
-            [account],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match stored {
-        Some(hash) => {
-            if !verify(&hash, &request.password) {
-                return Ok((INVALID_CODE, None));
-            }
-        }
-        // Unsealing needs an existing password; the first seal defines it.
-        None if request.kind == UNSEAL => return Ok((INVALID_CODE, None)),
-        None => {
-            let salt = SaltString::generate(&mut OsRng);
-            let hash = Argon2::default()
-                .hash_password(&request.password, &salt)
-                .map_err(|e| anyhow::anyhow!("seal password hash: {e}"))?
-                .to_string();
-            tx.execute(
-                "INSERT INTO account_seal_passwords VALUES (?1,?2)",
-                params![account, hash],
-            )?;
-        }
+    if let Some(hash) = new_hash {
+        tx.execute(
+            "INSERT INTO account_seal_passwords VALUES (?1,?2)",
+            params![account, hash],
+        )?;
     }
     let flag = if request.kind == SEAL {
         starter::FLAG_SEALED
@@ -166,20 +202,77 @@ fn apply(
     Ok((OK, wallet))
 }
 
+/// Runs one request: validate and read the hash under the lock, hash or verify
+/// on a blocking thread holding a login slot, then re-check and write.
+async fn run(
+    lobby: &Lobby,
+    account: &str,
+    slot: u8,
+    request: &Request,
+) -> anyhow::Result<(u8, Option<u32>)> {
+    let prepared = prepare(&lobby.db.lock().unwrap(), account, slot, request)?;
+    let seen = match prepared {
+        Prepared::Answer(code) => return Ok((code, None)),
+        Prepared::Hash(seen) => seen,
+    };
+    let permit = crate::auth::login_slot(lobby)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no hashing slot available"))?;
+    let password = request.password.clone();
+    let existing = seen.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match existing {
+            Some(stored) => verify(&stored, &password).then_some(None).ok_or(()),
+            None => hash(&password).map(Some).map_err(|_| ()),
+        }
+    })
+    .await?;
+    let new_hash = match outcome {
+        Ok(new_hash) => new_hash,
+        Err(()) if seen.is_some() => return Ok((INVALID_CODE, None)),
+        Err(()) => anyhow::bail!("seal password hash failed"),
+    };
+    apply(
+        &mut lobby.db.lock().unwrap(),
+        account,
+        slot,
+        request,
+        &seen,
+        new_hash,
+    )
+}
+
 /// Handles one native seal request and returns the packets to send.
-pub(crate) fn process(lobby: &Lobby, account: &str, s: &mut Session, p: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) async fn process(
+    lobby: &Lobby,
+    account: &str,
+    s: &mut Session,
+    p: &[u8],
+) -> Vec<Vec<u8>> {
     let Some(request) = parse(p) else {
         return vec![vec![0x5b, 8, p.get(2).copied().unwrap_or(SEAL), FAILED]];
     };
     if !s.entered || s.skills.hp == 0 || !matches!(request.kind, SEAL | UNSEAL) {
         return vec![reply(request.kind, FAILED, 0, 0)];
     }
-    let result = apply(
-        &mut lobby.db.lock().unwrap(),
-        account,
-        s.character.slot,
-        &request,
-    );
+    // Known 1453 behavior: requests closer together than the cooldown are refused.
+    let now = std::time::Instant::now();
+    if s.seal_last
+        .is_some_and(|last| now.duration_since(last) < COOLDOWN)
+    {
+        return vec![reply(request.kind, TOO_SOON, 0, 0)];
+    }
+    s.seal_last = Some(now);
+    // Known 1453 behavior: no sealing while trading or running a selling stall.
+    let busy = {
+        let hub = lobby.social.lock().unwrap();
+        crate::trade::busy(&hub, s.player_id) || hub.stalls.contains_key(&s.player_id)
+    };
+    if busy {
+        return vec![reply(request.kind, FAILED, 0, 0)];
+    }
+    let result = run(lobby, account, s.character.slot, &request).await;
     let (code, wallet) = match result {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -230,6 +323,12 @@ mod tests {
         };
     }
 
+    /// Runs one request with the cooldown already elapsed.
+    async fn go(lobby: &Lobby, s: &mut Session, p: Vec<u8>) -> Vec<Vec<u8>> {
+        s.seal_last = None;
+        process(lobby, "test", s, &p).await
+    }
+
     fn saved_flag(lobby: &Lobby, pos: usize) -> u8 {
         starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap()[pos].flag
     }
@@ -248,40 +347,47 @@ mod tests {
         s.coins = coins;
     }
 
-    #[test]
-    fn seal_and_unseal_follow_account_password_price_and_replay_rules() {
+    #[tokio::test]
+    async fn seal_and_unseal_follow_account_password_price_and_replay_rules() {
         let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
             return;
         };
         give(&lobby, &mut s, 2, 110110001);
         give(&lobby, &mut s, 3, 120150001);
         set_coins(&lobby, &mut s, 1_000_000);
-        let go = |s: &mut Session, p: Vec<u8>| process(&lobby, "test", s, &p);
         // Bad slot, wrong item id and bad passwords change nothing.
         assert_eq!(
-            go(&mut s, request(1, 110110001, 9, "comolok"))[0],
+            go(&lobby, &mut s, request(1, 110110001, 9, "comolok")).await[0],
             vec![0x5b, 8, 1, FAILED]
         );
         assert_eq!(
-            go(&mut s, request(1, 120150001, 2, "x"))[0],
+            go(&lobby, &mut s, request(1, 120150001, 2, "x")).await[0],
             vec![0x5b, 8, 1, FAILED]
         );
-        assert_eq!(go(&mut s, request(1, 110110001, 2, ""))[0][3], INVALID_CODE);
         assert_eq!(
-            go(&mut s, request(1, 110110001, 2, "123456789012345678901"))[0][3],
+            go(&lobby, &mut s, request(1, 110110001, 2, "")).await[0][3],
+            INVALID_CODE
+        );
+        assert_eq!(
+            go(
+                &lobby,
+                &mut s,
+                request(1, 110110001, 2, "123456789012345678901")
+            )
+            .await[0][3],
             INVALID_CODE
         );
         assert_eq!((saved_flag(&lobby, 2), coins(&lobby)), (0, 1_000_000));
         // Insufficient Noah.
         set_coins(&lobby, &mut s, 999_999);
         assert_eq!(
-            go(&mut s, request(1, 110110001, 2, "comolok"))[0],
+            go(&lobby, &mut s, request(1, 110110001, 2, "comolok")).await[0],
             vec![0x5b, 8, 1, NEED_COINS]
         );
         assert_eq!(saved_flag(&lobby, 2), 0);
         set_coins(&lobby, &mut s, 1_500_000);
         // The first seal defines the account password and charges once.
-        let reply = go(&mut s, request(1, 110110001, 2, "comolok"));
+        let reply = go(&lobby, &mut s, request(1, 110110001, 2, "comolok")).await;
         let mut expected = vec![0x5b, 8, 1, OK];
         expected.extend(110110001u32.to_le_bytes());
         expected.push(2);
@@ -294,52 +400,59 @@ mod tests {
         assert!(s.inventory[2].sealed());
         // A replay of the same request is refused and does not charge again.
         assert_eq!(
-            go(&mut s, request(1, 110110001, 2, "comolok"))[0][3],
+            go(&lobby, &mut s, request(1, 110110001, 2, "comolok")).await[0][3],
             FAILED
         );
         assert_eq!(coins(&lobby), 500_000);
         // Another item needs the same password.
         set_coins(&lobby, &mut s, 2_000_000);
         assert_eq!(
-            go(&mut s, request(1, 120150001, 3, "other"))[0][3],
+            go(&lobby, &mut s, request(1, 120150001, 3, "other")).await[0][3],
             INVALID_CODE
         );
         assert_eq!((saved_flag(&lobby, 3), coins(&lobby)), (0, 2_000_000));
-        assert_eq!(go(&mut s, request(1, 120150001, 3, "comolok"))[0][3], OK);
+        assert_eq!(
+            go(&lobby, &mut s, request(1, 120150001, 3, "comolok")).await[0][3],
+            OK
+        );
         // Unsealing needs the password, only works on sealed items and is free.
         assert_eq!(
-            go(&mut s, request(2, 110110001, 2, "other"))[0][3],
+            go(&lobby, &mut s, request(2, 110110001, 2, "other")).await[0][3],
             INVALID_CODE
         );
         assert_eq!(saved_flag(&lobby, 2), 4);
-        assert_eq!(go(&mut s, request(2, 110110001, 2, "comolok"))[0][3], OK);
+        assert_eq!(
+            go(&lobby, &mut s, request(2, 110110001, 2, "comolok")).await[0][3],
+            OK
+        );
         assert_eq!((saved_flag(&lobby, 2), coins(&lobby)), (0, 1_000_000));
         assert!(!s.inventory[2].sealed());
         assert_eq!(
-            go(&mut s, request(2, 110110001, 2, "comolok"))[0][3],
+            go(&lobby, &mut s, request(2, 110110001, 2, "comolok")).await[0][3],
             FAILED
         );
         // Krowaz binding is not supported and a truncated request is refused.
         assert_eq!(
-            go(&mut s, vec![0x5b, 8, 3, 0, 0, 1, 2, 3, 4, 0, 0, 0])[0],
+            go(&lobby, &mut s, vec![0x5b, 8, 3, 0, 0, 1, 2, 3, 4, 0, 0, 0]).await[0],
             vec![0x5b, 8, 3, FAILED]
         );
-        assert_eq!(go(&mut s, vec![0x5b, 8, 1, 0xff])[0][3], FAILED);
+        assert_eq!(
+            go(&lobby, &mut s, vec![0x5b, 8, 1, 0xff]).await[0][3],
+            FAILED
+        );
     }
 
-    #[test]
-    fn the_flag_survives_equipment_moves_and_reaches_every_item_record() {
+    #[tokio::test]
+    async fn the_flag_survives_equipment_moves_and_reaches_every_item_record() {
         let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
             return;
         };
         give(&lobby, &mut s, 2, 110110001);
         assert_eq!(
-            process(&lobby, "test", &mut s, &request(1, 110110001, 2, "pw"))[0][3],
+            go(&lobby, &mut s, request(1, 110110001, 2, "pw")).await[0][3],
             OK
         );
         let flagged = |bag: &[starter::Item; 28]| bag[2].flag;
-        let packet = crate::inventory::count_packet(&[(2, s.inventory[2])]);
-        assert_eq!(packet[3 + 6 + 4], 4, "bag refresh carries the flag");
         // Equip (bag -> weapon slot 6) and unequip again through the native move.
         let mut mv = vec![0x1f, 1];
         mv.extend(110110001u32.to_le_bytes());
@@ -368,6 +481,62 @@ mod tests {
         assert_eq!(
             starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap()[5].flag,
             4
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_are_throttled_refused_while_busy_and_recheck_the_stored_hash() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        give(&lobby, &mut s, 2, 110110001);
+        set_coins(&lobby, &mut s, 5_000_000);
+        // A wrong password right after another request answers "too soon".
+        let wrong = request(2, 110110001, 2, "bad");
+        assert_eq!(go(&lobby, &mut s, wrong.clone()).await[0][3], FAILED);
+        assert_eq!(
+            process(&lobby, "test", &mut s, &wrong).await[0],
+            vec![0x5b, 8, 2, TOO_SOON]
+        );
+        s.seal_last = Some(std::time::Instant::now() - COOLDOWN);
+        assert_eq!(process(&lobby, "test", &mut s, &wrong).await[0][3], FAILED);
+        // Trading or a stall refuses sealing without charging.
+        {
+            let mut hub = lobby.social.lock().unwrap();
+            crate::trade::start_for_test(&mut hub, s.player_id, s.player_id.wrapping_add(1));
+        }
+        let seal = request(1, 110110001, 2, "pw");
+        assert_eq!(go(&lobby, &mut s, seal.clone()).await[0][3], FAILED);
+        {
+            let mut hub = lobby.social.lock().unwrap();
+            hub.exchanges.clear();
+            crate::merchant::open_for_test(&mut hub, s.player_id, s.position);
+        }
+        assert_eq!(
+            (
+                go(&lobby, &mut s, seal.clone()).await[0][3],
+                saved_flag(&lobby, 2)
+            ),
+            (FAILED, 0)
+        );
+        assert_eq!(coins(&lobby), 5_000_000);
+        lobby.social.lock().unwrap().stalls.clear();
+        assert_eq!(go(&lobby, &mut s, seal.clone()).await[0][3], OK);
+        // The write is refused if the stored hash changed while hashing.
+        let unseal = Request {
+            kind: UNSEAL,
+            item: 110110001,
+            pos: 2,
+            password: b"pw".to_vec(),
+        };
+        let mut db = lobby.db.lock().unwrap();
+        let stale = apply(&mut db, "test", 0, &unseal, &None, None).unwrap();
+        assert_eq!(stale.0, FAILED);
+        let seen = stored_hash(&db, "test").unwrap();
+        assert!(seen.is_some());
+        assert_eq!(
+            apply(&mut db, "test", 0, &unseal, &seen, None).unwrap().0,
+            OK
         );
     }
 }

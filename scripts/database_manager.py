@@ -553,7 +553,7 @@ def item_seal(db, template):
     """Adds the per-item flag byte (4 = sealed) to saved bags, equipment and the inn, and the
     account seal password table. Player tables are skipped when a save has none (idempotent)."""
     db.execute("CREATE TABLE IF NOT EXISTS account_seal_passwords (account TEXT PRIMARY KEY COLLATE NOCASE, password_hash TEXT NOT NULL)")
-    for table in ("character_inventory", "character_equipment", "account_storage"):
+    for table in ("character_inventory", "character_equipment", "account_storage", "character_costumes"):
         columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
         if columns and "flag" not in columns:
             db.execute(f"ALTER TABLE {table} ADD COLUMN flag INTEGER NOT NULL DEFAULT 0")

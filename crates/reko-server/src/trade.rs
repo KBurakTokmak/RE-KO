@@ -28,6 +28,19 @@ pub(crate) struct Exchange {
     until: u64,
     offers: [Offer; 2],
 }
+/// Test helper: marks two players as trading.
+#[cfg(test)]
+pub(crate) fn start_for_test(h: &mut Hub, a: u16, b: u16) {
+    h.exchanges.insert(
+        a,
+        Exchange {
+            ids: [a, b],
+            active: true,
+            until: u64::MAX,
+            offers: Default::default(),
+        },
+    );
+}
 pub(crate) fn busy(h: &Hub, id: u16) -> bool {
     key(h, id).is_some()
 }

@@ -365,7 +365,7 @@ pub(crate) async fn handle(
         return;
     }
     if p.starts_with(&[0x5b, 8]) {
-        for packet in crate::seal::process(lobby, account, s, p) {
+        for packet in crate::seal::process(lobby, account, s, p).await {
             super::send_response(sock, peer, &None, &packet, "ITEM_SEAL").await;
         }
         return;

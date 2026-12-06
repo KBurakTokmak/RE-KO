@@ -65,6 +65,8 @@ pub(crate) struct Session {
     /// Runtime ID of the NPC whose stat/skill reset window the server opened.
     pub point_reset: Option<u16>,
     pub anvil: Option<(u16, u16, crate::movement::Position)>,
+    /// Time of the last item seal request, for the 1453 "too soon" cooldown.
+    pub seal_last: Option<std::time::Instant>,
     pub stat_points: u16,
     pub character: Character,
     pub player_id: u16,
@@ -118,6 +120,7 @@ impl Session {
             npc_dialog: None,
             point_reset: None,
             anvil: None,
+            seal_last: None,
             stat_points: 0,
             character,
             player_id: player_id as u16,
@@ -350,6 +353,7 @@ mod tests {
             npc_dialog: None,
             point_reset: None,
             anvil: None,
+            seal_last: None,
             stat_points: 0,
             character: Character {
                 slot: 0,

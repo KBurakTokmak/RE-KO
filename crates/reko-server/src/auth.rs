@@ -231,7 +231,7 @@ async fn take_over(lobby: &Lobby, account: &str) -> bool {
 
 /// Waits briefly for one of the bounded password-hashing slots, so several
 /// clients starting together on one PC queue instead of failing.
-async fn login_slot(lobby: &Lobby) -> Option<tokio::sync::OwnedSemaphorePermit> {
+pub(crate) async fn login_slot(lobby: &Lobby) -> Option<tokio::sync::OwnedSemaphorePermit> {
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         lobby.login_slots.clone().acquire_owned(),

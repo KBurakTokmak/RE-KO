@@ -48,10 +48,22 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         account TEXT NOT NULL COLLATE NOCASE, slot INTEGER NOT NULL,
         costume_slot INTEGER NOT NULL CHECK(costume_slot BETWEEN 0 AND 1),
         item_id INTEGER NOT NULL, durability INTEGER NOT NULL,
+        flag INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(account,slot,costume_slot),
         FOREIGN KEY(account,slot) REFERENCES lobby_characters(account,slot) ON DELETE CASCADE
     );",
-    )
+    )?;
+    // Saves from before item sealing lack the flag column.
+    let has_flag = db
+        .prepare("SELECT 1 FROM pragma_table_info('character_costumes') WHERE name='flag'")?
+        .exists([])?;
+    if !has_flag {
+        db.execute(
+            "ALTER TABLE character_costumes ADD COLUMN flag INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn load(
@@ -60,12 +72,12 @@ pub(crate) fn load(
     slot: u8,
 ) -> rusqlite::Result<[starter::Item; 2]> {
     let mut result = [starter::Item::default(); 2];
-    let mut query = db.prepare("SELECT costume_slot,item_id,durability FROM character_costumes WHERE account=?1 AND slot=?2")?;
+    let mut query = db.prepare("SELECT costume_slot,item_id,durability,flag FROM character_costumes WHERE account=?1 AND slot=?2")?;
     for row in query.query_map(params![account, slot], |r| {
         Ok((
             r.get::<_, usize>(0)?,
             starter::Item {
-                flag: 0,
+                flag: r.get(3)?,
                 id: r.get(1)?,
                 durability: r.get(2)?,
                 count: 1,
@@ -142,8 +154,15 @@ fn move_item(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Res
     )?;
     for (i, item) in costumes.iter().enumerate().filter(|(_, i)| i.id != 0) {
         tx.execute(
-            "INSERT INTO character_costumes VALUES(?1,?2,?3,?4,?5)",
-            params![account, s.character.slot, i, item.id, item.durability],
+            "INSERT INTO character_costumes(account,slot,costume_slot,item_id,durability,flag) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                account,
+                s.character.slot,
+                i,
+                item.id,
+                item.durability,
+                item.flag
+            ],
         )?;
     }
     tx.execute(
@@ -153,14 +172,15 @@ fn move_item(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Res
     let item = bag[bag_slot];
     if item.id != 0 {
         tx.execute(
-            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 account,
                 s.character.slot,
                 bag_slot,
                 item.id,
                 item.durability,
-                item.count
+                item.count,
+                item.flag
             ],
         )?;
     }
@@ -209,6 +229,44 @@ mod tests {
         p.extend(id.to_le_bytes());
         p.extend([source, destination]);
         p
+    }
+
+    #[test]
+    fn a_sealed_costume_keeps_its_flag_through_equip_and_unequip() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        let id = 508013318;
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count,flag) VALUES('test',0,0,?1,3000,1,4)",
+                [id],
+            )
+            .unwrap();
+        s.inventory = starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
+        assert_eq!(s.inventory[0].flag, 4);
+        let saved = |lobby: &Lobby| {
+            let db = lobby.db.lock().unwrap();
+            (
+                load(&db, "test", 0).unwrap()[0].flag,
+                starter::inventory(&db, "test", 0).unwrap()[0].flag,
+            )
+        };
+        assert_eq!(
+            handle(&lobby, "test", &mut s, &request(7, id, 0, 1))[..2],
+            [0x1f, 1]
+        );
+        assert_eq!((s.costumes[0].id, s.costumes[0].flag), (id, 4));
+        assert_eq!(saved(&lobby), (4, 0));
+        assert_eq!(
+            handle(&lobby, "test", &mut s, &request(8, id, 1, 0))[..2],
+            [0x1f, 1]
+        );
+        assert_eq!((s.inventory[0].id, s.inventory[0].flag), (id, 4));
+        assert_eq!(saved(&lobby), (0, 4));
     }
 
     #[tokio::test]

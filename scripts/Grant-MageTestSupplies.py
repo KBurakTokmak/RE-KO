@@ -48,7 +48,7 @@ with db:
         empty = [pos for pos in range(28) if pos not in occupied]
         assert len(empty) >= len(missing), "Need empty bag slots for " + name
         for pos, item in zip(empty, missing):
-            db.execute("INSERT INTO character_inventory VALUES (?,?,?,?,1,1)", (account, slot, pos, item))
+            db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES (?,?,?,?,1,1)", (account, slot, pos, item))
         db.execute("INSERT OR IGNORE INTO mage_test_supply_grants VALUES (?,?)", (account, slot))
         print("Added to", name, ":", [items[item] for item in missing])
 assert not db.execute("PRAGMA foreign_key_check").fetchall()

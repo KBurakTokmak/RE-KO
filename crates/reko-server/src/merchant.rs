@@ -27,6 +27,19 @@ pub(crate) struct Stall {
     listings: [Option<Listing>; SLOTS],
 }
 
+/// Test helper: opens an empty stall for a player.
+#[cfg(test)]
+pub(crate) fn open_for_test(h: &mut Hub, id: u16, position: Position) {
+    h.stalls.insert(
+        id,
+        Stall {
+            position,
+            published: false,
+            listings: [None; SLOTS],
+        },
+    );
+}
+
 fn answer(op: u8, result: i16) -> Vec<u8> {
     let mut packet = vec![0x68, op];
     packet.extend(result.to_le_bytes());

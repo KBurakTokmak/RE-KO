@@ -195,7 +195,8 @@ pub(crate) fn count_packet(changed: &[(usize, starter::Item)]) -> Vec<u8> {
         packet.extend([1, *index as u8]);
         packet.extend(item.id.to_le_bytes());
         packet.extend(u32::from(item.count).to_le_bytes());
-        packet.push(item.flag);
+        // Known 1453 behavior: this byte marks a new item (100), not the flag.
+        packet.push(0);
         packet.extend(item.durability.to_le_bytes());
         packet.extend([0; 8]);
     }
