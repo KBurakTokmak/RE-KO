@@ -400,6 +400,15 @@ These owner-approved local rules make every resolvable quest obtainable:
   Talisman (569) and Prayer of favors (412). The known 1453 server refuses the
   first four because their `ITEM.SellingGroup` is 0. The owner keeps the client
   rule.
+- **Armour tier cap (migration 028, owner rule):** NPC shops refuse every item
+  family listed as a `SHOP_EXCLUDED_FAMILY` reference rule (keyed by item ID
+  / 1,000,000). These are full plate, chitin and chitin shell for all classes
+  (mage crystal, crimson and complete), plus the 5xx dragon sets (Dragon Flight,
+  Mythril, Ron's, Trial). Armour merchants therefore sell up to plate tier. The
+  native client builds the shop list from its own item table, so the original
+  client still lists them. The isolated local client
+  (`scripts/local_client_tables.py`, owner-approved) clears their selling group
+  in its copy of `item_org_us.tbl`, which hides them.
 - **Migration 014** (`quest_content`):
   - LICH 4501, the El Morad Symbol dropper, spawns in zone 2: three groups of
     four at the supplementary 2086 K_NPCPOS positions, with the 1453 monster

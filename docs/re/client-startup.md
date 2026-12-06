@@ -122,6 +122,13 @@ through Start-LocalClient.cmd to load these names. Relogging does not reload TBL
 `python scripts/Test-LocalClientTables.py` checks the byte-preserving repair,
 cipher round trip, idempotence and truncated input without changing a game file.
 
+Owner-approved shop tier cap: the same step clears the selling-group byte
+(column 35, value 202) in the local `item_org_us.tbl` for the 80 armour pieces
+of the families in `SHOP_EXCLUDED_FAMILIES` (`scripts/database_manager.py`, migration 028).
+Armour merchants then list only plate tier and below. The server refuses those
+purchases on any client. The original table is backed up in ignored logs with a
+receipt (`logs/client-shop-tier.json`). Only that one cell per row changes.
+
 The isolated profile enables `client_tooltip_cache.py` after unpacking and the
 watchdog shutdown. Native inventory rendering calls00506CD0 at004BCA69. The
 tooltip compares raw mouse coordinates with its cache, but00500C19 stores the

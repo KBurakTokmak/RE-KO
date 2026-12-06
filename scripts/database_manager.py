@@ -567,6 +567,24 @@ def online_characters(db, template):
     db.execute(ONLINE_SQL.read_text(encoding="utf-8"))
 
 
+# Owner rule: NPC armour merchants sell up to plate tier only. Item family = item id // 1_000_000;
+# full plate, chitin, chitin shell (and the mage/priest equivalents) and the 5xx dragon sets are
+# refused at purchase. Deleting a row re-enables that family.
+SHOP_EXCLUDED_FAMILIES = {
+    204: "Full Plate", 205: "Chitin", 206: "Chitin Shell",
+    244: "Rogue Full Plate", 245: "Rogue Chitin", 246: "Rogue Chitin Shell",
+    264: "Crystal", 265: "Crimson", 266: "Complete",
+    284: "Priest Full Plate", 285: "Priest Chitin", 286: "Priest Chitin Shell",
+    507: "Dragon Flight", 547: "Mythril", 567: "Ron's", 587: "Trial",
+}
+
+
+def armour_shop_tiers(db, template):
+    """Adds the owner's NPC shop exclusions (idempotent; owner-edited rows are kept)."""
+    for family, name in SHOP_EXCLUDED_FAMILIES.items():
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SHOP_EXCLUDED_FAMILY',?,?)",
+                   (family, json.dumps({"name": name}, sort_keys=True)))
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -584,7 +602,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('021-patrol-routes', patrol_routes),
               ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters),
               ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources),
-              ('026-item-seal', item_seal), ('027-online-characters', online_characters))
+              ('026-item-seal', item_seal), ('027-online-characters', online_characters),
+              ('028-armour-shop-tiers', armour_shop_tiers))
 
 
 def migrate_content(db, template=None):

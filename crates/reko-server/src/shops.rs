@@ -314,6 +314,16 @@ fn repair(
     Ok((gear, bag, coins, cost))
 }
 
+/// Owner rule (`SHOP_EXCLUDED_FAMILY`, keyed by item id / 1_000_000): NPC shops
+/// refuse these families even though the native shop list still shows them.
+fn excluded(db: &Connection, id: u32) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM world_reference_rules WHERE table_name='SHOP_EXCLUDED_FAMILY' AND rule_id=?1)",
+        [id / 1_000_000],
+        |r| r.get(0),
+    )
+}
+
 pub(crate) fn trade(
     db: &Connection,
     merchant: &Merchant,
@@ -390,6 +400,7 @@ pub(crate) fn trade(
                     && id % 1000 == merchant.group % 1000,
                 "item not sold here"
             );
+            anyhow::ensure!(!excluded(&tx, id)?, "item not sold here");
             anyhow::ensure!(
                 bag[pos].id == 0 || (stackable && bag[pos].id == id && !bag[pos].sealed()),
                 "inventory slot occupied"
@@ -888,6 +899,7 @@ mod tests {
         let catalog = combat::Catalog::load(&game, rules).unwrap();
         let db = Connection::open_in_memory().unwrap();
         crate::characters::initialize(&db).unwrap();
+        db.execute_batch("CREATE TABLE world_reference_rules (table_name TEXT NOT NULL, rule_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(table_name,rule_id));").unwrap();
         crate::characters::ensure_account(&db, "test").unwrap();
         crate::characters::set_nation(&db, "test", 1).unwrap();
         let c = crate::characters::Character {
@@ -1020,6 +1032,84 @@ mod tests {
     }
 
     #[test]
+    fn armour_merchants_refuse_excluded_families_and_still_sell_plate() {
+        let game = reko_common::game_dir();
+        let rules = Path::new("../../logs/reference-coefficients.csv");
+        if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+            return;
+        }
+        let catalog = combat::Catalog::load(&game, rules).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        crate::characters::initialize(&db).unwrap();
+        crate::characters::ensure_account(&db, "test").unwrap();
+        db.execute_batch("CREATE TABLE world_reference_rules (table_name TEXT NOT NULL, rule_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(table_name,rule_id));
+            INSERT INTO world_reference_rules VALUES ('SHOP_EXCLUDED_FAMILY',204,'{}'),('SHOP_EXCLUDED_FAMILY',507,'{}');").unwrap();
+        let c = crate::characters::Character {
+            slot: 0,
+            name: "Buyer".into(),
+            race: 1,
+            class: 106,
+            face: 0,
+            hair: 0,
+            stats: [65, 65, 60, 50, 50],
+        };
+        db.execute(
+            "INSERT INTO lobby_characters VALUES ('test',0,'Buyer',1,106,0,0,?1)",
+            [c.stats.as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO character_wallets VALUES ('test',0,50000000)",
+            [],
+        )
+        .unwrap();
+        let mut s = Session::new(c).unwrap();
+        s.entered = true;
+        s.progress.level = 80;
+        s.combat.max_weight = 7000;
+        let merchant = Merchant {
+            id: 11000,
+            prototype: 506,
+            appearance: 2040,
+            name: "Armour".into(),
+            group: 202000,
+            nation: 3,
+            level: 50,
+            kind: 21,
+            position: s.position,
+            size: 100,
+            weapons: [0; 2],
+            direction: 0,
+            object: false,
+            object_status: AtomicU32::new(0),
+            home_status: 0,
+        };
+        let buy = |id: u32, slot: u8| {
+            let mut p = vec![0x21, 1];
+            p.extend(202000u32.to_le_bytes());
+            p.extend(11000u16.to_le_bytes());
+            p.extend(id.to_le_bytes());
+            p.push(slot);
+            p.extend(1u16.to_le_bytes());
+            p
+        };
+        for refused in [204001000, 507001000] {
+            assert!(trade(&db, &merchant, &catalog, "test", &s, &buy(refused, 0)).is_err());
+        }
+        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 50000000);
+        let (bag, _, _, spent) =
+            trade(&db, &merchant, &catalog, "test", &s, &buy(203001000, 0)).unwrap();
+        assert_eq!(bag[0].id, 203001000);
+        assert!(spent > 0);
+        // Control: the refusal comes from the rule alone.
+        db.execute("DELETE FROM world_reference_rules WHERE rule_id=204", [])
+            .unwrap();
+        let (bag, _, _, _) =
+            trade(&db, &merchant, &catalog, "test", &s, &buy(204001000, 1)).unwrap();
+        assert_eq!(bag[1].id, 204001000);
+    }
+
+    #[test]
     fn tariff_surcharge_is_paid_to_the_castle_treasury_in_the_buyers_transaction() {
         let game = reko_common::game_dir();
         let rules = Path::new("../../logs/reference-coefficients.csv");
@@ -1029,6 +1119,7 @@ mod tests {
         let catalog = combat::Catalog::load(&game, rules).unwrap();
         let db = Connection::open_in_memory().unwrap();
         crate::characters::initialize(&db).unwrap();
+        db.execute_batch("CREATE TABLE world_reference_rules (table_name TEXT NOT NULL, rule_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(table_name,rule_id));").unwrap();
         crate::castle_tax::initialize(&db).unwrap();
         crate::characters::ensure_account(&db, "test").unwrap();
         crate::characters::set_nation(&db, "test", 1).unwrap();

@@ -471,6 +471,17 @@ class DatabaseTests(unittest.TestCase):
             manager.online_characters(db, None)
             self.assertEqual(db.execute("SELECT account,slot,since FROM online_characters").fetchall(), [('a', 1, 5)])
 
+    def test_armour_shop_tiers_migration_adds_exclusions_once_and_keeps_owner_edits(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
+            db.execute("""INSERT INTO world_reference_rules VALUES('SHOP_EXCLUDED_FAMILY',204,'{"owner":1}')""")
+            for _ in range(2):
+                manager.armour_shop_tiers(db, None)
+            rows = dict(db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='SHOP_EXCLUDED_FAMILY'"))
+            self.assertEqual(set(rows), set(manager.SHOP_EXCLUDED_FAMILIES))
+            self.assertEqual(rows[204], '{"owner":1}')
+            self.assertFalse({201, 202, 203, 243, 263, 283} & set(rows))
+
     def test_neutral_sources_rewrite_reference_paths_once(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
