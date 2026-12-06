@@ -260,18 +260,7 @@ pub(crate) fn tick(
     if !clans.is_empty() {
         // Lock order: database, then social hub.
         let mut hub = lobby.social.lock().unwrap();
-        let everyone: Vec<u16> = hub.players.keys().copied().collect();
-        // Their own tasks reload the new clan ranking and grade.
-        let affected: Vec<u16> = hub
-            .players
-            .iter()
-            .filter(|(_, p)| clans.iter().any(|c| c.clan == p.s.clan.id))
-            .map(|(&id, _)| id)
-            .collect();
-        crate::clan_alliance::flag_refresh(&mut hub, &affected, &[]);
-        for chunk in clans.chunks(200) {
-            hub.send_many(&everyone, &crate::clan_ranking::packet(chunk));
-        }
+        crate::clan_ranking::publish(&mut hub, &clans);
     }
     if reset {
         tracing::info!(month = %month_key(now), "monthly national points reset");

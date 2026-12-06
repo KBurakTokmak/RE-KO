@@ -264,7 +264,12 @@ pub(crate) fn credit_kill_in(
                     continue;
                 }
                 let mut totals = quest_rewards::load(tx, &account, slot)?;
-                totals.loyalty = totals.loyalty.saturating_add(amount).min(2_100_000_000);
+                // Known 1453 behavior: Knights clan members hand part of each gain to the fund.
+                let given = crate::clan_fund::contribute(tx, &account, slot, amount)?;
+                totals.loyalty = totals
+                    .loyalty
+                    .saturating_add(amount - given)
+                    .min(2_100_000_000);
                 totals.monthly = totals.monthly.saturating_add(amount).min(2_100_000_000);
                 save_totals(tx, &account, slot, &totals)?;
                 credit.loyalty.push((id, totals.loyalty, totals.monthly));

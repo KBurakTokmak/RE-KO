@@ -28,6 +28,7 @@ mod characters;
 mod chat;
 mod chests;
 mod clan_alliance;
+mod clan_fund;
 mod clan_promotion;
 mod clan_ranking;
 mod clan_war;
@@ -1482,6 +1483,15 @@ async fn handle_game_payload_inner(
                 && let Some(packet) = loot::command(session, text)
             {
                 send_response(sock, peer, &None, &packet, "AUTOLOOT_COMMAND").await;
+                return;
+            }
+            if channel == 1
+                && let Some(account) = account
+                && let Some(packets) = clan_fund::command(lobby, account, session, text)
+            {
+                for packet in packets {
+                    send_response(sock, peer, &None, &packet, "CLAN_FUND").await;
+                }
                 return;
             }
             if channel == 1

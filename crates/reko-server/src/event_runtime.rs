@@ -1552,7 +1552,7 @@ pub(crate) fn deliver(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::
     } else if next.rewards.experience != s.rewards.experience {
         packets.push(crate::quest_rewards::experience_packet(&next));
     }
-    if next.rewards.loyalty != s.rewards.loyalty {
+    if next.rewards.loyalty != s.rewards.loyalty || next.rewards.monthly != s.rewards.monthly {
         packets.push(crate::quest_rewards::loyalty_packet(&next));
     }
     if chests > 0 {

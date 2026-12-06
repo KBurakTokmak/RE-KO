@@ -1,14 +1,15 @@
-//! Clan ranking by total member national points.
+//! Clan ranking by total member national points plus the clan fund.
 //!
 //! Known 1453 server behavior (`UPDATE_KNIGHTS_RATING`): a clan's points are
-//! the sum of its members' total NP, and the best five clans get the ranking
+//! the sum of its members' total NP (RE-KO adds the clan fund, owner rule, so
+//! donating never lowers a clan), and the best five clans get the ranking
 //! symbol 1..5 (0 = none). The known server ranks both nations in one list;
 //! RE-KO ranks each nation separately (owner requirement). The ranking byte
 //! travels in MYINFO and player IN after the clan grade, and changes are
 //! pushed to every player as `3C 0C [count:u16, (clan:u16, grade:u8,
 //! ranking:u8)*]` (native handler `006BCE90`). The native client has no UI or
-//! packet for clan NP donation (no 0x3B..0x40 sender or receiver), so there is
-//! no clan fund. Refreshed on the NP rank cadence (`np_ranks::tick`).
+//! packet for clan NP donation (no 0x3B..0x40 sender or receiver); donation is
+//! a chat command (see `clan_fund`). Refreshed on the NP rank cadence (`np_ranks::tick`).
 use rusqlite::Connection;
 use std::collections::HashMap;
 
@@ -43,6 +44,7 @@ pub(crate) fn refresh(db: &Connection) -> rusqlite::Result<Vec<Standing>> {
     let clans: Vec<(u16, u8, u64)> = db
         .prepare(
             "SELECT c.id,c.nation,COALESCE(SUM(COALESCE(r.loyalty,300)),0)
+             +COALESCE((SELECT balance FROM clan_funds WHERE clan_id=c.id),0)
              FROM clans c LEFT JOIN clan_members m ON m.clan_id=c.id
              LEFT JOIN character_quest_rewards r ON r.account=m.account AND r.slot=m.slot
              GROUP BY c.id",
@@ -71,6 +73,22 @@ pub(crate) fn refresh(db: &Connection) -> rusqlite::Result<Vec<Standing>> {
     }
     changed.sort_by_key(|s| s.clan);
     Ok(changed)
+}
+
+/// Pushes changed standings to every player and flags the affected clans'
+/// members to reload their clan data.
+pub(crate) fn publish(hub: &mut crate::social::Hub, clans: &[Standing]) {
+    let everyone: Vec<u16> = hub.players.keys().copied().collect();
+    let affected: Vec<u16> = hub
+        .players
+        .iter()
+        .filter(|(_, p)| clans.iter().any(|c| c.clan == p.s.clan.id))
+        .map(|(&id, _)| id)
+        .collect();
+    crate::clan_alliance::flag_refresh(hub, &affected, &[]);
+    for chunk in clans.chunks(200) {
+        hub.send_many(&everyone, &packet(chunk));
+    }
 }
 
 /// The broadcast packet for changed standings.

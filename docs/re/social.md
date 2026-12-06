@@ -355,7 +355,8 @@ are loaded into MYINFO on login and into online appearance/chat routing. Clan ch
 is restricted to matching membership across zones. Ordinary members cannot change
 roles or disband; leader withdrawal disbands the clan as in the source.
 
-Clan grade follows the sum of members' current national points:77000/144000/
+Clan grade follows the sum of members' current national points plus the clan
+fund (owner rule, see Clan NP fund below):77000/144000/
 360000/720000 for grades4/3/2/1. These are supplied1453 GameServerDlg defaults;
 GetKnightsGrade does not divide the sum by36. Open-KO1298 EbenezerApp instead
 divides by24 and uses2000/5000/10000/20000; those older thresholds are not
@@ -427,13 +428,44 @@ Allied clans are not hostile in the Castle Siege battle (known `CheckAlliance`);
 the known server uses the owner clan only for Delos placement, so alliance
 members are not owner allies. The per-viewer artifact nation stays open.
 
-Clan ranking (`clan_ranking.rs`): points are the members' total NP; each nation's
+Clan ranking (`clan_ranking.rs`): points are the members' total NP plus the
+clan fund (owner rule); each nation's
 top five clans get ranking symbol 1..5 (the known server ranks both nations in
 one list; per-nation is an owner choice). It is carried in MYINFO/player IN after
 the grade, stored in `clan_ranks`, recomputed on the NP rank cadence and pushed
 as `0C count:u16 (clan:u16 grade:u8 ranking:u8)*`. The member-join broadcast
 `02` now carries the native `type, alliance, cape, mark version` fields. The
-native client has no clan NP donation UI or packet (no `0x3B..0x40` traffic).
+native client has no clan NP donation UI or packet (no `0x3B..0x40` traffic), so
+donation is done with chat commands (next section).
+
+## Clan NP fund (`clan_fund.rs`)
+
+Known 1453 server behavior: a member of a promoted clan whose point method is
+"auto" (the default) loses part of every NP gain to the clan fund, by current
+member count (up to 5: 1, 10: 2, 15: 3, 20: 4, 25: 5, 30: 6, more: 7; never more
+than the gain). The member's donated total grows by the same amount; monthly NP
+is not reduced; losses contribute nothing. A donor must keep at least 1000 NP.
+A member who leaves or is removed gets 30% of their donated total back (integer)
+and the fund loses it; disbanding refunds every member the same way (online or
+offline) and deletes the fund and records.
+
+Owner rules and RE-KO choices:
+- Only Knights clans (`clan_progress.rank` 2) take part; the client knows no
+  other promoted grade. Training clans neither contribute nor donate.
+- The contribution applies to every NP gain path: monster kills (`State::gain`),
+  quest/exchange/Lua rewards and event rewards (same `State`), and PvP kill
+  credit (`pvp::credit_kill_in`, including party shares). Operator-tool edits
+  and monthly stipend/reset are not gains.
+- The native loyalty packet is unchanged (`2A 01 loyalty monthly`); the client
+  shows the reduced total.
+- Commands (see [chat commands](admin-commands.md)): `/donate <NP>`,
+  `/donations` (fund, method, donated totals, top 10) and the chief-only
+  `/clancontribution on|off`.
+- Grade and ranking use members' NP plus the fund, so donating never lowers the
+  clan; `/donate` re-ranks at once, otherwise the NP rank cadence applies.
+- The fund is only stored. Deleting a character removes its donation record
+  without a refund (the fund keeps the NP). Tables: `clan_funds`, `clan_donations`
+  (migration `029-clan-fund`, player data, not in the world template).
 
 Clan list page, bank and battles, checked against the native dispatcher
 (`006B8580`; the `3C` subcode table is bytes at `006B8D80`):

@@ -1140,3 +1140,7 @@ mod alliance_tests;
 #[cfg(test)]
 #[path = "clan_war_tests.rs"]
 mod war_tests;
+
+#[cfg(test)]
+#[path = "clan_fund_tests.rs"]
+mod fund_tests;

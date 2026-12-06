@@ -471,6 +471,14 @@ class DatabaseTests(unittest.TestCase):
             manager.online_characters(db, None)
             self.assertEqual(db.execute("SELECT account,slot,since FROM online_characters").fetchall(), [('a', 1, 5)])
 
+    def test_clan_fund_migration_creates_tables_once_and_keeps_rows(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            manager.clan_fund(db, None)
+            db.execute("INSERT INTO clan_funds(clan_id,balance) VALUES(1,70)")
+            manager.clan_fund(db, None)
+            self.assertEqual(db.execute("SELECT clan_id,balance,auto_contribution FROM clan_funds").fetchall(), [(1, 70, 1)])
+            self.assertEqual(db.execute("SELECT count(*) FROM clan_donations").fetchone()[0], 0)
+
     def test_armour_shop_tiers_migration_adds_exclusions_once_and_keeps_owner_edits(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")

@@ -567,6 +567,16 @@ def online_characters(db, template):
     db.execute(ONLINE_SQL.read_text(encoding="utf-8"))
 
 
+CLAN_FUND_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "clan_fund.sql"
+
+
+def clan_fund(db, template):
+    """Creates the clan NP fund and per-member donation tables (idempotent; player data, not in the template)."""
+    for statement in CLAN_FUND_SQL.read_text(encoding="utf-8").split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 # Owner rule: NPC armour merchants sell up to plate tier only. Item family = item id // 1_000_000;
 # full plate, chitin, chitin shell (and the mage/priest equivalents) and the 5xx dragon sets are
 # refused at purchase. Deleting a row re-enables that family.
@@ -603,7 +613,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('022-armour-set-bonuses', armour_set_bonuses), ('023-letters', letters),
               ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources),
               ('026-item-seal', item_seal), ('027-online-characters', online_characters),
-              ('028-armour-shop-tiers', armour_shop_tiers))
+              ('028-armour-shop-tiers', armour_shop_tiers),
+              ('029-clan-fund', clan_fund))
 
 
 def migrate_content(db, template=None):

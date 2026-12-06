@@ -2081,7 +2081,8 @@ pub(crate) async fn handle(
                 )
                 .await;
             }
-            if old_rewards.loyalty != s.rewards.loyalty {
+            if old_rewards.loyalty != s.rewards.loyalty || old_rewards.monthly != s.rewards.monthly
+            {
                 super::send_response(
                     sock,
                     peer,

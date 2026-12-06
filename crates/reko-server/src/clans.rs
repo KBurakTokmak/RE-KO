@@ -26,12 +26,14 @@ impl Info {
     }
 }
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch(include_str!("clans.sql"))
+    db.execute_batch(include_str!("clans.sql"))?;
+    crate::clan_fund::initialize(db)
 }
 pub(crate) fn load(db: &Connection, account: &str, slot: u8) -> rusqlite::Result<Info> {
     Ok(db.query_row("SELECT c.id,c.name,m.fame,COALESCE(p.rank,1),COALESCE(ap.cape,p.cape,65535),
         (SELECT COALESCE(SUM(COALESCE(r.loyalty,300)),0) FROM clan_members members
-         LEFT JOIN character_quest_rewards r USING(account,slot) WHERE members.clan_id=c.id),
+         LEFT JOIN character_quest_rewards r USING(account,slot) WHERE members.clan_id=c.id)
+         +COALESCE((SELECT balance FROM clan_funds WHERE clan_id=c.id),0),
         COALESCE(am.alliance_id,0),COALESCE(k.position,0)
         FROM clan_members m JOIN clans c ON c.id=m.clan_id LEFT JOIN clan_progress p ON p.clan_id=c.id
         LEFT JOIN clan_alliance_members am ON am.clan_id=c.id
@@ -309,11 +311,16 @@ fn apply(
             if s.clan.fame == 1 {
                 return disband(db, h, account, s);
             }
-            db.execute(
+            let tx = db.unchecked_transaction().map_err(|_| 0)?;
+            let refund = crate::clan_fund::refund_member(&tx, s.clan.id, account, s.character.slot)
+                .map_err(|_| 0)?;
+            tx.execute(
                 "DELETE FROM clan_members WHERE account=?1 AND slot=?2",
                 params![account, s.character.slot],
             )
             .map_err(|_| 0)?;
+            tx.commit().map_err(|_| 0)?;
+            crate::clan_fund::apply_refunds(h, Some(s), refund.as_slice());
             s.clan = Info::default();
             changed(h, s, role_packet(3, s.player_id, 0, 0));
         }
@@ -353,7 +360,12 @@ fn apply(
                     return Err(8);
                 }
             }
+            let mut refunds = Vec::new();
             if fame == 0 {
+                refunds.extend(
+                    crate::clan_fund::refund_member(&tx, s.clan.id, &target_account, slot)
+                        .map_err(|_| 0)?,
+                );
                 tx.execute(
                     "DELETE FROM clan_members WHERE account=?1 AND slot=?2",
                     params![target_account, slot],
@@ -374,6 +386,7 @@ fn apply(
                 .map_err(|_| 0)?;
             }
             tx.commit().map_err(|_| 0)?;
+            crate::clan_fund::apply_refunds(h, Some(s), &refunds);
             if sub == 9 {
                 s.clan.fame = 2;
                 changed(h, s, role_packet(0x10, s.player_id, s.clan.id, 2));
@@ -407,12 +420,16 @@ fn disband(db: &Connection, h: &mut Hub, account: &str, s: &mut Session) -> Resu
     }
     let tx = db.unchecked_transaction().map_err(|_| 0)?;
     let ids = members(h, s.clan.id);
+    // Known 1453 behavior: every member, online or not, gets 30% of their
+    // donated NP back when the clan is disbanded.
+    let refunds = crate::clan_fund::refund_all(&tx, s.clan.id).map_err(|_| 0u8)?;
     let detached = crate::clan_alliance::detach(&tx, s.clan.id).map_err(|_| 0u8)?;
     tx.execute("DELETE FROM clan_members WHERE clan_id=?1", [s.clan.id])
         .map_err(|_| 0)?;
     tx.execute("DELETE FROM clans WHERE id=?1", [s.clan.id])
         .map_err(|_| 0)?;
     tx.commit().map_err(|_| 0)?;
+    crate::clan_fund::apply_refunds(h, Some(s), &refunds);
     crate::clan_war::forget(h, s.clan.id);
     h.clan_invites.retain(|_, (_, clan, _)| *clan != s.clan.id);
     h.alliance_invites

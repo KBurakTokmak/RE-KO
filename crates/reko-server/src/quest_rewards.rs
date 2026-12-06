@@ -17,6 +17,10 @@ pub(crate) struct State {
     pub stat_points: u16,
     pub max_exp: u32,
     stat_total: u16,
+    /// Clan contribution that applies to this member's NP gains.
+    clan_rule: Option<crate::clan_fund::Rule>,
+    /// NP given to the clan fund by `gain`; `save` credits it (once per state).
+    contributed: u32,
 }
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("quest_rewards.sql"))
@@ -186,7 +190,8 @@ pub(crate) async fn monster(
     match apply_monster(lobby, account, s, credit) {
         Ok(Some(next)) => {
             let level = next.progress.level != s.progress.level;
-            let loyalty = next.rewards.loyalty != s.rewards.loyalty;
+            let loyalty = next.rewards.loyalty != s.rewards.loyalty
+                || next.rewards.monthly != s.rewards.monthly;
             *s = next;
             let packet = if level {
                 level_packet(s)
@@ -344,6 +349,8 @@ impl State {
             stat_points: s.stat_points,
             max_exp: s.max_exp,
             stat_total: s.character.stats.iter().map(|v| u16::from(*v)).sum(),
+            clan_rule: crate::clan_fund::rule_for(db, account, s.character.slot)?,
+            contributed: 0,
         })
     }
     /// Pseudo-items applied by `gain` (experience and national points).
@@ -354,7 +361,15 @@ impl State {
         match id {
             900001000 => self.experience(amount, &thresholds()?)?,
             900002000 | 900003000 => {
-                self.totals.loyalty = self.totals.loyalty.saturating_add(amount).min(2100000000);
+                // Known 1453 behavior: a Knights clan member hands part of each
+                // gain to the clan fund; monthly NP is not reduced.
+                let given = self.clan_rule.map_or(0, |r| r.take(amount));
+                self.contributed = self.contributed.saturating_add(given);
+                self.totals.loyalty = self
+                    .totals
+                    .loyalty
+                    .saturating_add(amount - given)
+                    .min(2100000000);
                 self.totals.monthly = self.totals.monthly.saturating_add(amount).min(2100000000);
             }
             _ => return Ok(false),
@@ -419,6 +434,9 @@ impl State {
     }
     pub fn save(&self, db: &Connection, account: &str, slot: u8) -> rusqlite::Result<()> {
         db.execute("INSERT INTO character_quest_rewards VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,slot) DO UPDATE SET experience=excluded.experience,loyalty=excluded.loyalty,monthly=excluded.monthly",params![account,slot,self.totals.experience,self.totals.loyalty,self.totals.monthly])?;
+        if let Some(rule) = self.clan_rule {
+            crate::clan_fund::credit(db, rule.clan, account, slot, self.contributed)?;
+        }
         progress::save(db, account, slot, &self.progress)?;
         db.execute("INSERT INTO character_stat_points VALUES(?1,?2,?3) ON CONFLICT(account,slot) DO UPDATE SET remaining=excluded.remaining",params![account,slot,self.stat_points])?;
         Ok(())

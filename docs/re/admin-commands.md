@@ -56,4 +56,7 @@ collision bypass; see [admin testing](admin-testing.md).
 | `questcancel` | `questcancel <id>` | Abandon an active quest |
 | `/town` | `/town` | Return to the zone's town start |
 | `/rename` | `/rename` | Open the native name dialog (needs a Name Change Scroll, no clan) |
+| `/donate` | `/donate <NP>` | Donate NP to the Knights clan fund; at least 1000 NP must remain, monthly NP is unchanged (see [social](social.md)) |
+| `/donations` | `/donations` | Clan fund, contribution method and each member's donated NP (top 10) |
+| `/clancontribution` | `/clancontribution [on\|off]` | Show, or (chief only) switch, the automatic NP contribution of members' gains |
 | `bdw`, `+bdw` | `bdw` | Join or leave the Border Defence War queue while sign-up is open |
