@@ -6,6 +6,7 @@ members = [
     "crates/reko-server",
     "crates/reko-serverd",
     "crates/reko-tools",
+    "admin-tool",
 ]
 
 [workspace.package]

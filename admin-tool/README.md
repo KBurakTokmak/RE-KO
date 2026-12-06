@@ -1,0 +1,78 @@
+# RE-KO admin tool
+
+A local web admin and database editor for RE-KO saves, mostly for characters.
+
+## Start
+
+Double-click `admin-tool/Start-AdminTool.cmd` (or run `admin-tool\Start-AdminTool.ps1`).
+The starter:
+
+1. finds the client folder (`REKO_GAME_DIR`, then `local-data/client-dir.txt`, else it asks once);
+   the item tables come from its `Data` folder;
+2. installs the Rust toolchain with `winget` if `cargo` is missing (Rust on Windows also needs the
+   MSVC build tools, which the same machine needs to build the server);
+3. builds `reko-admin` in release mode and starts it.
+
+The tool binds a free port on `127.0.0.1` only and opens your default browser. Choose the save in
+the page (the repository's `reko.db` is preselected, other `.db` files can be typed in) and it loads.
+Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the console window to stop it.
+
+## What it does
+
+- **Search** characters by name, account, nation, race, class and stage, level, clan, zone, online
+  state, Noah and national points; sort by any column.
+- **Overview** edits level, experience, Noah, national points, base stats, free stat points, skill
+  points per tree, HP/MP and position (with "move to home town").
+- **Equipment, Bag, Inn, Costumes** show every slot with the item's display name, upgrade level,
+  count, durability and a sealed marker. Click a slot to change the variant (any extension of the same
+  base item, for example `Dark Vane(+7)` to `Dark Vane(+10)`), count, durability and seal flag, replace
+  the item through the item picker, clear it, move it, or swap it with an occupied slot. The inn is shared
+  by every character of the account.
+- **Item picker** filters base items by name, id, kind, worn-on slot, class, nation, race, required
+  level, attack and defence ranges and stackability, then lists every variant to choose from.
+- **Account** tab: set the password (Argon2id, identical to the server's, so the native client logs in
+  with it at once), reset the seal password, set the inn Noah, ban/unban, list the account's characters and
+  search other accounts.
+
+## Safety
+
+- **Online characters are never edited.** The server records the selected character in the
+  `online_characters` table (written at character select, removed at disconnect, cleared at server
+  start; migration `027-online-characters`). Item, stat, Noah and inn edits are refused while a row exists,
+  because the live session would overwrite them. Password and seal-password changes are allowed any time.
+  After a server crash a stale row can remain until the next start; "Clear online flag" removes it, only use
+  it when the server is stopped.
+- **Backup first.** Before the first write of a session the save is copied with SQLite's online backup to
+  `logs/admin-backup-<timestamp>.db`. The first write also runs the server's idempotent schema init so older
+  saves gain missing tables.
+- Every edit is one immediate transaction and is validated by the tool: item ids must exist, counts are
+  `1..stack limit` (non-stackable items hold 1), durability `1..max` (extension included), slots in range,
+  Noah up to the server's 2,100,000,000 cap, stats `1..255`, skill points within the server's tree rules.
+- Equipment must go into a slot that accepts the item (the server's slot rules, two-handed weapons need
+  both hands free). Class, race, level and stat eligibility only warns; tick "Allow ineligible" to override.
+- The page is served only to `127.0.0.1`; requests with another `Host` or `Origin` are refused.
+
+## How names and variants work
+
+An item id is `base id + extension id`. The base row (item table) holds the name, slot, limits and
+requirements; the extension row (per-group table) holds a header, an optional owning base id, and bonuses.
+Display names are composed from both (`reko_server::admin_api::ItemCatalog`):
+
+- an extension that names its own base item, or whose header already contains `(+n)`, shows the header
+  (`Dark Vane(+10)`; `<selfname>` quest weapons show `<owner>`);
+- a header that occurs once in a table without a level is a full name (event pendants);
+- otherwise it is a modifier: `<header> <base name>(+level)`, with the plain `Upgrade` header and blank headers
+  omitted (`Dagger(+1)`, `Burning Dagger(+3)`);
+- the level comes from `(+n)` in the header, else the trailing number of the extension's remark, else the
+  position in its series (blocks of 10 or 30 rows).
+
+The variants offered for a base item are the generic rows of its group plus the rows authored for that base.
+The composed names for modifier rows are inferred from the table layout, not read from the client.
+
+## Limitations
+
+- The server must not be running the character being edited; there is no live editing.
+- Clan membership, skills, quests, friends and mail are not editable.
+- Moving or placing items does not check bag weight. Costume slots accept any costume item.
+- Experience is capped below the level's threshold (the server stores progress within the level).
+- Level changes do not grant or remove stat/skill points; set them on the Overview tab.

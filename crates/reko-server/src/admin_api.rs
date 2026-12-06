@@ -9,7 +9,10 @@
 use crate::{characters::Character, combat, durability, starter};
 use reko_assets::{CellValue, Table};
 use serde::Serialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 /// Largest Noah amount the server stores (wallet, inn bank, mail).
 pub const COIN_MAX: u32 = 2_100_000_000;
@@ -155,6 +158,9 @@ pub struct ItemInfo {
 /// The server's item catalog, loaded from the client's item tables.
 pub struct ItemCatalog {
     inner: combat::Catalog,
+    /// How often each generic header occurs per extension group; a header seen
+    /// once on a row without a level is a full item name (e.g. an event pendant).
+    header_counts: HashMap<u8, HashMap<String, u32>>,
 }
 
 fn string(row: &[CellValue], column: usize) -> String {
@@ -208,8 +214,20 @@ fn extension_level(group: i32, ext: &[CellValue]) -> Option<u32> {
 impl ItemCatalog {
     /// Loads the item and extension tables from the client's `Data` folder.
     pub fn load(game_dir: &Path) -> anyhow::Result<Self> {
+        let inner = combat::Catalog::load_items(game_dir)?;
+        let mut header_counts: HashMap<u8, HashMap<String, u32>> = HashMap::new();
+        for group in 0..=u8::MAX {
+            for row in inner.extension_rows(group) {
+                *header_counts
+                    .entry(group)
+                    .or_default()
+                    .entry(string(row, 1).trim().to_string())
+                    .or_default() += 1;
+            }
+        }
         Ok(Self {
-            inner: combat::Catalog::load_items(game_dir)?,
+            inner,
+            header_counts,
         })
     }
 
@@ -227,7 +245,13 @@ impl ItemCatalog {
         let header = string(ext, 1).trim().to_string();
         let group = combat::integer(base, 1);
         let level = extension_level(group, ext);
-        let full = combat::integer(ext, 2) != 0 || header.contains("(+");
+        let unique = level.is_none()
+            && self
+                .header_counts
+                .get(&(group as u8))
+                .and_then(|counts| counts.get(&header))
+                .is_some_and(|n| *n == 1);
+        let full = combat::integer(ext, 2) != 0 || header.contains("(+") || unique;
         let name = if full && !header.is_empty() {
             header
         } else {
@@ -478,19 +502,24 @@ mod tests {
         let vane = catalog.display_name(119111130).unwrap();
         assert_eq!(vane, ("Dark Vane(+10)".to_string(), Some(10)));
         let variants = catalog.variants(119111000);
-        assert!(variants.iter().any(|v| v.id == 119111127 && v.level == Some(7)));
         assert!(
             variants
                 .iter()
-                .all(|v| v.name.starts_with("Dark Vane") || v.ext < 121 || v.ext > 150
-                    || v.name.contains("Dark Vane"))
+                .any(|v| v.id == 119111127 && v.level == Some(7))
         );
+        assert!(variants.iter().all(|v| v.name.starts_with("Dark Vane")
+            || v.ext < 121
+            || v.ext > 150
+            || v.name.contains("Dark Vane")));
         assert!(catalog.exists(110110001));
         assert!(!catalog.exists(900000000));
         let info = catalog.info(110110001).unwrap();
         assert!(info.equip_slots.contains(&6) && info.equip_slots.contains(&8));
         assert!(!info.stackable);
-        assert_eq!(info.max_durability, catalog.max_durability(110110001).unwrap());
+        assert_eq!(
+            info.max_durability,
+            catalog.max_durability(110110001).unwrap()
+        );
         assert!(catalog.bases().len() > 500);
     }
 }

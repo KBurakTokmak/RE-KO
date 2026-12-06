@@ -13,6 +13,7 @@ generated exports, account lists and deployment history do not belong here.
 | [Parties and clans](re/social.md) | Online players, party rewards/loot, nation-specific clan membership |
 | [Letters](re/letters.md) | Mailbox packets, postage, attachments, expiry and persistence |
 | [Accounts](re/accounts.md) | First-login password registration and permanent server faction |
+| [Admin tool](../admin-tool/README.md) | Local web editor for saves: character search, stats, items, inn, accounts |
 | [Chat commands](re/admin-commands.md) | All admin and player chat commands with usage |
 | [Admin testing](re/admin-testing.md) | Fixed damage, monster protection, GM collision, monster summoning and coordinate teleport |
 | [Skillbar](re/skillbar.md) | Per-character native shortcut save/load |

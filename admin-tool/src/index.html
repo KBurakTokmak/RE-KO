@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RE-KO Admin</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#14171c; --panel:#1c2128; --panel2:#232a33; --line:#333c48; --text:#dbe2ea; --dim:#8b97a6;
+  --accent:#4f9cf0; --good:#52b788; --bad:#e5645b; --warn:#e0a93b; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:13px/1.4 "Segoe UI",system-ui,sans-serif; height:100vh; display:flex; flex-direction:column; }
+header { display:flex; gap:8px; align-items:center; padding:8px 12px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+header h1 { font-size:15px; margin:0 12px 0 0; }
+main { flex:1; display:flex; min-height:0; }
+#left { width:46%; min-width:420px; display:flex; flex-direction:column; border-right:1px solid var(--line); min-height:0; }
+#right { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
+input, select, button, textarea { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 7px; font:inherit; }
+input[type=checkbox] { padding:0; }
+input[type=number] { width:110px; }
+button { cursor:pointer; } button:hover { border-color:var(--accent); }
+button.primary { background:var(--accent); border-color:var(--accent); color:#06121f; font-weight:600; }
+button.danger { color:var(--bad); }
+button:disabled { opacity:.45; cursor:default; }
+label { color:var(--dim); font-size:12px; display:flex; flex-direction:column; gap:2px; }
+.filters { display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:6px 8px; padding:8px 12px; border-bottom:1px solid var(--line); background:var(--panel); }
+.filters .span { grid-column:1/-1; display:flex; gap:8px; align-items:center; }
+.tablewrap { flex:1; overflow:auto; }
+table { border-collapse:collapse; width:100%; }
+th, td { padding:4px 8px; text-align:left; white-space:nowrap; border-bottom:1px solid var(--line); }
+th { position:sticky; top:0; background:var(--panel2); cursor:pointer; user-select:none; font-weight:600; }
+tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel { background:#25364a !important; }
+.badge { display:inline-block; padding:0 6px; border-radius:8px; font-size:11px; }
+.on { background:var(--good); color:#06200f; } .off { background:var(--panel2); color:var(--dim); }
+.tabs { display:flex; gap:2px; padding:6px 12px 0; background:var(--panel); border-bottom:1px solid var(--line); }
+.tab { padding:6px 14px; border:1px solid transparent; border-bottom:none; border-radius:5px 5px 0 0; cursor:pointer; color:var(--dim); }
+.tab.active { background:var(--bg); border-color:var(--line); color:var(--text); margin-bottom:-1px; }
+#editor { flex:1; overflow:auto; padding:12px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px 12px; }
+.section { margin-bottom:16px; } .section h3 { margin:0 0 8px; font-size:13px; color:var(--accent); }
+.slots { display:grid; gap:6px; }
+.slots.eq { grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); }
+.slots.bag { grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
+.slot { border:1px solid var(--line); border-radius:5px; padding:5px 7px; min-height:54px; background:var(--panel); cursor:pointer; overflow:hidden; }
+.slot:hover { border-color:var(--accent); } .slot.empty { color:var(--dim); border-style:dashed; }
+.slot .lbl { color:var(--dim); font-size:11px; } .slot .nm { font-weight:600; word-break:break-word; }
+.slot .meta { color:var(--dim); font-size:11px; } .sealed { color:var(--warn); }
+.pages { display:flex; gap:4px; margin-bottom:8px; }
+.pages button.active { background:var(--accent); color:#06121f; }
+.modal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:flex; align-items:center; justify-content:center; z-index:10; }
+.dialog { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; width:min(1000px,94vw); max-height:92vh; overflow:auto; }
+.dialog.small { width:min(560px,94vw); }
+.dialog h2 { margin:0 0 10px; font-size:15px; }
+.row { display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap; margin:6px 0; }
+.dim { color:var(--dim); } .err { color:var(--bad); } .ok { color:var(--good); }
+#toast { position:fixed; bottom:14px; right:14px; max-width:520px; z-index:20; display:flex; flex-direction:column; gap:6px; }
+#toast div { padding:8px 12px; border-radius:6px; background:var(--panel2); border:1px solid var(--line); }
+#toast .e { border-color:var(--bad); } #toast .g { border-color:var(--good); }
+.picker { display:grid; grid-template-columns:1.2fr 1fr; gap:12px; }
+.picker .tablewrap { max-height:46vh; border:1px solid var(--line); }
+.banner { padding:6px 12px; background:#3a2d12; color:var(--warn); border-bottom:1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <h1>RE-KO Admin</h1>
+  <label style="flex-direction:row;align-items:center;gap:6px">Database
+    <select id="dbSelect" style="min-width:260px"></select></label>
+  <input id="dbPath" placeholder="or type a path to a .db file" style="width:300px">
+  <button class="primary" id="dbLoad">Load</button>
+  <span id="dbInfo" class="dim"></span>
+</header>
+<div id="banner" class="banner" style="display:none"></div>
+<main>
+  <section id="left">
+    <div class="filters" id="filters"></div>
+    <div class="tablewrap"><table><thead id="resHead"></thead><tbody id="resBody"></tbody></table></div>
+    <div id="resCount" class="dim" style="padding:4px 12px"></div>
+  </section>
+  <section id="right">
+    <div class="tabs" id="tabs"></div>
+    <div id="editor"><p class="dim">Load a database, then pick a character from the list.</p></div>
+  </section>
+</main>
+<div id="toast"></div>
+<div id="modalRoot"></div>
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'value') e.value = v; else if (v !== false && v !== null && v !== undefined) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return e;
+}
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await res.json().catch(() => ({ error: 'Bad response from the tool' }));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+function toast(msg, kind = 'g') {
+  const t = el('div', { class: kind }, msg); $('#toast').append(t); setTimeout(() => t.remove(), kind === 'e' ? 9000 : 3500);
+}
+async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); return r; } catch (e) { toast(e.message, 'e'); return null; } }
+const num = (v) => (v === '' || v === null || v === undefined) ? undefined : Number(v);
+const RACES = { 1:'Karus Berserker',2:'Karus Rogue',3:'Karus Mage(Wizard)',4:'Karus Priest',11:'El Morad Warrior',12:'El Morad Rogue',13:'El Morad Mage/Priest' };
+const raceName = (r) => RACES[r] || ('Race ' + r);
+const NATION = { 1: 'Karus', 2: 'El Morad' };
+const fmt = (n) => (n === null || n === undefined) ? '' : Number(n).toLocaleString();
+
+// ------------------------------------------------------------------ state
+let current = null;         // {account, slot}
+let detail = null;
+let tab = 'overview';
+let innPage = 0;
+let sort = { key: 'name', desc: false };
+const TABS = [['overview','Overview / stats'],['equip','Equipment'],['bag','Bag'],['inn','Inn (account)'],['costume','Costumes'],['account','Account']];
+
+// ------------------------------------------------------------- database
+async function refreshState() {
+  const s = await api('GET', '/api/state');
+  const sel = $('#dbSelect'); sel.replaceChildren(el('option', { value: '' }, '(choose a database)'));
+  for (const p of s.candidates) sel.append(el('option', { value: p, selected: s.current && s.current.path === p }, p));
+  if (s.current) {
+    $('#dbInfo').textContent = 'Loaded. ' + (s.current.backup ? 'Backup: ' + s.current.backup : 'A backup is made before the first edit.');
+  } else $('#dbInfo').textContent = '';
+  return s;
+}
+async function loadDb() {
+  const path = $('#dbPath').value.trim() || $('#dbSelect').value;
+  const r = await act(() => api('POST', '/api/open', { path }), null);
+  if (!r) return;
+  toast('Loaded ' + r.path + ' (' + r.characters + ' characters)');
+  current = null; detail = null; $('#editor').replaceChildren(el('p', { class: 'dim' }, 'Pick a character from the list.'));
+  renderTabs(); await refreshState(); await buildFilters(); await search();
+}
+$('#dbLoad').onclick = loadDb;
+$('#dbSelect').onchange = () => { $('#dbPath').value = ''; if ($('#dbSelect').value) loadDb(); };
+
+// -------------------------------------------------------------- search
+const F = {};
+async function buildFilters() {
+  const o = await act(() => api('GET', '/api/filters')) || { races: [], zones: [], clans: [] };
+  const box = $('#filters'); box.replaceChildren();
+  const text = (k, label, ph) => label_(label, F[k] = el('input', { placeholder: ph || '' }));
+  const sel = (k, label, opts) => label_(label, F[k] = el('select', {}, el('option', { value: '' }, 'any'), opts.map(([v, t]) => el('option', { value: v }, t))));
+  const nm = (k, label) => label_(label, F[k] = el('input', { type: 'number', min: 0, style: 'width:100%' }));
+  function label_(l, c) { return box.appendChild(el('label', {}, l, c)); }
+  text('name', 'Name'); text('account', 'Account');
+  sel('nation', 'Nation', [[1, 'Karus'], [2, 'El Morad']]);
+  sel('race', 'Race', o.races.map((r) => [r, raceName(r)]));
+  sel('class_family', 'Class', [[1, 'Warrior'], [2, 'Rogue'], [3, 'Mage'], [4, 'Priest']]);
+  sel('class_stage', 'Stage', [['novice', 'Novice'], ['skilled', 'Skilled'], ['master', 'Master']]);
+  nm('level_min', 'Level from'); nm('level_max', 'Level to');
+  text('clan', 'Clan'); sel('zone', 'Zone', o.zones.map((z) => [z, 'Zone ' + z]));
+  sel('online', 'Online', [['online', 'Online'], ['offline', 'Offline']]);
+  nm('noah_min', 'Noah from'); nm('noah_max', 'Noah to'); nm('np_min', 'NP from'); nm('np_max', 'NP to');
+  const bar = el('div', { class: 'span' }, el('button', { class: 'primary', onclick: search }, 'Search'),
+    el('button', { onclick: () => { Object.values(F).forEach((c) => c.value = ''); search(); } }, 'Reset'));
+  box.append(bar);
+  box.addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
+}
+const COLS = [['name','Name'],['account','Account'],['class','Class'],['level','Lv'],['noah','Noah'],['np','NP'],['zone','Zone'],['clan','Clan'],['online','Online']];
+async function search() {
+  const f = { sort: sort.key, desc: sort.desc };
+  for (const [k, c] of Object.entries(F)) {
+    if (c.value === '') continue;
+    f[k] = ['name','account','clan','class_stage','online'].includes(k) ? c.value : Number(c.value);
+  }
+  const rows = await act(() => api('POST', '/api/search', f));
+  if (!rows) return;
+  const head = $('#resHead'); head.replaceChildren(el('tr', {}, COLS.map(([k, t]) =>
+    el('th', { onclick: () => { sort = { key: k, desc: sort.key === k ? !sort.desc : false }; search(); } }, t + (sort.key === k ? (sort.desc ? ' ▾' : ' ▴') : '')))));
+  const body = $('#resBody'); body.replaceChildren();
+  for (const r of rows) {
+    const tr = el('tr', { class: current && current.account === r.account && current.slot === r.slot ? 'sel' : '', onclick: () => select(r.account, r.slot) },
+      el('td', {}, r.name), el('td', {}, r.account), el('td', {}, r.class_label), el('td', {}, r.level),
+      el('td', {}, fmt(r.noah)), el('td', {}, fmt(r.np)), el('td', {}, r.zone ?? ''), el('td', {}, r.clan || ''),
+      el('td', {}, el('span', { class: 'badge ' + (r.online ? 'on' : 'off') }, r.online ? 'online' : 'offline')));
+    body.append(tr);
+  }
+  $('#resCount').textContent = rows.length + ' character(s)' + (rows.length >= 500 ? ' (first 500; narrow the filters)' : '');
+}
+
+// ---------------------------------------------------------- character
+async function select(account, slot) {
+  current = { account, slot };
+  await reload();
+  for (const tr of $('#resBody').children) tr.classList.toggle('sel', tr.children[1].textContent === account && tr.firstChild.textContent === (detail && detail.name));
+}
+async function reload() {
+  if (!current) return;
+  const d = await act(() => api('GET', `/api/character?account=${encodeURIComponent(current.account)}&slot=${current.slot}`));
+  if (!d) return;
+  detail = d; renderTabs(); render();
+}
+function renderTabs() {
+  const t = $('#tabs'); t.replaceChildren();
+  if (!detail) return;
+  for (const [k, l] of TABS) t.append(el('div', { class: 'tab' + (tab === k ? ' active' : ''), onclick: () => { tab = k; renderTabs(); render(); } }, l));
+}
+function header() {
+  const d = detail;
+  return el('div', { class: 'section' },
+    el('h2', { style: 'margin:0 0 4px' }, d.name, ' ', el('span', { class: 'badge ' + (d.online ? 'on' : 'off') }, d.online ? 'ONLINE' : 'offline')),
+    el('div', { class: 'dim' }, `${d.class_label} · ${raceName(d.race)} · account ${d.account} slot ${d.slot}` + (d.clan ? ` · clan ${d.clan.name}` : '')),
+    d.online ? el('div', { class: 'err' }, 'This character is online: item, stat and Noah edits are refused. Log it out first.',
+      ' ', el('button', { class: 'danger', onclick: () => { if (confirm('Only clear this if the server is stopped or crashed. Continue?')) act(async () => { await api('POST', '/api/online/clear', { account: d.account }); await reload(); }, 'Online flag cleared'); } }, 'Clear online flag')) : null);
+}
+function render() {
+  const ed = $('#editor'); ed.replaceChildren();
+  if (!detail) return;
+  ed.append(header());
+  ({ overview: renderOverview, equip: renderEquip, bag: renderBag, inn: renderInn, costume: renderCostume, account: renderAccount })[tab](ed);
+}
+
+function field(label, input) { return el('label', {}, label, input); }
+function renderOverview(ed) {
+  const d = detail; const I = {};
+  const n = (k, v, max, min = 0) => I[k] = el('input', { type: 'number', value: v ?? '', min, max });
+  const g1 = el('div', { class: 'grid' },
+    field('Level (1-80)', n('level', d.level, 80, 1)),
+    field(`Experience (0-${d.max_experience !== null ? (d.level === 80 ? d.max_experience : d.max_experience - 1) : '?'})`, n('experience', d.experience, d.max_experience)),
+    field('Noah (wallet)', n('noah', d.noah, 2100000000)),
+    field('National points', n('loyalty', d.loyalty, 2100000000)),
+    field('Monthly NP', n('monthly', d.monthly_loyalty, 2100000000)));
+  const names = ['STR', 'STA', 'DEX', 'INT', 'CHA'];
+  const g2 = el('div', { class: 'grid' }, names.map((s, i) => field(s + ' (1-255)', n('s' + i, d.stats[i], 255, 1))),
+    field('Free stat points', n('free', d.free_stat_points, 65535)));
+  const trees = ['Free skill points', 'Skill tree 1', 'Skill tree 2', 'Skill tree 3', d.master ? 'Master tree' : 'Master tree (master only)'];
+  const idx = [0, 5, 6, 7, 8];
+  const g3 = el('div', { class: 'grid' }, trees.map((t, i) => field(t, n('p' + i, d.points[idx[i]], 255))));
+  const v = d.vitals;
+  const g4 = v ? el('div', { class: 'grid' }, field(`HP (1-${v.max_hp})`, n('hp', v.hp, v.max_hp, 1)), field(`MP (0-${v.max_mp})`, n('mp', v.mp, v.max_mp)),
+    el('div', { class: 'dim', style: 'align-self:end' }, 'The server recalculates maximums at login.')) : el('p', { class: 'dim' }, 'No saved HP/MP yet (never logged in).');
+  const pos = d.position || { zone: '', x: '', z: '', y: '' };
+  let posDirty = false;
+  const pi = (k, label, min, max) => { const i = n(k, pos[k], max, min); i.oninput = () => posDirty = true; return field(label, i); };
+  const g5 = el('div', { class: 'grid' }, pi('zone', 'Zone', 1, 255), pi('x', 'X (x10 units)', 0, 65535), pi('z', 'Z (x10 units)', 0, 65535), pi('y', 'Y', -32768, 32767));
+  const save = el('button', { class: 'primary', onclick: () => act(async () => {
+    const req = { account: d.account, slot: d.slot, level: num(I.level.value), experience: num(I.experience.value), noah: num(I.noah.value),
+      loyalty: num(I.loyalty.value), monthly_loyalty: num(I.monthly.value), stats: names.map((_, i) => Number(I['s' + i].value)),
+      free_stat_points: num(I.free.value), skill_points: idx.map((_, i) => Number(I['p' + i].value || 0)) };
+    if (v) { req.hp = num(I.hp.value); req.mp = num(I.mp.value); }
+    if (posDirty) req.position = { zone: Number(I.zone.value), x: Number(I.x.value), z: Number(I.z.value), y: Number(I.y.value) };
+    await api('POST', '/api/character/stats', req); await reload(); await search();
+  }, 'Saved') }, 'Save changes');
+  const home = el('button', { onclick: () => { if (confirm('Move this character to its nation home town?')) act(async () => { await api('POST', '/api/character/stats', { account: d.account, slot: d.slot, home: true }); await reload(); }, 'Moved to home town'); } }, 'Move to home town');
+  ed.append(section('Progress and currency', g1), section('Base stats', g2), section('Skill points', g3), section('HP / MP', g4), section('Position', g5, home),
+    el('div', { class: 'row' }, save, el('span', { class: 'dim' }, 'All changes are validated and written in one transaction.')),
+    d.clan ? el('p', { class: 'dim' }, `Clan: ${d.clan.name} (fame ${d.clan.fame}). Clan membership is not editable here.`) : null);
+}
+function section(title, ...kids) { return el('div', { class: 'section' }, el('h3', {}, title), kids); }
+
+// ------------------------------------------------------------- slot grids
+function slotCell(area, index, item, label) {
+  const c = el('div', { class: 'slot' + (item ? '' : ' empty'), onclick: () => slotDialog(area, index) },
+    el('div', { class: 'lbl' }, label));
+  if (!item) { c.append(el('div', {}, '(empty)')); return c; }
+  c.append(el('div', { class: 'nm' + (item.unknown ? ' err' : '') }, item.name, item.sealed ? el('span', { class: 'sealed' }, ' 🔒') : ''));
+  const meta = [];
+  if (item.stackable || item.count > 1) meta.push('x' + item.count);
+  meta.push('dur ' + item.durability + (item.max_durability ? '/' + item.max_durability : ''));
+  if (item.level) meta.push('+' + item.level);
+  c.append(el('div', { class: 'meta' }, meta.join(' · ')));
+  return c;
+}
+function renderEquip(ed) {
+  ed.append(section('Equipment (14 slots)', el('div', { class: 'slots eq' }, detail.equip.map((it, i) => slotCell('equip', i, it, `${i} · ${detail.equip_names[i]}`)))));
+}
+function renderBag(ed) {
+  ed.append(section('Bag (28 slots)', el('div', { class: 'slots bag' }, detail.bag.map((it, i) => slotCell('bag', i, it, 'Slot ' + i)))));
+}
+function renderInn(ed) {
+  const pages = el('div', { class: 'pages' }, [...Array(8).keys()].map((p) => el('button', { class: p === innPage ? 'active' : '', onclick: () => { innPage = p; render(); } }, 'Page ' + (p + 1))));
+  ed.append(section('Inn storage — shared by every character of the account ' + detail.account, pages,
+    el('div', { class: 'slots bag' }, detail.inn.slice(innPage * 24, innPage * 24 + 24).map((it, i) => slotCell('inn', innPage * 24 + i, it, 'Slot ' + (innPage * 24 + i)))),
+    el('p', { class: 'dim' }, 'Inn Noah: ' + fmt(detail.account_info.bank_noah) + ' (edit it on the Account tab).')));
+}
+function renderCostume(ed) {
+  ed.append(section('Costumes (2 slots)', el('div', { class: 'slots eq' }, detail.costume.map((it, i) => slotCell('costume', i, it, 'Costume ' + i)))));
+}
+function itemAt(area, index) { return detail[area === 'equip' ? 'equip' : area][index]; }
+function placeLabel(area, i) { return area === 'equip' ? `${i} · ${detail.equip_names[i]}` : `Slot ${i}`; }
+
+async function slotSave(body) {
+  const r = await act(() => api('POST', '/api/slot', Object.assign({ account: detail.account, slot: detail.slot }, body)));
+  if (r) { if (r.warnings && r.warnings.length) toast('Placed with warnings: ' + r.warnings.join('; '), 'e'); else toast('Saved'); closeModal(); await reload(); return true; }
+  return false;
+}
+function closeModal() { $('#modalRoot').replaceChildren(); }
+function modal(content, small) {
+  const root = $('#modalRoot'); root.replaceChildren(el('div', { class: 'modal', onmousedown: (e) => { if (e.target.classList.contains('modal')) closeModal(); } },
+    el('div', { class: 'dialog' + (small ? ' small' : '') }, content)));
+}
+async function slotDialog(area, index) {
+  const item = itemAt(area, index);
+  const title = `${area === 'inn' ? 'Inn' : area[0].toUpperCase() + area.slice(1)} — ${placeLabel(area, index)}`;
+  const body = el('div', {}, el('h2', {}, title));
+  const override = el('input', { type: 'checkbox' });
+  const ovl = el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, override, 'Allow ineligible (class / race / level)');
+  if (!item) {
+    body.append(el('p', { class: 'dim' }, 'Empty slot.'),
+      el('div', { class: 'row' }, el('button', { class: 'primary', onclick: () => itemPicker((spec, ov) => slotSave({ op: 'set', area, index, item: spec, override: ov || override.checked })) }, 'Add item…'), ovl),
+      el('div', { class: 'row' }, el('button', { onclick: closeModal }, 'Close')));
+    return modal(body, true);
+  }
+  let variants = [];
+  if (!item.unknown) variants = await act(() => api('GET', '/api/items/variants?base=' + item.base_id)) || [];
+  const vsel = el('select', { style: 'min-width:260px' }, variants.map((v) => el('option', { value: v.id, selected: v.id === item.id }, `${v.name}  [${v.id}]  dur ${v.max_durability}`)));
+  const count = el('input', { type: 'number', min: 1, max: item.stack_limit || 1, value: item.count, disabled: !item.stackable });
+  const dur = el('input', { type: 'number', min: 0, max: item.max_durability, value: item.durability });
+  const sealed = el('input', { type: 'checkbox', checked: item.sealed });
+  vsel.onchange = () => { const v = variants.find((x) => String(x.id) === vsel.value); if (v) { dur.max = v.max_durability; if (+dur.value > v.max_durability || +dur.value === item.max_durability) dur.value = v.max_durability; } };
+  body.append(
+    el('div', {}, el('b', {}, item.name), el('span', { class: 'dim' }, `  id ${item.id} · ${item.kind || ''} · ${item.slot_label || ''}`)),
+    el('div', { class: 'row' }, field('Variant (same base item)', vsel), field(item.stackable ? `Count (1-${item.stack_limit})` : 'Count', count),
+      field(`Durability (max ${item.max_durability})`, dur),
+      el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, sealed, 'Sealed')),
+    el('div', { class: 'row' }, ovl),
+    el('div', { class: 'row' },
+      el('button', { class: 'primary', onclick: () => slotSave({ op: 'set', area, index, override: override.checked, item: { id: Number(vsel.value || item.id), count: Number(count.value), durability: Number(dur.value), flag: sealed.checked ? 4 : 0 } }) }, 'Apply'),
+      el('button', { onclick: () => itemPicker((spec, ov) => slotSave({ op: 'set', area, index, item: spec, override: ov || override.checked })) }, 'Replace with…'),
+      el('button', { class: 'danger', onclick: () => { if (confirm('Remove this item?')) slotSave({ op: 'clear', area, index }); } }, 'Clear')));
+  // move / swap
+  const areaSel = el('select', {}, [['equip', 'Equipment'], ['bag', 'Bag'], ['inn', 'Inn'], ['costume', 'Costume']].map(([v, t]) => el('option', { value: v }, t)));
+  const idxSel = el('select', {});
+  const fillIdx = () => { idxSel.replaceChildren(); const arr = detail[areaSel.value]; arr.forEach((it, i) => idxSel.append(el('option', { value: i }, placeLabel(areaSel.value, i) + (it ? ' — ' + it.name : ' (empty)')))); };
+  areaSel.onchange = fillIdx; areaSel.value = area === 'bag' ? 'equip' : 'bag'; fillIdx();
+  const dest = () => ({ area: areaSel.value, index: Number(idxSel.value) });
+  body.append(el('div', { class: 'section' }, el('h3', {}, 'Move to another slot'),
+    el('div', { class: 'row' }, field('Area', areaSel), field('Slot', idxSel),
+      el('button', { onclick: () => slotSave({ op: 'move', area, index, to: dest(), override: override.checked }) }, 'Move (empty slot)'),
+      el('button', { onclick: () => slotSave({ op: 'swap', area, index, to: dest(), override: override.checked }) }, 'Swap'))),
+    el('div', { class: 'row' }, el('button', { onclick: closeModal }, 'Close')));
+  modal(body);
+}
+
+// ------------------------------------------------------------ item picker
+let itemMeta = null;
+async function itemPicker(onPlace) {
+  if (!itemMeta) itemMeta = await act(() => api('GET', '/api/items/meta')) || { kinds: [], slots: [] };
+  const P = {}; let chosen = null; let variants = [];
+  const text = (k, ph, w) => P[k] = el('input', { placeholder: ph, style: w ? 'width:' + w : '' });
+  const sel = (k, opts) => P[k] = el('select', {}, el('option', { value: '' }, 'any'), opts);
+  const nm = (k, ph) => P[k] = el('input', { type: 'number', placeholder: ph, style: 'width:80px' });
+  const results = el('tbody'); const info = el('div', { class: 'dim' }, 'Select a base item to see its variants.');
+  const vlist = el('select', { size: 12, style: 'width:100%' });
+  const count = el('input', { type: 'number', min: 1, value: 1, style: 'width:90px' });
+  const dur = el('input', { type: 'number', min: 0, style: 'width:90px' });
+  const sealed = el('input', { type: 'checkbox' });
+  const ov = el('input', { type: 'checkbox' });
+  const status = el('span', { class: 'dim' });
+  async function run() {
+    const f = {};
+    for (const [k, c] of Object.entries(P)) { if (c.value === '') continue; f[k] = ['name', 'id'].includes(k) ? c.value : (k === 'stackable' ? c.value === 'yes' : Number(c.value)); }
+    const r = await act(() => api('POST', '/api/items/search', f)); if (!r) return;
+    results.replaceChildren();
+    for (const b of r.items) results.append(el('tr', { onclick: () => pick(b) }, el('td', {}, b.name), el('td', {}, b.base_id), el('td', {}, b.kind_label), el('td', {}, b.slot_label), el('td', {}, b.min_level), el('td', {}, b.attack || ''), el('td', {}, b.defence || ''), el('td', {}, b.variants)));
+    status.textContent = `${r.total} base item(s)` + (r.total > r.items.length ? ` (showing ${r.items.length})` : '');
+  }
+  async function pick(b) {
+    chosen = b;
+    variants = await act(() => api('GET', '/api/items/variants?base=' + b.base_id)) || [];
+    vlist.replaceChildren(...variants.map((v) => el('option', { value: v.id }, `${v.name}  [${v.id}]  atk ${v.attack} def ${v.defence}  dur ${v.max_durability}`)));
+    if (variants.length) { vlist.selectedIndex = Math.min(1, variants.length - 1); vsel(); }
+    count.disabled = !b.stackable; count.value = 1; count.max = b.stackable ? 9999 : 1;
+    info.textContent = `${b.name} — ${b.kind_label}, ${b.slot_label}; race ${b.race || 'any'}, class ${b.class || 'any'}, needs level ${b.min_level}; weight ${b.weight}` + (b.stackable ? '; stackable' : '');
+  }
+  function vsel() { const v = variants.find((x) => String(x.id) === vlist.value); if (v) { dur.max = v.max_durability; dur.value = v.max_durability; } }
+  vlist.onchange = vsel;
+  const place = el('button', { class: 'primary', onclick: async () => {
+    if (!chosen || !vlist.value) return toast('Pick a base item and a variant first', 'e');
+    const ok = await onPlace({ id: Number(vlist.value), count: Number(count.value), durability: Number(dur.value), flag: sealed.checked ? 4 : 0, override: ov.checked });
+    if (ok === false) return;
+  } }, 'Place into slot');
+  // the callback receives override through the spec; strip it for the API item
+  const wrapped = onPlace; onPlace = (spec) => { const { override, ...item } = spec; return wrapped(item, override); };
+  const kindOpts = itemMeta.kinds.map((k) => el('option', { value: k.code }, k.label));
+  const slotOpts = itemMeta.slots.map((k) => el('option', { value: k.code }, k.label));
+  const body = el('div', {}, el('h2', {}, 'Choose an item'),
+    el('div', { class: 'row', onkeydown: (e) => { if (e.key === 'Enter') run(); } },
+      field('Name', text('name', 'substring', '150px')), field('Base id', text('id', 'prefix', '110px')),
+      field('Kind', sel('kind', kindOpts)), field('Worn on', sel('slot', slotOpts)),
+      field('Class', sel('class_family', [['1', 'Warrior'], ['2', 'Rogue'], ['3', 'Mage'], ['4', 'Priest']].map(([v, t]) => el('option', { value: v }, t)))),
+      field('Nation', sel('nation', [el('option', { value: 1 }, 'Karus'), el('option', { value: 2 }, 'El Morad')])),
+      field('Race', sel('race', [1, 2, 3, 4, 11, 12, 13].map((r) => el('option', { value: r }, raceName(r))))),
+      field('Req. level', el('span', {}, nm('level_min', 'min'), ' ', nm('level_max', 'max'))),
+      field('Attack', el('span', {}, nm('attack_min', 'min'), ' ', nm('attack_max', 'max'))),
+      field('Defence', el('span', {}, nm('defence_min', 'min'), ' ', nm('defence_max', 'max'))),
+      field('Stackable', sel('stackable', [el('option', { value: 'yes' }, 'yes'), el('option', { value: 'no' }, 'no')])),
+      el('button', { class: 'primary', onclick: run }, 'Search'), status),
+    el('div', { class: 'picker' },
+      el('div', { class: 'tablewrap' }, el('table', {}, el('thead', {}, el('tr', {}, ['Name', 'Base id', 'Kind', 'Worn on', 'Lv', 'Atk', 'Def', 'Vars'].map((t) => el('th', {}, t)))), results)),
+      el('div', {}, info, el('div', { class: 'section' }, el('h3', {}, 'Variants'), vlist),
+        el('div', { class: 'row' }, field('Count', count), field('Durability', dur), el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, sealed, 'Sealed'),
+          el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, ov, 'Allow ineligible')),
+        el('div', { class: 'row' }, place, el('button', { onclick: closeModal }, 'Cancel')))));
+  modal(body);
+  run();
+}
+
+// ----------------------------------------------------------------- account
+function renderAccount(ed) {
+  const a = detail.account_info;
+  const pw = el('input', { type: 'text', placeholder: 'new password (1-28 chars)', autocomplete: 'off' });
+  const bank = el('input', { type: 'number', min: 0, max: 2100000000, value: a.bank_noah });
+  const reason = el('input', { placeholder: 'ban reason', style: 'width:220px' });
+  const hours = el('input', { type: 'number', min: 1, placeholder: 'hours (blank = permanent)', style: 'width:170px' });
+  const refresh = async () => { await reload(); };
+  ed.append(section(`Account ${a.account}`,
+    el('p', { class: 'dim' }, `Nation: ${NATION[a.nation] || '?'} · password ${a.has_password ? 'set' : 'not set yet (the first login sets it)'} · seal password ${a.seal_password_set ? 'set' : 'not set'} · ` + (a.online ? 'a character is online' : 'offline')),
+    el('div', { class: 'row' }, field('Set password (works at the next login)', pw),
+      el('button', { class: 'primary', onclick: () => act(async () => { await api('POST', '/api/account/password', { account: a.account, password: pw.value }); pw.value = ''; await refresh(); }, 'Password changed') }, 'Change password')),
+    el('div', { class: 'row' }, el('button', { onclick: () => { if (confirm('Delete the seal password so the next seal sets a new one?')) act(async () => { const r = await api('POST', '/api/account/seal-reset', { account: a.account }); toast(r.removed ? 'Seal password reset' : 'No seal password was set'); await refresh(); }); } }, 'Reset seal password')),
+    el('div', { class: 'row' }, field('Inn Noah (account bank)', bank), el('button', { onclick: () => act(async () => { await api('POST', '/api/account/bank', { account: a.account, noah: Number(bank.value) }); await refresh(); }, 'Inn Noah saved') }, 'Save inn Noah'))),
+    section('Ban', a.ban ? el('p', { class: 'err' }, `Banned${a.ban.until ? ' until ' + new Date(a.ban.until * 1000).toLocaleString() : ' permanently'}: ${a.ban.reason || '(no reason)'}`) : el('p', { class: 'dim' }, 'Not banned.'),
+      el('div', { class: 'row' }, reason, hours,
+        el('button', { class: 'danger', onclick: () => act(async () => { await api('POST', '/api/account/ban', { account: a.account, ban: true, reason: reason.value, hours: num(hours.value) }); await refresh(); }, 'Banned') }, 'Ban'),
+        a.ban ? el('button', { onclick: () => act(async () => { await api('POST', '/api/account/ban', { account: a.account, ban: false }); await refresh(); }, 'Unbanned') }, 'Unban') : null)),
+    section('Characters of this account', el('table', {}, el('tbody', {}, a.characters.map((c) => el('tr', { onclick: () => select(a.account, c.slot) }, el('td', {}, 'Slot ' + c.slot), el('td', {}, c.name), el('td', {}, raceName(c.race)), el('td', {}, c.class)))))),
+    section('Find another account', accountSearch()));
+}
+function accountSearch() {
+  const q = el('input', { placeholder: 'account or character name' }); const out = el('div');
+  const go = () => act(async () => {
+    const rows = await api('GET', '/api/accounts?q=' + encodeURIComponent(q.value));
+    out.replaceChildren(el('table', {}, el('tbody', {}, rows.map((r) => el('tr', { onclick: async () => { const d = await act(() => api('GET', '/api/account?account=' + encodeURIComponent(r.account))); if (d && d.characters.length) select(r.account, d.characters[0].slot); else toast('That account has no characters', 'e'); } },
+      el('td', {}, r.account), el('td', {}, NATION[r.nation] || ''), el('td', {}, r.characters + ' char(s)'), el('td', { class: 'dim' }, r.names || ''))))));
+  });
+  q.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  return el('div', {}, el('div', { class: 'row' }, q, el('button', { onclick: go }, 'Search')), out);
+}
+
+// -------------------------------------------------------------------- init
+(async () => {
+  const s = await refreshState();
+  if (s.current) { await buildFilters(); await search(); }
+  else {
+    const first = s.candidates[0];
+    if (first) { $('#dbSelect').value = first; await loadDb(); }
+    else { const b = $('#banner'); b.style.display = ''; b.textContent = 'No reko.db found in the repository. Type the path of a save above and press Load.'; }
+  }
+})();
+</script>
+</body>
+</html>

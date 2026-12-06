@@ -104,6 +104,7 @@ See [accounts](docs/re/accounts.md) for first-login registration and migration.
 | `crates/reko-common` | Shared constants and game installation discovery |
 | `crates/reko-assets` | Original table reader and cipher |
 | `crates/reko-tools` | Asset inventory/table inspection CLI and local startup helper |
+| `admin-tool` | Local web admin and database editor for characters and accounts (`admin-tool/Start-AdminTool.cmd`) |
 | `scripts` | Server/client launch, offline imports, diagnostics and test setup |
 | `docs` | Current setup, architecture, protocol findings and feature backlog |
 

@@ -1,0 +1,20 @@
+[package]
+name = "reko-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local web admin and database editor for RE-KO saves"
+
+[dependencies]
+reko-common.workspace = true
+reko-server.workspace = true
+anyhow.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+
+[lints]
+workspace = true

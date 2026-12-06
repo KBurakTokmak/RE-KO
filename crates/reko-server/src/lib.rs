@@ -818,11 +818,8 @@ async fn handle_game_payload_inner(
                 }
             }
             if let (Some(session), Some(account)) = (world.as_ref(), account)
-                && let Err(error) = online::enter(
-                    &lobby.db.lock().unwrap(),
-                    account,
-                    session.character.slot,
-                )
+                && let Err(error) =
+                    online::enter(&lobby.db.lock().unwrap(), account, session.character.slot)
             {
                 tracing::warn!(%peer, %error, "could not record the online character");
             }

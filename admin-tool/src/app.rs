@@ -1,0 +1,343 @@
+//! Request routing of the admin tool: JSON API over the operations in `ops`.
+
+use crate::ops::{self, Filters, Save, SlotRequest, StatsRequest};
+use anyhow::{Result, anyhow, bail};
+use reko_server::admin_api::{BaseInfo, ItemCatalog, level_thresholds};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+pub struct App {
+    pub repo: PathBuf,
+    catalog: Mutex<ItemCatalog>,
+    thresholds: BTreeMap<u8, u32>,
+    bases: Mutex<Vec<BaseInfo>>,
+    save: Mutex<Option<Save>>,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ItemFilters {
+    name: String,
+    id: String,
+    kind: Option<i32>,
+    slot: Option<i32>,
+    class_family: Option<i32>,
+    race: Option<i32>,
+    nation: Option<u8>,
+    level_min: Option<i32>,
+    level_max: Option<i32>,
+    attack_min: Option<i32>,
+    attack_max: Option<i32>,
+    defence_min: Option<i32>,
+    defence_max: Option<i32>,
+    stackable: Option<bool>,
+    limit: Option<usize>,
+}
+
+fn class_family_of(item_class: i32) -> Option<i32> {
+    match item_class {
+        1..=4 => Some(item_class),
+        5 | 6 => Some(1),
+        7 | 8 => Some(2),
+        9 | 10 => Some(3),
+        11 | 12 => Some(4),
+        _ => None,
+    }
+}
+
+fn matches_filters(b: &BaseInfo, f: &ItemFilters) -> bool {
+    if !f.name.is_empty() && !b.name.to_lowercase().contains(&f.name.to_lowercase()) {
+        return false;
+    }
+    if !f.id.trim().is_empty() && !b.base_id.to_string().starts_with(f.id.trim()) {
+        return false;
+    }
+    if f.kind.is_some_and(|k| k != b.kind) || f.slot.is_some_and(|s| s != b.slot) {
+        return false;
+    }
+    if let Some(family) = f.class_family
+        && b.class != 0
+        && class_family_of(b.class) != Some(family)
+    {
+        return false;
+    }
+    let race_ok = |race: i32| b.race == 0 || b.race >= 100 || b.race == race;
+    if f.race.is_some_and(|r| !race_ok(r)) {
+        return false;
+    }
+    if let Some(nation) = f.nation
+        && !(b.race == 0 || b.race >= 100 || (b.race < 10) == (nation == 1))
+    {
+        return false;
+    }
+    let range = |value: i32, min: Option<i32>, max: Option<i32>| {
+        min.is_none_or(|m| value >= m) && max.is_none_or(|m| value <= m)
+    };
+    range(b.min_level, f.level_min, f.level_max)
+        && range(b.attack, f.attack_min, f.attack_max)
+        && range(b.defence, f.defence_min, f.defence_max)
+        && f.stackable.is_none_or(|s| s == b.stackable)
+}
+
+impl App {
+    pub fn new(repo: &Path, game_dir: &Path) -> Result<Self> {
+        let catalog = ItemCatalog::load(game_dir).map_err(|e| {
+            anyhow!(
+                "Item tables not found in the client folder '{}' ({e}). Set REKO_GAME_DIR or local-data/client-dir.txt.",
+                game_dir.display()
+            )
+        })?;
+        let thresholds = level_thresholds(game_dir)?;
+        let bases = catalog.bases();
+        Ok(Self {
+            repo: repo.to_path_buf(),
+            catalog: Mutex::new(catalog),
+            thresholds,
+            bases: Mutex::new(bases),
+            save: Mutex::new(None),
+        })
+    }
+
+    fn backup_dir(&self) -> PathBuf {
+        self.repo.join("logs")
+    }
+
+    pub fn open(&self, path: &Path) -> Result<Value> {
+        let save = ops::open_save(path, &self.backup_dir())?;
+        {
+            let mut catalog = self.catalog.lock().unwrap();
+            // Level bounds are save rules; a save without them just has none.
+            let _ = catalog.load_rules(&save.conn);
+            *self.bases.lock().unwrap() = catalog.bases();
+        }
+        let characters: i64 =
+            save.conn
+                .query_row("SELECT count(*) FROM lobby_characters", [], |r| r.get(0))?;
+        let info = json!({"path": save.path.display().to_string(), "characters": characters});
+        *self.save.lock().unwrap() = Some(save);
+        Ok(info)
+    }
+
+    /// Candidate saves for the picker: the repo's own plus any `.db` files beside it.
+    fn candidates(&self) -> Vec<String> {
+        let mut found: Vec<PathBuf> = vec![self.repo.join("reko.db")];
+        for dir in [self.repo.clone(), self.backup_dir()] {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension().is_some_and(|x| x == "db") && !found.contains(&p) {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        found
+            .into_iter()
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
+    fn with_save<T>(&self, f: impl FnOnce(&mut Save) -> Result<T>) -> Result<T> {
+        let mut guard = self.save.lock().unwrap();
+        let save = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("No save is loaded: select a database first"))?;
+        f(save)
+    }
+
+    pub fn handle(&self, method: &str, path: &str, query: &str, body: &str) -> Reply {
+        match self.route(method, path, query, body) {
+            Ok(body) => Reply { status: 200, body },
+            Err(error) => Reply {
+                status: 400,
+                body: json!({"error": format!("{error:#}")}),
+            },
+        }
+    }
+
+    fn route(&self, method: &str, path: &str, query: &str, body: &str) -> Result<Value> {
+        let q = parse_query(query);
+        let param = |name: &str| q.get(name).cloned().unwrap_or_default();
+        let json_body = || -> Result<Value> {
+            if body.trim().is_empty() {
+                Ok(json!({}))
+            } else {
+                Ok(serde_json::from_str(body).map_err(|e| anyhow!("Bad request: {e}"))?)
+            }
+        };
+        fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
+            serde_json::from_value(v).map_err(|e| anyhow!("Bad request: {e}"))
+        }
+        let catalog = &self.catalog;
+        Ok(match (method, path) {
+            ("GET", "/api/state") => {
+                let current = self.save.lock().unwrap().as_ref().map(|s| {
+                    json!({"path": s.path.display().to_string(),
+                           "backup": s.backup_path().map(|p| p.display().to_string())})
+                });
+                json!({"candidates": self.candidates(), "current": current,
+                       "items": self.bases.lock().unwrap().len()})
+            }
+            ("POST", "/api/open") => {
+                let v = json_body()?;
+                let p = v["path"].as_str().unwrap_or("").trim().trim_matches('"');
+                if p.is_empty() {
+                    bail!("Enter or choose a database path");
+                }
+                self.open(Path::new(p))?
+            }
+            ("GET", "/api/filters") => self.with_save(|s| ops::filter_options(&s.conn))?,
+            ("POST", "/api/search") => {
+                let f: Filters = parse(json_body()?)?;
+                self.with_save(|s| ops::search_characters(&s.conn, &f))?
+            }
+            ("GET", "/api/character") => {
+                let slot: u8 = param("slot").parse().map_err(|_| anyhow!("Bad slot"))?;
+                let catalog = catalog.lock().unwrap();
+                self.with_save(|s| {
+                    ops::character_json(
+                        &s.conn,
+                        &catalog,
+                        &self.thresholds,
+                        &param("account"),
+                        slot,
+                    )
+                })?
+            }
+            ("POST", "/api/character/stats") => {
+                let req: StatsRequest = parse(json_body()?)?;
+                self.with_save(|s| s.write(|c| ops::edit_stats(c, &self.thresholds, &req)))?;
+                json!({"ok": true})
+            }
+            ("POST", "/api/slot") => {
+                let req: SlotRequest = parse(json_body()?)?;
+                let catalog = catalog.lock().unwrap();
+                let warnings = self.with_save(|s| s.write(|c| ops::slot_op(c, &catalog, &req)))?;
+                json!({"ok": true, "warnings": warnings})
+            }
+            ("POST", "/api/online/clear") => {
+                let v = json_body()?;
+                let account = v["account"].as_str().unwrap_or("").to_string();
+                self.with_save(|s| s.write(|c| ops::clear_online(c, &account)))?;
+                json!({"ok": true})
+            }
+            ("GET", "/api/accounts") => {
+                self.with_save(|s| ops::search_accounts(&s.conn, &param("q")))?
+            }
+            ("GET", "/api/account") => {
+                self.with_save(|s| ops::account_json(&s.conn, &param("account")))?
+            }
+            ("POST", "/api/account/password") => {
+                let v = json_body()?;
+                let (a, p) = (
+                    v["account"].as_str().unwrap_or(""),
+                    v["password"].as_str().unwrap_or(""),
+                );
+                self.with_save(|s| s.write(|c| ops::set_password(c, a, p)))?;
+                json!({"ok": true})
+            }
+            ("POST", "/api/account/seal-reset") => {
+                let v = json_body()?;
+                let a = v["account"].as_str().unwrap_or("");
+                let removed = self.with_save(|s| s.write(|c| ops::reset_seal_password(c, a)))?;
+                json!({"ok": true, "removed": removed})
+            }
+            ("POST", "/api/account/bank") => {
+                let v = json_body()?;
+                let a = v["account"].as_str().unwrap_or("");
+                let noah = v["noah"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("Noah must be a whole number"))?;
+                self.with_save(|s| s.write(|c| ops::set_bank(c, a, noah)))?;
+                json!({"ok": true})
+            }
+            ("POST", "/api/account/ban") => {
+                let v = json_body()?;
+                let a = v["account"].as_str().unwrap_or("");
+                let ban = v["ban"].as_bool().unwrap_or(true);
+                let reason = v["reason"].as_str().unwrap_or("");
+                let hours = v["hours"].as_u64().map(|h| h.min(24 * 365 * 10) as u32);
+                self.with_save(|s| s.write(|c| ops::set_ban(c, a, ban, reason, hours)))?;
+                json!({"ok": true})
+            }
+            ("POST", "/api/items/search") => {
+                let f: ItemFilters = parse(json_body()?)?;
+                let bases = self.bases.lock().unwrap();
+                let limit = f.limit.unwrap_or(300).clamp(1, 2000);
+                let hits: Vec<&BaseInfo> =
+                    bases.iter().filter(|b| matches_filters(b, &f)).collect();
+                json!({"total": hits.len(), "items": hits.into_iter().take(limit).collect::<Vec<_>>()})
+            }
+            ("GET", "/api/items/meta") => {
+                let bases = self.bases.lock().unwrap();
+                let mut kinds: BTreeMap<i32, &str> = BTreeMap::new();
+                let mut slots: BTreeMap<i32, &str> = BTreeMap::new();
+                for b in bases.iter() {
+                    kinds.insert(b.kind, b.kind_label);
+                    slots.insert(b.slot, b.slot_label);
+                }
+                json!({"kinds": kinds.iter().map(|(k, l)| json!({"code": k, "label": l})).collect::<Vec<_>>(),
+                       "slots": slots.iter().map(|(k, l)| json!({"code": k, "label": l})).collect::<Vec<_>>()})
+            }
+            ("GET", "/api/items/variants") => {
+                let base: u32 = param("base").parse().map_err(|_| anyhow!("Bad base id"))?;
+                let catalog = catalog.lock().unwrap();
+                json!(catalog.variants(base))
+            }
+            ("GET", "/api/item") => {
+                let id: u32 = param("id").parse().map_err(|_| anyhow!("Bad item id"))?;
+                let catalog = catalog.lock().unwrap();
+                json!(
+                    catalog
+                        .info(id)
+                        .ok_or_else(|| anyhow!("Item {id} does not exist"))?
+                )
+            }
+            _ => bail!("Unknown request {method} {path}"),
+        })
+    }
+}
+
+fn parse_query(query: &str) -> BTreeMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((percent_decode(k), percent_decode(v)))
+        })
+        .collect()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
