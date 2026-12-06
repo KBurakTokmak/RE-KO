@@ -225,7 +225,8 @@ const REACTION_MS: u64 = 250;
 /// tracing attack); it sets the cooldown but never freezes movement.
 const CHASE_HIT_MARGIN_M: f32 = 1.0;
 /// Owner rule: distance a monster chases without being damaged before it
-/// gives up and returns home.
+/// gives up and returns home. Monsters that search farther use search + 2 m,
+/// or they would turn back before reaching a target they picked up and loop.
 const CHASE_GIVE_UP_M: f32 = 30.0;
 /// Distance a help-call recruit pursues the called-on player.
 const ASSIST_PURSUIT_M: f32 = 100.0;
@@ -1273,7 +1274,8 @@ impl Brain {
                         // picks a target), so damage keeps the chase going.
                         valid(p)
                             && (threat(p) > 0 || !p.disguised)
-                            && distance(agent.chase_start, mob.position) < CHASE_GIVE_UP_M
+                            && distance(agent.chase_start, mob.position)
+                                < CHASE_GIVE_UP_M.max(rule.search + 2.0)
                     }
                 });
                 if !keep {
@@ -2971,7 +2973,7 @@ mod tests {
         assert_ne!(goal_of(&brain), Some(goal), "a new leg began");
     }
     #[test]
-    fn wide_search_monsters_keep_a_target_they_pick_up_beyond_30_m() {
+    fn wide_search_monsters_chase_a_far_target_all_the_way_without_turning_back() {
         let game = reko_common::game_dir();
         if !game.join("Data/NPC_Looks.tbl").exists() {
             return;
@@ -2992,11 +2994,20 @@ mod tests {
         let home = world.inner.lock().unwrap().mobs[&12000].position;
         let mut inner = world.inner.lock().unwrap();
         let mobs = &mut inner.mobs;
+        // A stationary target 40 m away: the monster walks the whole way
+        // (over 30 m without damage) and attacks instead of turning back.
         let mut target = chase_target(home, 400);
-        for now in [1000, 1250, 1500, 1750] {
+        let mut hit = false;
+        for step in 0..120u64 {
+            let now = 1000 + step * 250;
             chase_tick(&mut brain, mobs, &mut target, 0, home.x + 400, now);
             assert_eq!(brain.agents[&12000].target, Some(1), "kept at {now}");
+            if !brain.take(1).is_empty() {
+                hit = true;
+                break;
+            }
         }
+        assert!(hit, "the monster reaches and attacks the target");
     }
     #[test]
     fn proximity_aggro_ends_after_chasing_30_m() {

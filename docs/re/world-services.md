@@ -77,7 +77,8 @@ the leash is an owner rule):
   (`CHASE_HIT_MARGIN_M`, owner-chosen small margin). It sets the cooldown but
   does not freeze movement.
 - Aggro and leash (owner rule): a monster gives up and returns home once it has
-  chased 30 m (`CHASE_GIVE_UP_M`) without being damaged. The count restarts at the
+  chased 30 m (`CHASE_GIVE_UP_M`; search range + 2 m for monsters that search
+  farther, so they reach a target they picked up) without being damaged. The count restarts at the
   monster's position whenever it takes damage (direct or over time) and when it
   picks a target, so a player who keeps damaging it keeps the chase. There is no
   distance-to-player cut-off; the known servers have no such rule.
