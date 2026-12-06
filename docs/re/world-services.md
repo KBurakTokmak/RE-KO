@@ -81,7 +81,12 @@ the leash is an owner rule):
   farther, so they reach a target they picked up) without being damaged. The count restarts at the
   monster's position whenever it takes damage (direct or over time) and when it
   picks a target, so a player who keeps damaging it keeps the chase. There is no
-  distance-to-player cut-off; the known servers have no such rule.
+  distance-to-player cut-off. Known 1453 server behavior differs: a tracing
+  monster drops its target and stands still (no walk home) once it is farther
+  from where the chase started, or the target is farther from it, than its
+  tracing range (if that player has damaged it) or its search range + 2 m
+  (otherwise). In 1453 data, tracing ranges are mostly 45-60 m. The owner rule
+  above replaces it.
   Help-call recruits pursue within the monster's tracing range of the call and
   100 m of the player (`ASSIST_PURSUIT_M`), since they may be called from far
   away. Existing aggro switching to a higher-threat attacker is unchanged.
@@ -220,7 +225,8 @@ known1453 server behavior. Casting mode `byMagicAttack` comes from migration009.
   (×100ms, as for players). A stun, death, invisibility or the target leaving
   range cancels the cast. Monsters pay no mana and ignore recast times; their
   attack delay paces casting. The second and third slots are never used, so
-  monster heals and secondary spells stay inactive, as in1453.
+  monster heals and secondary spells stay inactive, as in1453. The known 1453
+  server has healer AI (type 40), but no 1453 monster or NPC row uses it.
 - Damage against players uses only the victim's elemental resistance:
   `230×first/(resistance+250)`, a0.85–1.15 spread, then divided by3. Single
   targets must be within the spell's range. Area spells hit visible, living,

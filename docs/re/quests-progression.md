@@ -409,6 +409,10 @@ These owner-approved local rules make every resolvable quest obtainable:
   client still lists them. The isolated local client
   (`scripts/local_client_tables.py`, owner-approved) clears their selling group
   in its copy of `item_org_us.tbl`, which hides them.
+- **Shop group check:** the known 1453 server sells an item when the NPC group
+  equals the item's selling group × 1000 plus 0, 1, 2 or 72. RE-KO also
+  requires the item ID's last three digits to equal the NPC group's last three
+  digits, which is stricter and matches what the native shop window lists.
 - **Migration 014** (`quest_content`):
   - LICH 4501, the El Morad Symbol dropper, spawns in zone 2: three groups of
     four at the supplementary 2086 K_NPCPOS positions, with the 1453 monster

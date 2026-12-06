@@ -23,7 +23,8 @@ full, -3 no postage, -4 not enough Noah for the attachment, -5 more than 100 mil
 Noah, -6 to yourself, -32 untradeable item.
 
 Rules (known 1453 server behavior unless noted): postage 5000 Noah, 10000 with an
-item; subject 1..31, text 1..128, recipient name up to 20 characters, case-insensitive,
+item (the known 1453 server charges only 1000 for a type-1 letter; open question
+in the [backlog](../design/1453-feature-backlog.md#open-differences-from-known-1453-server-behavior)); subject 1..31, text 1..128, recipient name up to 20 characters, case-insensitive,
 any existing character; at most 12 new and 20 read letters listed. A letter with an
 attachment stays "new" when read until the attachment is taken. Native client text:
 an unread letter returns to its sender after a week and is destroyed with its

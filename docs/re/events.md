@@ -333,8 +333,16 @@ amount, capped at its maximum; enemies and other rooms cannot heal it.
 - Border Defence War in-game checks: crystal monument rendering and placement,
   the native timer and result UI (set `native_ui` false if the client
   misbehaves), and room isolation with two rooms side by side.
-- Snow War (zone 69, `SNOW_BATTLE`: kill Noah and NP, death counts; zone 69
-  objects are not loaded), King events and XP/Noah bonus events.
+- Snow War (zone 69, `SNOW_BATTLE`; zone 69 objects are not loaded), King
+  events and XP/Noah bonus events. Known 1453 server rules for Snow War:
+  - basic attacks deal 0 damage; the only castable skill is the snowball
+    (490077), which deals a fixed 10 damage;
+  - max HP is 100 (300 for a captain or king), regenerates a flat 5 per tick,
+    and is restored on leaving the zone;
+  - a kill pays the killer 2000 Noah plus NP and counts a death for the victim's
+    nation; party NP is not split and monster kills give no Noah there;
+  - entry is allowed only while the snow battle is open (an operator command
+    opens it).
 - Captain in-game checks: the captain icon and green commander chat, keeper
   melee against the enemy nation, the loading screen after a winner.
 - The owner packet on Delos entry.

@@ -96,6 +96,30 @@ Existing handlers do not establish complete retail behavior. Preserve the workin
 | OPTIONAL-03 | Helmet visibility, custom cape, Logos Shout and cosmetic services | Done (Logos Shout); helmet not reachable | P3 | Check | Native cape purchases and Logos's Shout (`0x7D`, one charge per server-wide banner, mute checks) work. The 1453 client neither sends nor handles the helmet toggle (`0x87`). See [social systems](../re/social.md). | LAN-01, ITEM-06 if consumable state |
 | OPTIONAL-04 | Mining, soccer and other source-private systems | Won't do (owner decision) | P3 | — | Owner (2026-12-04): mining and soccer are not 1453 gameplay and not wanted. Known 1453 server code calls its mining start a mock-up without area checks. | Explicit feature selection |
 
+## Open differences from known 1453 server behavior
+
+Found in a 2026-12-06 source audit. Each needs an owner decision or a native
+client check before RE-KO changes:
+
+- **NPC sell-back price:** 1453 pays buy price / 6 per unit (full price for
+  full-price items); RE-KO pays a quarter (`shops.rs`). Check the sell price the
+  native shop window shows.
+- **Manual loot range:** 1453 allows pickup within 11 m; RE-KO allows about
+  15.6 m (`loot.rs`).
+- **Letter postage:** 1453 charges 1000 Noah for a plain letter, 5000 for a
+  letter of the second type without an item, 10000 with an item, and refuses
+  senders who are trading or running a stall. RE-KO charges 5000/10000 (see
+  [letters](../re/letters.md)). Check the client's postage text.
+- **Inn fee in PK zones:** opening the inn in zones 71-73 costs 10,000 Noah in
+  1453 (the open fails without it); RE-KO charges nothing. Only matters if
+  those zones have innkeepers.
+- **Clan NP contribution:** in 1453, every NP gain of a member of an accredited
+  clan (flag 3 or higher) moves 1-7 NP (by member count) to the clan; RE-KO has
+  no such deduction.
+- **Karus war-zone trigger area:** zone 1 event 1011 tiles come from the older
+  map layout (552 tiles); the 1453-named map has the same terrain with 80
+  tiles. Rebuild them from the 1453 layout if the trigger area feels too large.
+
 ## Source limitations
 
 Do not create a “port everything” ticket from a method name alone:
@@ -117,6 +141,8 @@ Do not create a “port everything” ticket from a method name alone:
   response is not by itself a missing gameplay feature.
 - Source mining is explicitly a mock-up. Absent runtime1453 quest Lua and maps
   cannot be reconstructed by assuming every2086 script or map is interchangeable.
+  The supplied package's map and EVT quest files are the older Open-KO-era set
+  (identical content), not the 1453 runtime maps or the 1453 AI room events.
 - Private extra inventory/cosmetic slots, newer classes, an83-level cap and
   multi-server ODBC/AI-server processes are not automatic requirements. RE-KO
   deliberately targets the original1453 client, four classes, cap80 and SQLite.
