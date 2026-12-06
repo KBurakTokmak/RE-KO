@@ -2058,6 +2058,30 @@ impl World {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn set_dead_for_test(&self, id: u16) {
+        if let Some(mob) = self.inner.lock().unwrap().mobs.get_mut(&id) {
+            mob.hp = 0;
+        }
+    }
+    /// Dead monsters (corpses awaiting respawn) in view of `position`. A
+    /// region refresh keeps them on the client: removing the NPC also removes
+    /// its loot bundle, so a corpse leaves only when out of view or respawned.
+    pub fn corpses_in_view(&self, position: Position, room: u16) -> Vec<u16> {
+        let inner = self.inner.lock().unwrap();
+        let mut ids: Vec<u16> = inner
+            .mobs
+            .values()
+            .filter(|m| {
+                m.hp == 0
+                    && crate::events::room_visible(m.event.room, room)
+                    && crate::population::same_region_view(m.position, position)
+            })
+            .map(|m| m.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
     pub fn visible_from(&self, id: u16, position: Position, room: u16) -> bool {
         self.inner.lock().unwrap().mobs.get(&id).is_some_and(|m| {
             m.hp > 0

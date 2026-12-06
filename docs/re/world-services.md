@@ -76,16 +76,14 @@ the leash is an owner rule):
   is ready may swing while chasing when the target is within reach + 1.0 m
   (`CHASE_HIT_MARGIN_M`, owner-chosen small margin). It sets the cooldown but
   does not freeze movement.
-- Aggro and leash (owner rule): a monster keeps its target while that target has
-  damaged it (direct or damage over time, per player timestamp) and is within
-  30 m (`AGGRO_RANGE_M`); beyond 30 m the target must have damaged it within 10 s
-  (`AGGRO_DAMAGE_TIMEOUT_MS`), otherwise the monster resets home. The known
-  servers have no damage timer, so 10 s is an owner rule. There is no other
-  distance cut-off. Proximity aggro (the target never damaged it) ends at 30 m, or at
-  search range + 2 m for monsters that search farther than that.
+- Aggro and leash (owner rule): a monster gives up and returns home once it has
+  chased 30 m (`CHASE_GIVE_UP_M`) without being damaged. The count restarts at the
+  monster's position whenever it takes damage (direct or over time) and when it
+  picks a target, so a player who keeps damaging it keeps the chase. There is no
+  distance-to-player cut-off; the known servers have no such rule.
   Help-call recruits pursue within the monster's tracing range of the call and
-  100 m of the player (`ASSIST_PURSUIT_M`), since they may be called from beyond
-  30 m. Existing aggro switching to a higher-threat attacker is unchanged.
+  100 m of the player (`ASSIST_PURSUIT_M`), since they may be called from far
+  away. Existing aggro switching to a higher-threat attacker is unchanged.
   Guards, roaming, return-home and movement type 4 are unchanged.
 - Ticks land a few ms late; a step within 125 ms (`TICK_SLACK_MS`) of its end
   counts as finished so the next step is not held a whole tick (rubber-banding).
@@ -389,6 +387,10 @@ The former opt-in command `autoloot ranged` is an alias for `autoloot on`.
 Supplied AIServer/Npc.cpp GiveNpcHaveItem/ItemProdution and GameServer delivery
 handlers are the reference. Each death generates once; the largest credited
 direct/DoT damage contributor owns the bundle. Training fixtures do not drop loot.
+The native client removes a bundle with its corpse NPC, so a region refresh keeps
+corpses the client already shows (still in view) instead of sending them
+`REGION_NPC_OUT`; they leave when out of view or when the monster respawns.
+Without this, area kills followed by a step into a new region lost their loot.
 
 - Coins are random70..100percent of iMoney; values>=32767 become32000.
 - Five independent1..10000 rolls use imported source chances. First two slots

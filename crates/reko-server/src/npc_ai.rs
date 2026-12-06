@@ -208,8 +208,6 @@ struct Agent {
     step_end: u64,
     /// Committed leg of the current chase step.
     leg: Option<ChaseLeg>,
-    /// When each player last added damage (direct or over time).
-    hit_at: HashMap<String, u64>,
 }
 /// One committed chase step: the monster walks toward a goal fixed when the
 /// step began and does not re-aim until the next step.
@@ -226,12 +224,9 @@ const REACTION_MS: u64 = 250;
 /// A swing slightly outside melee reach while chasing (known 1453 server
 /// tracing attack); it sets the cooldown but never freezes movement.
 const CHASE_HIT_MARGIN_M: f32 = 1.0;
-/// Owner rule: a target this far away drops aggro once it stops damaging
-/// (proximity aggro, which no damage refreshes, ends here).
-const AGGRO_RANGE_M: f32 = 30.0;
-/// Owner rule: how long a far target keeps aggro after its last damage. The
-/// known 1453 server has no such timer.
-const AGGRO_DAMAGE_TIMEOUT_MS: u64 = 10_000;
+/// Owner rule: distance a monster chases without being damaged before it
+/// gives up and returns home.
+const CHASE_GIVE_UP_M: f32 = 30.0;
 /// Distance a help-call recruit pursues the called-on player.
 const ASSIST_PURSUIT_M: f32 = 100.0;
 /// Half a monster tick: timer jitter must not push a step into the next tick.
@@ -1184,7 +1179,6 @@ impl Brain {
                 move_at: 0,
                 step_end: 0,
                 leg: None,
-                hit_at: HashMap::new(),
             });
             let elapsed = now.saturating_sub(agent.last).min(500) as f32 / 1000.0;
             agent.last = now;
@@ -1202,7 +1196,6 @@ impl Brain {
                 agent.shouted = None;
                 agent.engaged = None;
                 agent.leg = None;
-                agent.hit_at.clear();
                 agent.in_reach = false;
                 continue;
             }
@@ -1221,7 +1214,6 @@ impl Brain {
                 agent.act_at = 0;
                 agent.move_at = 0;
                 agent.step_end = 0;
-                agent.hit_at.clear();
                 agent.in_reach = false;
             }
             if now < mob.stunned_until {
@@ -1239,12 +1231,6 @@ impl Brain {
             if new_damage_detected {
                 agent.returning = false;
                 agent.chase_start = mob.position;
-                // Direct hits and damage-over-time ticks both grow `damage_by`.
-                for (name, &dealt) in &mob.damage_by {
-                    if dealt > agent.last_damage_by.get(name).copied().unwrap_or(0) {
-                        agent.hit_at.insert(name.clone(), now);
-                    }
-                }
             }
             agent.damage_seen = damage;
             // War keepers and warders only fight the enemy nation.
@@ -1274,28 +1260,20 @@ impl Brain {
             if let Some(id) = agent.target {
                 let keep = self.players.get(&id).is_some_and(|p| {
                     let dist = distance(mob.position, p.position);
-                    if threat(p) > 0 {
-                        // Owner rule: a damaging target keeps aggro within
-                        // 30 m, and beyond that for a timeout after its last
-                        // damage; a hard bound still applies.
-                        let recent = agent
-                            .hit_at
-                            .get(&p.name)
-                            .is_some_and(|t| now.saturating_sub(*t) < AGGRO_DAMAGE_TIMEOUT_MS);
-                        valid(p) && (dist < AGGRO_RANGE_M || recent)
+                    if assisting == Some(id) && threat(p) == 0 {
+                        // Recruited by a help call, possibly from far away:
+                        // pursue within tracing range of the call.
+                        valid(p)
+                            && distance(agent.chase_start, mob.position) <= rule.trace
+                            && dist < ASSIST_PURSUIT_M
                     } else {
-                        if assisting == Some(id) {
-                            // Recruited by a help call, possibly from beyond
-                            // 30 m: pursue within tracing range of the call.
-                            valid(p)
-                                && distance(agent.chase_start, mob.position) <= rule.trace
-                                && dist < ASSIST_PURSUIT_M
-                        } else {
-                            // Proximity aggro: the owner rule with no damage
-                            // to refresh it, so the chase ends at 30 m (or just
-                            // past a wider search range, so pickup never drops).
-                            valid(p) && !p.disguised && dist < AGGRO_RANGE_M.max(rule.search + 2.0)
-                        }
+                        // Owner rule: a monster gives up once it has chased
+                        // 30 m without being damaged. `chase_start` moves to
+                        // the monster's position whenever it takes damage (or
+                        // picks a target), so damage keeps the chase going.
+                        valid(p)
+                            && (threat(p) > 0 || !p.disguised)
+                            && distance(agent.chase_start, mob.position) < CHASE_GIVE_UP_M
                     }
                 });
                 if !keep {
@@ -1871,7 +1849,7 @@ mod tests {
         }
     }
     #[test]
-    fn ranged_attackers_hold_aggro_within_30m_or_while_damaging_and_lose_it_after_the_timeout() {
+    fn monsters_give_up_after_chasing_30_m_without_damage_and_damage_restarts_the_count() {
         let game = reko_common::game_dir();
         if !game.join("Data/NPC_Looks.tbl").exists() {
             return;
@@ -1943,21 +1921,15 @@ mod tests {
             brain.players.insert(1, who);
             brain.tick(mobs, at);
         };
-        // Within 30 m the target keeps aggro, and so does a farther one that
-        // damaged the monster within the timeout.
-        place(&mut brain, mobs, &p, home.x + 650, home.x + 360, 2000);
-        assert_eq!(brain.agents[&12000].target, Some(1));
-        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 2250);
-        assert_eq!(
-            brain.agents[&12000].target,
-            Some(1),
-            "34 m target damaged 1 s ago keeps aggro"
-        );
-        // Far away and silent for the timeout: the monster gives up.
-        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 12000);
+        // The chase began at home when the damage landed: a monster that has
+        // chased under 30 m keeps its target, however far the target is.
+        place(&mut brain, mobs, &p, home.x + 650, home.x + 250, 2000);
+        assert_eq!(brain.agents[&12000].target, Some(1), "25 m chased");
+        // 31 m chased with no further damage: the monster gives up.
+        place(&mut brain, mobs, &p, home.x + 650, home.x + 310, 2250);
         assert_eq!(
             brain.agents[&12000].target, None,
-            "far target without damage for the timeout loses aggro"
+            "30 m chased without damage loses aggro"
         );
         assert!(brain.agents[&12000].returning);
         assert_eq!(
@@ -1976,24 +1948,25 @@ mod tests {
             Some(1),
             "a fresh attack interrupts the return"
         );
-        // A damage-over-time tick (credited to the caster in `damage_by`) refreshes
-        // the timestamp the same way a direct hit does.
+        // A damage-over-time tick (credited to the caster in `damage_by`)
+        // restarts the 30 m count the same way a direct hit does.
+        let restart = mobs[&12000].position.x;
         mobs.get_mut(&12000)
             .unwrap()
             .damage_by
             .insert(p.name.clone(), 12);
-        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 15000);
+        place(&mut brain, mobs, &p, restart + 700, restart + 290, 15000);
         assert_eq!(brain.agents[&12000].target, Some(1));
-        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 24000);
+        place(&mut brain, mobs, &p, restart + 900, restart + 570, 24000);
         assert_eq!(
             brain.agents[&12000].target,
             Some(1),
-            "9 s after the last damage the far target still holds aggro"
+            "28 m chased since the damage-over-time tick keeps aggro"
         );
-        place(&mut brain, mobs, &p, home.x + 700, home.x + 360, 25100);
+        place(&mut brain, mobs, &p, restart + 900, restart + 600, 24250);
         assert_eq!(
             brain.agents[&12000].target, None,
-            "more than the timeout after the last damage the far target is dropped"
+            "31 m chased since the last damage drops the target"
         );
         assert!(brain.agents[&12000].returning);
         let agent = brain.agents.get_mut(&12000).unwrap();
@@ -3026,7 +2999,7 @@ mod tests {
         }
     }
     #[test]
-    fn proximity_aggro_holds_within_30_m_and_ends_beyond_it() {
+    fn proximity_aggro_ends_after_chasing_30_m() {
         let Some((world, mut brain, home)) = chase_fixture(0, None) else {
             return;
         };
@@ -3035,13 +3008,16 @@ mod tests {
         let mut target = chase_target(home, 150);
         chase_tick(&mut brain, mobs, &mut target, 0, home.x + 150, 1000);
         assert_eq!(brain.agents[&12000].target, Some(1), "proximity aggro");
-        // Past the search range but within 30 m of the monster: still chased.
-        let at = mobs[&12000].position.x;
-        chase_tick(&mut brain, mobs, &mut target, 0, at + 280, 1250);
-        assert_eq!(brain.agents[&12000].target, Some(1), "held at 28 m");
-        let at = mobs[&12000].position.x;
-        chase_tick(&mut brain, mobs, &mut target, 0, at + 310, 1500);
-        assert_eq!(brain.agents[&12000].target, None, "dropped at 31 m");
+        // Chased 28 m from where it picked the target: still chasing.
+        brain.agents.get_mut(&12000).unwrap().leg = None;
+        mobs.get_mut(&12000).unwrap().position.x = home.x + 280;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 430, 1250);
+        assert_eq!(brain.agents[&12000].target, Some(1), "held after 28 m");
+        // 31 m without damage: it gives up even though the target is close.
+        brain.agents.get_mut(&12000).unwrap().leg = None;
+        mobs.get_mut(&12000).unwrap().position.x = home.x + 310;
+        chase_tick(&mut brain, mobs, &mut target, 0, home.x + 360, 1500);
+        assert_eq!(brain.agents[&12000].target, None, "dropped after 31 m");
     }
     #[test]
     fn monster_stands_still_after_a_swing_until_the_attack_delay_and_a_reaction_pass() {

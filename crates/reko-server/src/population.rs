@@ -111,10 +111,19 @@ pub(crate) async fn refresh(
         session.event_room,
         (session.clan.id, session.clan.alliance),
     );
-    let current: HashSet<_> = packets
+    let mut current: HashSet<_> = packets
         .iter()
         .map(|p| u16::from_le_bytes([p[2], p[3]]))
         .collect();
+    // Corpses the client already shows stay (with their loot bundles).
+    if let Some(world) = lobby.monsters.as_ref() {
+        current.extend(
+            world
+                .corpses_in_view(session.position, session.event_room)
+                .into_iter()
+                .filter(|id| session.visible_entities.contains(id)),
+        );
+    }
     let mut leaving: Vec<_> = session
         .visible_entities
         .difference(&current)
@@ -563,6 +572,55 @@ pub(crate) mod tests {
         assert!(event_visible(&event, &lobby, &mut s));
         s.position.zone = 1;
         assert!(!event_visible(&event, &lobby, &mut s));
+    }
+    #[tokio::test]
+    async fn region_refresh_keeps_a_corpse_and_its_loot_on_the_client() {
+        let Some((mut lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        let world =
+            std::sync::Arc::new(crate::monsters::World::load(&reko_common::game_dir()).unwrap());
+        let first = world.nearby_spawns(s.position, 0).remove(0);
+        let id = u16::from_le_bytes([first[2], first[3]]);
+        world.set_dead_for_test(id);
+        lobby.monsters = Some(world);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut socket, peer) = listener.accept().await.unwrap();
+        s.visible_entities.insert(id);
+        s.entity_region = None;
+        refresh(&mut socket, peer, &lobby, &mut s).await;
+        drop(socket);
+        use tokio::io::AsyncReadExt;
+        let mut sent = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut sent),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut out = vec![0x0a, 2];
+        out.extend(id.to_le_bytes());
+        assert!(
+            !sent.windows(out.len()).any(|w| w == out.as_slice()),
+            "the corpse is not removed by a region refresh"
+        );
+        assert!(s.visible_entities.contains(&id), "the corpse stays tracked");
+        // A corpse the client never saw is not introduced.
+        s.visible_entities.clear();
+        s.entity_region = None;
+        let (mut socket, peer) = {
+            let _c = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let accepted = listener.accept().await.unwrap();
+            (accepted.0, accepted.1)
+        };
+        refresh(&mut socket, peer, &lobby, &mut s).await;
+        assert!(!s.visible_entities.contains(&id));
     }
     #[tokio::test]
     async fn native_missing_entity_request_resends_details_and_rejects_foreign_ids() {
