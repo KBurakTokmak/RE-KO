@@ -510,18 +510,27 @@ async function xpPreview() {
   const m = Number($('#xpMul').value);
   const r = await act(() => api('GET', '/api/drops/xp/preview?m=' + encodeURIComponent($('#xpMul').value)));
   if (!r) { $('#xpOut').textContent = ''; return null; }
-  $('#xpOut').replaceChildren(`${fmt(r.monsters)} monsters, total experience per kill of all monsters ${fmt(r.total_before)} -> ${fmt(r.total_after)} (x${m}).`,
+  $('#xpOut').replaceChildren(`${fmt(r.monsters)} monsters (${fmt(r.affected)} with experience, ${fmt(r.already_zero)} already at 0 and unaffected); total experience per kill ${fmt(r.total_before)} -> ${fmt(r.total_after)} (x${m}).`,
+    r.become_zero ? el('div', { class: 'err' }, `${fmt(r.become_zero)} monster(s) would drop to 0 experience for good: no later multiplier restores them (only the backup does).`) : null,
+    r.clamped ? el('div', { class: 'err' }, `${fmt(r.clamped)} monster(s) would be clamped at 2,000,000,000.`) : null,
     el('table', {}, el('tbody', {}, r.examples.map((e) => el('tr', { style: 'cursor:default' }, el('td', {}, e.name), el('td', {}, fmt(e.before)), el('td', {}, '->'), el('td', {}, fmt(e.after)))))));
   return r;
 }
 $('#xpPreview').onclick = xpPreview;
 $('#xpApply').onclick = async () => {
   const r = await xpPreview(); if (!r) return;
-  if (!confirm(`Multiply the experience of ${r.monsters} monsters by ${$('#xpMul').value}? This is saved to the database at once (a backup is made first).`)) return;
+  if (!confirm(`Multiply the experience of ${r.affected} monsters by ${$('#xpMul').value}`+ (r.become_zero ? ` (${r.become_zero} would become 0 for good)` : '') + `? This is saved to the database at once (a backup is made first).`)) return;
   const done = await act(() => api('POST', '/api/drops/xp/multiply', { multiplier: Number($('#xpMul').value) }));
   if (!done) return;
   toast(`Experience of ${done.changed} monsters changed. It applies from the next kill.`);
-  if (dsel !== null) await openMonster(dsel);
+  if (dsel !== null && draft) {
+    const d = await act(() => api('GET', '/api/drops/monster?id=' + dsel));
+    if (d) {
+      const old = dd.reward;
+      if (old && d.reward) { if (draft.exp === old.exp) draft.exp = d.reward.exp; if (draft.np === old.np) draft.np = d.reward.np; }
+      dd.reward = d.reward; renderDrops();
+    }
+  }
   $('#xpOut').textContent = 'Applied.';
 };
 let dsel = null;        // prototype of the open monster
@@ -637,8 +646,8 @@ function renderDrops() {
   const rw = d.reward;
   ed.append(el('div', { class: 'section' }, el('h3', {}, 'Experience per kill'),
     rw ? el('div', { class: 'row' },
-      field('Experience (iExp)', el('input', { type: 'number', min: 0, max: 2000000000, value: draft.exp ?? 0, oninput: (e) => { draft.exp = Math.floor(Number(e.target.value) || 0); } })),
-      field('National points (iLoyalty)', el('input', { type: 'number', min: 0, max: 2000000000, value: draft.np ?? 0, oninput: (e) => { draft.np = Math.floor(Number(e.target.value) || 0); } })))
+      field('Experience (iExp)', el('input', { type: 'number', min: 0, max: 2000000000, value: draft.exp ?? '', oninput: (e) => { draft.exp = e.target.value.trim() === '' ? null : Math.floor(Number(e.target.value)); } })),
+      field('National points (iLoyalty)', el('input', { type: 'number', min: 0, max: 2000000000, value: draft.np ?? '', oninput: (e) => { draft.np = e.target.value.trim() === '' ? null : Math.floor(Number(e.target.value)); } })))
       : el('p', { class: 'dim' }, 'This monster has no experience row: it gives no experience or national points, and none is created here.'),
     el('p', { class: 'dim', style: 'white-space:normal;margin:0' }, 'Saved with "Save drops" and read by the server on every kill: no restart needed for experience. The server\'s live XP rate, buffs and the level-difference scaling stack on top of this base value.')));
   const rows = [];
@@ -657,6 +666,10 @@ function addItemQuick() {
     { label: 'Add to loot', onCancel: closeModal });
 }
 async function saveDrops() {
+  if (dd.reward) for (const [k, label] of [['exp', 'Experience'], ['np', 'National points']]) {
+    const v = draft[k];
+    if (v === null || v === undefined || !Number.isInteger(v) || v < 0 || v > 2000000000) return toast(`${label} must be a whole number from 0 to 2,000,000,000 (the box is empty or invalid)`, 'e');
+  }
   for (const s of draft.slots) {
     if (s.kind !== 'empty' && !s.item) return toast('A slot has no item or group chosen', 'e');
     if (s.kind === 'generated' && (!Number.isInteger(s.item) || s.item < 1 || s.item > 99)) return toast('A grade code is a whole number from 1 to 99', 'e');
@@ -695,6 +708,8 @@ async function groupEditor(slotIndex) {
   }
   const sharedTable = dd.sharing > 0 || draft.copyTable;
   const work = { entries: g.entries.slice(), copy: g.fresh ? false : (draft.groups[id] ? g.copy : (tables > 1 || sharedTable)) };
+  const forced = !g.fresh && draft.copyTable && dd.sharing > 0;
+  if (forced) work.copy = true;
   const cancel = () => {
     if (g.fresh && !g.applied) { delete draft.groups[id]; const sl = draft.slots[slotIndex]; if (sl.prev) { Object.assign(sl, sl.prev); delete sl.prev; } renderDrops(); }
     closeModal();
@@ -709,7 +724,7 @@ async function groupEditor(slotIndex) {
     const dist = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([item, n]) => el('tr', { style: 'cursor:default' }, el('td', {}, Number(item) ? (names[item] || item) : '(empty: nothing)'), el('td', {}, n + ' / 30'),
       el('td', {}, dnum(n / 30 * 100) + '%'), el('td', {}, dnum(s.chance / 10000 * n / 30 * 100, 3) + '%')));
     const poolRows = pool.map((p, k) => el('span', { style: 'margin-right:8px' }, names[p] || p, ' ', el('a', { href: '#', onclick: (ev) => { ev.preventDefault(); pool.splice(k, 1); view(); } }, '[x]')));
-    const copyBox = !g.fresh && (tables > 1 || sharedTable) ? el('div', { class: 'section' },
+    const copyBox = forced ? el('p', { class: 'dim', style: 'white-space:normal' }, "This monster's table is being copied, so the group is copied too: other monsters keep the old group.") : !g.fresh && (tables > 1 || sharedTable) ? el('div', { class: 'section' },
       el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, el('input', { type: 'radio', name: 'gmode', checked: !work.copy, onchange: () => { work.copy = false; } }), `Edit the shared group in place (used by ${tables} table(s)${sharedTable ? ', and this monster\'s table is shared' : ''}; other monsters change too)`),
       el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, el('input', { type: 'radio', name: 'gmode', checked: work.copy, onchange: () => { work.copy = true; } }), 'Copy the group (a new group for this monster only; a shared table is copied too)')) : null;
     modal(el('div', {}, el('h2', {}, `Item group ${id}` + (g.fresh ? ' (new)' : '')),

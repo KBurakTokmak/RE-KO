@@ -487,7 +487,20 @@ pub fn multiplier_preview(conn: &Connection, m: f64) -> Result<Value> {
                    "before": r.1, "after": scaled(r.1, m)})
         })
         .collect();
-    Ok(json!({"monsters": rows.len(), "total_before": total_before,
+    let affected = rows.iter().filter(|r| r.1 > 0).count();
+    // Zero is permanent (no later multiplier restores it); the clamp loses the excess.
+    let become_zero = rows
+        .iter()
+        .filter(|r| r.1 > 0 && scaled(r.1, m) == 0)
+        .count();
+    let clamped = rows
+        .iter()
+        .filter(|r| f64::from(r.1) * m > f64::from(REWARD_MAX))
+        .count();
+    Ok(json!({"monsters": rows.len(), "affected": affected,
+              "already_zero": rows.len() - affected,
+              "become_zero": become_zero, "clamped": clamped,
+              "total_before": total_before,
               "total_after": total_after, "examples": examples}))
 }
 
@@ -1166,6 +1179,31 @@ mod tests {
         .unwrap();
         let p = multiplier_preview(&db, 0.5).unwrap();
         assert_eq!(p["monsters"], 3);
+        assert_eq!(p["affected"], 3);
+        assert_eq!(p["already_zero"], 0);
+        assert_eq!(p["become_zero"], 0);
+        let q = multiplier_preview(&db, 0.1).unwrap();
+        assert_eq!(q["become_zero"], 1); // exp 3 -> 0.3 -> 0
+        let q = multiplier_preview(&db, 0.01).unwrap();
+        assert_eq!(q["become_zero"], 1); // only exp 3 -> 0.03 -> 0
+        let q = multiplier_preview(&db, 2.0).unwrap();
+        assert_eq!(q["clamped"], 1);
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES ('MONSTER_REWARD',103,'{\"iExp\":\"0\",\"iLoyalty\":\"0\"}')",
+            [],
+        )
+        .unwrap();
+        let z = multiplier_preview(&db, 2.0).unwrap();
+        assert_eq!(
+            (
+                z["monsters"].as_u64(),
+                z["affected"].as_u64(),
+                z["already_zero"].as_u64()
+            ),
+            (Some(4), Some(3), Some(1))
+        );
+        db.execute("DELETE FROM world_reference_rules WHERE rule_id=103", [])
+            .unwrap();
         assert_eq!(exp_of(&db, 101), "3", "preview writes nothing");
         assert_eq!(apply_multiplier(&db, 0.5).unwrap(), 3);
         assert_eq!(exp_of(&db, 100), "297"); // 296.5 rounds up
