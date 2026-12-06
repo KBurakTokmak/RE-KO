@@ -149,7 +149,7 @@ The native client only activates items that carry an effect skill (the inventory
 and hotbar look up the item's first effect id in the skill table), and the client
 image holds no scroll item ids. The Name Change Scroll has no effect skill, so
 the native client cannot open the dialog from the item; known 1453 servers open
-it from a script. RE-KO opens the same native dialog with `/rename` while a scroll
+it from a script. RE-KO opens the same native dialog with `cmd rename` (see [player commands](../player_commands.md)) while a scroll
 is owned. The request is refused (`6E 02`) for empty, over-long or non-alphanumeric
 names (the client also rejects `_`) and for names already used by any character
 (case-insensitive); `6E 04` when in a clan. Success renames the character,

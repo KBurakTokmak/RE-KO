@@ -1,4 +1,4 @@
-//! Clan national point (NP) fund: automatic contribution, `/donate`, refunds.
+//! Clan national point (NP) fund: automatic contribution, `donate`, refunds.
 //!
 //! Known 1453 server behavior: in a promoted clan whose point method is
 //! "auto" (0, the default) a member who gains NP hands over a small part of
@@ -10,8 +10,8 @@
 //!
 //! Owner rules: only Knights clans (rank 2, the only promoted type the native
 //! client knows) take part; the native client has no donation window, so
-//! donation, the list and the point method are chat commands (`/donate`,
-//! `/donations`, `/clancontribution`); monthly NP is never reduced; the fund is
+//! donation, the list and the point method are chat commands (`donate`,
+//! `donations`, `clancontribution`, slash optional); monthly NP is never reduced; the fund is
 //! only stored, and it counts towards the clan grade and ranking.
 use crate::{
     clans,
@@ -176,7 +176,7 @@ impl Refusal {
         match self {
             Refusal::NoClan => "You are not in a clan.".into(),
             Refusal::NotKnights => "Only Knights clans have a clan fund.".into(),
-            Refusal::Amount => "Usage: /donate <NP>".into(),
+            Refusal::Amount => "Usage: cmd donate <NP>".into(),
             Refusal::TooMuch => "You do not have that many NP.".into(),
             Refusal::KeepMinimum => format!("You must keep at least {MIN_NP_TO_DONATE} NP."),
         }
@@ -256,7 +256,11 @@ pub(crate) fn refund_member(
         "DELETE FROM clan_donations WHERE account=?1 AND slot=?2",
         params![account, slot],
     )?;
-    let amount = u32::try_from(donated * REFUND_PERCENT / 100).unwrap_or(NP_MAX);
+    let mut totals = quest_rewards::load(tx, account, slot)?;
+    // Only what the member can still hold leaves the fund.
+    let amount = u32::try_from(donated * REFUND_PERCENT / 100)
+        .unwrap_or(NP_MAX)
+        .min(NP_MAX.saturating_sub(totals.loyalty));
     if amount == 0 {
         return Ok(None);
     }
@@ -264,8 +268,7 @@ pub(crate) fn refund_member(
         "UPDATE clan_funds SET balance=MAX(balance-?2,0) WHERE clan_id=?1",
         params![clan, amount],
     )?;
-    let mut totals = quest_rewards::load(tx, account, slot)?;
-    totals.loyalty = totals.loyalty.saturating_add(amount).min(NP_MAX);
+    totals.loyalty += amount;
     save_np(tx, account, slot, &totals)?;
     Ok(Some(Refund {
         account: account.to_owned(),
@@ -323,7 +326,7 @@ pub(crate) fn apply_refunds(h: &mut Hub, mut own: Option<&mut Session>, refunds:
     }
 }
 
-/// `/donate <NP>`, `/donations` and `/clancontribution [on|off]`. Returns the
+/// `donate <NP>`, `donations` and `clancontribution [on|off]` (slash optional). Returns the
 /// packets for the sender, or `None` when the text is another command.
 pub(crate) fn command(
     lobby: &Lobby,
@@ -332,7 +335,8 @@ pub(crate) fn command(
     text: &[u8],
 ) -> Option<Vec<Vec<u8>>> {
     let text = std::str::from_utf8(text).ok()?.trim();
-    let text = text.strip_prefix('/')?;
+    // Bare or slashed: the native client keeps unknown slash commands locally.
+    let text = text.strip_prefix('/').unwrap_or(text);
     let mut words = text.split_whitespace();
     let name = words.next()?.to_ascii_lowercase();
     let args: Vec<&str> = words.collect();
@@ -477,13 +481,13 @@ fn set_method(db: &Connection, account: &str, slot: u8, arg: Option<&&str>) -> S
     let wanted = match arg.map(|a| a.to_ascii_lowercase()).as_deref() {
         None => {
             return format!(
-                "Automatic contribution is {}. Chief: /clancontribution on|off",
+                "Automatic contribution is {}. Chief: cmd clancontribution on|off",
                 if current { "on" } else { "off" }
             );
         }
         Some("on") => true,
         Some("off") => false,
-        Some(_) => return "Usage: /clancontribution on|off".into(),
+        Some(_) => return "Usage: cmd clancontribution on|off".into(),
     };
     if info.fame != 1 {
         return "Only the clan chief can change the contribution.".into();

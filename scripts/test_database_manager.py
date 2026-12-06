@@ -490,6 +490,15 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(rows[204], '{"owner":1}')
             self.assertFalse({201, 202, 203, 243, 263, 283} & set(rows))
 
+    def test_weapon_shop_grades_migration_adds_caps_once_and_keeps_owner_edits(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
+            db.execute("""INSERT INTO world_reference_rules VALUES('SHOP_MAX_GRADE',101,'{"max_grade": 3}')""")
+            for _ in range(2):
+                manager.weapon_shop_grades(db, None)
+            rows = dict(db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='SHOP_MAX_GRADE'"))
+            self.assertEqual(rows, {101: '{"max_grade": 3}', 201: '{"max_grade": 1}'})
+
     def test_neutral_sources_rewrite_reference_paths_once(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")

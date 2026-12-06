@@ -237,11 +237,11 @@ fn chat_commands_donate_list_and_switch_the_method() {
     assert_eq!(out[0][..2], [0x2a, 1]);
     assert!(text(&out).contains("clan fund: 2500"), "{}", text(&out));
     assert_eq!(member.rewards.loyalty, 1500);
-    let out = clan_fund::command(&lobby, "CmdMember", &mut member, b"/donate 600").unwrap();
+    let out = clan_fund::command(&lobby, "CmdMember", &mut member, b"donate 600").unwrap();
     assert!(text(&out).contains("keep at least 1000"));
     let out = clan_fund::command(&lobby, "CmdMember", &mut member, b"/donate x").unwrap();
     assert!(text(&out).contains("Usage"));
-    let out = clan_fund::command(&lobby, "CmdMember", &mut member, b"/donations").unwrap();
+    let out = clan_fund::command(&lobby, "CmdMember", &mut member, b"donations").unwrap();
     let listing = text(&out);
     assert!(listing.contains("Clan fund: 2500"), "{listing}");
     assert!(listing.find("CmdMember: 2500").unwrap() < listing.find("CmdChief: 0").unwrap());
@@ -256,7 +256,9 @@ fn chat_commands_donate_list_and_switch_the_method() {
         0
     );
     assert!(clan_fund::command(&lobby, "CmdMember", &mut member, b"hello").is_none());
-    assert!(clan_fund::command(&lobby, "CmdMember", &mut member, b"donate 5").is_none());
+    // The handler takes the text after the `cmd` prefix (see chat::player_command).
+    let out = clan_fund::command(&lobby, "CmdMember", &mut member, b"donate 5").unwrap();
+    assert!(text(&out).contains("Donated 5 NP"), "{}", text(&out));
 }
 
 #[test]
@@ -310,6 +312,29 @@ fn leaving_refunds_thirty_percent_to_online_and_offline_members() {
     assert_eq!(
         (fund(&lobby, id), donated(&lobby, "RefOffline")),
         (2100, None)
+    );
+}
+
+#[test]
+fn a_refund_never_takes_more_from_the_fund_than_the_member_can_hold() {
+    let lobby = lobby();
+    let chief = knights_clan(&lobby, "CapChief", "CapClan");
+    let id = chief.clan.id;
+    let mut leaver = join(&lobby, "CapLeaver", id);
+    set_np(&lobby, "CapLeaver", 3000);
+    {
+        let db = lobby.db.lock().unwrap();
+        clan_fund::donate(&db, "CapLeaver", 0, 1000)
+            .unwrap()
+            .unwrap();
+    }
+    // 30% of 1000 is 300, but only 10 NP fit under the cap.
+    set_np(&lobby, "CapLeaver", 2_100_000_000 - 10);
+    clans::process(&lobby, "CapLeaver", &mut leaver, &[0x3c, 3]);
+    assert_eq!(totals(&lobby, "CapLeaver").loyalty, 2_100_000_000);
+    assert_eq!(
+        (fund(&lobby, id), donated(&lobby, "CapLeaver")),
+        (990, None)
     );
 }
 

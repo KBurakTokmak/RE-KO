@@ -1480,43 +1480,56 @@ async fn handle_game_payload_inner(
                 }
             }
             if channel == 1
-                && let Some(packet) = loot::command(session, text)
+                && let Some((command, prefixed)) = chat::player_command(text)
             {
-                send_response(sock, peer, &None, &packet, "AUTOLOOT_COMMAND").await;
-                return;
-            }
-            if channel == 1
-                && let Some(account) = account
-                && let Some(packets) = clan_fund::command(lobby, account, session, text)
-            {
-                for packet in packets {
-                    send_response(sock, peer, &None, &packet, "CLAN_FUND").await;
+                if let Some(packet) = loot::command(session, command) {
+                    send_response(sock, peer, &None, &packet, "AUTOLOOT_COMMAND").await;
+                    return;
                 }
-                return;
-            }
-            if channel == 1
-                && let Some(account) = account
-                && quest_journal::handle(sock, peer, lobby, account, session, text).await
-            {
-                return;
-            }
-            if channel == 1
-                && let Some(packet) = event_runtime::bdw_chat(lobby, session, text)
-            {
-                send_response(sock, peer, &None, &packet, "BDW_COMMAND").await;
-                return;
-            }
-            if channel == 1 && text.eq_ignore_ascii_case(b"/rename") {
-                if let Some(account) = account {
-                    rename::command(sock, peer, lobby, account, session).await;
+                if let Some(account) = account
+                    && let Some(packets) = clan_fund::command(lobby, account, session, command)
+                {
+                    for packet in packets {
+                        send_response(sock, peer, &None, &packet, "CLAN_FUND").await;
+                    }
+                    return;
                 }
-                return;
-            }
-            if channel == 1 && text.eq_ignore_ascii_case(b"/town") {
-                if let Some(account) = account {
-                    town::handle(sock, peer, lobby, account, session).await;
+                if let Some(account) = account
+                    && quest_journal::handle(sock, peer, lobby, account, session, command).await
+                {
+                    return;
                 }
-                return;
+                if let Some(packet) = event_runtime::bdw_chat(lobby, session, command) {
+                    send_response(sock, peer, &None, &packet, "BDW_COMMAND").await;
+                    return;
+                }
+                if command.eq_ignore_ascii_case(b"/rename")
+                    || command.eq_ignore_ascii_case(b"rename")
+                {
+                    if let Some(account) = account {
+                        rename::command(sock, peer, lobby, account, session).await;
+                    }
+                    return;
+                }
+                // `/town` is the native client's own command; `cmd town` is the same.
+                if command.eq_ignore_ascii_case(b"/town") || command.eq_ignore_ascii_case(b"town") {
+                    if let Some(account) = account {
+                        town::handle(sock, peer, lobby, account, session).await;
+                    }
+                    return;
+                }
+                if prefixed {
+                    let help = if command.eq_ignore_ascii_case(b"bdw")
+                        || command.eq_ignore_ascii_case(b"+bdw")
+                    {
+                        b"Border Defence War sign-up is not open.".as_slice()
+                    } else {
+                        chat::PLAYER_HELP.as_bytes()
+                    };
+                    let packet = operator_chat::notice(help);
+                    send_response(sock, peer, &None, &packet, "PLAYER_HELP").await;
+                    return;
+                }
             }
             if let Some(account) = account
                 && operator_chat::is_muted(&mut lobby.social.lock().unwrap(), account)

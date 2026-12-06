@@ -19,7 +19,7 @@ RE-KO is a Rust server for the original 1453 client, for singleplayer and small 
 - The repo must work on its own: never assume or reference a parent or sibling folder, and never hard-code where the client is installed (use `REKO_GAME_DIR` or `local-data/client-dir.txt`, see `scripts/client_dir.py` and `scripts/ClientDir.ps1`). Tools that need private reference folders live outside the repo.
 - Never write the game's full name in code, docs or comments; say "KO".
 - The offline admin tool (`admin-tool/`) must stay in step with persistence: a new character or account table, item rule or password change belongs in its `ops.rs`/`admin_api` surface when an admin should be able to edit it, and the `online_characters` table (server writes it at character select and removes it at disconnect) is what keeps it from editing live characters.
-- Every new chat command (admin or player) gets a row in [chat commands](docs/re/admin-commands.md).
+- Every new chat command gets a row in [chat commands](docs/re/admin-commands.md) (admin) or [player commands](docs/player_commands.md) (player); a new player command also gets a line in the README's Player commands list and in `chat::PLAYER_HELP`. Player commands are reached only through the `cmd` prefix (or a slash), never as bare words, so they cannot swallow ordinary chat.
 - Keep maintained docs concise. Update existing subsystem notes and remove obsolete reports and broken references. Keep private assets, binaries, player saves and other databases (the world template is the exception), captures, credentials, generated research and test output outside Git.
 
 ## Verification and review

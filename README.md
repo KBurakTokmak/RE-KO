@@ -27,7 +27,7 @@ renderer/client and an in-process game host have not been implemented.
   bosses pick one source location per zone, respawn six hours after death, and
   reset on server startup. Town guards attack monsters near their posts; guard-damaged
   monsters give no rewards.
-- Monster loot boxes, drop tables, item pickup, optional `/autoloot`, coins,
+- Monster loot boxes, drop tables, item pickup, optional `cmd autoloot`, coins,
   solo/party XP and leveling to 80; death experience loss with delevel, and the
   priest resurrection refund.
 - Bind points saved from map bind objects and used for respawn in that zone.
@@ -62,6 +62,19 @@ These are working subsets, not a claim of complete retail behavior. Some NPC
 services, specialist quests, skills and multiplayer mechanics remain incomplete.
 Terrain pathfinding, monster family assistance, advanced clan systems, Border Defence War and
 King events are among the remaining systems. See the [feature backlog](docs/design/1453-feature-backlog.md).
+
+## Player commands
+
+Type these in All chat with the `cmd` prefix (plain text stays ordinary chat);
+see [player commands](docs/player_commands.md) for usage and details:
+
+- `cmd autoloot on|off`: automatic loot pickup
+- `cmd quests`, `cmd quest <id>`, `cmd questcancel <id>`: quest journal
+- `cmd town` (or `/town`): return to town
+- `cmd rename`: rename with a Name Change Scroll
+- `cmd donate <NP>`, `cmd donations`, `cmd clancontribution`: Knights clan NP fund
+- `cmd bdw`: join or leave the Border Defence War queue
+- `cmd`: list the commands in game
 
 ## Run and develop
 

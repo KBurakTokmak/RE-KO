@@ -595,6 +595,20 @@ def armour_shop_tiers(db, template):
         db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SHOP_EXCLUDED_FAMILY',?,?)",
                    (family, json.dumps({"name": name}, sort_keys=True)))
 
+# Owner rule: weapon merchants sell low-class items only. Keyed by the item table's selling
+# group (item selling group, e.g. 201 = Arms/Weapon merchants, 101 = Mori); items whose
+# grade (1 low, 2 middle, 3 high; the in-game "Item Grade" line) exceeds max_grade are
+# refused at purchase. Deleting a row lifts the cap for that group.
+SHOP_MAX_GRADES = {201: 1, 101: 1}
+
+
+def weapon_shop_grades(db, template):
+    """Adds the owner's weapon shop grade caps (idempotent; owner-edited rows are kept)."""
+    for group, grade in SHOP_MAX_GRADES.items():
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('SHOP_MAX_GRADE',?,?)",
+                   (group, json.dumps({"max_grade": grade}, sort_keys=True)))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -614,7 +628,7 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('024-monster-evasion', monster_evasion), ('025-neutral-sources', neutral_sources),
               ('026-item-seal', item_seal), ('027-online-characters', online_characters),
               ('028-armour-shop-tiers', armour_shop_tiers),
-              ('029-clan-fund', clan_fund))
+              ('029-clan-fund', clan_fund), ('030-weapon-shop-grades', weapon_shop_grades))
 
 
 def migrate_content(db, template=None):

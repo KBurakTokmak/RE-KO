@@ -22,7 +22,7 @@ pub(crate) fn command(s: &mut Session, text: &[u8]) -> Option<Vec<u8>> {
     }
     let argument = words.next();
     let message = if words.next().is_some() {
-        "Usage: /autoloot [on|off|ranged]"
+        "Usage: cmd autoloot [on|off|ranged]"
     } else if argument.is_none() {
         s.autoloot = if s.autoloot.is_some() { None } else { Some(0) };
         if s.autoloot.is_some() {
@@ -39,7 +39,7 @@ pub(crate) fn command(s: &mut Session, text: &[u8]) -> Option<Vec<u8>> {
         s.autoloot = None;
         "Auto Loot disabled."
     } else {
-        "Usage: /autoloot [on|off|ranged]"
+        "Usage: cmd autoloot [on|off|ranged]"
     };
     Some(crate::chat::packet(
         7,

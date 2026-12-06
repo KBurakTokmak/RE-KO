@@ -39,15 +39,15 @@ remains the reward when its extension is present.
 
 ## Quest journal commands
 
-In ordinary chat, type `quests` (or `quests 2` for the next page) to privately
-list this character's accepted/ready quests, eight per page. `quest <ID>` shows
+In All chat, type `cmd quests` (or `cmd quests 2` for the next page) to privately
+list this character's accepted/ready quests, eight per page. `cmd quest <ID>` shows
 the original Quest_guide_us.tbl title/accepted description and independent
 monster counters. The guide row comes from the client Quest_Helper_us.tbl
 guide column (16) for the character's class and nation; guide IDs are not quest
 flags. Quests without a matching guide title retain their numeric
 ID. Completed, abandoned and internal32000+ flags are excluded.
 
-`questcancel <ID>` abandons an active ordinary quest using the same native
+`cmd questcancel <ID>` abandons an active ordinary quest using the same native
 helper cancellation handler, ownership/class/nation validation and persisted
 counter reset as the client. Completed quests cannot be reset this way.
 Suppression-zone return behavior below applies equally to this command.
@@ -409,6 +409,11 @@ These owner-approved local rules make every resolvable quest obtainable:
   client still lists them. The isolated local client
   (`scripts/local_client_tables.py`, owner-approved) clears their selling group
   in its copy of `item_org_us.tbl`, which hides them.
+- **Weapon grade cap (migration 030, owner rule):** weapon merchants (item
+  selling groups 201 and 101, kept as `SHOP_MAX_GRADE` reference rules) sell
+  only low-class items. Middle- and high-class items, by the item table's grade
+  (the in-game "Item Grade" line), are refused at purchase. The isolated local
+  client hides them as well.
 - **Shop group check:** the known 1453 server sells an item when the NPC group
   equals the item's selling group × 1000 plus 0, 1, 2 or 72. RE-KO also
   requires the item ID's last three digits to equal the NPC group's last three

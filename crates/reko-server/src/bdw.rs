@@ -296,7 +296,7 @@ impl Controller {
             "Border Defence War rules are not imported; run the database update.".to_owned(),
         )?;
         self.push(super::announce(format!(
-            "Border Defence War sign-up is open for {} minutes (levels {}). Type bdw to join or leave.",
+            "Border Defence War sign-up is open for {} minutes (levels {}). Type cmd bdw to join or leave.",
             rule.signup_minutes,
             rule.levels()
         )));
@@ -358,7 +358,7 @@ impl Controller {
                 .count()
         };
         format!(
-            "You joined the Border Defence War queue for levels {}-{} (Karus {} : {} El Morad). Type bdw again to leave.",
+            "You joined the Border Defence War queue for levels {}-{} (Karus {} : {} El Morad). Type cmd bdw again to leave.",
             b.level_min,
             b.level_max,
             count(1),
@@ -590,7 +590,7 @@ impl Controller {
             if left > 0 {
                 let minutes = (left + 59) / 60;
                 pending.push(super::announce(format!(
-                    "Border Defence War sign-up closes in {minutes} minute{} (levels {}). Type bdw to join.",
+                    "Border Defence War sign-up closes in {minutes} minute{} (levels {}). Type cmd bdw to join.",
                     if minutes == 1 { "" } else { "s" },
                     rule.levels()
                 )));

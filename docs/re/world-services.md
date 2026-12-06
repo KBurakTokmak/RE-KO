@@ -375,11 +375,11 @@ characters, which the server refuses with result 4.
 
 ## Loot
 
-`/autoloot` toggles automatic pickup for the current login; `/autoloot on` and
-`/autoloot off` set it explicitly. It starts off on reconnect. Plain `autoloot`
-also works if a client intercepts unknown slash commands. The isolated verified
-client profile forwards this exact slash command through ordinary chat; other
-native slash commands retain their original dispatch.
+`cmd autoloot` toggles automatic pickup for the current login; `cmd autoloot on`
+and `cmd autoloot off` set it explicitly. It starts off on reconnect. The
+isolated verified client profile also forwards the `/autoloot` slash spelling
+through ordinary chat; other native slash commands retain their original
+dispatch.
 
 Once per second, automatic pickup processes up to 32 owned bundle entries within
 60 m for both solo and party players. It uses the same transactional pickup and
@@ -389,7 +389,7 @@ there is no direct grant or repeated payout. Pickup pauses while near an active
 NPC service/anvil context to avoid changing icons owned by that window; moving
 away resumes it. The command and its status reply are private.
 
-The former opt-in command `autoloot ranged` is an alias for `autoloot on`.
+The former opt-in command `cmd autoloot ranged` is an alias for `cmd autoloot on`.
 
 Supplied AIServer/Npc.cpp GiveNpcHaveItem/ItemProdution and GameServer delivery
 handlers are the reference. Each death generates once; the largest credited

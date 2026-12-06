@@ -73,16 +73,28 @@ ARMOUR_SHOP_GROUP=202
 SELLING_GROUP_COLUMN=35
 
 
-def shop_tier_items(encrypted):
-    """Owner rule: armour merchants stop listing the server-refused families (see migration 028)."""
-    from database_manager import SHOP_EXCLUDED_FAMILIES
+GRADE_COLUMN=36
+
+
+def hidden_from_shop(row,grades=True):
+    """True when the server refuses this NPC shop item (migrations 028 and 030)."""
+    from database_manager import SHOP_EXCLUDED_FAMILIES,SHOP_MAX_GRADES
+    group=row[SELLING_GROUP_COLUMN][0]
+    if struct.unpack('<I',row[0])[0]//1_000_000 in SHOP_EXCLUDED_FAMILIES and group==ARMOUR_SHOP_GROUP:return True
+    return grades and group in SHOP_MAX_GRADES and row[GRADE_COLUMN][0]>SHOP_MAX_GRADES[group]
+
+
+def shop_tier_items(encrypted,grades=True):
+    """Owner rules: NPC shops stop listing the items the server refuses (see migrations 028 and 030).
+    grades=False reproduces the earlier armour-only table so an older local copy can be upgraded."""
     plain=cipher(encrypted)
     header,original=rows(plain)
-    if struct.unpack_from('<I',header,4+4*SELLING_GROUP_COLUMN)[0]!=2:raise ValueError('Unexpected selling-group column.')
+    for column in (SELLING_GROUP_COLUMN,GRADE_COLUMN):
+        if struct.unpack_from('<I',header,4+4*column)[0]!=2:raise ValueError('Unexpected item table column.')
     result=[]
     for before in original:
         row=list(before)
-        if struct.unpack('<I',row[0])[0]//1_000_000 in SHOP_EXCLUDED_FAMILIES and row[SELLING_GROUP_COLUMN][0]==ARMOUR_SHOP_GROUP:
+        if hidden_from_shop(row,grades):
             row[SELLING_GROUP_COLUMN]=b'\x00'
         result.append(row)
     patched=header+b''.join(cell for row in result for cell in row)
@@ -92,15 +104,14 @@ def shop_tier_items(encrypted):
     for before,after in zip(original,verified):
         for column,(old,new) in enumerate(zip(before,after)):
             if old!=new:
-                assert column==SELLING_GROUP_COLUMN and new==b'\x00'
-                assert struct.unpack('<I',before[0])[0]//1_000_000 in SHOP_EXCLUDED_FAMILIES
+                assert column==SELLING_GROUP_COLUMN and new==b'\x00' and hidden_from_shop(before,grades)
                 changed+=1
     output=cipher(patched,encrypt=True)
     assert cipher(output)==patched
     return output,changed
 
 
-def install(name,transform,backup_name):
+def install(name,transform,backup_name,earlier=()):
     """Writes the transformed table into the isolated copy; refuses to overwrite other local edits."""
     from client_dir import client_dir
     destination=LOCAL / 'Data' / name
@@ -108,7 +119,7 @@ def install(name,transform,backup_name):
     original=source.read_bytes()
     expected=transform(original)
     current=destination.read_bytes()
-    if current not in (original,expected):raise ValueError(f'Local {name} was customized; refusing overwrite.')
+    if current not in (original,expected,*(old(original) for old in earlier)):raise ValueError(f'Local {name} was customized; refusing overwrite.')
     if current!=expected:
         backup=ROOT / 'logs' / backup_name
         if backup.exists() and backup.read_bytes()!=original:raise ValueError(f'Unexpected existing {name} backup.')
@@ -127,7 +138,8 @@ def prepare():
     original,expected=install('Skill_Magic_6.tbl',english_transformations,'client-transformation-names-original.tbl')
     receipt={'source_sha256':hashlib.sha256(original).hexdigest(),'local_sha256':hashlib.sha256(expected).hexdigest(),'english_forms':46,'changed_column':2}
     (ROOT / 'logs/client-transformation-names.json').write_text(json.dumps(receipt,indent=2))
-    original,expected=install('item_org_us.tbl',lambda data:shop_tier_items(data)[0],'client-item-org-original.tbl')
+    original,expected=install('item_org_us.tbl',lambda data:shop_tier_items(data)[0],'client-item-org-original.tbl',
+                              earlier=(lambda data:shop_tier_items(data,grades=False)[0],))
     hidden=shop_tier_items(original)[1]
     receipt['shop_tier']={'source_sha256':hashlib.sha256(original).hexdigest(),'local_sha256':hashlib.sha256(expected).hexdigest(),'hidden_items':hidden,'changed_column':SELLING_GROUP_COLUMN}
     (ROOT / 'logs/client-shop-tier.json').write_text(json.dumps(receipt['shop_tier'],indent=2))

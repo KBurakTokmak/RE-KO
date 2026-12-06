@@ -82,7 +82,7 @@ fn lines(
             .parse::<usize>()
             .ok()
             .filter(|p| *p > 0 && *p <= crate::quests::ACTIVE_LIMIT)
-            .ok_or_else(|| anyhow::anyhow!("Usage: quests [page]"))?;
+            .ok_or_else(|| anyhow::anyhow!("Usage: cmd quests [page]"))?;
         let pages = active.len().div_ceil(8).max(1);
         anyhow::ensure!(page <= pages, "The journal has {pages} page(s).");
         let mut out = vec![format!(
@@ -96,12 +96,12 @@ fn lines(
                 if state == 3 { "Ready" } else { "Accepted" }
             ));
         }
-        out.push("Use quest <ID> for details; questcancel <ID> to abandon a quest.".into());
+        out.push("Use cmd quest <ID> for details; cmd questcancel <ID> to abandon a quest.".into());
         return Ok(out);
     }
     let id = argument
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| anyhow::anyhow!("Usage: quest <ID>"))?;
+        .ok_or_else(|| anyhow::anyhow!("Usage: cmd quest <ID>"))?;
     let &(_, state) = active
         .iter()
         .find(|(q, _)| *q == id)
@@ -148,7 +148,7 @@ fn lines(
             }
         }
     }
-    out.push(format!("To abandon this quest: questcancel {id}"));
+    out.push(format!("To abandon this quest: cmd questcancel {id}"));
     Ok(out)
 }
 pub(crate) async fn handle(
@@ -170,12 +170,12 @@ pub(crate) async fn handle(
     let argument = parts.next();
     let result = if parts.next().is_some() {
         Err(anyhow::anyhow!(
-            "Usage: quests [page], quest <ID>, questcancel <ID>"
+            "Usage: cmd quests [page], cmd quest <ID>, cmd questcancel <ID>"
         ))
     } else if command == "questcancel" {
         let request = argument
             .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| anyhow::anyhow!("Usage: questcancel <ID>"))
+            .ok_or_else(|| anyhow::anyhow!("Usage: cmd questcancel <ID>"))
             .and_then(|id| {
                 crate::npc_scripts::cancellation_request(&lobby.db.lock().unwrap(), account, s, id)
             });

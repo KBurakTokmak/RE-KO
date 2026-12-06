@@ -710,8 +710,8 @@ fn owner_rewards_schedule_and_registration_announcements() {
             "Border Defence War sign-up opens in 10 minutes.",
             "Border Defence War sign-up opens in 5 minutes.",
             "Border Defence War sign-up opens in 1 minute.",
-            "Border Defence War sign-up is open for 10 minutes (levels 50-59, 60-69, 70-80). Type bdw to join or leave.",
-            "Border Defence War sign-up closes in 5 minutes (levels 50-59, 60-69, 70-80). Type bdw to join.",
+            "Border Defence War sign-up is open for 10 minutes (levels 50-59, 60-69, 70-80). Type cmd bdw to join or leave.",
+            "Border Defence War sign-up closes in 5 minutes (levels 50-59, 60-69, 70-80). Type cmd bdw to join.",
         ]
     );
     assert!(

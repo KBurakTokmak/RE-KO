@@ -1,7 +1,7 @@
 """Verify the isolated English-name repair without changing any game table."""
 from pathlib import Path
 from client_dir import client_dir
-from local_client_tables import cipher,rows,english_transformations,shop_tier_items,SELLING_GROUP_COLUMN
+from local_client_tables import cipher,rows,english_transformations,shop_tier_items,hidden_from_shop,SELLING_GROUP_COLUMN
 from database_manager import SHOP_EXCLUDED_FAMILIES
 import struct
 
@@ -29,13 +29,14 @@ print('English transformation tables passed:46 display names, every other raw ce
 
 items=(client_dir() / 'Data/item_org_us.tbl').read_bytes()
 hidden,count=shop_tier_items(items)
-assert count==80 and shop_tier_items(hidden)==(hidden,0)
+assert count==144 and shop_tier_items(hidden)==(hidden,0)
+assert shop_tier_items(items,grades=False)[1]==80
 header,before=rows(cipher(items))
 _,after=rows(cipher(hidden))
 for old,new in zip(before,after):
     family=struct.unpack('<I',old[0])[0]//1_000_000
     for index,(a,b) in enumerate(zip(old,new)):
         if a!=b:
-            assert index==SELLING_GROUP_COLUMN and family in SHOP_EXCLUDED_FAMILIES and b==b'\x00'
+            assert index==SELLING_GROUP_COLUMN and hidden_from_shop(old) and b==b'\x00'
 assert (client_dir() / 'Data/item_org_us.tbl').read_bytes()==items
-print('Shop tier table passed: 80 armour items hidden, only the selling-group cell changed, idempotent, original file unchanged.')
+print('Shop tier table passed: 80 armour and 64 weapon items hidden, only the selling-group cell changed, idempotent, original file unchanged.')

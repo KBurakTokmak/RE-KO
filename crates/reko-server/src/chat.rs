@@ -27,6 +27,35 @@ impl Message {
     }
 }
 
+/// Owner rule: player commands are typed as `cmd <command>` in All chat so
+/// ordinary chat that starts with a command word is never swallowed. Slash and
+/// `+` spellings also reach the handlers; they cannot be ordinary chat (the
+/// native client keeps unknown slash commands, the local client hook forwards
+/// `/autoloot`).
+pub(crate) const PLAYER_PREFIX: &str = "cmd";
+
+/// Help text for an unknown or empty `cmd`.
+pub(crate) const PLAYER_HELP: &str = "Player commands: cmd autoloot [on|off], cmd quests, cmd quest <id>, cmd questcancel <id>, cmd rename, cmd town, cmd donate <NP>, cmd donations, cmd clancontribution [on|off], cmd bdw";
+
+/// A player command line: the text for the handlers and whether it came with
+/// the `cmd` prefix. `None` for ordinary chat.
+pub(crate) fn player_command(text: &[u8]) -> Option<(&[u8], bool)> {
+    let text = text.trim_ascii();
+    if text.first().is_some_and(|b| matches!(b, b'/' | b'+')) {
+        return Some((text, false));
+    }
+    let prefix = PLAYER_PREFIX.as_bytes();
+    let head = text.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &text[prefix.len()..];
+    if !rest.is_empty() && !rest[0].is_ascii_whitespace() {
+        return None;
+    }
+    Some((rest.trim_ascii(), true))
+}
+
 pub(crate) fn parse(payload: &[u8]) -> Option<(u8, &[u8])> {
     if payload.len() < 4
         || payload[0] != 0x10
@@ -60,6 +89,34 @@ pub(crate) fn packet(channel: u8, nation: u8, player_id: u16, name: &str, text: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn player_commands_need_the_cmd_prefix_or_a_slash() {
+        use super::player_command;
+        assert_eq!(
+            player_command(b"cmd donate 100"),
+            Some((&b"donate 100"[..], true))
+        );
+        assert_eq!(
+            player_command(b"  CMD quests "),
+            Some((&b"quests"[..], true))
+        );
+        assert_eq!(player_command(b"cmd"), Some((&b""[..], true)));
+        assert_eq!(
+            player_command(b"/autoloot on"),
+            Some((&b"/autoloot on"[..], false))
+        );
+        assert_eq!(player_command(b"+bdw"), Some((&b"+bdw"[..], false)));
+        for chat in [
+            &b"donate 100"[..],
+            b"donations are welcome",
+            b"quests?",
+            b"cmdx",
+            b"commander",
+        ] {
+            assert_eq!(player_command(chat), None);
+        }
+    }
+
     use super::*;
     #[test]
     fn captured_request_has_distinct_server_sender_fields() {

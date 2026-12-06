@@ -445,8 +445,9 @@ Known 1453 server behavior: a member of a promoted clan whose point method is
 member count (up to 5: 1, 10: 2, 15: 3, 20: 4, 25: 5, 30: 6, more: 7; never more
 than the gain). The member's donated total grows by the same amount; monthly NP
 is not reduced; losses contribute nothing. A donor must keep at least 1000 NP.
-A member who leaves or is removed gets 30% of their donated total back (integer)
-and the fund loses it; disbanding refunds every member the same way (online or
+A member who leaves or is removed gets 30% of their donated total back (integer,
+limited to what fits under the NP cap; the fund keeps the rest) and the fund
+loses that amount; disbanding refunds every member the same way (online or
 offline) and deletes the fund and records.
 
 Owner rules and RE-KO choices:
@@ -458,11 +459,11 @@ Owner rules and RE-KO choices:
   and monthly stipend/reset are not gains.
 - The native loyalty packet is unchanged (`2A 01 loyalty monthly`); the client
   shows the reduced total.
-- Commands (see [chat commands](admin-commands.md)): `/donate <NP>`,
-  `/donations` (fund, method, donated totals, top 10) and the chief-only
-  `/clancontribution on|off`.
+- Commands (see [player commands](../player_commands.md)): `cmd donate <NP>`,
+  `cmd donations` (fund, method, donated totals, top 10) and the chief-only
+  `cmd clancontribution on|off`.
 - Grade and ranking use members' NP plus the fund, so donating never lowers the
-  clan; `/donate` re-ranks at once, otherwise the NP rank cadence applies.
+  clan; `cmd donate` re-ranks at once, otherwise the NP rank cadence applies.
 - The fund is only stored. Deleting a character removes its donation record
   without a refund (the fund keeps the NP). Tables: `clan_funds`, `clan_donations`
   (migration `029-clan-fund`, player data, not in the world template).

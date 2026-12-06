@@ -275,7 +275,7 @@ caster's own nation's monument in the same room restores its HP by the heal
 amount, capped at its maximum; enemies and other rooms cannot heal it.
 `op event start bdw` also opens sign-up.
 
-- Sign-up (10 min, `signup_minutes`): each player types `bdw` (or the 1453
+- Sign-up (10 min, `signup_minutes`): each player types `cmd bdw` (or the 1453
   `+bdw`) to join or leave; a server announcement repeats 5 minutes in
   (`signup_reminder_minutes`). Queues are per bracket (50-59, 60-69, 70-80) and
   nation, with no parties. Administrators, dead players and players in a
@@ -283,7 +283,8 @@ amount, capped at its maximum; enemies and other rooms cannot heal it.
   `protected_zone`): zone 84, Forgotten Temple 55, Arena 48, war zones 61-64,
   Snow War 69, suppression dungeons 81-83, Chaos Dungeon 85, and Delos while a
   Castle Siege runs. Queued players who go offline are dropped. Outside the
-  sign-up window (no event, or rooms already fighting) `bdw` is ordinary chat.
+  sign-up window (no event, or rooms already fighting) `cmd bdw` gets the
+  player command help.
 - The bracket follows the current level until sign-up closes: a player who
   levels into another bracket is told and matched there; one who leaves every
   bracket is dropped with a notice.

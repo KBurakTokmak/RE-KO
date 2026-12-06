@@ -15,7 +15,7 @@ then wait for explicit owner approval.
 | XTrap child replacement and watchdog shutdown | No established server-only equivalent. The reproduced termination originates in local startup/watchdog code; no verified game-server message replaces these local steps. Compatibility may differ between machines. |
 | English transformation list names | The native list reads local Skill_Magic_6 column2. Its recovered open packet sends a list skill ID, not replacement strings. A separate server-authored selection interface would be a different workflow, not a repair of the existing list. |
 | Final-position MOVE before R | The server already validates movement forecasts and original model reach. An omitted final coordinate cannot be uniquely reconstructed from the attack's target and surface distance. A wider range exemption is not an equivalent correction. Further server-only compensation needs evidence and bounded validation. |
-| `/autoloot` slash routing | Ordinary chat `autoloot`, `autoloot on` and `autoloot off` already reaches the same server handler without this hook. The unchanged client's unknown-slash-command branch prevents the slash spelling from reaching the server. |
+| `/autoloot` slash routing | `cmd autoloot`, `cmd autoloot on` and `cmd autoloot off` in All chat already reach the same server handler without this hook. The unchanged client's unknown-slash-command branch prevents the slash spelling from reaching the server. |
 
 Gameplay, inventory transactions, costume equipment/bonuses, reverse upgrades,
 monster drops and transformation rules remain server-side. The protected
@@ -123,9 +123,12 @@ through Start-LocalClient.cmd to load these names. Relogging does not reload TBL
 cipher round trip, idempotence and truncated input without changing a game file.
 
 Owner-approved shop tier cap: the same step clears the selling-group byte
-(column 35, value 202) in the local `item_org_us.tbl` for the 80 armour pieces
-of the families in `SHOP_EXCLUDED_FAMILIES` (`scripts/database_manager.py`, migration 028).
-Armour merchants then list only plate tier and below. The server refuses those
+(column 35) in the local `item_org_us.tbl` for the 80 armour pieces of the
+families in `SHOP_EXCLUDED_FAMILIES` (selling group 202, migration 028) and the
+64 weapon merchant items above `SHOP_MAX_GRADES` (grade column 36, migration
+030; `scripts/database_manager.py`). Armour merchants then list only plate tier
+and below, and weapon merchants only low-class items. A copy prepared with the
+earlier armour-only table is upgraded in place. The server refuses those
 purchases on any client. The original table is backed up in ignored logs with a
 receipt (`logs/client-shop-tier.json`). Only that one cell per row changes.
 

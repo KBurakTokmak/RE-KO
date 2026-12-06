@@ -15,7 +15,7 @@ native5B/45 replies must own these icons without duplicate3D updates. Verify tha
 no ghost icon remains after closing/reopening the bag or bank. Reverse conversion
 tests cover preview, source poison +7, requested plain +7, Exceptional Shard +7,
 replay refusal and an ineligible Cleaver preserving its scroll. Native-client
-visual checks remain necessary. Test `/autoloot` on/off in ordinary chat, owned
+visual checks remain necessary. Test `cmd autoloot` on/off in All chat, owned
 versus other-player/distant boxes, a full bag, and movement away from an NPC
 service context. Login starts with autoloot off.
 
@@ -119,7 +119,7 @@ collision behavior; normal skill costs still apply. See [admin testing](re/admin
   price, persistence and appearance. Check that insufficient funds, a distant
   merchant or a training clan cannot purchase, and reselecting the current cape
   does not charge again. Keep existing saves unchanged merely to reach this gate.
-- Type `quests`, `quest <ID>` and `questcancel <ID>` in ordinary chat. Check
+- Type `cmd quests`, `cmd quest <ID>` and `cmd questcancel <ID>` in All chat. Check
   private pages, original descriptions and current kill counters. Abandon one
   quest while another remains active; only its own counters reset. Completed
   quests/internal flags cannot be abandoned. Check suppression return as well.
