@@ -5,6 +5,8 @@ For a one-page list of every command, see [chat commands](admin-commands.md).
 The sole privilege source remains `character_privileges.is_admin`, scoped by
 account/character slot. Names, account names and client authority requests cannot
 grant this role. No new per-feature permission flags or automatic grants exist.
+The offline admin tool grants and revokes it (character Overview tab, offline
+characters only); the server picks it up at the character's next login.
 
 ## Basic attacks and monsters
 

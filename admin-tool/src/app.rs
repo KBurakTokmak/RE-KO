@@ -410,6 +410,19 @@ impl App {
                 self.with_save(|s| s.write(|c| ops::set_bank(c, a, noah)))?;
                 json!({"ok": true})
             }
+            ("POST", "/api/character/admin") => {
+                let v = json_body()?;
+                let a = v["account"].as_str().unwrap_or("");
+                let slot = v["slot"]
+                    .as_u64()
+                    .and_then(|s| u8::try_from(s).ok())
+                    .ok_or_else(|| anyhow!("Bad slot"))?;
+                let admin = v["admin"]
+                    .as_bool()
+                    .ok_or_else(|| anyhow!("Say whether to grant or revoke"))?;
+                self.with_save(|s| s.write(|c| ops::set_admin(c, a, slot, admin)))?;
+                json!({"ok": true})
+            }
             ("POST", "/api/account/ban") => {
                 let v = json_body()?;
                 let a = v["account"].as_str().unwrap_or("");

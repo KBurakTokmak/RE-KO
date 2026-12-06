@@ -812,3 +812,39 @@ fn delevelled_characters_keep_their_points_editable() {
     };
     assert!(edit_stats(&db, &t, &raised).is_err());
 }
+
+#[test]
+fn admin_rights_are_granted_and_revoked_per_character_only_while_offline() {
+    let db = db();
+    character(&db, "alice", 0, "Aria", 12, 208, 70);
+    character(&db, "alice", 1, "Bria", 12, 208, 10);
+    assert!(!is_admin(&db, "alice", 0).unwrap());
+    // Account names match the server's case-insensitive accounts.
+    set_admin(&db, "ALICE", 0, true).unwrap();
+    assert!(is_admin(&db, "alice", 0).unwrap());
+    assert!(!is_admin(&db, "alice", 1).unwrap(), "other slots untouched");
+    let stored: (String, i64) = db
+        .query_row(
+            "SELECT account,is_admin FROM character_privileges WHERE slot=0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("alice".to_string(), 1), "canonical account name");
+    let account = account_json(&db, "alice").unwrap();
+    assert_eq!(account["characters"][0]["admin"], true);
+    assert_eq!(account["characters"][1]["admin"], false);
+    // Repeating a grant is harmless; revoking keeps the character.
+    set_admin(&db, "alice", 0, true).unwrap();
+    set_admin(&db, "alice", 0, false).unwrap();
+    assert!(!is_admin(&db, "alice", 0).unwrap());
+    assert!(
+        set_admin(&db, "alice", 5, true).is_err(),
+        "no such character"
+    );
+    db.execute("INSERT INTO online_characters VALUES ('alice',1,1)", [])
+        .unwrap();
+    let err = set_admin(&db, "alice", 1, true).unwrap_err().to_string();
+    assert!(err.contains("online"), "{err}");
+    assert!(!is_admin(&db, "alice", 1).unwrap());
+}

@@ -24,6 +24,10 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   state, Noah and national points; sort by any column.
 - **Overview** edits level, experience, Noah, national points, base stats, free stat points, skill
   points per tree, HP/MP and position (with "move to home town").
+- **Administrator**: the Overview tab grants or removes a character's administrator rights
+  (`character_privileges.is_admin`, the server's only admin source; per character, not per account).
+  The server reads it at login, so it works from the character's next login; the Account tab marks
+  admin characters. Use it to make a new admin or to get admin rights back.
 - **Equipment, Bag, Inn, Costumes** show every slot with the item's display name, upgrade level,
   count, durability and a sealed marker. Equipment is laid out like the in-game inventory panel
   (left/right as seen on screen); the shoulder slot takes no 1453 item. Click a slot to change the upgrade level

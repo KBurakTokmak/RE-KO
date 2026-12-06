@@ -776,7 +776,7 @@ pub fn account_json(conn: &Connection, account: &str) -> Result<Value> {
     let mut q = conn.prepare(
         "SELECT slot,name,race,class FROM lobby_characters WHERE account=?1 ORDER BY slot",
     )?;
-    let characters: Vec<Value> = q
+    let mut characters: Vec<Value> = q
         .query_map([account], |r| {
             Ok(
                 json!({"slot": r.get::<_, u8>(0)?, "name": r.get::<_, String>(1)?,
@@ -784,6 +784,10 @@ pub fn account_json(conn: &Connection, account: &str) -> Result<Value> {
             )
         })?
         .collect::<rusqlite::Result<_>>()?;
+    for c in &mut characters {
+        let slot = c["slot"].as_u64().unwrap_or(0) as u8;
+        c["admin"] = json!(is_admin(conn, &name, slot)?);
+    }
     Ok(json!({
         "account": name, "nation": nation, "has_password": has_password,
         "seal_password_set": seal, "bank_noah": bank.unwrap_or(0),
@@ -900,6 +904,7 @@ pub fn character_json(
         "noah": noah, "loyalty": loyalty, "monthly_loyalty": monthly,
         "stats": c.stats, "free_stat_points": free_stat, "points": points,
         "vitals": vitals, "position": position, "clan": clan,
+        "admin": is_admin(conn, account, slot)?,
         "online": online_since(conn, account, Some(slot))?,
         "stale_online": !marks_trusted() && marked_since(conn, account, Some(slot))?.is_some(),
         "server_running": marks_trusted(),
@@ -1317,6 +1322,36 @@ pub fn set_ban(
         "INSERT INTO account_bans(account,banned_at,until,reason,banned_by) VALUES (?1,?2,?3,?4,'admin-tool')
          ON CONFLICT(account) DO UPDATE SET banned_at=excluded.banned_at,until=excluded.until,reason=excluded.reason,banned_by=excluded.banned_by",
         params![account, now, until, reason],
+    )?;
+    Ok(())
+}
+
+/// Whether the character holds the server's administrator privilege.
+pub fn is_admin(conn: &Connection, account: &str, slot: u8) -> Result<bool> {
+    if !has(conn, "character_privileges") {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT is_admin=1 FROM character_privileges WHERE account=?1 AND slot=?2",
+            params![account, slot],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Grants or revokes the administrator privilege of one character
+/// (`character_privileges.is_admin`, the server's only admin source). The
+/// server reads it at login and on every admin command, so the character must
+/// be offline. `Save::write` has already created the table.
+pub fn set_admin(conn: &Connection, account: &str, slot: u8, admin: bool) -> Result<()> {
+    let c = load_character(conn, account, slot)?;
+    refuse_if_online(conn, &c.account, Some(slot))?;
+    conn.execute(
+        "INSERT INTO character_privileges(account,slot,is_admin) VALUES (?1,?2,?3)
+         ON CONFLICT(account,slot) DO UPDATE SET is_admin=excluded.is_admin",
+        params![c.account, slot, admin],
     )?;
     Ok(())
 }

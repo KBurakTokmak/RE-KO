@@ -231,7 +231,7 @@ function header() {
     el('h2', { style: 'margin:0 0 4px' }, d.name, ' ', el('span', { class: 'badge ' + (d.online ? 'on' : 'off') }, d.online ? 'ONLINE' : 'offline')),
     el('div', { class: 'dim' }, `${d.class_label} · ${raceName(d.race)} · account ${d.account} slot ${d.slot}` + (d.clan ? ` · clan ${d.clan.name}` : '')),
     d.stale_online ? el('div', { class: 'dim' }, 'No server is running, so the leftover online mark of this character is ignored (treated as offline).') : null,
-    d.online ? el('div', { class: 'err' }, 'This character is online: item, stat and Noah edits are refused. Log it out first.',
+    d.online ? el('div', { class: 'err' }, 'This character is online: item, stat, Noah and admin-rights edits are refused. Log it out first.',
       ' ', el('button', { class: 'danger', onclick: () => { if (confirm('Only clear this if the server is stopped or crashed. Continue?')) act(async () => { await api('POST', '/api/online/clear', { account: d.account }); await reload(); }, 'Online flag cleared'); } }, 'Clear online flag')) : null);
 }
 function render() {
@@ -271,7 +271,7 @@ function renderOverview(ed) {
     await api('POST', '/api/character/stats', req); await reload(); await search();
   }, 'Saved') }, 'Save changes');
   const home = el('button', { onclick: () => { if (confirm('Move this character to its nation home town?')) act(async () => { await api('POST', '/api/character/stats', { account: d.account, slot: d.slot, home: true }); await reload(); }, 'Moved to home town'); } }, 'Move to home town');
-  ed.append(section('Progress and currency', g1), section('Base stats', g2), section('HP / MP', g4), section('Position', g5, home),
+  ed.append(section('Progress and currency', g1), section('Base stats', g2), section('HP / MP', g4), section('Position', g5, home), adminSection(d),
     el('div', { class: 'row' }, el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, adjust,
       'Adjust points to level: set free stat points and free skill points to what the level allows (skills are edited on the Skills tab)')),
     el('div', { class: 'row' }, save, el('span', { class: 'dim' }, 'All changes are validated and written in one transaction.')),
@@ -479,6 +479,18 @@ async function itemPicker(onPlace, opts = {}) {
   run();
 }
 
+function adminSection(d) {
+  const grant = !d.admin;
+  const ask = grant ? `Make ${d.name} an administrator? Admin characters can use every admin chat command, hit for 30,000 damage and are ignored by monsters.`
+    : `Remove administrator rights from ${d.name}?`;
+  return section('Administrator',
+    el('p', { class: d.admin ? 'ok' : 'dim' }, d.admin ? 'This character is an administrator (admin chat commands, 30,000-damage hits, monster protection).' : 'Normal player character.'),
+    el('p', { class: 'dim' }, 'Takes effect at the next login of this character. Other characters of the account are not affected.'),
+    el('button', { class: grant ? 'primary' : 'danger', onclick: () => { if (confirm(ask)) act(async () => {
+      await api('POST', '/api/character/admin', { account: d.account, slot: d.slot, admin: grant }); await reload();
+    }, grant ? 'Administrator rights granted' : 'Administrator rights removed'); } }, grant ? 'Make administrator' : 'Remove administrator'));
+}
+
 // ----------------------------------------------------------------- account
 function renderAccount(ed) {
   const a = detail.account_info;
@@ -498,7 +510,7 @@ function renderAccount(ed) {
       el('div', { class: 'row' }, reason, hours,
         el('button', { class: 'danger', onclick: () => act(async () => { await api('POST', '/api/account/ban', { account: a.account, ban: true, reason: reason.value, hours: num(hours.value) }); await refresh(); }, 'Banned') }, 'Ban'),
         a.ban ? el('button', { onclick: () => act(async () => { await api('POST', '/api/account/ban', { account: a.account, ban: false }); await refresh(); }, 'Unbanned') }, 'Unban') : null)),
-    section('Characters of this account', el('table', {}, el('tbody', {}, a.characters.map((c) => el('tr', { onclick: () => select(a.account, c.slot) }, el('td', {}, 'Slot ' + c.slot), el('td', {}, c.name), el('td', {}, raceName(c.race)), el('td', {}, c.class)))))),
+    section('Characters of this account', el('table', {}, el('tbody', {}, a.characters.map((c) => el('tr', { onclick: () => select(a.account, c.slot) }, el('td', {}, 'Slot ' + c.slot), el('td', {}, c.name + (c.admin ? ' (admin)' : '')), el('td', {}, raceName(c.race)), el('td', {}, c.class)))))),
     section('Find another account', accountSearch()));
 }
 function accountSearch() {
