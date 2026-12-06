@@ -399,15 +399,19 @@ sundries exclusions for the owner-accepted exceptions):
   column matches the merchant (`shops.rs`), minus the owner exclusions below.
   The known 1453 server also refuses items whose `ITEM.SellingGroup` is 0.
 - **Sundries exclusions (migration 032, owner rule):** sundries merchants
-  (group 255) refuse the 70 items kept as `SHOP_EXCLUDED_ITEM` reference rules
+  (group 255) refuse the 68 items kept as `SHOP_EXCLUDED_ITEM` reference rules
   (keyed by item ID): monster materials, quest items, jewels, the Scream/Magic
   Shield/Absolute Power/Judgment scrolls, Iron bar, Abyss items, Undying Bone and
-  the Redistribution Item. Potions, prayers, class stones, coins, Silver bar,
+  the Redistribution Item. Potions, prayers, class stones, coins, Silver bar, Transformation Gem, Firecracker,
   stat scrolls, enchant scrolls, arrows, guardians and transform scrolls stay on sale. The
   isolated local client hides them. Consequence: Black silk spool (quests
-  125/225, exchange 51), Rotten Eye (564) and Ork Talisman 379277000 (569) have
-  no monster drop in the 1453 data, so those turn-ins are unobtainable unless
-  a drop is added (for example with the admin tool's Monster drops tab).
+  125/225, exchange 51) and Rotten Eye (564) have no monster drop in the 1453
+  data, so those turn-ins are unobtainable unless a drop is added (for example
+  with the admin tool's Monster drops tab).
+- **Ork Talisman drop (migration 033, owner rule):** Dusk Orc (level 40, drop
+  table 1672) drops the Ork Talisman 379277000 that the level 41 quest 569
+  (exchange 547) needs, at 25%, instead of the same-named 910021000 that
+  nothing uses. Orc Watcher and Lard Orc keep 910021000.
 - **Armour tier cap (migration 028, owner rule):** NPC shops refuse every item
   family listed as a `SHOP_EXCLUDED_FAMILY` reference rule (keyed by item ID
   / 1,000,000). These are full plate, chitin and chitin shell for all classes

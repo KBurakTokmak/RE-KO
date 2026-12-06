@@ -126,7 +126,7 @@ Owner-approved shop tier cap: the same step clears the selling-group byte
 (column 35) in the local `item_org_us.tbl` for the 80 armour pieces of the
 families in `SHOP_EXCLUDED_FAMILIES` (selling group 202, migration 028) and the
 64 weapon merchant items above `SHOP_MAX_GRADES` (grade column 36, migration
-030) and the 70 sundries items in `SHOP_EXCLUDED_ITEMS` (migration 032; all in
+030) and the 68 sundries items in `SHOP_EXCLUDED_ITEMS` (migration 032; all in
 `scripts/database_manager.py`). Armour merchants then list only plate tier
 and below, weapon merchants only low-class items, and sundries no monster
 materials, quest items or jewels. A copy prepared with an earlier table is

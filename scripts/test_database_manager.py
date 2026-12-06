@@ -506,11 +506,23 @@ class DatabaseTests(unittest.TestCase):
             for _ in range(2):
                 manager.sundries_shop_items(db, None)
             rows = dict(db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='SHOP_EXCLUDED_ITEM'"))
-            self.assertEqual(len(rows), 70)
+            self.assertEqual(len(rows), 68)
             self.assertEqual(rows[379007000], '{"name": "edited"}')
             self.assertIn(910165000, rows)
             # Kept on sale: prayers, class stones, coins, transformation scroll, enchant scrolls, arrows.
-            self.assertFalse({379001000, 379059000, 379067000, 379107000, 381001000, 389155000, 391010000} & set(rows))
+            self.assertFalse({379001000, 379059000, 379067000, 379091000, 379094000, 379107000, 381001000, 389155000, 391010000} & set(rows))
+
+    def test_orc_talisman_drop_migration_swaps_only_dusk_orc(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+            db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [
+                (1671, 3, 910021000, 2500), (1672, 3, 910021000, 2500), (1673, 3, 910021000, 2500),
+                (1672, 4, 389018000, 5000)])
+            for _ in range(2):
+                manager.orc_talisman_drop(db, None)
+            self.assertEqual(db.execute("SELECT drop_id,slot,item,chance FROM world_drop_rules ORDER BY drop_id,slot").fetchall(),
+                             [(1671, 3, 910021000, 2500), (1672, 3, 379277000, 2500), (1672, 4, 389018000, 5000),
+                              (1673, 3, 910021000, 2500)])
 
     def test_kecoon_kekuri_ring_migration_lowers_only_ordinary_kecoons(self):
         with closing(sqlite3.connect(':memory:')) as db:

@@ -636,8 +636,8 @@ SHOP_EXCLUDED_ITEMS = {
     379047000: "Holy water of Temple", 379063000: "Scream Scroll", 379064000: "Magic Shield Scroll",
     379065000: "Absolute Power Scroll", 379066000: "Judgment Scroll",
     379069000: "Spell of thorn", 379070000: "Spell of impact", 379076000: "Iron bar",
-    379077000: "Silan Bone", 379078000: "Teeth of Bandicoot", 379091000: "Transformation Gem",
-    379094000: "Firecracker", 379098000: "Sweeping Potion", 379099000: "Magic Hammer",
+    379077000: "Silan Bone", 379078000: "Teeth of Bandicoot",
+    379098000: "Sweeping Potion", 379099000: "Magic Hammer",
     379100000: "Wolf's Heart", 379105000: "Abyss Fire", 379112000: "Abyss Eye",
     379113000: "Abyss Wing", 379114000: "Abyss Lullaby", 379201000: "Tentacle",
     379202000: "Poison Sack", 379203000: "Bee Sting", 379204000: "Tyon Meat",
@@ -663,6 +663,19 @@ def sundries_shop_items(db, template):
                    (item, json.dumps({"name": name}, sort_keys=True)))
 
 
+# Owner rule: Dusk Orc (level 40, closest to the level 41 Moradon quest 569,
+# exchange 547) drops the Ork Talisman that quest asks for at 25%. Its source
+# table holds the same-named 910021000, which no quest or exchange uses.
+ORC_TALISMAN_DROP_TABLES = (1672,)
+
+
+def orc_talisman_drop(db, template):
+    """Swaps the unused Ork Talisman drop for the quest one (owner-edited rows are kept)."""
+    marks = ",".join("?" * len(ORC_TALISMAN_DROP_TABLES))
+    db.execute(f"UPDATE world_drop_rules SET item=379277000, chance=2500 WHERE item=910021000 AND slot>=2 AND drop_id IN ({marks})",
+               ORC_TALISMAN_DROP_TABLES)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -684,7 +697,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('028-armour-shop-tiers', armour_shop_tiers),
               ('029-clan-fund', clan_fund), ('030-weapon-shop-grades', weapon_shop_grades),
               ('031-kecoon-kekuri-ring', kecoon_kekuri_ring),
-              ('032-sundries-shop-items', sundries_shop_items))
+              ('032-sundries-shop-items', sundries_shop_items),
+              ('033-orc-talisman-drop', orc_talisman_drop))
 
 
 def migrate_content(db, template=None):

@@ -1324,6 +1324,20 @@ async fn sundries_refuse_owner_excluded_quest_ingredients() {
 }
 
 #[tokio::test]
+async fn dusk_orc_ork_talisman_completes_569() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    h.require_migration("033-orc-talisman-drop");
+    h.seeding = false;
+    for nation in [1u16, 2] {
+        h.prepare(class_for(nation, 1, false), 42);
+        h.hunt(1672, 379277000, 7).unwrap();
+        assert_eq!(h.walk(569, 0).await.unwrap(), 2, "quest 569/{nation}");
+    }
+}
+
+#[tokio::test]
 async fn looted_drops_complete_bandicoot_lich_and_rabuma_quests() {
     let Some(mut h) = harness().await else {
         return;
