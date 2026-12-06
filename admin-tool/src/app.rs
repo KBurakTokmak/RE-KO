@@ -1,5 +1,6 @@
 //! Request routing of the admin tool: JSON API over the operations in `ops`.
 
+use crate::drops::{self, Items, MonsterSave};
 use crate::ops::{self, Filters, Save, SlotRequest, StatsRequest};
 use anyhow::{Result, anyhow, bail};
 use reko_server::admin_api::{
@@ -279,6 +280,57 @@ impl App {
                 let account = v["account"].as_str().unwrap_or("").to_string();
                 self.with_save(|s| s.write(|c| ops::clear_online(c, &account)))?;
                 json!({"ok": true})
+            }
+            ("GET", "/api/drops/monsters") => {
+                self.with_save(|s| drops::search_monsters(&s.conn, &param("q")))?
+            }
+            ("GET", "/api/drops/monster") => {
+                let id: u16 = param("id").parse().map_err(|_| anyhow!("Bad monster id"))?;
+                let catalog = catalog.lock().unwrap();
+                let items = Items {
+                    exists: &|i| catalog.exists(i),
+                    name: &|i| catalog.info(i).map(|n| n.name),
+                };
+                let mut v = self.with_save(|s| drops::monster_json(&s.conn, &items, id))?;
+                v["server_running"] = json!(running);
+                v
+            }
+            ("GET", "/api/drops/group") => {
+                let id: u32 = param("id").parse().map_err(|_| anyhow!("Bad group id"))?;
+                let catalog = catalog.lock().unwrap();
+                let items = Items {
+                    exists: &|i| catalog.exists(i),
+                    name: &|i| catalog.info(i).map(|n| n.name),
+                };
+                self.with_save(|s| drops::group_json(&s.conn, &items, id))?
+            }
+            ("GET", "/api/drops/group/next") => {
+                json!({"id": self.with_save(|s| drops::next_group_id(&s.conn))?})
+            }
+            ("POST", "/api/drops/group/fill") => {
+                let v = json_body()?;
+                let ids: Vec<u32> = parse(v["items"].clone())?;
+                let catalog = catalog.lock().unwrap();
+                if let Some(bad) = ids.iter().find(|i| !catalog.exists(**i)) {
+                    bail!("Item {bad} is not in the client item table");
+                }
+                json!({"entries": drops::fill_round_robin(&ids)?})
+            }
+            ("POST", "/api/drops/monster/save") => {
+                // World rules, not live characters: allowed while a server runs,
+                // but the server only reads loot at startup.
+                let req: MonsterSave = parse(json_body()?)?;
+                let catalog = catalog.lock().unwrap();
+                let items = Items {
+                    exists: &|i| catalog.exists(i),
+                    name: &|i| catalog.info(i).map(|n| n.name),
+                };
+                let mut v =
+                    self.with_save(|s| s.write(|c| drops::save_monster(c, &items, &req)))?;
+                v["ok"] = json!(true);
+                v["restart_required"] = json!(true);
+                v["server_running"] = json!(running);
+                v
             }
             ("GET", "/api/accounts") => {
                 self.with_save(|s| ops::search_accounts(&s.conn, &param("q")))?

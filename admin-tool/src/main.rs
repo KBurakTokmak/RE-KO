@@ -5,6 +5,7 @@
 //! `reko-admin [--db PATH] [--port N] [--no-open]`.
 
 mod app;
+mod drops;
 mod ops;
 
 use std::{

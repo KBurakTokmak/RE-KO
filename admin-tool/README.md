@@ -39,6 +39,20 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   with it at once), reset the seal password, set the inn Noah, ban/unban, list the account's characters and
   search other accounts.
 
+- **Monster drops** (header button): search monsters by name or id, see coins, drop table and which
+  other monsters share it, and edit the base coins (with the resulting 70-100% range, capped at 32,000)
+  and the five loot slots. Slots 0-1 are a generated item (grade code) or an item group; slots 2-4 hold one
+  fixed item. Each slot has a chance (percent, shown as 1 in N) and its effective per-kill probability. The
+  client loot window has room for coins plus five items, hence five slots; to give a monster more than three
+  fixed items, put them in a group in slot 0 or 1. A group has exactly 30 entries and the server picks one
+  per kill (any other size drops nothing): "Fill group from list" repeats the chosen items round-robin to
+  30 for equal weights, and the group view shows each item's share and per-kill probability. A shared drop
+  table or group can be edited in place (the page says how many monsters it affects) or copied so only this
+  monster changes; a monster without a loot row gets a new table on save. Items must exist in the client
+  item tables. One save is one transaction. The server reads loot only at startup, so the page always says
+  to restart it; edits are allowed while a server runs (world rules, not live characters) with a stronger
+  notice. Edits live in the save, not in the tracked world template.
+
 ## Safety
 
 - **Online characters are never edited.** The server records the selected character in the
@@ -84,7 +98,8 @@ The composed names for modifier rows are inferred from the table layout, not rea
 ## Limitations
 
 - The server must not be running the character being edited; there is no live editing.
-- Clan membership, skills, quests, friends and mail are not editable.
+- Clan membership, skills, quests, friends and mail are not editable. Generated-item slots (grade codes)
+  are edited as codes only; use the drop tool to see what a code generates.
 - Moving or placing items does not check bag weight. Costume slots accept any costume item.
 - Experience is capped below the level's threshold (the server stores progress within the level).
 - Level changes do not grant or remove stat/skill points; set them on the Overview tab.

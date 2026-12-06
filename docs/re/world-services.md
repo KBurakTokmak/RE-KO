@@ -408,6 +408,14 @@ corpses the client already shows (still in view) instead of sending them
 `REGION_NPC_OUT`; they leave when out of view or when the monster respawns.
 Without this, area kills followed by a step into a new region lost their loot.
 
+Loot editing: the admin tool's Monster drops tab edits these tables in the save
+(not the tracked world template; a fresh save from the template lacks the edits).
+A drop table has exactly five slots (0..=4) because the client loot window shows
+coins plus five items. Slots 0-1 take a generated-item grade code (below 100) or an
+item group id (100 and up, exactly 30 entries, one picked uniformly per kill, entry 0
+= nothing); slots 2-4 hold the item itself. A slot with a plain item id below slot 2
+is read as a group id and drops nothing. Loot is read at server start only.
+
 - Coins are random70..100percent of iMoney; values>=32767 become32000.
 - Five independent1..10000 rolls use imported source chances. First two slots
   select among30-entry groups, including empty entries; low group IDs support
