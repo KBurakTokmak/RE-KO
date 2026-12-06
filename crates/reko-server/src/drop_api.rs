@@ -44,7 +44,12 @@ pub fn slot_probability(chance: u16) -> f64 {
 /// Smallest and largest coin amount a kill of a monster with this base coin
 /// value can produce (the server rolls 70..=100 percent of the base).
 pub fn coin_range(base: u32) -> (u16, u16) {
-    (loot::coin_amount(base, 70), loot::coin_amount(base, 100))
+    // The 32,000 cap means the amount does not always grow with the percent.
+    let amounts = (70..=100).map(|percent| loot::coin_amount(base, percent));
+    (
+        amounts.clone().min().unwrap_or(0),
+        amounts.max().unwrap_or(0),
+    )
 }
 
 /// Zone name from the server's zone rules.

@@ -302,6 +302,10 @@ impl Book {
                 nation,
                 sources: Vec::new(),
             });
+            // A nation label only holds when every source agrees.
+            if e.nation != nation {
+                e.nation = 0;
+            }
             e.sources.push(source);
         };
         for &(slot, item, chance) in self.rules_of(monster) {

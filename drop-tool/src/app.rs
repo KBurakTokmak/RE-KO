@@ -434,10 +434,18 @@ impl App {
                 )
             }
             "/api/open" => {
+                // Only the page's own POST may switch the save; never a
+                // network share (a foreign GET could otherwise trigger one).
+                if method != "POST" {
+                    bail!("Use the Load button");
+                }
                 let p = param("path");
                 let p = p.trim().trim_matches('"');
                 if p.is_empty() {
                     bail!("Enter or choose a database path");
+                }
+                if p.starts_with("\\\\") || p.starts_with("//") {
+                    bail!("Network paths are not supported");
                 }
                 Reply::json(200, &self.open(Path::new(p))?)
             }

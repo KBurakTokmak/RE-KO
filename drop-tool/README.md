@@ -71,3 +71,6 @@ means at least one world spawn row exists; zone names are the server's zone name
 - It reports the rules stored in the save the tool opened, not a running server's memory.
 - Items are shown by their client names; ids without a client name show as `Item <id>`.
 - The PDF is uncompressed text, so it is larger than a compressed one but needs no libraries.
+
+The tool reads the save when it is loaded. After a database update (for example
+a new drop-rate migration), click **Load** again to see the new numbers.

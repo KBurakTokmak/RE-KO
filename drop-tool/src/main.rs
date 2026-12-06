@@ -97,9 +97,15 @@ fn main() -> anyhow::Result<()> {
         // Refuse other hosts (DNS rebinding) and cross-site pages.
         let host_ok = h("Host")
             .is_some_and(|v| v == format!("127.0.0.1:{port}") || v == format!("localhost:{port}"));
-        let origin_ok = h("Origin").is_none_or(|o| {
-            o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")
-        });
+        let same_origin = |o: &String| {
+            *o == format!("http://127.0.0.1:{port}") || *o == format!("http://localhost:{port}")
+        };
+        // POST (switching the save) must come from the page itself.
+        let origin_ok = if request.method().as_str() == "POST" {
+            h("Origin").is_some_and(|o| same_origin(&o))
+        } else {
+            h("Origin").is_none_or(|o| same_origin(&o))
+        };
         if !host_ok || !origin_ok {
             let _ = request
                 .respond(tiny_http::Response::from_string("forbidden").with_status_code(403));
