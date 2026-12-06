@@ -7,7 +7,8 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reko_server::admin_api::{
-    COIN_MAX, EQUIPMENT_SLOTS, FLAG_SEALED, ItemCatalog, LEVEL_CAP, STACK_MAX,
+    COIN_MAX, EQUIPMENT_SLOTS, FLAG_SEALED, ItemCatalog, LEVEL_CAP, Rules, STACK_MAX, skill_budget,
+    stat_budget,
 };
 use rusqlite::{Connection, OptionalExtension, params, types::Value as Sql};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,7 @@ pub struct Save {
     pub conn: Connection,
     backup_dir: PathBuf,
     backed_up: Option<PathBuf>,
+    schema_ready: bool,
 }
 
 fn has(conn: &Connection, table: &str) -> bool {
@@ -99,11 +101,8 @@ fn has(conn: &Connection, table: &str) -> bool {
 /// Opens a file as a RE-KO save after checking it has the expected tables.
 pub fn open_save(path: &Path, backup_dir: &Path) -> Result<Save> {
     ensure!(path.is_file(), "File not found: {}", path.display());
-    let conn = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-    .with_context(|| format!("Cannot open {}", path.display()))?;
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(10))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let missing: Vec<&str> = match conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
@@ -126,6 +125,7 @@ pub fn open_save(path: &Path, backup_dir: &Path) -> Result<Save> {
         conn,
         backup_dir: backup_dir.to_path_buf(),
         backed_up: None,
+        schema_ready: false,
     })
 }
 
@@ -147,7 +147,12 @@ impl Save {
         {
             let mut dest = Connection::open(&target)?;
             let backup = rusqlite::backup::Backup::new(&self.conn, &mut dest)?;
-            backup.run_to_completion(64, Duration::from_millis(5), None)?;
+            // One step: a stepwise copy restarts whenever the running server
+            // writes, which could keep this call (and the save lock) busy forever.
+            ensure!(
+                backup.step(-1)? == rusqlite::backup::StepResult::Done,
+                "The backup could not finish (the save is busy); try again"
+            );
         }
         self.backed_up = Some(target);
         Ok(())
@@ -157,7 +162,10 @@ impl Save {
     /// nothing is kept when `f` fails.
     pub fn write<T>(&mut self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.ensure_backup()?;
-        reko_server::database::initialize(&self.conn).context("schema upgrade")?;
+        if !self.schema_ready {
+            reko_server::database::initialize(&self.conn).context("schema upgrade")?;
+            self.schema_ready = true;
+        }
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
@@ -232,8 +240,33 @@ fn is_master(class: u16) -> bool {
     matches!(class % 100, 6 | 8 | 10 | 12)
 }
 
-/// The tool never changes a character that is logged in.
+// Whether the online marks can be believed. They are written by the running
+// server only; with no server listening they are leftovers of a kill or crash.
+thread_local! {
+    // The tool answers requests on one thread; per-thread state keeps tests independent.
+    static MARKS_TRUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Set from the server probe before each request (default: trusted).
+pub fn set_server_running(running: bool) {
+    MARKS_TRUSTED.with(|t| t.set(running));
+}
+
+pub fn marks_trusted() -> bool {
+    MARKS_TRUSTED.with(std::cell::Cell::get)
+}
+
+/// The tool never changes a character that is logged in. Marks left behind
+/// while no server runs count as offline.
 pub fn online_since(conn: &Connection, account: &str, slot: Option<u8>) -> Result<Option<i64>> {
+    if !marks_trusted() {
+        return Ok(None);
+    }
+    marked_since(conn, account, slot)
+}
+
+/// The raw online mark, trusted or not.
+pub fn marked_since(conn: &Connection, account: &str, slot: Option<u8>) -> Result<Option<i64>> {
     if !has(conn, "online_characters") {
         return Ok(None);
     }
@@ -357,6 +390,11 @@ fn write_slot(
 
 /// Turns a request into a storable slot, applying defaults and range checks.
 pub fn build_slot(catalog: &ItemCatalog, spec: ItemSpec) -> Result<Slot> {
+    ensure!(
+        catalog.exists(spec.id),
+        "Item {} cannot be placed (it does not exist in the item tables or is the Noah item)",
+        spec.id
+    );
     let info = catalog
         .info(spec.id)
         .ok_or_else(|| anyhow!("Item {} does not exist in the item tables", spec.id))?;
@@ -863,6 +901,8 @@ pub fn character_json(
         "stats": c.stats, "free_stat_points": free_stat, "points": points,
         "vitals": vitals, "position": position, "clan": clan,
         "online": online_since(conn, account, Some(slot))?,
+        "stale_online": !marks_trusted() && marked_since(conn, account, Some(slot))?.is_some(),
+        "server_running": marks_trusted(),
         "equip": area_json(conn, catalog, account, slot, Area::Equip)?,
         "bag": area_json(conn, catalog, account, slot, Area::Bag)?,
         "costume": area_json(conn, catalog, account, slot, Area::Costume)?,
@@ -892,6 +932,14 @@ pub struct StatsRequest {
     pub position: Option<PositionRequest>,
     #[serde(default)]
     pub home: bool,
+    /// Reset the free stat points and free skill points to what the level
+    /// allows (the level budget minus what is already spent).
+    #[serde(default)]
+    pub adjust_points: bool,
+    /// Original creation stats of the character, filled in by the caller
+    /// (needed by `adjust_points`).
+    #[serde(skip)]
+    pub base_stats: Option<[u8; 5]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1014,6 +1062,12 @@ pub fn edit_stats(
             );
             points[tree] = *value as u8;
         }
+        let total: u32 = sp.iter().sum();
+        let budget = u32::from(skill_budget(level));
+        ensure!(
+            total <= budget,
+            "Skill points in total (free plus trees) must be at most {budget} at level {level}, got {total}"
+        );
     } else {
         // Keep existing points valid for the new level.
         #[allow(clippy::needless_range_loop)]
@@ -1030,6 +1084,39 @@ pub fn edit_stats(
                 points[tree]
             );
         }
+    }
+    if req.adjust_points {
+        let budget = skill_budget(level);
+        let spent: u16 = points[5..].iter().map(|p| u16::from(*p)).sum();
+        ensure!(
+            spent <= budget,
+            "The skill trees hold {spent} points but level {level} allows {budget}; lower the trees first"
+        );
+        let free = budget - spent;
+        ensure!(free <= 255, "Free skill points would exceed 255");
+        points[0] = free as u8;
+        let base = req.base_stats.ok_or_else(|| {
+            anyhow!(
+                "The creation stats of this race and class are unknown; cannot adjust stat points"
+            )
+        })?;
+        let stats: [u8; 5] = match req.stats {
+            Some(s) => s.map(|v| v as u8),
+            None => c.stats,
+        };
+        let added: i32 = stats.iter().map(|v| i32::from(*v)).sum::<i32>()
+            - base.iter().map(|v| i32::from(*v)).sum::<i32>();
+        let free = i32::from(stat_budget(level)) - added;
+        ensure!(
+            free >= 0,
+            "The base stats hold {added} added points but level {level} allows {}; lower them first",
+            stat_budget(level)
+        );
+        conn.execute(
+            "INSERT INTO character_stat_points(account,slot,remaining) VALUES (?1,?2,?3)
+             ON CONFLICT(account,slot) DO UPDATE SET remaining=excluded.remaining",
+            params![account, slot, free],
+        )?;
     }
     conn.execute(
         "INSERT INTO character_progress(account,slot,level,points) VALUES (?1,?2,?3,?4)
@@ -1169,6 +1256,11 @@ fn canonical_account(conn: &Connection, account: &str) -> Result<String> {
 
 pub fn set_password(conn: &Connection, account: &str, password: &str) -> Result<()> {
     let account = canonical_account(conn, account)?;
+    // The native client sends the typed password as ANSI bytes.
+    ensure!(
+        password.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+        "Password may only contain printable ASCII characters (no accents or symbols outside the keyboard basics)"
+    );
     let hash = reko_server::admin_api::hash_password(password.as_bytes())?;
     conn.execute(
         "INSERT INTO account_passwords(account,password_hash) VALUES (?1,?2)
@@ -1491,3 +1583,44 @@ pub fn filter_options(conn: &Connection) -> Result<Value> {
 #[cfg(test)]
 #[path = "ops_tests.rs"]
 mod tests;
+
+// ------------------------------------------------------------------- skills
+
+/// Skill points per tree and the skills the server derives from them. The save
+/// stores no separate learned-skill list: skills follow level and tree points.
+pub fn skills_json(
+    conn: &Connection,
+    rules: Option<&Rules>,
+    account: &str,
+    slot: u8,
+) -> Result<Value> {
+    let c = load_character(conn, account, slot)?;
+    let account = c.account.as_str();
+    let level = progress_level(conn, account, slot);
+    let points: [u8; 9] = scalar::<Vec<u8>>(
+        conn,
+        "character_progress",
+        "SELECT points FROM character_progress WHERE account=?1 AND slot=?2",
+        account,
+        slot,
+    )
+    .and_then(|p| p.try_into().ok())
+    .unwrap_or([0; 9]);
+    let learned = rules.map(|r| r.learned_skills(c.class, level, points));
+    let hotkeys: Option<usize> = scalar::<Vec<u8>>(
+        conn,
+        "character_hotkeys",
+        "SELECT entries FROM character_hotkeys WHERE account=?1 AND slot=?2",
+        account,
+        slot,
+    )
+    .map(|e| e.len() / 4);
+    Ok(json!({
+        "level": level, "class": c.class, "master": is_master(c.class),
+        "has_trees": c.class % 100 >= 5,
+        "free": points[0], "trees": &points[5..], "spent": points[5..].iter().map(|p| u32::from(*p)).sum::<u32>(),
+        "budget": skill_budget(level),
+        "tree_caps": [level, level, level, level.saturating_sub(60).min(LEVEL_CAP - 60)],
+        "learned": learned, "skill_bar_entries": hotkeys,
+    }))
+}

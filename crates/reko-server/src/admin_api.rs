@@ -22,6 +22,8 @@ pub const STACK_MAX: u16 = 9999;
 pub const FLAG_SEALED: u8 = starter::FLAG_SEALED;
 /// Highest character level.
 pub const LEVEL_CAP: u8 = crate::progress::LEVEL_CAP;
+/// Port the game server listens on (probed to tell whether one is running).
+pub const DEFAULT_GAME_PORT: u16 = crate::DEFAULT_GAME_PORT;
 /// Longest account password the native login field carries.
 pub const PASSWORD_MAX: usize = 28;
 
@@ -430,6 +432,70 @@ impl ItemCatalog {
                 })
             })
             .collect()
+    }
+}
+
+/// Stat points a character of this level owns in total: the unspent plus the
+/// ones added on top of the creation stats (what a stat reset hands back).
+pub fn stat_budget(level: u8) -> u16 {
+    crate::stat_points::stat_budget(level)
+}
+
+/// Skill points a character of this level owns in total (free plus the ones
+/// spent in the skill trees): two per level from level 10, as a skill reset
+/// restores them.
+pub fn skill_budget(level: u8) -> u16 {
+    u16::from(level.saturating_sub(9)) * 2
+}
+
+/// A skill the character has learned, derived from level and tree points.
+#[derive(Debug, Clone, Serialize)]
+pub struct LearnedSkill {
+    pub id: u32,
+    pub name: String,
+    /// 0 basic skills (level gated), 5..=8 skill trees.
+    pub tree: u16,
+    pub required_points: u16,
+    pub mana: u16,
+}
+
+/// Creation stats and the skill table, for the stat/skill budgets of a character.
+pub struct Rules {
+    creation: crate::characters::CreationRules,
+    skills: crate::skills::Catalog,
+}
+
+impl Rules {
+    pub fn load(game_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            creation: crate::characters::CreationRules::load(game_dir)?,
+            skills: crate::skills::Catalog::load(game_dir)?,
+        })
+    }
+
+    /// Original creation stats of a race and class.
+    pub fn base_stats(&self, race: u8, class: u16) -> Option<[u8; 5]> {
+        self.creation.base_stats(race, class)
+    }
+
+    /// Class skills the server treats as learned with this level and
+    /// `character_progress.points` (`[free, _, _, _, _, tree5..tree8]`).
+    pub fn learned_skills(&self, class: u16, level: u8, points: [u8; 9]) -> Vec<LearnedSkill> {
+        let mut out: Vec<LearnedSkill> = self
+            .skills
+            .spells
+            .values()
+            .filter(|s| s.skill_group != 0 && s.learned_by(class, level, &points))
+            .map(|s| LearnedSkill {
+                id: s.id,
+                name: s.name.clone(),
+                tree: s.skill_group % 10,
+                required_points: s.required_points,
+                mana: s.mana,
+            })
+            .collect();
+        out.sort_by_key(|s| (s.tree, s.required_points, s.id));
+        out
     }
 }
 

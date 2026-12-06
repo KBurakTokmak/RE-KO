@@ -678,6 +678,15 @@ async fn handle_game_payload_inner(
                 })
             });
             *world = character.and_then(world_entry::Session::new);
+            // Mark the character online before anything is loaded, so an
+            // offline admin edit cannot slip in between loading and the mark.
+            if let (Some(session), Some(account)) = (world.as_ref(), account)
+                && let Err(error) =
+                    online::enter(&lobby.db.lock().unwrap(), account, session.character.slot)
+            {
+                tracing::error!(%peer, %error, "could not record the online character; selection refused");
+                *world = None;
+            }
             if let (Some(session), Some(registry)) = (world.as_ref(), lobby.monsters.as_ref()) {
                 registry.take_experience(&session.character.name);
             }
@@ -775,6 +784,11 @@ async fn handle_game_payload_inner(
                             Ok(items) => session.inventory = items,
                             Err(error) => {
                                 tracing::error!(%peer,%error,"inventory load failed");
+                                if let Err(error) =
+                                    online::leave(&lobby.db.lock().unwrap(), account)
+                                {
+                                    tracing::warn!(%peer, %error, "could not clear the online character");
+                                }
                                 return;
                             }
                         }
@@ -817,11 +831,11 @@ async fn handle_game_payload_inner(
                     }
                 }
             }
-            if let (Some(session), Some(account)) = (world.as_ref(), account)
-                && let Err(error) =
-                    online::enter(&lobby.db.lock().unwrap(), account, session.character.slot)
+            if world.is_none()
+                && let Some(account) = account
+                && let Err(error) = online::leave(&lobby.db.lock().unwrap(), account)
             {
-                tracing::warn!(%peer, %error, "could not record the online character");
+                tracing::warn!(%peer, %error, "could not clear the online character");
             }
             let response = if let Some(session) = world {
                 tracing::info!(%peer, name = %session.character.name, player_id = session.player_id, "owned character selected; waiting for client map load");
@@ -2239,13 +2253,8 @@ async fn handle_game_client(mut sock: TcpStream, peer: SocketAddr, lobby: Arc<lo
             tracing::warn!(%peer, %error, "failed to pause scroll buffs on disconnect");
         }
     }
-    if let (Some(_), Some(account)) = (
-        world.as_ref(),
-        lease.as_ref().map(lobby::AccountLease::name),
-    ) && let Err(error) = online::leave(&lobby.db.lock().unwrap(), account)
-    {
-        tracing::warn!(%peer, %error, "could not clear the online character");
-    }
+    // The online mark is cleared by the account lease when it drops (also on a
+    // panic), whether or not a character is still selected.
     if let (Some(world), Some(registry)) = (world.as_ref(), lobby.monsters.as_ref()) {
         registry.take_experience(&world.character.name);
         registry.forget(world.player_id);

@@ -17,22 +17,65 @@ try {
     # The item tables (names, limits, slots) come from the client's Data folder.
     $null = Resolve-ClientDir $projectRoot $ClientDir
 
-    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        if (Test-Path (Join-Path $cargoBin 'cargo.exe')) {
-            $env:Path = "$cargoBin;$env:Path"
+    $cargoBin = Join-Path $env:USERPROFILE '.cargoin'
+    $rustupExe = Join-Path $cargoBin 'rustup.exe'
+    $hasWinget = [bool](Get-Command winget -ErrorAction SilentlyContinue)
+
+    # 1. Rust itself (rustup).
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and -not (Test-Path $rustupExe)) {
+        Write-Host 'Rust is not installed; installing it (one time)...'
+        if ($hasWinget) {
+            winget install --id Rustlang.Rustup -e --silent --accept-package-agreements --accept-source-agreements
         }
         else {
-            if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-                throw 'Rust is not installed and winget is unavailable. Install Rust from https://rustup.rs and run this again.'
-            }
-            Write-Host 'Rust is not installed; installing it with winget (one time)...'
-            winget install --id Rustlang.Rustup -e --silent --accept-package-agreements --accept-source-agreements
-            Update-PathFromSystem
-            $env:Path = "$cargoBin;$env:Path"
-            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-                throw 'Rust was installed but cargo is not on PATH yet. Close this window and start the tool again.'
-            }
+            $dir = Join-Path ([IO.Path]::GetTempPath()) ('rustup-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $installer = Join-Path $dir 'rustup-init.exe'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $installer
+            & $installer -y --default-toolchain stable-msvc
+            if ($LASTEXITCODE -ne 0) { throw 'rustup-init failed. Install Rust from https://rustup.rs and run this again.' }
+        }
+        Update-PathFromSystem
+    }
+    if (Test-Path $cargoBin) { $env:Path = "$cargoBin;$env:Path" }
+
+    # 2. A default toolchain (rustup alone installs none).
+    $cargoWorks = $false
+    if (Get-Command cargo -ErrorAction SilentlyContinue) {
+        # The shim exists without a toolchain but `cargo -V` then fails.
+        try {
+            $previous = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $cargoWorks = ((cargo -V 2>&1 | Out-String) -match 'cargo \d')
+        }
+        finally { $ErrorActionPreference = $previous }
+    }
+    if (-not $cargoWorks -and (Test-Path $rustupExe)) {
+        Write-Host 'Selecting the stable MSVC Rust toolchain (downloads about 200 MB)...'
+        & $rustupExe default stable-msvc
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw 'Rust was installed but cargo is not on PATH yet. Close this window and start the tool again.'
+    }
+
+    # 3. The MSVC linker that Rust needs on Windows.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installerswhere.exe'
+    $msvc = $null
+    if (Test-Path $vswhere) {
+        $msvc = & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (-not $msvc) {
+        $installCommand = 'winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements --accept-source-agreements --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"'
+        Write-Host ''
+        Write-Host 'The Visual Studio C++ Build Tools are missing; Rust needs them to build on Windows.'
+        Write-Host 'Installing them now: Windows will show an administrator (UAC) prompt, the download is several GB'
+        Write-Host 'and it can take a long time. Please keep this window open.'
+        $ok = $false
+        if ($hasWinget) {
+            Invoke-Expression $installCommand
+            $ok = ($LASTEXITCODE -eq 0)
+        }
+        if (-not $ok) {
+            throw "Could not install the C++ Build Tools automatically. Run this command yourself, then start the tool again:`n$installCommand"
         }
     }
 

@@ -683,3 +683,99 @@ fn opening_validates_and_the_first_write_makes_one_backup() {
     drop((save, old));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stale_online_marks_are_ignored_while_no_server_runs() {
+    let db = db();
+    character(&db, "alice", 0, "Aria", 12, 208, 70);
+    db.execute("INSERT INTO online_characters VALUES ('alice',0,1)", [])
+        .unwrap();
+    set_server_running(false);
+    assert!(refuse_if_online(&db, "alice", Some(0)).is_ok());
+    assert_eq!(online_since(&db, "alice", None).unwrap(), None);
+    assert_eq!(marked_since(&db, "alice", None).unwrap(), Some(1));
+    set_server_running(true);
+    assert!(refuse_if_online(&db, "alice", Some(0)).is_err());
+}
+
+#[test]
+fn passwords_are_printable_ascii() {
+    let db = db();
+    character(&db, "alice", 0, "Aria", 12, 208, 70);
+    set_password(&db, "alice", "Pass word~1").unwrap();
+    for bad in ["caf\u{e9}", "tab\t", "", &"a".repeat(29), "\u{20ac}uro"] {
+        assert!(set_password(&db, "alice", bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_noah_item_cannot_be_placed() {
+    let Some(catalog) = catalog() else { return };
+    assert!(build_slot(&catalog, spec(900_000_000)).is_err());
+    assert!(build_slot(&catalog, spec(110_110_001)).is_ok());
+}
+
+#[test]
+fn skill_points_follow_the_level_budget_and_adjust_resets_free_points() {
+    let db = db();
+    character(&db, "alice", 0, "Aria", 12, 208, 70);
+    let t = thresholds();
+    // Level 70 allows (70 - 9) * 2 = 122 skill points in total.
+    let ok = StatsRequest {
+        skill_points: Some([2, 40, 40, 40, 0]),
+        ..base()
+    };
+    edit_stats(&db, &t, &ok).unwrap();
+    let too_many = StatsRequest {
+        skill_points: Some([3, 40, 40, 40, 0]),
+        ..base()
+    };
+    assert!(edit_stats(&db, &t, &too_many).is_err());
+    // Adjust: free skill points = budget - spent, free stat points = budget - added.
+    let adjust = StatsRequest {
+        adjust_points: true,
+        base_stats: Some([50, 50, 50, 50, 50]),
+        ..base()
+    };
+    edit_stats(&db, &t, &adjust).unwrap();
+    let points: Vec<u8> = db
+        .query_row("SELECT points FROM character_progress", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(points[0], 2);
+    let free: i64 = db
+        .query_row("SELECT remaining FROM character_stat_points", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    // Stats are 5 x 60 on 5 x 50 base: 50 added points.
+    assert_eq!(
+        free,
+        i64::from(reko_server::admin_api::stat_budget(70)) - 50
+    );
+    // Without the creation stats the adjust is refused and changes nothing.
+    let unknown = StatsRequest {
+        adjust_points: true,
+        level: Some(80),
+        ..base()
+    };
+    assert!(edit_stats(&db, &t, &unknown).is_err());
+    let level: i64 = db
+        .query_row("SELECT level FROM character_progress", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(level, 70);
+    let raised = StatsRequest {
+        adjust_points: true,
+        level: Some(80),
+        base_stats: Some([50, 50, 50, 50, 50]),
+        ..base()
+    };
+    edit_stats(&db, &t, &raised).unwrap();
+    let points: Vec<u8> = db
+        .query_row("SELECT points FROM character_progress", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(points[0], 142 - 120);
+    let skills = skills_json(&db, None, "alice", 0).unwrap();
+    assert_eq!(skills["budget"], 142);
+    assert_eq!(skills["spent"], 120);
+    assert!(skills["learned"].is_null());
+}

@@ -2,7 +2,7 @@
 
 use crate::ops::{self, Filters, Save, SlotRequest, StatsRequest};
 use anyhow::{Result, anyhow, bail};
-use reko_server::admin_api::{BaseInfo, ItemCatalog, level_thresholds};
+use reko_server::admin_api::{BaseInfo, DEFAULT_GAME_PORT, ItemCatalog, Rules, level_thresholds};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,9 @@ pub struct App {
     thresholds: BTreeMap<u8, u32>,
     bases: Mutex<Vec<BaseInfo>>,
     save: Mutex<Option<Save>>,
+    rules: Option<Rules>,
+    /// Port probed to learn whether a server is running (tests use another).
+    probe_port: u16,
 }
 
 pub struct Reply {
@@ -105,7 +108,15 @@ impl App {
             thresholds,
             bases: Mutex::new(bases),
             save: Mutex::new(None),
+            rules: Rules::load(game_dir).ok(),
+            probe_port: DEFAULT_GAME_PORT,
         })
+    }
+
+    /// Whether a server accepts connections on the game port. Online marks are
+    /// only believed while it does (a killed server leaves them behind).
+    pub fn server_running(&self) -> bool {
+        probe(self.probe_port)
     }
 
     fn backup_dir(&self) -> PathBuf {
@@ -167,6 +178,8 @@ impl App {
     }
 
     fn route(&self, method: &str, path: &str, query: &str, body: &str) -> Result<Value> {
+        let running = self.server_running();
+        ops::set_server_running(running);
         let q = parse_query(query);
         let param = |name: &str| q.get(name).cloned().unwrap_or_default();
         let json_body = || -> Result<Value> {
@@ -187,6 +200,7 @@ impl App {
                            "backup": s.backup_path().map(|p| p.display().to_string())})
                 });
                 json!({"candidates": self.candidates(), "current": current,
+                       "server_running": running,
                        "items": self.bases.lock().unwrap().len()})
             }
             ("POST", "/api/open") => {
@@ -216,7 +230,16 @@ impl App {
                 })?
             }
             ("POST", "/api/character/stats") => {
-                let req: StatsRequest = parse(json_body()?)?;
+                let mut req: StatsRequest = parse(json_body()?)?;
+                if req.adjust_points {
+                    req.base_stats = self.with_save(|s| {
+                        let c = ops::load_character(&s.conn, &req.account, req.slot)?;
+                        Ok(self
+                            .rules
+                            .as_ref()
+                            .and_then(|r| r.base_stats(c.race, c.class)))
+                    })?;
+                }
                 self.with_save(|s| s.write(|c| ops::edit_stats(c, &self.thresholds, &req)))?;
                 json!({"ok": true})
             }
@@ -226,7 +249,18 @@ impl App {
                 let warnings = self.with_save(|s| s.write(|c| ops::slot_op(c, &catalog, &req)))?;
                 json!({"ok": true, "warnings": warnings})
             }
+            ("GET", "/api/character/skills") => {
+                let slot: u8 = param("slot").parse().map_err(|_| anyhow!("Bad slot"))?;
+                self.with_save(|s| {
+                    ops::skills_json(&s.conn, self.rules.as_ref(), &param("account"), slot)
+                })?
+            }
             ("POST", "/api/online/clear") => {
+                if running {
+                    bail!(
+                        "A server is running: online marks are live. Log the character out or stop the server first."
+                    );
+                }
                 let v = json_body()?;
                 let account = v["account"].as_str().unwrap_or("").to_string();
                 self.with_save(|s| s.write(|c| ops::clear_online(c, &account)))?;
@@ -309,6 +343,15 @@ impl App {
     }
 }
 
+/// True when something accepts connections on 127.0.0.1:`port`.
+pub fn probe(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
 fn parse_query(query: &str) -> BTreeMap<String, String> {
     query
         .split('&')
@@ -340,4 +383,18 @@ fn percent_decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe;
+
+    #[test]
+    fn probe_sees_a_listener_and_its_absence() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(probe(port));
+        drop(listener);
+        assert!(!probe(port));
+    }
 }

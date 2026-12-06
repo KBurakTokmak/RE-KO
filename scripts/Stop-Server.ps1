@@ -20,6 +20,15 @@ foreach ($watcher in $watchers) {
 $database = Join-Path $projectRoot 'reko.db'
 $python = Get-Command python -ErrorAction SilentlyContinue
 if ((Test-Path -LiteralPath $database) -and $python) {
+    # A killed server never ran its disconnect cleanup: nobody is online now.
+    # Stale rows would make the admin tool refuse edits (the table may not exist yet).
+    & $python.Source -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1],timeout=5)
+try:
+    db.execute('DELETE FROM online_characters'); db.commit()
+except sqlite3.OperationalError:
+    pass
+db.close()" $database
+    if ($LASTEXITCODE -ne 0) { throw 'Server stopped, but the online character marks could not be cleared; another tool may still have the save open.' }
     & $python.Source -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1],timeout=5); result=db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone(); db.close(); print('Save checkpoint:',result); sys.exit(1 if result[0] else 0)" $database
     if ($LASTEXITCODE -ne 0) { throw 'Server stopped, but database checkpoint failed; another tool may still have the save open.' }
 } elseif (Test-Path -LiteralPath $database) {

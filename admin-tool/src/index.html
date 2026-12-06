@@ -117,7 +117,7 @@ let detail = null;
 let tab = 'overview';
 let innPage = 0;
 let sort = { key: 'name', desc: false };
-const TABS = [['overview','Overview / stats'],['equip','Equipment'],['bag','Bag'],['inn','Inn (account)'],['costume','Costumes'],['account','Account']];
+const TABS = [['overview','Overview / stats'],['equip','Equipment'],['bag','Bag'],['inn','Inn (account)'],['costume','Costumes'],['skills','Skills'],['account','Account']];
 
 // ------------------------------------------------------------- database
 async function refreshState() {
@@ -125,7 +125,8 @@ async function refreshState() {
   const sel = $('#dbSelect'); sel.replaceChildren(el('option', { value: '' }, '(choose a database)'));
   for (const p of s.candidates) sel.append(el('option', { value: p, selected: s.current && s.current.path === p }, p));
   if (s.current) {
-    $('#dbInfo').textContent = 'Loaded. ' + (s.current.backup ? 'Backup: ' + s.current.backup : 'A backup is made before the first edit.');
+    $('#dbInfo').textContent = 'Loaded. ' + (s.current.backup ? 'Backup: ' + s.current.backup : 'A backup is made before the first edit.') +
+      (s.server_running ? ' Server running: online marks are live.' : ' No server running: online marks are ignored.');
   } else $('#dbInfo').textContent = '';
   return s;
 }
@@ -207,6 +208,7 @@ function header() {
   return el('div', { class: 'section' },
     el('h2', { style: 'margin:0 0 4px' }, d.name, ' ', el('span', { class: 'badge ' + (d.online ? 'on' : 'off') }, d.online ? 'ONLINE' : 'offline')),
     el('div', { class: 'dim' }, `${d.class_label} · ${raceName(d.race)} · account ${d.account} slot ${d.slot}` + (d.clan ? ` · clan ${d.clan.name}` : '')),
+    d.stale_online ? el('div', { class: 'dim' }, 'No server is running, so the leftover online mark of this character is ignored (treated as offline).') : null,
     d.online ? el('div', { class: 'err' }, 'This character is online: item, stat and Noah edits are refused. Log it out first.',
       ' ', el('button', { class: 'danger', onclick: () => { if (confirm('Only clear this if the server is stopped or crashed. Continue?')) act(async () => { await api('POST', '/api/online/clear', { account: d.account }); await reload(); }, 'Online flag cleared'); } }, 'Clear online flag')) : null);
 }
@@ -214,7 +216,7 @@ function render() {
   const ed = $('#editor'); ed.replaceChildren();
   if (!detail) return;
   ed.append(header());
-  ({ overview: renderOverview, equip: renderEquip, bag: renderBag, inn: renderInn, costume: renderCostume, account: renderAccount })[tab](ed);
+  ({ overview: renderOverview, equip: renderEquip, bag: renderBag, inn: renderInn, costume: renderCostume, skills: renderSkills, account: renderAccount })[tab](ed);
 }
 
 function field(label, input) { return el('label', {}, label, input); }
@@ -230,9 +232,7 @@ function renderOverview(ed) {
   const names = ['STR', 'STA', 'DEX', 'INT', 'CHA'];
   const g2 = el('div', { class: 'grid' }, names.map((s, i) => field(s + ' (1-255)', n('s' + i, d.stats[i], 255, 1))),
     field('Free stat points', n('free', d.free_stat_points, 65535)));
-  const trees = ['Free skill points', 'Skill tree 1', 'Skill tree 2', 'Skill tree 3', d.master ? 'Master tree' : 'Master tree (master only)'];
-  const idx = [0, 5, 6, 7, 8];
-  const g3 = el('div', { class: 'grid' }, trees.map((t, i) => field(t, n('p' + i, d.points[idx[i]], 255))));
+  const adjust = el('input', { type: 'checkbox' });
   const v = d.vitals;
   const g4 = v ? el('div', { class: 'grid' }, field(`HP (1-${v.max_hp})`, n('hp', v.hp, v.max_hp, 1)), field(`MP (0-${v.max_mp})`, n('mp', v.mp, v.max_mp)),
     el('div', { class: 'dim', style: 'align-self:end' }, 'The server recalculates maximums at login.')) : el('p', { class: 'dim' }, 'No saved HP/MP yet (never logged in).');
@@ -243,15 +243,43 @@ function renderOverview(ed) {
   const save = el('button', { class: 'primary', onclick: () => act(async () => {
     const req = { account: d.account, slot: d.slot, level: num(I.level.value), experience: num(I.experience.value), noah: num(I.noah.value),
       loyalty: num(I.loyalty.value), monthly_loyalty: num(I.monthly.value), stats: names.map((_, i) => Number(I['s' + i].value)),
-      free_stat_points: num(I.free.value), skill_points: idx.map((_, i) => Number(I['p' + i].value || 0)) };
+      free_stat_points: num(I.free.value), adjust_points: adjust.checked };
     if (v) { req.hp = num(I.hp.value); req.mp = num(I.mp.value); }
     if (posDirty) req.position = { zone: Number(I.zone.value), x: Number(I.x.value), z: Number(I.z.value), y: Number(I.y.value) };
     await api('POST', '/api/character/stats', req); await reload(); await search();
   }, 'Saved') }, 'Save changes');
   const home = el('button', { onclick: () => { if (confirm('Move this character to its nation home town?')) act(async () => { await api('POST', '/api/character/stats', { account: d.account, slot: d.slot, home: true }); await reload(); }, 'Moved to home town'); } }, 'Move to home town');
-  ed.append(section('Progress and currency', g1), section('Base stats', g2), section('Skill points', g3), section('HP / MP', g4), section('Position', g5, home),
+  ed.append(section('Progress and currency', g1), section('Base stats', g2), section('HP / MP', g4), section('Position', g5, home),
+    el('div', { class: 'row' }, el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, adjust,
+      'Adjust points to level: set free stat points and free skill points to what the level allows (skills are edited on the Skills tab)')),
     el('div', { class: 'row' }, save, el('span', { class: 'dim' }, 'All changes are validated and written in one transaction.')),
     d.clan ? el('p', { class: 'dim' }, `Clan: ${d.clan.name} (fame ${d.clan.fame}). Clan membership is not editable here.`) : null);
+}
+async function renderSkills(ed) {
+  const d = detail;
+  const s = await act(() => api('GET', `/api/character/skills?account=${encodeURIComponent(d.account)}&slot=${d.slot}`));
+  if (!s || detail !== d || tab !== 'skills') return;
+  const I = {};
+  const names = ['Skill tree 1', 'Skill tree 2', 'Skill tree 3', s.master ? 'Master tree' : 'Master tree (master only)'];
+  const g = el('div', { class: 'grid' }, field(`Free skill points (0-255)`, I.free = el('input', { type: 'number', min: 0, max: 255, value: s.free })),
+    names.map((t, i) => field(`${t} (0-${s.tree_caps[i]})`, I['t' + i] = el('input', { type: 'number', min: 0, max: s.tree_caps[i], value: s.trees[i], disabled: !s.has_trees }))));
+  const total = () => Number(I.free.value || 0) + [0, 1, 2, 3].reduce((a, i) => a + Number(I['t' + i].value || 0), 0);
+  const info = el('div', { class: 'dim' });
+  const upd = () => { info.textContent = `Total ${total()} of ${s.budget} allowed at level ${s.level} (free plus trees).`; };
+  Object.values(I).forEach((i) => i.oninput = upd); upd();
+  const body = (adjust) => ({ account: d.account, slot: d.slot, skill_points: [Number(I.free.value || 0), ...[0, 1, 2, 3].map((i) => Number(I['t' + i].value || 0))], adjust_points: adjust });
+  const save = el('button', { class: 'primary', onclick: () => act(async () => { await api('POST', '/api/character/stats', body(false)); await reload(); }, 'Skill points saved') }, 'Save skill points');
+  const fill = el('button', { onclick: () => { I.free.value = Math.max(0, s.budget - [0, 1, 2, 3].reduce((a, i) => a + Number(I['t' + i].value || 0), 0)); upd(); } }, 'Fill free points to the level budget');
+  ed.append(section('Skill points', g, info, el('div', { class: 'row' }, save, fill),
+    s.has_trees ? null : el('p', { class: 'dim' }, 'Novice classes have no skill trees.')));
+  const learned = s.learned;
+  const treeName = (t) => t === 0 ? 'Basic' : t === 8 ? 'Master tree' : 'Skill tree ' + (t - 4);
+  ed.append(section('Learned skills (read-only)',
+    el('p', { class: 'dim' }, 'The save keeps no learned-skill list: the server derives the skills from the class, level and the tree points above, so changing the points changes what is learned.' +
+      (s.skill_bar_entries !== null ? ` The skill bar (${s.skill_bar_entries} entries) is not shown.` : '')),
+    learned === null ? el('p', { class: 'dim' }, 'The skill tables could not be loaded.') :
+    el('div', { class: 'tablewrap' }, el('table', {}, el('thead', {}, el('tr', {}, ['Tree', 'Needs', 'Id', 'Skill', 'MP'].map((h) => el('th', {}, h)))),
+      el('tbody', {}, learned.map((k) => el('tr', {}, el('td', {}, treeName(k.tree)), el('td', {}, k.required_points), el('td', {}, k.id), el('td', {}, k.name), el('td', {}, k.mana))))))));
 }
 function section(title, ...kids) { return el('div', { class: 'section' }, el('h3', {}, title), kids); }
 
@@ -406,7 +434,7 @@ async function itemPicker(onPlace) {
 // ----------------------------------------------------------------- account
 function renderAccount(ed) {
   const a = detail.account_info;
-  const pw = el('input', { type: 'text', placeholder: 'new password (1-28 chars)', autocomplete: 'off' });
+  const pw = el('input', { type: 'text', placeholder: 'new password (1-28 printable ASCII chars)', autocomplete: 'off' });
   const bank = el('input', { type: 'number', min: 0, max: 2100000000, value: a.bank_noah });
   const reason = el('input', { placeholder: 'ban reason', style: 'width:220px' });
   const hours = el('input', { type: 'number', min: 1, placeholder: 'hours (blank = permanent)', style: 'width:170px' });
@@ -418,6 +446,7 @@ function renderAccount(ed) {
     el('div', { class: 'row' }, el('button', { onclick: () => { if (confirm('Delete the seal password so the next seal sets a new one?')) act(async () => { const r = await api('POST', '/api/account/seal-reset', { account: a.account }); toast(r.removed ? 'Seal password reset' : 'No seal password was set'); await refresh(); }); } }, 'Reset seal password')),
     el('div', { class: 'row' }, field('Inn Noah (account bank)', bank), el('button', { onclick: () => act(async () => { await api('POST', '/api/account/bank', { account: a.account, noah: Number(bank.value) }); await refresh(); }, 'Inn Noah saved') }, 'Save inn Noah'))),
     section('Ban', a.ban ? el('p', { class: 'err' }, `Banned${a.ban.until ? ' until ' + new Date(a.ban.until * 1000).toLocaleString() : ' permanently'}: ${a.ban.reason || '(no reason)'}`) : el('p', { class: 'dim' }, 'Not banned.'),
+      el('p', { class: 'dim' }, 'A ban applies at the next login or character selection. It does not disconnect a player who is online now.'),
       el('div', { class: 'row' }, reason, hours,
         el('button', { class: 'danger', onclick: () => act(async () => { await api('POST', '/api/account/ban', { account: a.account, ban: true, reason: reason.value, hours: num(hours.value) }); await refresh(); }, 'Banned') }, 'Ban'),
         a.ban ? el('button', { onclick: () => act(async () => { await api('POST', '/api/account/ban', { account: a.account, ban: false }); await refresh(); }, 'Unbanned') }, 'Unban') : null)),

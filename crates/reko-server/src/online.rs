@@ -63,4 +63,29 @@ mod tests {
         clear(&db).unwrap();
         assert_eq!(count(&db), 0);
     }
+
+    #[test]
+    fn dropping_the_account_lease_clears_the_mark_even_after_a_failed_select() {
+        let lobby = crate::social::tests::lobby();
+        let ip: std::net::IpAddr = [127, 0, 0, 1].into();
+        let count = || count(&lobby.db.lock().unwrap());
+        let lease = lobby.lease_account(ip, "Mover").unwrap();
+        enter(&lobby.db.lock().unwrap(), lease.name(), 0).unwrap();
+        assert_eq!(count(), 1);
+        // A panicking connection task still drops its lease.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = lease;
+            panic!("task failed");
+        }));
+        assert!(result.is_err());
+        assert_eq!(count(), 0);
+        // A newer lease's mark is not removed by an older lease's drop.
+        let first = lobby.lease_account(ip, "mover").unwrap();
+        drop(first);
+        let second = lobby.lease_account(ip, "mover").unwrap();
+        enter(&lobby.db.lock().unwrap(), second.name(), 1).unwrap();
+        assert_eq!(count(), 1);
+        drop(second);
+        assert_eq!(count(), 0);
+    }
 }

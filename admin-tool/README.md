@@ -9,8 +9,9 @@ The starter:
 
 1. finds the client folder (`REKO_GAME_DIR`, then `local-data/client-dir.txt`, else it asks once);
    the item tables come from its `Data` folder;
-2. installs the Rust toolchain with `winget` if `cargo` is missing (Rust on Windows also needs the
-   MSVC build tools, which the same machine needs to build the server);
+2. installs what a fresh Windows machine lacks: Rust (`winget`, else a direct `rustup-init` download),
+   the `stable-msvc` toolchain, and the Visual Studio C++ Build Tools (several GB, a UAC prompt and a long
+   wait; if the unattended install fails the exact `winget` command is printed);
 3. builds `reko-admin` in release mode and starts it.
 
 The tool binds a free port on `127.0.0.1` only and opens your default browser. Choose the save in
@@ -40,10 +41,17 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   `online_characters` table (written at character select, removed at disconnect, cleared at server
   start; migration `027-online-characters`). Item, stat, Noah and inn edits are refused while a row exists,
   because the live session would overwrite them. Password and seal-password changes are allowed any time.
-  After a server crash a stale row can remain until the next start; "Clear online flag" removes it, only use
-  it when the server is stopped.
+  The marks are only believed while a server accepts connections on the game port (127.0.0.1:15001);
+  with no server running they are leftovers of a kill or crash and count as offline (the page says so).
+  `Stop-Server.ps1` also clears them. "Clear online flag" is refused while a server is running.
+- **Ban** applies at the next login or character selection; it does not disconnect a player who is online.
+- **Skills** tab: free skill points and the points of each skill tree, validated against the level budget
+  (two per level from level 10, free plus trees; tree caps follow the server's allocation rules). The save
+  stores no learned-skill list, the server derives learned skills from class, level and tree points, so the
+  tab lists them read-only. The skill bar is not shown. "Adjust points to level" (Overview tab) resets the
+  free stat points and free skill points to the level budget minus what is already spent.
 - **Backup first.** Before the first write of a session the save is copied with SQLite's online backup to
-  `logs/admin-backup-<timestamp>.db`. The first write also runs the server's idempotent schema init so older
+  `logs/admin-backup-<timestamp>.db` (one single-step copy, so a busy server cannot stall it). The first write also runs the server's idempotent schema init so older
   saves gain missing tables.
 - Every edit is one immediate transaction and is validated by the tool: item ids must exist, counts are
   `1..stack limit` (non-stackable items hold 1), durability `1..max` (extension included), slots in range,

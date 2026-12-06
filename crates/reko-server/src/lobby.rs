@@ -54,6 +54,7 @@ pub(crate) struct AccountLease<'a> {
     account: String,
     active: &'a Mutex<HashMap<String, Arc<KickSignal>>>,
     signal: Arc<KickSignal>,
+    db: &'a Mutex<Connection>,
 }
 
 impl AccountLease<'_> {
@@ -68,13 +69,26 @@ impl AccountLease<'_> {
 
 impl Drop for AccountLease<'_> {
     fn drop(&mut self) {
-        let mut active = self.active.lock().unwrap();
         // A newer lease for the same name must not be released by an old one.
-        if active
+        let owned = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&self.account)
-            .is_some_and(|signal| Arc::ptr_eq(signal, &self.signal))
-        {
-            active.remove(&self.account);
+            .is_some_and(|signal| Arc::ptr_eq(signal, &self.signal));
+        if owned {
+            // Clear the online mark while the account is still leased (no new
+            // lease can start meanwhile), so a new login's mark is never
+            // removed. Locks are taken one after the other, never nested.
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = crate::online::leave(&db, &self.account) {
+                tracing::warn!(account = %self.account, %error, "could not clear the online character");
+            }
+            drop(db);
+            self.active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.account);
         }
     }
 }
@@ -182,6 +196,7 @@ impl Lobby {
             account,
             active: &self.active_accounts,
             signal,
+            db: &self.db,
         })
     }
 
