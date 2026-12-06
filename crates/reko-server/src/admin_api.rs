@@ -33,8 +33,8 @@ pub const EQUIPMENT_SLOTS: [&str; 14] = [
     "Helmet",
     "Left earring",
     "Necklace",
-    "Upper body",
-    "Pauldron",
+    "Chest (pauldron)",
+    "Shoulder (unused)",
     "Right hand",
     "Belt",
     "Left hand",
@@ -89,7 +89,7 @@ pub fn slot_label(slot: i32) -> &'static str {
         2 => "Left hand",
         3 => "Two-handed",
         4 => "Bow (two-handed)",
-        5 => "Upper body",
+        5 => "Chest (pauldron)",
         6 => "Lower body",
         7 => "Helmet",
         8 => "Gloves",
@@ -97,7 +97,7 @@ pub fn slot_label(slot: i32) -> &'static str {
         10 => "Earring",
         11 => "Necklace",
         12 => "Ring",
-        13 => "Pauldron",
+        13 => "Shoulder",
         14 => "Belt",
         105..=109 => "Costume",
         _ => "Not worn",
@@ -108,7 +108,11 @@ pub fn slot_label(slot: i32) -> &'static str {
 #[derive(Debug, Clone, Serialize)]
 pub struct BaseInfo {
     pub base_id: u32,
+    /// Name the player sees, without the `(+n)` upgrade suffix. One base item
+    /// can carry several (e.g. "Rare Accessories" holds "Elf-Metal Earring").
     pub name: String,
+    /// Name of the base row in the item table.
+    pub base_name: String,
     pub kind: i32,
     pub kind_label: &'static str,
     pub slot: i32,
@@ -350,42 +354,55 @@ impl ItemCatalog {
             .map_err(|e| e.to_string())
     }
 
-    /// Every base item that has extension rows (so can be placed at all).
+    /// Every in-game item name (upgrade levels folded together) of every base
+    /// item that has extension rows, so can be placed at all.
     pub fn bases(&self) -> Vec<BaseInfo> {
         let mut bases: Vec<BaseInfo> = Vec::new();
         let mut ids: Vec<u32> = self.inner.base_ids().collect();
         ids.sort_unstable();
         for id in ids {
-            let variants = self.variant_ids(id);
-            if variants.is_empty() {
-                continue;
-            }
             let Some((base, _)) = self.inner.item(id) else {
                 continue;
             };
+            let mut families: Vec<(String, Vec<VariantInfo>)> = Vec::new();
+            for variant in self.variants(id) {
+                let family = family_name(&variant.name).to_string();
+                match families.iter_mut().find(|(name, _)| *name == family) {
+                    Some((_, members)) => members.push(variant),
+                    None => families.push((family, vec![variant])),
+                }
+            }
             let kind = combat::integer(base, 10);
             let slot = combat::integer(base, 12);
-            let min_level = self
-                .inner
-                .level_bound(id + variants[0])
-                .map_or(combat::integer(base, 26), |(low, _)| i32::from(low));
-            bases.push(BaseInfo {
-                base_id: id,
-                name: string(base, 2).trim().to_string(),
-                kind,
-                kind_label: kind_label(kind),
-                slot,
-                slot_label: slot_label(slot),
-                race: combat::integer(base, 13),
-                class: combat::integer(base, 14),
-                min_level,
-                attack: combat::integer(base, 15),
-                defence: combat::integer(base, 22),
-                weight: combat::integer(base, 18),
-                stackable: combat::integer(base, 23) != 0,
-                max_durability: combat::integer(base, 19),
-                variants: variants.len(),
-            });
+            let base_name = string(base, 2).trim().to_string();
+            for (family, members) in families {
+                let first = members
+                    .iter()
+                    .min_by_key(|v| v.level.unwrap_or(0))
+                    .expect("a family has members");
+                let min_level = self
+                    .inner
+                    .level_bound(first.id)
+                    .map_or(combat::integer(base, 26), |(low, _)| i32::from(low));
+                bases.push(BaseInfo {
+                    base_id: id,
+                    name: family,
+                    base_name: base_name.clone(),
+                    kind,
+                    kind_label: kind_label(kind),
+                    slot,
+                    slot_label: slot_label(slot),
+                    race: combat::integer(base, 13),
+                    class: combat::integer(base, 14),
+                    min_level,
+                    attack: first.attack,
+                    defence: first.defence,
+                    weight: combat::integer(base, 18),
+                    stackable: combat::integer(base, 23) != 0,
+                    max_durability: i32::from(first.max_durability),
+                    variants: members.len(),
+                });
+            }
         }
         bases
     }
@@ -410,6 +427,14 @@ impl ItemCatalog {
     }
 
     /// All variants (extension rows) of a base item with their names.
+    /// Variants of one in-game name of a base item (see [`family_name`]).
+    pub fn family_variants(&self, base_id: u32, family: &str) -> Vec<VariantInfo> {
+        self.variants(base_id)
+            .into_iter()
+            .filter(|v| family_name(&v.name) == family)
+            .collect()
+    }
+
     pub fn variants(&self, base_id: u32) -> Vec<VariantInfo> {
         let Some((base, _)) = self.inner.item(base_id) else {
             return Vec::new();
@@ -433,6 +458,22 @@ impl ItemCatalog {
             })
             .collect()
     }
+}
+
+/// An item name without its trailing `(+n)` upgrade suffix.
+pub fn family_name(name: &str) -> &str {
+    match name.rfind("(+") {
+        Some(at) if name.ends_with(')') => name[..at].trim_end(),
+        _ => name,
+    }
+}
+
+/// Lowercase letters and digits only, so "elf metal" finds "Elf-Metal".
+pub fn search_key(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// Stat points a character of this level owns in total: the unspent plus the
@@ -586,6 +627,23 @@ mod tests {
             info.max_durability,
             catalog.max_durability(110110001).unwrap()
         );
-        assert!(catalog.bases().len() > 500);
+        let bases = catalog.bases();
+        assert!(bases.len() > 500);
+        // Unique names hidden under generic base rows are listed by their own name.
+        let elf = bases
+            .iter()
+            .find(|b| b.name == "Elf-Metal Earring")
+            .expect("Elf-Metal Earring is listed");
+        assert_eq!(elf.base_name, "Rare Accessories");
+        let family = catalog.family_variants(elf.base_id, &elf.name);
+        assert_eq!(family.len(), elf.variants);
+        assert!(family.iter().any(|v| v.level == Some(10)));
+        assert!(
+            family
+                .iter()
+                .all(|v| v.name.starts_with("Elf-Metal Earring"))
+        );
+        assert_eq!(search_key("Elf-Metal Earring"), "elfmetalearring");
+        assert_eq!(family_name("Dark Vane(+10)"), "Dark Vane");
     }
 }

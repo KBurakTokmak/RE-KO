@@ -2,7 +2,9 @@
 
 use crate::ops::{self, Filters, Save, SlotRequest, StatsRequest};
 use anyhow::{Result, anyhow, bail};
-use reko_server::admin_api::{BaseInfo, DEFAULT_GAME_PORT, ItemCatalog, Rules, level_thresholds};
+use reko_server::admin_api::{
+    BaseInfo, DEFAULT_GAME_PORT, ItemCatalog, Rules, level_thresholds, search_key,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -61,7 +63,8 @@ fn class_family_of(item_class: i32) -> Option<i32> {
 }
 
 fn matches_filters(b: &BaseInfo, f: &ItemFilters) -> bool {
-    if !f.name.is_empty() && !b.name.to_lowercase().contains(&f.name.to_lowercase()) {
+    let key = search_key(&f.name);
+    if !key.is_empty() && !search_key(&b.name).contains(&key) {
         return false;
     }
     if !f.id.trim().is_empty() && !b.base_id.to_string().starts_with(f.id.trim()) {
@@ -337,8 +340,13 @@ impl App {
             }
             ("GET", "/api/items/variants") => {
                 let base: u32 = param("base").parse().map_err(|_| anyhow!("Bad base id"))?;
+                let family = param("family");
                 let catalog = catalog.lock().unwrap();
-                json!(catalog.variants(base))
+                if family.is_empty() {
+                    json!(catalog.variants(base))
+                } else {
+                    json!(catalog.family_variants(base, &family))
+                }
             }
             ("GET", "/api/item") => {
                 let id: u32 = param("id").parse().map_err(|_| anyhow!("Bad item id"))?;

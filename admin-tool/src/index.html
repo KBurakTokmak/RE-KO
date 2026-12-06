@@ -297,7 +297,9 @@ function slotCell(area, index, item, label) {
   return c;
 }
 function renderEquip(ed) {
-  ed.append(section('Equipment (14 slots)', el('div', { class: 'slots eq' }, detail.equip.map((it, i) => slotCell('equip', i, it, `${i} · ${detail.equip_names[i]}`)))));
+  // Slot 5 (shoulder) exists in the save layout but no 1453 item is worn there; show it only if filled.
+  const shown = detail.equip.map((it, i) => [it, i]).filter(([it, i]) => i !== 5 || it);
+  ed.append(section('Equipment', el('div', { class: 'slots eq' }, shown.map(([it, i]) => slotCell('equip', i, it, detail.equip_names[i])))));
 }
 function renderBag(ed) {
   ed.append(section('Bag (28 slots)', el('div', { class: 'slots bag' }, detail.bag.map((it, i) => slotCell('bag', i, it, 'Slot ' + i)))));
@@ -337,7 +339,8 @@ async function slotDialog(area, index) {
     return modal(body, true);
   }
   let variants = [];
-  if (!item.unknown) variants = await act(() => api('GET', '/api/items/variants?base=' + item.base_id)) || [];
+  if (!item.unknown) variants = await act(() => api('GET', `/api/items/variants?base=${item.base_id}&family=${encodeURIComponent(familyName(item.name))}`)) || [];
+  if (!item.unknown && !variants.length) variants = await act(() => api('GET', '/api/items/variants?base=' + item.base_id)) || [];
   const vsel = el('select', { style: 'min-width:260px' }, variants.map((v) => el('option', { value: v.id, selected: v.id === item.id }, `${v.name}  [${v.id}]  dur ${v.max_durability}`)));
   const count = el('input', { type: 'number', min: 1, max: item.stack_limit || 1, value: item.count, disabled: !item.stackable });
   const dur = el('input', { type: 'number', min: 0, max: item.max_durability, value: item.durability });
@@ -369,13 +372,15 @@ async function slotDialog(area, index) {
 
 // ------------------------------------------------------------ item picker
 let itemMeta = null;
+// Item name without its "(+n)" upgrade suffix (matches the server's family_name).
+function familyName(name) { const m = /^(.*?)\s*\(\+\d+\)$/.exec(name || ''); return m ? m[1] : (name || ''); }
 async function itemPicker(onPlace) {
   if (!itemMeta) itemMeta = await act(() => api('GET', '/api/items/meta')) || { kinds: [], slots: [] };
   const P = {}; let chosen = null; let variants = [];
   const text = (k, ph, w) => P[k] = el('input', { placeholder: ph, style: w ? 'width:' + w : '' });
   const sel = (k, opts) => P[k] = el('select', {}, el('option', { value: '' }, 'any'), opts);
   const nm = (k, ph) => P[k] = el('input', { type: 'number', placeholder: ph, style: 'width:80px' });
-  const results = el('tbody'); const info = el('div', { class: 'dim' }, 'Select a base item to see its variants.');
+  const results = el('tbody'); const info = el('div', { class: 'dim' }, 'Select an item to see its upgrade levels.');
   const vlist = el('select', { size: 12, style: 'width:100%' });
   const count = el('input', { type: 'number', min: 1, value: 1, style: 'width:90px' });
   const dur = el('input', { type: 'number', min: 0, style: 'width:90px' });
@@ -387,21 +392,21 @@ async function itemPicker(onPlace) {
     for (const [k, c] of Object.entries(P)) { if (c.value === '') continue; f[k] = ['name', 'id'].includes(k) ? c.value : (k === 'stackable' ? c.value === 'yes' : Number(c.value)); }
     const r = await act(() => api('POST', '/api/items/search', f)); if (!r) return;
     results.replaceChildren();
-    for (const b of r.items) results.append(el('tr', { onclick: () => pick(b) }, el('td', {}, b.name), el('td', {}, b.base_id), el('td', {}, b.kind_label), el('td', {}, b.slot_label), el('td', {}, b.min_level), el('td', {}, b.attack || ''), el('td', {}, b.defence || ''), el('td', {}, b.variants)));
-    status.textContent = `${r.total} base item(s)` + (r.total > r.items.length ? ` (showing ${r.items.length})` : '');
+    for (const b of r.items) results.append(el('tr', { onclick: () => pick(b) }, el('td', {}, b.name, b.base_name !== b.name ? el('span', { class: 'dim' }, ` (${b.base_name})`) : ''), el('td', {}, b.base_id), el('td', {}, b.kind_label), el('td', {}, b.slot_label), el('td', {}, b.min_level), el('td', {}, b.attack || ''), el('td', {}, b.defence || ''), el('td', {}, b.variants)));
+    status.textContent = `${r.total} item(s)` + (r.total > r.items.length ? ` (showing ${r.items.length})` : '');
   }
   async function pick(b) {
     chosen = b;
-    variants = await act(() => api('GET', '/api/items/variants?base=' + b.base_id)) || [];
+    variants = await act(() => api('GET', `/api/items/variants?base=${b.base_id}&family=${encodeURIComponent(b.name)}`)) || [];
     vlist.replaceChildren(...variants.map((v) => el('option', { value: v.id }, `${v.name}  [${v.id}]  atk ${v.attack} def ${v.defence}  dur ${v.max_durability}`)));
-    if (variants.length) { vlist.selectedIndex = Math.min(1, variants.length - 1); vsel(); }
+    if (variants.length) { vlist.selectedIndex = 0; vsel(); }
     count.disabled = !b.stackable; count.value = 1; count.max = b.stackable ? 9999 : 1;
     info.textContent = `${b.name} — ${b.kind_label}, ${b.slot_label}; race ${b.race || 'any'}, class ${b.class || 'any'}, needs level ${b.min_level}; weight ${b.weight}` + (b.stackable ? '; stackable' : '');
   }
   function vsel() { const v = variants.find((x) => String(x.id) === vlist.value); if (v) { dur.max = v.max_durability; dur.value = v.max_durability; } }
   vlist.onchange = vsel;
   const place = el('button', { class: 'primary', onclick: async () => {
-    if (!chosen || !vlist.value) return toast('Pick a base item and a variant first', 'e');
+    if (!chosen || !vlist.value) return toast('Pick an item and an upgrade level first', 'e');
     const ok = await onPlace({ id: Number(vlist.value), count: Number(count.value), durability: Number(dur.value), flag: sealed.checked ? 4 : 0, override: ov.checked });
     if (ok === false) return;
   } }, 'Place into slot');

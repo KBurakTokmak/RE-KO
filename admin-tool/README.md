@@ -25,12 +25,16 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
 - **Overview** edits level, experience, Noah, national points, base stats, free stat points, skill
   points per tree, HP/MP and position (with "move to home town").
 - **Equipment, Bag, Inn, Costumes** show every slot with the item's display name, upgrade level,
-  count, durability and a sealed marker. Click a slot to change the variant (any extension of the same
-  base item, for example `Dark Vane(+7)` to `Dark Vane(+10)`), count, durability and seal flag, replace
+  count, durability and a sealed marker. Equipment slot 5 (shoulder) is hidden unless filled: no 1453
+  item is worn there; chest armour ("pauldron") is slot 4. Click a slot to change the upgrade level
+  (for example `Dark Vane(+7)` to `Dark Vane(+10)`), count, durability and seal flag, replace
   the item through the item picker, clear it, move it, or swap it with an occupied slot. The inn is shared
   by every character of the account.
-- **Item picker** filters base items by name, id, kind, worn-on slot, class, nation, race, required
-  level, attack and defence ranges and stackability, then lists every variant to choose from.
+- **Item picker** lists items by the name shown in game (one row per name, upgrade levels folded
+  together; a generic base such as "Rare Accessories" contributes "Elf-Metal Earring", "Elf Ring", ...).
+  The name filter ignores case, spaces and punctuation ("elf metal" finds "Elf-Metal Earring"). Other
+  filters: base id, kind, worn-on slot, class, nation, race, required level, attack, defence and
+  stackability. Picking a row lists its upgrade levels.
 - **Account** tab: set the password (Argon2id, identical to the server's, so the native client logs in
   with it at once), reset the seal password, set the inn Noah, ban/unban, list the account's characters and
   search other accounts.
