@@ -48,8 +48,12 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   per kill (any other size drops nothing): "Fill group from list" repeats the chosen items round-robin to
   30 for equal weights, and the group view shows each item's share and per-kill probability. A shared drop
   table or group can be edited in place (the page says how many monsters it affects) or copied so only this
-  monster changes; a monster without a loot row gets a new table on save. Items must exist in the client
-  item tables. One save is one transaction. The server reads loot only at startup, so the page always says
+  monster changes; a monster without a loot row gets a new table on save. Copying a group on a shared
+  table copies the table as well, and when a table is copied every group the edit touches is copied too, so
+  other monsters never change by accident. New tables and groups get ids from high ranges (tables from
+  50,000, groups from 900,000) so future world migrations do not collide with them. Items must be ones
+  the server's loot can hand out (the client item tables, quest items included). A slot that keeps its
+  stored value is never refused, so old rules the editor would not create can stay (the page warns). One save is one transaction. The server reads loot only at startup, so the page always says
   to restart it; edits are allowed while a server runs (world rules, not live characters) with a stronger
   notice. Edits live in the save, not in the tracked world template.
 - **Monster experience** (same tab): the monster editor shows and sets the experience and national
@@ -60,6 +64,9 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   list) previews and applies new = round(old x multiplier) to every monster in one transaction
   (multiplier above 0, at most 100; results clamp to 2,000,000,000). Applying twice compounds, and
   rounding means 0.5 then 2.0 may not restore the originals: the session backup is the way back.
+
+Drop and experience edits live in the save. `export-template --replace` from a save that has them bakes
+them into the tracked world template, so export only from a clean save.
 
 ## Safety
 

@@ -414,7 +414,8 @@ A drop table has exactly five slots (0..=4) because the client loot window shows
 coins plus five items. Slots 0-1 take a generated-item grade code (below 100) or an
 item group id (100 and up, exactly 30 entries, one picked uniformly per kill, entry 0
 = nothing); slots 2-4 hold the item itself. A slot with a plain item id below slot 2
-is read as a group id and drops nothing. Loot is read at server start only.
+is read as a group id and drops nothing. Loot is read at server start only. Tables
+created by the editor use ids from 50000, groups from 900000.
 
 Monster experience and national points are the `iExp` and `iLoyalty` strings of the
 monster reward rule, read on every kill (no restart); the admin tool edits one monster

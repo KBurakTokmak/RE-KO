@@ -17,6 +17,8 @@ use std::{
 pub struct App {
     pub repo: PathBuf,
     catalog: Mutex<ItemCatalog>,
+    /// Item numbers loot may hand out (the server's own valid set).
+    loot_ids: std::collections::HashSet<u32>,
     thresholds: BTreeMap<u8, u32>,
     bases: Mutex<Vec<BaseInfo>>,
     save: Mutex<Option<Save>>,
@@ -110,6 +112,7 @@ impl App {
         let bases = catalog.bases();
         Ok(Self {
             repo: repo.to_path_buf(),
+            loot_ids: catalog.loot_item_ids(),
             catalog: Mutex::new(catalog),
             thresholds,
             bases: Mutex::new(bases),
@@ -208,6 +211,7 @@ impl App {
             serde_json::from_value(v).map_err(|e| anyhow!("Bad request: {e}"))
         }
         let catalog = &self.catalog;
+        let loot_ids = &self.loot_ids;
         Ok(match (method, path) {
             ("GET", "/api/state") => {
                 let current = self.save.lock().unwrap().as_ref().map(|s| {
@@ -288,8 +292,14 @@ impl App {
                 let id: u16 = param("id").parse().map_err(|_| anyhow!("Bad monster id"))?;
                 let catalog = catalog.lock().unwrap();
                 let items = Items {
-                    exists: &|i| catalog.exists(i),
-                    name: &|i| catalog.info(i).map(|n| n.name),
+                    exists: &|i| loot_ids.contains(&i),
+                    name: &|i| {
+                        Some(
+                            catalog
+                                .info(i)
+                                .map_or_else(|| format!("Item {i}"), |n| n.name),
+                        )
+                    },
                 };
                 let mut v = self.with_save(|s| drops::monster_json(&s.conn, &items, id))?;
                 v["server_running"] = json!(running);
@@ -315,8 +325,14 @@ impl App {
                 let id: u32 = param("id").parse().map_err(|_| anyhow!("Bad group id"))?;
                 let catalog = catalog.lock().unwrap();
                 let items = Items {
-                    exists: &|i| catalog.exists(i),
-                    name: &|i| catalog.info(i).map(|n| n.name),
+                    exists: &|i| loot_ids.contains(&i),
+                    name: &|i| {
+                        Some(
+                            catalog
+                                .info(i)
+                                .map_or_else(|| format!("Item {i}"), |n| n.name),
+                        )
+                    },
                 };
                 self.with_save(|s| drops::group_json(&s.conn, &items, id))?
             }
@@ -326,8 +342,7 @@ impl App {
             ("POST", "/api/drops/group/fill") => {
                 let v = json_body()?;
                 let ids: Vec<u32> = parse(v["items"].clone())?;
-                let catalog = catalog.lock().unwrap();
-                if let Some(bad) = ids.iter().find(|i| !catalog.exists(**i)) {
+                if let Some(bad) = ids.iter().find(|i| !self.loot_ids.contains(i)) {
                     bail!("Item {bad} is not in the client item table");
                 }
                 json!({"entries": drops::fill_round_robin(&ids)?})
@@ -338,8 +353,14 @@ impl App {
                 let req: MonsterSave = parse(json_body()?)?;
                 let catalog = catalog.lock().unwrap();
                 let items = Items {
-                    exists: &|i| catalog.exists(i),
-                    name: &|i| catalog.info(i).map(|n| n.name),
+                    exists: &|i| loot_ids.contains(&i),
+                    name: &|i| {
+                        Some(
+                            catalog
+                                .info(i)
+                                .map_or_else(|| format!("Item {i}"), |n| n.name),
+                        )
+                    },
                 };
                 let mut v =
                     self.with_save(|s| s.write(|c| drops::save_monster(c, &items, &req)))?;

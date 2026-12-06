@@ -150,7 +150,7 @@ async function loadDb() {
   const r = await act(() => api('POST', '/api/open', { path }), null);
   if (!r) return;
   toast('Loaded ' + r.path + ' (' + r.characters + ' characters)');
-  current = null; detail = null; $('#editor').replaceChildren(el('p', { class: 'dim' }, 'Pick a character from the list.'));
+  resetDrops(); current = null; detail = null; $('#editor').replaceChildren(el('p', { class: 'dim' }, 'Pick a character from the list.'));
   renderTabs(); await refreshState(); await buildFilters(); await search();
 }
 $('#dbLoad').onclick = loadDb;
@@ -358,8 +358,8 @@ async function slotSave(body) {
   return false;
 }
 function closeModal() { $('#modalRoot').replaceChildren(); }
-function modal(content, small) {
-  const root = $('#modalRoot'); root.replaceChildren(el('div', { class: 'modal', onmousedown: (e) => { if (e.target.classList.contains('modal')) closeModal(); } },
+function modal(content, small, sticky) {
+  const root = $('#modalRoot'); root.replaceChildren(el('div', { class: 'modal', onmousedown: (e) => { if (!sticky && e.target.classList.contains('modal')) closeModal(); } },
     el('div', { class: 'dialog' + (small ? ' small' : '') }, content)));
 }
 async function slotDialog(area, index) {
@@ -468,7 +468,7 @@ async function itemPicker(onPlace, opts = {}) {
         el('div', { class: 'row' }, field('Count', count), field('Durability', dur), el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, sealed, 'Sealed'),
           el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, ov, 'Allow ineligible')),
         el('div', { class: 'row' }, place, el('button', { onclick: opts.onCancel || closeModal }, 'Cancel')))));
-  modal(body);
+  modal(body, false, !!opts.onCancel);
   run();
 }
 
@@ -528,6 +528,13 @@ let dsel = null;        // prototype of the open monster
 let dd = null;          // server detail
 let draft = null;       // {coins, copyTable, slots:[{kind,item,name,chance}], groups:{id:{entries,copy}}}
 const dnum = (n, d = 2) => Number(n).toLocaleString(undefined, { maximumFractionDigits: d });
+function resetDrops() {
+  dsel = null; dd = null; draft = null;
+  $('#dropRes').replaceChildren(); $('#dropCount').textContent = ''; $('#xpOut').replaceChildren();
+  $('#dropEditor').replaceChildren(el('p', { class: 'dim' }, 'Search a monster and pick it to edit its loot.'));
+  closeModal();
+  if ($('#dropsMain').style.display !== 'none') dropSearch();
+}
 function setMode(m) {
   $('#charMain').style.display = m === 'chars' ? '' : 'none';
   $('#dropsMain').style.display = m === 'drops' ? '' : 'none';
@@ -593,7 +600,7 @@ function slotBody(i) {
   if (s.kind === 'item') return el('span', {}, s.item ? el('b', {}, s.name || server.name || ('Item ' + s.item)) : el('span', { class: 'dim' }, '(none chosen)'), s.item ? el('span', { class: 'dim' }, `  [${s.item}]  `) : ' ',
     el('button', { onclick: () => pickInto(i) }, s.item ? 'Change…' : 'Choose item…'));
   const gid = s.item;
-  const idBox = el('input', { type: 'number', min: 100, value: gid || '', placeholder: 'group id', style: 'width:100px', onchange: () => { s.item = Number(idBox.value) || 0; renderDrops(); } });
+  const idBox = el('input', { type: 'number', min: 100, value: gid || '', placeholder: 'group id', style: 'width:100px', onchange: () => { const v = Number(idBox.value) || 0; if (v && (!Number.isInteger(v) || v < 100)) { toast('Group ids start at 100 (below that is a generated-item grade)', 'e'); s.item = 0; } else s.item = v; renderDrops(); } });
   return el('span', {}, 'Group ', idBox, ' ',
     gid ? el('button', { onclick: () => groupEditor(i) }, 'View / edit group…') : null, ' ',
     el('button', { onclick: () => newGroup(i) }, 'New group…'),
@@ -640,7 +647,7 @@ function renderDrops() {
     el('p', { class: 'dim', style: 'margin:0 0 6px;white-space:normal' }, 'The client loot window shows coins plus five items, so there are exactly five slots. Slots 2-4 hold one fixed item each. Slots 0-1 hold either a generated item or a group of 30 entries from which one is picked per kill: for more than three fixed items, put them in a group (repeat an item to weight it).'),
     el('table', {}, el('thead', {}, el('tr', {}, ['Slot', 'Type', 'Content', 'Chance', 'Effective'].map((h) => el('th', {}, h)))), el('tbody', {}, rows)),
     el('div', { class: 'row' }, el('button', { onclick: addItemQuick }, 'Add item (first free fixed slot)…'),
-      el('span', { class: 'dim' }, `Chance that at least one item drops: ${dnum(d.any_item * 100)}% (saved values)`))));
+      el('span', { class: 'dim' }, `Chance that at least one item drops: ${d.any_item_upper ? 'up to ' : ''}${dnum(d.any_item * 100)}% (saved values${d.any_item_upper ? '; a generated item may not exist for every level and nation' : ''})`))));
   ed.append(el('div', { class: 'row' }, el('button', { class: 'primary', onclick: saveDrops }, 'Save drops'), el('button', { onclick: () => openMonster(dsel) }, 'Discard changes')));
 }
 function addItemQuick() {
@@ -650,9 +657,15 @@ function addItemQuick() {
     { label: 'Add to loot', onCancel: closeModal });
 }
 async function saveDrops() {
-  for (const s of draft.slots) if (s.kind !== 'empty' && !s.item) return toast('A slot has no item or group chosen', 'e');
-  const slots = draft.slots.map((s, slot) => ({ slot, item: s.kind === 'empty' ? 0 : s.item, chance: s.kind === 'empty' ? 0 : s.chance }));
-  const groups = Object.entries(draft.groups).map(([id, g]) => ({ group_id: Number(id), entries: g.entries, copy: g.copy }));
+  for (const s of draft.slots) {
+    if (s.kind !== 'empty' && !s.item) return toast('A slot has no item or group chosen', 'e');
+    if (s.kind === 'generated' && (!Number.isInteger(s.item) || s.item < 1 || s.item > 99)) return toast('A grade code is a whole number from 1 to 99', 'e');
+    if (s.kind === 'group' && (!Number.isInteger(s.item) || s.item < 100)) return toast('Group ids start at 100', 'e');
+  }
+  const slots = draft.slots.map((s, slot) => ({ slot, kind: s.kind, item: s.kind === 'empty' ? 0 : s.item, chance: s.kind === 'empty' ? 0 : s.chance }));
+  const used = new Set(draft.slots.filter((s) => s.kind === 'group').map((s) => s.item));
+  // groups edited for a slot that no longer points at them are dropped
+  const groups = Object.entries(draft.groups).filter(([id]) => used.has(Number(id))).map(([id, g]) => ({ group_id: Number(id), entries: g.entries, copy: g.copy }));
   const r = await act(() => api('POST', '/api/drops/monster/save', { prototype: dsel, coins: draft.coins, copy_table: draft.copyTable, slots, groups, exp: dd.reward && draft.exp !== dd.reward.exp ? draft.exp : undefined, np: dd.reward && draft.np !== dd.reward.np ? draft.np : undefined }));
   if (!r) return;
   toast('Saved (table ' + r.drop_id + '). Restart the server for drop changes to take effect; experience changes apply from the next kill.');
@@ -663,6 +676,7 @@ async function newGroup(slotIndex) {
   if (!nx) return;
   const id = Math.max(nx.id, ...Object.keys(draft.groups).map((u) => Number(u) + 1));
   draft.groups[id] = { entries: Array(30).fill(0), copy: false, fresh: true, tables: 0 };
+  const sl = draft.slots[slotIndex]; sl.prev = { kind: sl.kind, item: sl.item, chance: sl.chance, name: sl.name };
   draft.slots[slotIndex].item = id; draft.slots[slotIndex].kind = 'group';
   if (!draft.slots[slotIndex].chance) draft.slots[slotIndex].chance = 1000;
   renderDrops(); groupEditor(slotIndex);
@@ -679,7 +693,12 @@ async function groupEditor(slotIndex) {
     tables = info.tables;
     for (const e of info.entries) if (e.name) names[e.item] = e.name;
   }
-  const work = { entries: g.entries.slice(), copy: g.copy };
+  const sharedTable = dd.sharing > 0 || draft.copyTable;
+  const work = { entries: g.entries.slice(), copy: g.fresh ? false : (draft.groups[id] ? g.copy : (tables > 1 || sharedTable)) };
+  const cancel = () => {
+    if (g.fresh && !g.applied) { delete draft.groups[id]; const sl = draft.slots[slotIndex]; if (sl.prev) { Object.assign(sl, sl.prev); delete sl.prev; } renderDrops(); }
+    closeModal();
+  };
   const pool = [];
   const nm = async (item) => { if (!item) return '(empty)'; if (!names[item]) names[item] = await nameOf(item); return names[item]; };
   await Promise.all([...new Set(work.entries)].map(nm));
@@ -690,9 +709,9 @@ async function groupEditor(slotIndex) {
     const dist = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([item, n]) => el('tr', { style: 'cursor:default' }, el('td', {}, Number(item) ? (names[item] || item) : '(empty: nothing)'), el('td', {}, n + ' / 30'),
       el('td', {}, dnum(n / 30 * 100) + '%'), el('td', {}, dnum(s.chance / 10000 * n / 30 * 100, 3) + '%')));
     const poolRows = pool.map((p, k) => el('span', { style: 'margin-right:8px' }, names[p] || p, ' ', el('a', { href: '#', onclick: (ev) => { ev.preventDefault(); pool.splice(k, 1); view(); } }, '[x]')));
-    const copyBox = tables > 1 ? el('div', { class: 'section' },
-      el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, el('input', { type: 'radio', name: 'gmode', checked: !work.copy, onchange: () => { work.copy = false; } }), `Edit the shared group (used by ${tables} tables)`),
-      el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, el('input', { type: 'radio', name: 'gmode', checked: work.copy, onchange: () => { work.copy = true; } }), 'Copy the group (a new group for this monster only)')) : null;
+    const copyBox = !g.fresh && (tables > 1 || sharedTable) ? el('div', { class: 'section' },
+      el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, el('input', { type: 'radio', name: 'gmode', checked: !work.copy, onchange: () => { work.copy = false; } }), `Edit the shared group in place (used by ${tables} table(s)${sharedTable ? ', and this monster\'s table is shared' : ''}; other monsters change too)`),
+      el('label', { style: 'flex-direction:row;align-items:center;gap:6px' }, el('input', { type: 'radio', name: 'gmode', checked: work.copy, onchange: () => { work.copy = true; } }), 'Copy the group (a new group for this monster only; a shared table is copied too)')) : null;
     modal(el('div', {}, el('h2', {}, `Item group ${id}` + (g.fresh ? ' (new)' : '')),
       el('p', { class: 'dim', style: 'white-space:normal' }, `One of the 30 entries is picked per kill, then only if the slot fires (${dnum(s.chance / 100)}%). Repeat an item to weight it; (empty) entries mean nothing drops for that pick.`),
       copyBox,
@@ -701,7 +720,7 @@ async function groupEditor(slotIndex) {
       el('div', { class: 'picker' },
         el('div', { class: 'section' }, el('h3', {}, 'Entries'), el('div', { class: 'tablewrap', style: 'max-height:46vh' }, el('table', {}, el('tbody', {}, cells)))),
         el('div', { class: 'section' }, el('h3', {}, 'Effective probability per kill'), el('table', {}, el('thead', {}, el('tr', {}, ['Item', 'Entries', 'In group', 'Per kill'].map((h) => el('th', {}, h)))), el('tbody', {}, dist)))),
-      el('div', { class: 'row' }, el('button', { class: 'primary', onclick: () => { draft.groups[id] = { entries: work.entries.slice(), copy: work.copy, fresh: g.fresh, tables }; closeModal(); renderDrops(); toast('Group kept in the draft: press "Save drops" to write it'); } }, 'Apply to draft'), el('button', { onclick: closeModal }, 'Cancel'))));
+      el('div', { class: 'row' }, el('button', { class: 'primary', onclick: () => { draft.groups[id] = { entries: work.entries.slice(), copy: work.copy, fresh: g.fresh, applied: true, tables }; if (work.copy && dd.sharing > 0) draft.copyTable = true; closeModal(); renderDrops(); toast('Group kept in the draft: press "Save drops" to write it'); } }, 'Apply to draft'), el('button', { onclick: cancel }, 'Cancel')), ), false, true);
   }
   function choose(onItem) { itemPicker(async (item) => { await nm(item.id); onItem(item.id); view(); }, { label: 'Use this item', onCancel: view }); }
   function pickEntry(i) { choose((item) => { work.entries[i] = item; }); }

@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const SLOTS: u8 = 5;
+/// New drop tables and groups get ids from these high ranges, far from the
+/// ids that future world migrations will add.
+pub const TABLE_ID_FLOOR: i64 = 50_000;
+pub const GROUP_ID_FLOOR: i64 = 900_000;
 /// Largest base coin amount accepted: above 32,767 the server pays 32,000
 /// anyway, and the bound keeps `base * 100` inside 32 bits.
 pub const COINS_MAX: u32 = 40_000_000;
@@ -319,10 +323,12 @@ pub fn monster_json(conn: &Connection, items: &Items, prototype: u16) -> Result<
     let (lo, hi) = coin_range(coins);
     let mut slots = Vec::new();
     let mut miss = 1.0f64;
+    let mut generated = false;
     for slot in 0..SLOTS {
         let (item, chance) = rules.get(&slot).copied().unwrap_or((0, 0));
         let p = f64::from(chance.min(CHANCE_SCALE)) / f64::from(CHANCE_SCALE);
         let mut warning: Option<String> = None;
+        let mut share = 1.0f64;
         let kind = if item == 0 {
             "empty"
         } else if slot < PROCEDURAL_SLOTS {
@@ -340,8 +346,16 @@ pub fn monster_json(conn: &Connection, items: &Items, prototype: u16) -> Result<
                     warning = Some("The client has no such item: it never drops.".into());
                 }
             }
+            "generated" => generated = true,
             "group" => {
                 let g = group_json(conn, items, item)?;
+                // Only filled, client-known entries can drop.
+                share = g["entries"].as_array().map_or(0.0, |e| {
+                    e.iter()
+                        .filter(|x| x["item"] != json!(0) && x["valid"] == json!(true))
+                        .count() as f64
+                        / GROUP_SIZE as f64
+                });
                 if g["size"] == 0 {
                     warning = Some(format!(
                         "{item} is not an item group (it has no entries), so the server drops nothing here. Choose a group or a generated code, or move a plain item to slots 2-4."
@@ -357,7 +371,7 @@ pub fn monster_json(conn: &Connection, items: &Items, prototype: u16) -> Result<
             _ => {}
         }
         if kind != "empty" && warning.is_none() {
-            miss *= 1.0 - p;
+            miss *= 1.0 - p * share;
         }
         if let Some(w) = warning {
             v["warning"] = json!(w);
@@ -369,7 +383,7 @@ pub fn monster_json(conn: &Connection, items: &Items, prototype: u16) -> Result<
         "has_loot": row.is_some(), "coins": coins, "coin_min": lo, "coin_max": hi,
         "drop_id": drop_id, "sharing": sharers.len(),
         "sharers": sharers.into_iter().take(200).collect::<Vec<_>>(),
-        "slots": slots, "any_item": 1.0 - miss,
+        "slots": slots, "any_item": 1.0 - miss, "any_item_upper": generated,
         "reward": reward(conn, prototype)?.map(|(e, n)| json!({"exp": e, "np": n})),
     }))
 }
@@ -503,13 +517,14 @@ fn next_table_id(conn: &Connection) -> Result<u32> {
         "SELECT COALESCE(MAX(drop_id),0) FROM world_drop_rules",
         [],
     )?;
-    Ok(u32::try_from(a.max(b) + 1)?)
+    Ok(u32::try_from((a.max(b) + 1).max(TABLE_ID_FLOOR))?)
 }
 
-/// Next group id above every existing group, at least 100 so it can never
-/// read as a generated-item grade, and not referenced by any slot 0-1 rule
-/// (some old rules there hold plain item ids, which are no groups).
-pub fn next_group_id(conn: &Connection) -> Result<u32> {
+/// Next group id above every existing group (from [`GROUP_ID_FLOOR`] up, so
+/// it is always at least 100 and never reads as a generated-item grade), not
+/// referenced by any slot 0-1 rule (some old rules there hold plain item ids,
+/// which are no groups) and not in `reserved`.
+pub fn next_group_id_excluding(conn: &Connection, reserved: &BTreeSet<u32>) -> Result<u32> {
     let top = max_of(
         conn,
         "SELECT COALESCE(MAX(group_id),0) FROM world_drop_groups",
@@ -522,11 +537,15 @@ pub fn next_group_id(conn: &Connection) -> Result<u32> {
     {
         referenced.insert(row?);
     }
-    let mut id = top.max(99) + 1;
-    while referenced.contains(&id) {
+    let mut id = (top + 1).max(GROUP_ID_FLOOR);
+    while referenced.contains(&id) || reserved.contains(&u32::try_from(id)?) {
         id += 1;
     }
     Ok(u32::try_from(id)?)
+}
+
+pub fn next_group_id(conn: &Connection) -> Result<u32> {
+    next_group_id_excluding(conn, &BTreeSet::new())
 }
 
 /// Repeats `items` round-robin up to a full group so each gets equal weight
@@ -548,6 +567,10 @@ pub struct SlotEdit {
     pub item: u32,
     /// Out of 10000.
     pub chance: u32,
+    /// Declared type: `empty`, `generated`, `group` (slots 0-1) or `item`
+    /// (slots 2-4). When absent it is inferred from the slot and value.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -645,8 +668,16 @@ pub fn save_monster(conn: &Connection, items: &Items, req: &MonsterSave) -> Resu
         loot.values().filter(|l| l.1 == drop_id).count()
     };
     let mut created_table = None;
-    // Table 0 means "no table": such a monster always gets its own.
-    if drop_id == 0 || (req.copy_table && sharers > 1) {
+    // Table 0 means "no table": such a monster always gets its own. Copying a
+    // group on a shared table needs its own table too, or the repoint would
+    // rewrite the shared one.
+    let shared = sharers > 1;
+    let copy_tbl =
+        drop_id == 0 || (shared && (req.copy_table || req.groups.iter().any(|g| g.copy)));
+    // Once the table is a copy, every group it edits must be copied as well,
+    // or the monsters still on the old table would change with it.
+    let force_group_copy = shared && copy_tbl;
+    if copy_tbl {
         let new_id = next_table_id(conn)?;
         if drop_id != 0 {
             conn.execute(
@@ -670,16 +701,19 @@ pub fn save_monster(conn: &Connection, items: &Items, req: &MonsterSave) -> Resu
     // Groups first: slots may refer to groups created here.
     let mut repoint: HashMap<u32, u32> = HashMap::new();
     let mut created_groups = Vec::new();
+    // Copies never take an id the request names for another group.
+    let mut reserved: BTreeSet<u32> = req.groups.iter().map(|g| g.group_id).collect();
     for g in &req.groups {
         let previous = group_entries(conn, g.group_id)?;
         check_group_entries(items, &g.entries, &previous)?;
-        let target = if g.copy {
-            ensure!(
-                !previous.is_empty(),
-                "Group {} does not exist and cannot be copied",
-                g.group_id
-            );
-            let id = next_group_id(conn)?;
+        ensure!(
+            !g.copy || !previous.is_empty(),
+            "Group {} does not exist and cannot be copied",
+            g.group_id
+        );
+        let target = if (g.copy || force_group_copy) && !previous.is_empty() {
+            let id = next_group_id_excluding(conn, &reserved)?;
+            reserved.insert(id);
             repoint.insert(g.group_id, id);
             created_groups.push(id);
             id
@@ -708,6 +742,30 @@ pub fn save_monster(conn: &Connection, items: &Items, req: &MonsterSave) -> Resu
 
     for s in &req.slots {
         let item = repoint.get(&s.item).copied().unwrap_or(s.item);
+        let stored: Option<u32> = conn
+            .query_row(
+                "SELECT item FROM world_drop_rules WHERE drop_id=?1 AND slot=?2",
+                params![drop_id, s.slot],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // A slot that keeps its stored value passes unchecked: old data may
+        // hold ids the editor would refuse (the page shows a warning).
+        let unchanged = stored == Some(item);
+        if let Some(kind) = s.kind.as_deref() {
+            let ok = match kind {
+                "empty" => item == 0,
+                "generated" => s.slot < PROCEDURAL_SLOTS && (1..100).contains(&item),
+                "group" => s.slot < PROCEDURAL_SLOTS && item >= 100,
+                "item" => s.slot >= PROCEDURAL_SLOTS && item != 0,
+                _ => false,
+            };
+            ensure!(
+                ok || unchanged,
+                "Slot {}: '{kind}' does not fit item/group number {item} (groups start at 100, generated codes are 1-99; slots 0-1 take groups or generated codes, slots 2-4 items)",
+                s.slot
+            );
+        }
         if item == 0 {
             conn.execute(
                 "DELETE FROM world_drop_rules WHERE drop_id=?1 AND slot=?2",
@@ -715,7 +773,8 @@ pub fn save_monster(conn: &Connection, items: &Items, req: &MonsterSave) -> Resu
             )?;
             continue;
         }
-        if s.slot < PROCEDURAL_SLOTS {
+        if unchanged {
+        } else if s.slot < PROCEDURAL_SLOTS {
             if item >= 100 {
                 ensure!(
                     group_entries(conn, item)?.len() == GROUP_SIZE,
@@ -752,7 +811,7 @@ mod tests {
     use super::*;
 
     fn exists(id: u32) -> bool {
-        (100_000_000..900_000_000).contains(&id)
+        (100_000_000..1_000_000_000).contains(&id)
     }
     fn name(id: u32) -> Option<String> {
         exists(id).then(|| format!("Item {id}"))
@@ -787,8 +846,23 @@ mod tests {
         db
     }
 
+    const T: u32 = TABLE_ID_FLOOR as u32;
+    const G: u32 = GROUP_ID_FLOOR as u32;
     fn slot(slot: u8, item: u32, chance: u32) -> SlotEdit {
-        SlotEdit { slot, item, chance }
+        SlotEdit {
+            slot,
+            item,
+            chance,
+            kind: None,
+        }
+    }
+    fn typed(slot: u8, kind: &str, item: u32, chance: u32) -> SlotEdit {
+        SlotEdit {
+            slot,
+            item,
+            chance,
+            kind: Some(kind.into()),
+        }
     }
     fn req(prototype: u16) -> MonsterSave {
         MonsterSave {
@@ -952,11 +1026,11 @@ mod tests {
         r.copy_table = true;
         r.slots = vec![slot(3, 389_020_000, 500)];
         let out = save_monster(&db, &ITEMS, &r).unwrap();
-        assert_eq!(out["created_table"], 8);
-        assert_eq!(table_of(&db, 101), 8);
+        assert_eq!(out["created_table"], T);
+        assert_eq!(table_of(&db, 101), T);
         assert_eq!(table_of(&db, 100), 7);
-        assert_eq!(rule(&db, 8, 0), Some((200, 5000)));
-        assert_eq!(rule(&db, 8, 3), Some((389_020_000, 500)));
+        assert_eq!(rule(&db, T, 0), Some((200, 5000)));
+        assert_eq!(rule(&db, T, 3), Some((389_020_000, 500)));
         assert_eq!(rule(&db, 7, 3), None);
         // an unshared table is not copied again
         let mut r = req(101);
@@ -977,11 +1051,11 @@ mod tests {
             copy: true,
         }];
         let out = save_monster(&db, &ITEMS, &r).unwrap();
-        assert_eq!(out["created_groups"][0], 201);
-        assert_eq!(rule(&db, 8, 0), Some((201, 5000)));
+        assert_eq!(out["created_groups"][0], G);
+        assert_eq!(rule(&db, T, 0), Some((G, 5000)));
         assert_eq!(rule(&db, 7, 0), Some((200, 5000)));
         assert_eq!(group_entries(&db, 200).unwrap()[0], 389_010_000);
-        assert_eq!(group_entries(&db, 201).unwrap()[0], 389_090_000);
+        assert_eq!(group_entries(&db, G).unwrap()[0], 389_090_000);
         // an in-place edit of the original leaves the copy alone
         let mut r = req(100);
         r.groups = vec![GroupEdit {
@@ -991,13 +1065,13 @@ mod tests {
         }];
         save_monster(&db, &ITEMS, &r).unwrap();
         assert_eq!(group_entries(&db, 200).unwrap(), vec![389_030_000; 30]);
-        assert_eq!(group_entries(&db, 201).unwrap()[0], 389_090_000);
+        assert_eq!(group_entries(&db, G).unwrap()[0], 389_090_000);
         assert_eq!(group_json(&db, &ITEMS, 200).unwrap()["tables"], 1);
-        assert_eq!(next_group_id(&db).unwrap(), 202);
+        assert_eq!(next_group_id(&db).unwrap(), G + 1);
         // ids held by slot 0-1 rules are skipped (old data keeps plain item ids there)
-        db.execute("INSERT INTO world_drop_rules VALUES (7,1,202,1)", [])
+        db.execute("INSERT INTO world_drop_rules VALUES (7,1,900001,1)", [])
             .unwrap();
-        assert_eq!(next_group_id(&db).unwrap(), 203);
+        assert_eq!(next_group_id(&db).unwrap(), G + 2);
     }
 
     #[test]
@@ -1007,9 +1081,9 @@ mod tests {
         r.coins = Some(300);
         r.slots = vec![slot(4, 389_010_000, 10000)];
         let out = save_monster(&db, &ITEMS, &r).unwrap();
-        assert_eq!(out["drop_id"], 8);
-        assert_eq!(table_of(&db, 102), 8);
-        assert_eq!(rule(&db, 8, 4), Some((389_010_000, 10000)));
+        assert_eq!(out["drop_id"], T);
+        assert_eq!(table_of(&db, 102), T);
+        assert_eq!(rule(&db, T, 4), Some((389_010_000, 10000)));
         let m = monster_json(&db, &ITEMS, 102).unwrap();
         assert_eq!(m["coins"], 300);
         assert_eq!(m["has_loot"], true);
@@ -1023,7 +1097,7 @@ mod tests {
         .unwrap();
         let mut r = req(103);
         r.slots = vec![slot(2, 389_010_000, 1)];
-        assert_eq!(save_monster(&db, &ITEMS, &r).unwrap()["drop_id"], 9);
+        assert_eq!(save_monster(&db, &ITEMS, &r).unwrap()["drop_id"], T + 1);
     }
 
     fn add_rewards(db: &Connection) {
@@ -1118,6 +1192,147 @@ mod tests {
         }
     }
 
+    fn old_group(db: &Connection) -> Vec<u32> {
+        group_entries(db, 200).unwrap()
+    }
+
+    #[test]
+    fn table_copy_never_edits_the_shared_group() {
+        let db = db();
+        let before = old_group(&db);
+        let mut r = req(101);
+        r.copy_table = true;
+        // the request asks for an in-place edit, but the table is a copy
+        r.groups = vec![GroupEdit {
+            group_id: 200,
+            entries: vec![389_030_000; 30],
+            copy: false,
+        }];
+        let out = save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(old_group(&db), before);
+        assert_eq!(rule(&db, 7, 0), Some((200, 5000)));
+        let g = out["created_groups"][0].as_u64().unwrap() as u32;
+        assert_eq!(rule(&db, T, 0), Some((g, 5000)));
+        assert_eq!(group_entries(&db, g).unwrap(), vec![389_030_000; 30]);
+    }
+
+    #[test]
+    fn group_copy_on_a_shared_table_copies_the_table_too() {
+        let db = db();
+        let before = old_group(&db);
+        let mut r = req(101);
+        r.groups = vec![GroupEdit {
+            group_id: 200,
+            entries: vec![389_030_000; 30],
+            copy: true,
+        }];
+        let out = save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(out["created_table"], T);
+        assert_eq!(table_of(&db, 100), 7);
+        assert_eq!(rule(&db, 7, 0), Some((200, 5000)));
+        assert_eq!(old_group(&db), before);
+    }
+
+    #[test]
+    fn copied_group_ids_do_not_collide_with_new_groups() {
+        let db = db();
+        let mut r = req(100);
+        r.slots = vec![slot(1, G, 100)];
+        r.groups = vec![
+            GroupEdit {
+                group_id: 200,
+                entries: vec![389_030_000; 30],
+                copy: true,
+            },
+            // the id the next copy would take
+            GroupEdit {
+                group_id: G,
+                entries: vec![389_040_000; 30],
+                copy: false,
+            },
+        ];
+        let out = save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(group_entries(&db, G).unwrap(), vec![389_040_000; 30]);
+        assert_eq!(out["created_groups"][0], G + 1);
+        assert_eq!(group_entries(&db, G + 1).unwrap(), vec![389_030_000; 30]);
+    }
+
+    #[test]
+    fn quest_items_above_900_million_are_valid_loot() {
+        let db = db();
+        let mut r = req(100);
+        r.slots = vec![slot(4, 910_042_000, 100)];
+        save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(rule(&db, 7, 4), Some((910_042_000, 100)));
+        let m = monster_json(&db, &ITEMS, 100).unwrap();
+        assert!(m["slots"][4]["warning"].is_null());
+    }
+
+    #[test]
+    fn unchanged_legacy_slots_pass_and_changed_ones_are_checked() {
+        let db = db();
+        // legacy data: a plain item id in slot 1 (no such group)
+        db.execute(
+            "INSERT INTO world_drop_rules VALUES (7,1,330620270,100)",
+            [],
+        )
+        .unwrap();
+        let mut r = req(100);
+        r.coins = Some(5);
+        r.slots = vec![
+            typed(0, "group", 200, 5000),
+            typed(1, "group", 330_620_270, 100),
+            typed(2, "item", 389_010_000, 2500),
+        ];
+        save_monster(&db, &ITEMS, &r).unwrap();
+        assert_eq!(rule(&db, 7, 1), Some((330_620_270, 100)));
+        // changing its chance keeps it valid too; pointing to another missing group does not
+        r.slots = vec![typed(1, "group", 330_620_271, 100)];
+        assert!(save_monster(&db, &ITEMS, &r).is_err());
+        assert_eq!(rule(&db, 7, 1), Some((330_620_270, 100)));
+    }
+
+    #[test]
+    fn declared_slot_type_must_fit_the_number() {
+        let db = db();
+        for bad in [
+            typed(1, "group", 50, 100),
+            typed(1, "group", 0, 100),
+            typed(1, "generated", 150, 100),
+            typed(1, "item", 389_010_000, 100),
+            typed(3, "group", 200, 100),
+        ] {
+            let mut r = req(100);
+            r.slots = vec![bad];
+            assert!(save_monster(&db, &ITEMS, &r).is_err());
+        }
+        let mut r = req(100);
+        r.slots = vec![typed(1, "generated", 20, 100), typed(3, "empty", 0, 0)];
+        save_monster(&db, &ITEMS, &r).unwrap();
+    }
+
+    #[test]
+    fn at_least_one_item_counts_only_filled_group_entries() {
+        let db = db();
+        let mut entries = [0; 30];
+        entries[0] = 389_010_000;
+        db.execute("DELETE FROM world_drop_groups WHERE group_id=200", [])
+            .unwrap();
+        for (i, e) in entries.iter().enumerate() {
+            db.execute(
+                "INSERT INTO world_drop_groups VALUES (200,?1,?2)",
+                params![i, e],
+            )
+            .unwrap();
+        }
+        db.execute("DELETE FROM world_drop_rules WHERE slot=2", [])
+            .unwrap();
+        let m = monster_json(&db, &ITEMS, 100).unwrap();
+        let expect = 0.5 / 30.0;
+        assert!((m["any_item"].as_f64().unwrap() - expect).abs() < 1e-9);
+        assert_eq!(m["any_item_upper"], false);
+    }
+
     #[test]
     fn a_failing_edit_is_rolled_back_by_the_transaction() {
         let mut db = db();
@@ -1130,7 +1345,7 @@ mod tests {
         assert!(save_monster(&tx, &ITEMS, &r).is_err());
         drop(tx);
         assert_eq!(table_of(&db, 101), 7);
-        assert_eq!(rule(&db, 8, 0), None);
+        assert_eq!(rule(&db, T, 0), None);
         let coins: u32 = db
             .query_row(
                 "SELECT coins FROM world_monster_loot WHERE prototype=101",
