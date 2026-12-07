@@ -260,6 +260,15 @@ def accessory_compound(db, template):
     if db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'").fetchone()[0] < 300:
         raise ValueError('Accessory compound recipes are incomplete.')
 
+
+def accessory_recipes(db, template):
+    """Saves that recorded 010 before the tracked template existed may hold no recipes: fill
+    them from the template, but leave any save that already has recipes (even edited) alone."""
+    if db.execute("SELECT 1 FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'").fetchone():
+        return
+    from_template(db, template, {'world_reference_rules': lambda r: r['table_name'] == 'ACCESSORY_UPGRADE'}, minimum=300)
+
+
 # Owner schedule (server local time). Rows are owner-editable data; local edits are kept.
 EVENT_SCHEDULE = {
     1: dict(event='temple', days='daily', time='22:15', level_min=60, level_max=80, chest=379156000,
@@ -707,7 +716,7 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('031-kecoon-kekuri-ring', kecoon_kekuri_ring),
               ('032-sundries-shop-items', sundries_shop_items),
               ('033-orc-talisman-drop', orc_talisman_drop),
-              ('034-clan-marks', clan_marks))
+              ('034-clan-marks', clan_marks), ('035-accessory-recipes', accessory_recipes))
 
 
 def migrate_content(db, template=None):

@@ -74,7 +74,8 @@ request builder `004B7AE0` and reply parser `004B7890`.
   Enchant scrolls 379160000–379164000 are refused here; see below.
 - The 1453 data has no accessory recipes. Item chains, costs (500,000 Noah for
   +0→+1, 240,000 after) and the scroll come from supplementary 2086 rows
-  (migration 010). A recipe's level is its position in the chain; +5 is the
+  (migration 010; migration 035 fills them from the world template for saves that
+  recorded 010 without data and have no recipes). A recipe's level is its position in the chain; +5 is the
   maximum, as later client extension rows only repeat +0 stats.
 - A recipe applies when `nOriginItem` equals the accessory ID's last five
   digits and its result is the same accessory one level up (same extension

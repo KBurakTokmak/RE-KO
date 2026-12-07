@@ -50,6 +50,7 @@ class DatabaseTests(unittest.TestCase):
         (self.root / "logs").mkdir()
         (self.root / "logs/reference-coefficients.csv").write_text("class,hp\n101,1\n", encoding="utf-8")
         self.root_patch = patch.object(manager, "ROOT", self.root)
+        self.shipped = manager.MIGRATIONS
         migration_patch = patch.object(manager, 'MIGRATIONS', ((manager.REVISION, manager.delos),))
         migration_patch.start()
         self.addCleanup(migration_patch.stop)
@@ -258,6 +259,63 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'conflicts'):
                 with manager.connect(self.save) as db:
                     migrate(db, None)
+
+    def test_accessory_recipes_repair_old_saves_once_and_keep_existing_rows(self):
+        self.assertIn(('035-accessory-recipes', manager.accessory_recipes), self.shipped)
+        count = lambda db: db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'").fetchone()[0]
+        with manager.connect(self.save) as db:
+            for key in range(300):
+                db.execute("INSERT INTO world_reference_rules VALUES('ACCESSORY_UPGRADE',?,?)", (key, json.dumps({'nReqNoah': 500000})))
+        full = self.root / "full-template.json"
+        manager.export_template(self.save, full)
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'")
+            db.execute("INSERT INTO lobby_accounts VALUES('private','secret')")
+        migrations = ((manager.REVISION, manager.delos), ('010-accessory-compound', manager.accessory_compound),
+                      ('035-accessory-recipes', manager.accessory_recipes))
+        with patch.object(manager, 'MIGRATIONS', migrations[:2]):
+            manager.prepare(self.save, self.template, Path("server"))  # old save: 010 recorded without data
+        with manager.connect(self.save, True) as db:
+            self.assertEqual(count(db), 0)
+        self.template.parent.mkdir(exist_ok=True)
+        full.replace(self.template)
+        with patch.object(manager, 'MIGRATIONS', migrations):
+            manager.prepare(self.save, self.template, Path("server"))
+            with manager.connect(self.save, True) as db:
+                self.assertEqual(count(db), 300)
+                self.assertEqual(db.execute("SELECT * FROM lobby_accounts").fetchall(), [("private", "secret")])
+                self.assertEqual(db.execute("SELECT count(*) FROM reko_content_migrations").fetchone()[0], 3)
+                rows = db.execute("SELECT * FROM world_reference_rules ORDER BY 1,2").fetchall()
+            manager.prepare(self.save, self.template, Path("server"))
+            with manager.connect(self.save, True) as db:
+                self.assertEqual(db.execute("SELECT * FROM world_reference_rules ORDER BY 1,2").fetchall(), rows)
+            # A customized, partially deleted set is preserved and nothing is added or conflicts.
+            with manager.connect(self.save) as db:
+                db.execute("DELETE FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE' AND rule_id>0")
+                db.execute("UPDATE world_reference_rules SET data='{\"nReqNoah\":1}' WHERE table_name='ACCESSORY_UPGRADE'")
+                db.execute("DELETE FROM reko_content_migrations WHERE revision='035-accessory-recipes'")
+            manager.prepare(self.save, self.template, Path("server"))
+            with manager.connect(self.save, True) as db:
+                self.assertEqual(db.execute("SELECT data FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'").fetchall(), [('{"nReqNoah":1}',)])
+                self.assertEqual(db.execute("SELECT count(*) FROM reko_content_migrations").fetchone()[0], 3)
+
+    def test_accessory_recipes_missing_or_short_template_raises_and_records_nothing(self):
+        migrations = ((manager.REVISION, manager.delos), ('035-accessory-recipes', manager.accessory_recipes))
+        with patch.object(manager, 'MIGRATIONS', migrations):
+            before = self.save.read_bytes()
+            with self.assertRaisesRegex(ValueError, "original inputs or an updated world template"):
+                manager.prepare(self.save, self.template, Path("server"))
+            self.assertEqual(self.save.read_bytes(), before)
+            with manager.connect(self.save) as db:
+                for key in range(299):
+                    db.execute("INSERT INTO world_reference_rules VALUES('ACCESSORY_UPGRADE',?,'{}')", (key,))
+            manager.export_template(self.save, self.template)
+            with manager.connect(self.save) as db:
+                db.execute("DELETE FROM world_reference_rules WHERE table_name='ACCESSORY_UPGRADE'")
+            before = self.save.read_bytes()
+            with self.assertRaisesRegex(ValueError, "predates this migration"):
+                manager.prepare(self.save, self.template, Path("server"))
+            self.assertEqual(self.save.read_bytes(), before)  # nothing published, revision not recorded
 
     def test_world_events_import_waves_keep_owner_schedule_edits_and_use_template_fallback(self):
         rows = [dict(sIndex=key, bLevel=2 if key < 56 else 3, bStage=key % 56 + 1, bStageLevel=1, sTime=310,
