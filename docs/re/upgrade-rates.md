@@ -64,20 +64,31 @@ Preview always reports success and consumes no resources; it is not a rate test.
 The anvil's Upgrade Select window opens the native accessory compound window.
 Its request is `5B 03`, 30 bytes: mode (1 real, 2 preview), anvil NPC, three
 accessory entries and two material entries (item ID and bag slot). Replies use
-subtype3: preview `5B 03 02 01 <result id>`, real attempts `5B 03 01 <0|1>` with
+subtype 3: preview `5B 03 02 01 <result id>`, real attempts `5B 03 01 <0|1>` with
 five entries, refusals `5B 03 <mode> <2|3|4>` (cannot upgrade, coins, mismatch).
-The window stays locked until a subtype3 reply arrives. Evidence: native client
+The window stays locked until a subtype 3 reply arrives. Evidence: native client
 request builder `004B7AE0` and reply parser `004B7890`.
 
-- Three identical earrings, pendants, rings or belts (item kind91–94, unique
-  extension4/5) and one Accessory Compound Scroll379159000 are required.
+- Three identical earrings, pendants, rings or belts (item kind 91–94, unique
+  extension 4/5) and one Accessory Compound Scroll 379159000 are required.
   Enchant scrolls 379160000–379164000 are refused here; see below.
-- The1453 data has no accessory recipes. Item chains, costs (500,000 Noah for
-  +0→+1, 240,000 after) and the scroll come from supplementary2086 rows
-  (migration010). A recipe's level is its position in the chain; +5 is the
+- The 1453 data has no accessory recipes. Item chains, costs (500,000 Noah for
+  +0→+1, 240,000 after) and the scroll come from supplementary 2086 rows
+  (migration 010). A recipe's level is its position in the chain; +5 is the
   maximum, as later client extension rows only repeat +0 stats.
+- A recipe applies when `nOriginItem` equals the accessory ID's last five
+  digits and its result is the same accessory one level up (same extension
+  name without "(+N)"); an exact `nOriginType` match is preferred among those.
+  `nOriginType` uses 2086 extension numbers, which differ from the 1453 client
+  (Kekuri Ring: 2086 type 20, 1453 extension 23), and the five digits repeat
+  across tables, so type alone missed many rings and the name check keeps a
+  recipe from turning one accessory into another. An audit of every
+  compoundable 1453 accessory found 80 of 116 names chain to +5 (63 by type
+  alone, now also Kekuri Ring, the class earrings, Lobo/Lupus/Lycaon pendants
+  and others); the remaining 36 (Crimson set, Fire/Ice/Iron earrings, stat
+  rings such as Strength) have no supplementary recipe and are refused.
 - Success rates are an owner rule: +0→+1, +1→+2 and +2→+3 always succeed,
-  +3→+4 succeeds50% and +4→+5 25%. The2086 rows contain only0/100% and are not
+  +3→+4 succeeds 50% and +4→+5 25%. The 2086 rows contain only 0/100% and are not
   used for rates.
 - Success replaces the first accessory with the result; the other two and one
   scroll are consumed. Failure destroys all three accessories and the scroll.

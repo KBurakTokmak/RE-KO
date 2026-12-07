@@ -64,6 +64,22 @@ fn level(recipes: &[Recipe], recipe: &Recipe) -> u8 {
     level
 }
 
+/// Name text of an extension row (column 1).
+fn header(ext: &[reko_assets::CellValue]) -> &str {
+    match ext.get(1) {
+        Some(reko_assets::CellValue::String(text)) => text.trim(),
+        _ => "",
+    }
+}
+
+/// An item name without its trailing "(+N)" upgrade suffix.
+fn family(name: &str) -> &str {
+    match name.rfind("(+") {
+        Some(at) if name.ends_with(')') => name[..at].trim_end(),
+        _ => name,
+    }
+}
+
 /// Owner rule: +0..+2 starts always succeed, +3→+4 50%, +4→+5 25%.
 pub(crate) fn rate(level: u8) -> Option<u32> {
     match level {
@@ -163,14 +179,35 @@ pub(crate) fn attempt(
     }
     let all = recipes(&tx).map_err(|e| refuse(CANNOT_UPGRADE, &e.to_string()))?;
     let origin_type = combat::integer(base, 1);
-    let recipe = all
+    let origin_name = header(ext);
+    // The recipes are supplementary 2086 rows whose `nOriginType` uses 2086
+    // extension numbers; many 1453 accessories (Kekuri Ring: 2086 type 20,
+    // 1453 extension 23) sit in another table, and `nOriginItem` (the id's
+    // last five digits) repeats across tables. Only a recipe whose result is
+    // this very accessory one level up (same extension name without its
+    // "(+N)" suffix) applies; an exact type match is preferred among those.
+    let upgrades_this = |r: &Recipe| {
+        u32::try_from(i64::from(origin) + r.give)
+            .ok()
+            .filter(|id| id / 1000 == origin / 1000)
+            .and_then(|id| catalog.item(id))
+            .and_then(|(_, ext)| ext)
+            .is_some_and(|ext| {
+                let name = header(ext);
+                name != origin_name && family(name) == family(origin_name)
+            })
+    };
+    let candidates: Vec<&Recipe> = all
         .iter()
-        .find(|r| {
-            r.origin == origin % 100_000
-                && r.origin_type == i64::from(origin_type)
-                && r.scroll == scroll
-                && (r.npc == 0 || r.npc == object_id)
+        .filter(|r| {
+            r.origin == origin % 100_000 && r.scroll == scroll && (r.npc == 0 || r.npc == object_id)
         })
+        .collect();
+    let recipe = candidates
+        .iter()
+        .find(|r| r.origin_type == i64::from(origin_type) && upgrades_this(r))
+        .or_else(|| candidates.iter().find(|r| upgrades_this(r)))
+        .copied()
         .ok_or_else(|| refuse(NO_MATCH, "no accessory recipe"))?;
     let rate =
         rate(level(&all, recipe)).ok_or_else(|| refuse(NO_MATCH, "maximum compound level"))?;
@@ -545,5 +582,96 @@ mod tests {
         assert_eq!(attempt_with(2).map(|_| ()).unwrap_err().0, CANNOT_UPGRADE);
         let bag = starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap();
         assert_eq!((bag[0].flag, bag[1].id, bag[3].count), (4, 310110101, 1));
+    }
+    #[test]
+    fn kekuri_ring_compounds_although_its_2086_recipe_names_another_table() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        s.anvil = Some((5001, 7, s.position));
+        {
+            let db = lobby.db.lock().unwrap();
+            // The world's real Kekuri Ring chain (2086 type 20; the 1453
+            // client keeps the ring in extension 23) and a Lugias recipe of
+            // another table whose result id is a Kekuri Ring(+1).
+            for (index, kind, origin, give, coins) in [
+                (1, 20, 10014, 457, 500_000),
+                (2, 20, 10471, 1, 240_000),
+                (3, 20, 10472, 1, 240_000),
+                (4, 20, 10473, 1, 240_000),
+                (5, 20, 10474, 1, 240_000),
+                (6, 19, 10132, 339, 240_000),
+            ] {
+                db.execute(
+                    "INSERT INTO world_reference_rules VALUES('ACCESSORY_UPGRADE',?1,?2)",
+                    params![
+                        index,
+                        serde_json::json!({"nOriginType":kind,"nOriginItem":origin,"nReqItem1":COMPOUND_SCROLL,"nReqNoah":coins,"nGiveItem":give,"nNPCNum":5001,"strNote":""}).to_string()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let preview = |id: u32| {
+            {
+                let db = lobby.db.lock().unwrap();
+                db.execute("DELETE FROM character_inventory", []).unwrap();
+                for (pos, item, count) in
+                    [(0, id, 1), (1, id, 1), (2, id, 1), (3, COMPOUND_SCROLL, 1)]
+                {
+                    db.execute(
+                        "INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES('test',0,?1,?2,1000,?3)",
+                        params![pos, item, count],
+                    )
+                    .unwrap();
+                }
+            }
+            attempt(
+                &lobby,
+                "test",
+                &s,
+                &request(2, 7, [(id, 0), (id, 1), (id, 2)], (COMPOUND_SCROLL, 3)),
+                0,
+            )
+            .map(|(_, _, reply, _)| u32::from_le_bytes(reply[4..8].try_into().unwrap()))
+        };
+        // +0 through +4 each preview the next level of the same ring.
+        assert_eq!(preview(330310014), Ok(330310471));
+        for level in 471..475 {
+            assert_eq!(preview(330310000 + level), Ok(330310000 + level + 1));
+        }
+        assert_eq!(
+            preview(330310475).unwrap_err(),
+            (NO_MATCH, "no accessory recipe".to_string())
+        );
+        // The chain level drives the owner rates across tables: +3→+4 is 50%.
+        let real = |id: u32, roll: u32| {
+            preview(id).unwrap();
+            lobby
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE character_wallets SET coins=1000000", [])
+                .unwrap();
+            attempt(
+                &lobby,
+                "test",
+                &s,
+                &request(1, 7, [(id, 0), (id, 1), (id, 2)], (COMPOUND_SCROLL, 3)),
+                roll,
+            )
+            .unwrap()
+            .3
+        };
+        assert_eq!(real(330310473, 4999), 1);
+        assert_eq!(real(330310473, 5000), 0);
+        assert_eq!(real(330310474, 2499), 1);
+        assert_eq!(real(330310474, 2500), 0);
+        assert_eq!(real(330310472, 9999), 1, "+2→+3 always succeeds");
+        // Lugias must not turn into a Kekuri Ring(+1).
+        assert_eq!(
+            preview(330310132).unwrap_err(),
+            (NO_MATCH, "no accessory recipe".to_string())
+        );
     }
 }
