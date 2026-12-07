@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import unittest
-from client_tooltip_cache import build_stub, build_command_stub, build_melee_stub
+from client_tooltip_cache import build_stub, build_command_stub, build_melee_stub, build_metrics_stub
 
 
 class TooltipCacheTest(unittest.TestCase):
@@ -32,10 +32,15 @@ class TooltipCacheTest(unittest.TestCase):
             process.stdin.flush()
             commands = [int(x) for x in process.stdout.readline().split()]
             self.assertEqual(len(commands), 3)
-            output, error = process.communicate(build_command_stub(*commands).hex() + '\n', timeout=10)
+            process.stdin.write(build_command_stub(*commands).hex() + '\n')
+            process.stdin.flush()
+            metrics = [int(x) for x in process.stdout.readline().split()]
+            self.assertEqual(len(metrics), 3)
+            output, error = process.communicate(build_metrics_stub(metrics[0], metrics[1], metrics[2]).hex() + '\n', timeout=10)
             self.assertEqual(process.returncode, 0, error)
             self.assertIn('PASS:', output)
             self.assertIn('other native slash commands preserved', output)
+            self.assertIn('PASS: text metrics cache', output)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Reversible UI, command and melee-position fixes for the isolated 1453 client.
+"""Reversible UI, command, melee-position and text-metrics fixes for the isolated 1453 client.
 
 Only process memory changes. The original installation and both EXEs stay intact.
 """
@@ -17,6 +17,9 @@ COMMAND_SITE = 0x5762F5
 COMMAND_ORIGINAL = bytes.fromhex('80382f7511')
 MELEE_SITE = 0x479CA0
 MELEE_ORIGINAL = bytes.fromhex('e8ab482200')
+METRICS_SITE = 0x43D8D1
+METRICS_ORIGINAL = bytes.fromhex('e85af2ffff')
+METRICS_DATA_SIZE = 12288
 
 
 def build_melee_stub(address, attack=0x69E550, move=0x69E5F0,
@@ -179,15 +182,111 @@ def build_stub(address, data, original=0x506CD0, player_pointer=0x9DD3AC, viewpo
         struct.pack_into('<i', code, offset, labels[label] - offset - 4)
     return bytes(code)
 
+def build_metrics_stub(address, data, native=0x43CB30):
+    """Cache native one-character text extents (cdecl, seven stack arguments).
 
-def install(pid, remove=False, command=False, melee=False):
-    if command and melee:
+    Native 0043D8B0 measures text one character at a time through 0043CB30, which
+    selects the font and calls GetTextExtentPoint32A (a GDI syscall) per character.
+    Only an exact earlier native result for the same font and ASCII character is
+    returned; every other call, and every call while the cache is busy, is the
+    unchanged native call.
+    Data layout (little endian): +0 hits, +4 misses, +8 try-lock (xchg), +12 spare,
+    +16 eight font slots of 1072 bytes: used, A, B, name length, name[32], then
+    128 * {cx, cy} indexed by character (cy == 0 means not measured yet).
+    """
+    code, labels, fixups = bytearray(), {}, []
+    slot = 1072
+
+    def emit(value):
+        code.extend(bytes.fromhex(value))
+
+    def imm(value):
+        code.extend(struct.pack('<I', value))
+
+    def branch(opcode, label):
+        emit(opcode); fixups.append((len(code), label)); code.extend(bytes(4))
+
+    def find(tag):
+        """esi = matching slot or 0 (edi untouched). Arguments sit at esp+0x10.. after three pushes."""
+        emit('8d7310')
+        labels[tag + 'loop'] = len(code)
+        emit('833e00'); branch('0f84', tag + 'next')
+        emit('8b442420 3b4604'); branch('0f85', tag + 'next')       # A
+        emit('8b442424 3b4608'); branch('0f85', tag + 'next')       # B
+        emit('8b54241c 8b4208 3b460c'); branch('0f85', tag + 'next')  # name length
+        emit('8b5204 31c9')
+        labels[tag + 'cmp'] = len(code)
+        emit('8a040a 3a440e10'); branch('0f85', tag + 'next')
+        emit('41 3b4e0c'); branch('0f82', tag + 'cmp')
+        branch('e9', tag + 'found')
+        labels[tag + 'next'] = len(code)
+        emit('81c630040000 8d9390210000 3bf2'); branch('0f82', tag + 'loop')
+        emit('31f6')
+        labels[tag + 'found'] = len(code)
+        emit('85f6')
+
+    # Fast-path conditions are checked before any register is saved.
+    emit('837c240400'); branch('0f84', 'native')              # device
+    emit('837c240c01'); branch('0f85', 'native')              # length argument == 1
+    emit('837c241c00'); branch('0f84', 'native')              # SIZE*
+    emit('8b442408 85c0'); branch('0f84', 'native')           # text string
+    emit('8b4804 85c9'); branch('0f84', 'native')             # text chars
+    emit('837808 01'); branch('0f8c', 'native')               # text length >= 1
+    emit('0fb609 8d51ff 83fa7e'); branch('0f87', 'native')    # char 1..0x7f
+    emit('8b442410 85c0'); branch('0f84', 'native')           # name string
+    emit('837804 00'); branch('0f84', 'native')               # name chars
+    emit('8b5008 4a 83fa1e'); branch('0f87', 'native')        # name length 1..31
+    emit('53 56 57 bb'); imm(data)
+    emit('b801000000 874308 85c0'); branch('0f85', 'bail')    # try-lock
+    find('a')
+    branch('0f84', 'miss')
+    emit('8b442414 8b4004 0fb600')                            # char
+    emit('83bcc634000000 00'); branch('0f84', 'miss')
+    emit('8b8cc630000000 8b94c634000000 ff03 c7430800000000')
+    emit('8b442428 8908 895004 b801000000 5f 5e 5b c3')
+    labels['bail'] = len(code)
+    emit('5f 5e 5b e9'); code.extend(bytes(4))
+    fixups.append((len(code) - 4, 'native'))
+    labels['miss'] = len(code)
+    emit('c7430800000000')                                    # release before native
+    emit(' '.join(['ff742428'] * 7))
+    emit('e8'); code.extend(struct.pack('<i', native - address - len(code) - 4))
+    emit('83c41c f0ff4304 89c7 84c0'); branch('0f84', 'ret_edi')
+    emit('b801000000 874308 85c0'); branch('0f85', 'ret_edi')
+    find('b')
+    branch('0f85', 'store')
+    emit('8d7310 b908000000')
+    labels['scan'] = len(code)
+    emit('833e00'); branch('0f84', 'claim')
+    emit('81c630040000 49'); branch('0f85', 'scan')
+    branch('e9', 'unlock')
+    labels['claim'] = len(code)
+    emit('8b442420 894604 8b442424 894608 8b54241c 8b4208 89460c 8b5204 31c9')
+    labels['copy'] = len(code)
+    emit('8a040a 88440e10 41 3b4e0c'); branch('0f82', 'copy')
+    emit('c70601000000')
+    labels['store'] = len(code)
+    emit('8b442414 8b4004 0fb600 8b542428 8b4a04 85c9'); branch('0f84', 'unlock')
+    emit('898cc634000000 8b0a 898cc630000000')
+    labels['unlock'] = len(code)
+    emit('c7430800000000')
+    labels['ret_edi'] = len(code)
+    emit('89f8 5f 5e 5b c3')
+    labels['native'] = len(code)
+    emit('e9'); code.extend(struct.pack('<i', native - address - len(code) - 4))
+    for offset, label in fixups:
+        struct.pack_into('<i', code, offset, labels[label] - offset - 4)
+    return bytes(code)
+
+
+def install(pid, remove=False, command=False, melee=False, metrics=False):
+    if command + melee + metrics > 1:
         raise ValueError('Select one local client hook per installation.')
-    site = MELEE_SITE if melee else COMMAND_SITE if command else SITE
-    expected_code = MELEE_ORIGINAL if melee else COMMAND_ORIGINAL if command else ORIGINAL
-    label = 'Basic melee position synchronization' if melee else 'Autoloot command forwarding' if command else 'Inventory tooltip cache'
-    receipt_name = 'melee-position' if melee else 'autoloot-command' if command else 'tooltip-cache'
-    version = 1 if melee else 3
+    site = METRICS_SITE if metrics else MELEE_SITE if melee else COMMAND_SITE if command else SITE
+    expected_code = METRICS_ORIGINAL if metrics else MELEE_ORIGINAL if melee else COMMAND_ORIGINAL if command else ORIGINAL
+    label = 'Text metrics cache' if metrics else 'Basic melee position synchronization' if melee else 'Autoloot command forwarding' if command else 'Inventory tooltip cache'
+    receipt_name = 'text-metrics' if metrics else 'melee-position' if melee else 'autoloot-command' if command else 'tooltip-cache'
+    version = 1 if melee or metrics else 3
     if c.sizeof(c.c_void_p) != 8:
         raise RuntimeError('Use the 64-bit Windows Python runtime.')
     k = c.WinDLL('kernel32', use_last_error=True)
@@ -253,15 +352,17 @@ def install(pid, remove=False, command=False, melee=False):
                 if manifest.exists() and current.hex() == json.loads(manifest.read_text())['replacement']:
                     if json.loads(manifest.read_text()).get('version') == version:
                         return label + ' already installed.'
-                    install(pid, remove=True, command=command, melee=melee)
+                    install(pid, remove=True, command=command, melee=melee, metrics=metrics)
                     current = read(site, 5)
                 if current != expected_code:
                     raise RuntimeError('Unknown inventory tooltip call site.')
-            allocation = k.VirtualAllocEx(process, None, 8192, 0x3000, 0x04)
-            if not allocation or allocation + 8192 > 0xFFFFFFFF:
+            data_size = METRICS_DATA_SIZE if metrics else 4096
+            total = data_size + 4096
+            allocation = k.VirtualAllocEx(process, None, total, 0x3000, 0x04)
+            if not allocation or allocation + total > 0xFFFFFFFF:
                 raise RuntimeError('Cannot allocate x86 tooltip cache.')
-            entry = allocation + 4096
-            code = build_melee_stub(entry) if melee else build_command_stub(entry) if command else build_stub(entry, allocation)
+            entry = allocation + data_size
+            code = build_metrics_stub(entry, allocation) if metrics else build_melee_stub(entry) if melee else build_command_stub(entry) if command else build_stub(entry, allocation)
             if len(code) > 4096:
                 raise RuntimeError('Local client hook exceeds its executable page.')
             write(entry, code)
@@ -333,5 +434,6 @@ if __name__ == '__main__':
     parser.add_argument('--remove', action='store_true')
     parser.add_argument('--command', action='store_true')
     parser.add_argument('--melee-sync', action='store_true')
+    parser.add_argument('--text-metrics', action='store_true')
     args = parser.parse_args()
-    print(install(args.pid, args.remove, args.command, args.melee_sync))
+    print(install(args.pid, args.remove, args.command, args.melee_sync, args.text_metrics))

@@ -176,13 +176,14 @@ unpacked instruction bytes. Code runs in a separate executable page, cache data
 in a writable page. Target threads pause only during the five-byte replacement;
 original page protection and instruction cache are restored. Startup failures
 leave the normal client usable and are logged. Neither EXE on disk is changed.
-Set `tooltip_cache`, `autoloot_command` or `melee_sync` to false in the local profile JSON to
+Set `tooltip_cache`, `autoloot_command`, `melee_sync` or `text_metrics` to false in the local profile JSON to
 disable the corresponding hook on future starts. For a running client:
 
 ```powershell
 python scripts/client_tooltip_cache.py --pid <client-pid> --remove
 python scripts/client_tooltip_cache.py --pid <client-pid> --command --remove
 python scripts/client_tooltip_cache.py --pid <client-pid> --melee-sync --remove
+python scripts/client_tooltip_cache.py --pid <client-pid> --text-metrics --remove
 ```
 
 Version3 receipts remain in ignored logs; installing over an older recognized
@@ -194,6 +195,30 @@ Win32 harness verifies stack/register conventions, content/stat invalidation, cu
 one text build while all100render calls execute; hundreds of cursor movements
 retain the text while item/stat changes rebuild immediately. This is not a measured game
 FPS claim; native-client tooltip performance still needs owner verification.
+
+## Text metrics cache
+
+Rebuilding an item tooltip stalled the client for about 60 ms (roughly 220 million
+cycles per rebuild, measured live). About 91% was GDI syscalls (NtGdiGetWidthTable
+72%): native text layout measures text one character at a time through the wrapper
+0043D8B0 and 0043CB30, which builds a font key, looks the font up, selects it, calls
+GetTextExtentPoint32A and restores the font for every character.
+
+The `text_metrics` hook (default on) replaces the call inside 0043D8B0 (at 0043D8D1) with a
+stub that caches exact native results. It applies only to a one-character ASCII
+(1..0x7F) request with a name of 1..31 bytes and non-null device, text and SIZE.
+The key is the font name bytes plus the two opaque font arguments (height/flags).
+Up to eight fonts hold 128 SIZE values each. A miss calls native with the same
+seven arguments and stores the SIZE only when native reports success; failures
+are never stored. All other calls (non-ASCII, longer text, null or oversized
+arguments, a ninth font) go straight to native, as does any call while a
+try-lock in the cache data is held. The lock is released before native runs and
+retaken to store, so layout results are identical. Data (counters, lock, slots)
+uses a 12 KB writable page; the receipt is `logs/text-metrics-<pid>.json`
+version 1. Hits and misses are the first two dwords of that page. The harness
+executes the stub against a fake native. A live run of 30 rebuilds after the change
+averaged about 11 million cycles (3 ms, worst 6 ms); 0043CB30's other caller
+(0043BF61, drawing) and multi-character requests stay native.
 
 ## Basic melee final-position synchronization
 
