@@ -93,6 +93,7 @@ pub(crate) struct Session {
     /// Last client yaw (radians x 100) from the native rotate packet.
     pub heading: i16,
     pub last_rotate: Option<std::time::Instant>,
+    pub last_emote: Option<std::time::Instant>,
     pub last_clan_mark_relay: Option<std::time::Instant>,
 }
 
@@ -147,6 +148,7 @@ impl Session {
             last_stun_snap: None,
             heading: 0,
             last_rotate: None,
+            last_emote: None,
             last_clan_mark_relay: None,
         })
     }
@@ -389,6 +391,7 @@ mod tests {
             last_stun_snap: None,
             heading: 0,
             last_rotate: None,
+            last_emote: None,
             last_clan_mark_relay: None,
         }
     }

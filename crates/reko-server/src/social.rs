@@ -794,6 +794,52 @@ pub(crate) fn rotation(
     hub.broadcast_visual(s.player_id, None, None, &packet);
     true
 }
+/// Minimum spacing between relayed standing emotes from one player.
+const EMOTE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Native user-state type 4 (standing emote): `[0x29, 4, state:u16]` from the
+/// client. Known 1453 behavior accepts greetings 1-3, provokes 11-13 and the
+/// extra animations 14-15, and broadcasts `[0x29, id:u16, 4, state:u32]` to the
+/// region including the actor; nothing is persisted. The client plays the
+/// animation only from that broadcast. Dead, sitting, stunned or frozen players
+/// are ignored, observers who cannot see the actor (hidden GM) receive nothing,
+/// and excess emotes are dropped. Returns whether the emote was relayed.
+pub(crate) fn emote(
+    lobby: &Lobby,
+    s: &mut Session,
+    payload: &[u8],
+    now: std::time::Instant,
+) -> bool {
+    if payload.len() != 4 || payload[0] != 0x29 || payload[1] != 4 {
+        return false;
+    }
+    let state = u16::from_le_bytes([payload[2], payload[3]]);
+    if !matches!(state, 1..=3 | 11..=15)
+        || !s.entered
+        || s.zone_loading
+        || s.skills.hp == 0
+        || s.sitting
+    {
+        return false;
+    }
+    let ms = crate::skills::now_ms();
+    if s.skills.stunned(ms) || s.skills.buffs.get(&22).is_some_and(|b| ms < b.until) {
+        return false;
+    }
+    if s.last_emote
+        .is_some_and(|at| now.saturating_duration_since(at) < EMOTE_INTERVAL)
+    {
+        return false;
+    }
+    s.last_emote = Some(now);
+    let mut packet = vec![0x29];
+    packet.extend(s.player_id.to_le_bytes());
+    packet.push(4);
+    packet.extend(u32::from(state).to_le_bytes());
+    let mut hub = lobby.social.lock().unwrap();
+    hub.broadcast_visual(s.player_id, None, None, &packet);
+    hub.send(s.player_id, packet);
+    true
+}
 pub(crate) async fn visibility_command(
     sock: &mut TcpStream,
     peer: SocketAddr,

@@ -26,8 +26,14 @@ player turns. The server accepts it only from a live, entered player with
 100 ms per player (extra packets only update the stored heading). The native
 user IN record has no heading field, so players entering view face their
 default direction until the next turn. Sit/stand, death and class/gear changes
-already refresh through OUT/IN. Not implemented: standing emotes or other
-region state-change packets, and heading replay on IN.
+already refresh through OUT/IN. Standing emotes: the H window sends
+`[0x29, 4, state:u16]`; the server accepts states 1-3 (greetings), 11-13
+(provokes) and 14-15 (extra animations) from a live, entered, standing player
+who is not stunned or frozen, and broadcasts `[0x29, id:u16, 4, state:u32]` to
+visible players and to the sender (the client plays the animation only from the
+broadcast, for any nation, and only knows states 1-3 and 11-13). At most one per 500 ms per player; nothing is
+persisted. Not implemented: other region state-change packets, and heading
+replay on IN.
 The connection's online-player guard stays registered during zone loading.
 Cross-zone travel explicitly removes the travelling character from its party
 before the loading handshake, including pending invites/summons. Returning does

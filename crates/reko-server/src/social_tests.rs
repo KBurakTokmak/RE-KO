@@ -1719,3 +1719,147 @@ fn range_check_is_two_dimensional_like_1453_and_never_crosses_zones() {
     let other_zone = Position { zone: 22, ..a };
     assert!(!near(a, other_zone, 100));
 }
+
+#[test]
+fn standing_emotes_reach_sender_and_visible_observers_only() {
+    let lobby = lobby();
+    let mut a = player(&lobby, "EmoteActor", 1, 80);
+    let b = player(&lobby, "EmoteObserver", 1, 80);
+    let mut other_zone = player(&lobby, "EmoteZone", 1, 80);
+    other_zone.position.zone = 2;
+    synchronize(&lobby, "EmoteZone", &mut other_zone);
+    let mut far = player(&lobby, "EmoteFar", 1, 80);
+    far.position.x += 5000;
+    synchronize(&lobby, "EmoteFar", &mut far);
+    let mut gm = player(&lobby, "EmoteGM", 1, 80);
+    gm.is_admin = true;
+    synchronize(&lobby, "EmoteGM", &mut gm);
+    let request = |state: u16| [&[0x29u8, 4][..], &state.to_le_bytes()].concat();
+    let expected = |id: u16, state: u32| {
+        [&[0x29u8][..], &id.to_le_bytes(), &[4], &state.to_le_bytes()].concat()
+    };
+    let t0 = std::time::Instant::now();
+    let gap = std::time::Duration::from_millis(600);
+    lobby.social.lock().unwrap().queues.clear();
+    for (i, state) in [1u16, 2, 3, 11, 12, 13, 14, 15].into_iter().enumerate() {
+        assert!(emote(&lobby, &mut a, &request(state), t0 + gap * i as u32));
+        let mut hub = lobby.social.lock().unwrap();
+        let want = expected(a.player_id, state.into());
+        for id in [a.player_id, b.player_id] {
+            let q = hub.take_queue(id);
+            assert_eq!(q.iter().filter(|p| **p == want).count(), 1, "state {state}");
+        }
+        for id in [other_zone.player_id, far.player_id] {
+            assert!(hub.take_queue(id).iter().all(|p| p.first() != Some(&0x29)));
+        }
+    }
+    // A hidden GM's emote reaches only the GM; a normal observer sees nothing.
+    lobby.social.lock().unwrap().queues.clear();
+    assert!(emote(&lobby, &mut gm, &request(1), t0));
+    let mut hub = lobby.social.lock().unwrap();
+    assert_eq!(
+        hub.take_queue(gm.player_id)
+            .iter()
+            .filter(|p| p.first() == Some(&0x29))
+            .count(),
+        1
+    );
+    assert!(hub.take_queue(b.player_id).is_empty());
+}
+
+#[test]
+fn standing_emotes_are_validated_and_throttled() {
+    let lobby = lobby();
+    let mut a = player(&lobby, "EmoteGate", 1, 80);
+    let b = player(&lobby, "EmoteGateView", 1, 80);
+    let request = |state: u16| [&[0x29u8, 4][..], &state.to_le_bytes()].concat();
+    let t0 = std::time::Instant::now();
+    let later = |n: u64| t0 + std::time::Duration::from_secs(n);
+    lobby.social.lock().unwrap().queues.clear();
+    let mut n = 0;
+    let mut tries = |a: &mut Session, payload: &[u8]| {
+        n += 1;
+        emote(&lobby, a, payload, later(n))
+    };
+    for bad in [0u16, 4, 5, 10, 16, 0x0101, 0x0B0B, 0x8001] {
+        assert!(!tries(&mut a, &request(bad)), "state {bad}");
+    }
+    assert!(!tries(&mut a, &[0x29, 4, 1]));
+    assert!(!tries(&mut a, &[0x29, 4, 1, 0, 0]));
+    for ty in [0u8, 1, 2, 3, 5, 7] {
+        assert!(!tries(&mut a, &[0x29, ty, 1, 0]));
+    }
+    a.sitting = true;
+    assert!(!tries(&mut a, &request(1)));
+    a.sitting = false;
+    a.zone_loading = true;
+    assert!(!tries(&mut a, &request(1)));
+    a.zone_loading = false;
+    a.entered = false;
+    assert!(!tries(&mut a, &request(1)));
+    a.entered = true;
+    a.skills.hp = 0;
+    assert!(!tries(&mut a, &request(1)));
+    a.skills.hp = 100;
+    assert!(
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .take_queue(b.player_id)
+            .is_empty()
+    );
+    assert!(tries(&mut a, &request(2)));
+    // Within 500 ms the extra emote is dropped; afterwards it relays again.
+    assert!(!emote(
+        &lobby,
+        &mut a,
+        &request(3),
+        later(n) + std::time::Duration::from_millis(100)
+    ));
+    assert!(emote(&lobby, &mut a, &request(3), later(n + 1)));
+    let q = lobby.social.lock().unwrap().take_queue(b.player_id);
+    assert_eq!(q.len(), 2);
+}
+
+#[tokio::test]
+async fn emote_packet_leaves_sit_and_stand_working() {
+    let lobby = lobby();
+    let a = player(&lobby, "EmoteSit", 1, 80);
+    let b = player(&lobby, "EmoteSitView", 1, 80);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut socket, peer) = listener.accept().await.unwrap();
+    let id = a.player_id;
+    let mut session = Some(a);
+    lobby.social.lock().unwrap().queues.clear();
+    let send = |p: &[u8]| p.to_vec();
+    for (payload, sitting) in [
+        (send(&[0x29, 1, 2, 0]), true),
+        (send(&[0x29, 4, 1, 0]), true),
+        (send(&[0x29, 1, 1, 0]), false),
+        (send(&[0x29, 4, 11, 0]), false),
+    ] {
+        crate::handle_game_payload(
+            &mut socket,
+            peer,
+            &payload,
+            &lobby,
+            Some("EmoteSit"),
+            &mut session,
+        )
+        .await;
+        assert_eq!(session.as_ref().unwrap().sitting, sitting);
+    }
+    let mut hub = lobby.social.lock().unwrap();
+    // Only the standing emote relays; the one while sitting is refused.
+    let want = [&[0x29u8][..], &id.to_le_bytes(), &[4, 11, 0, 0, 0]].concat();
+    let relayed: Vec<_> = hub
+        .take_queue(b.player_id)
+        .into_iter()
+        .filter(|p| p.first() == Some(&0x29))
+        .collect();
+    assert_eq!(relayed, vec![want]);
+}

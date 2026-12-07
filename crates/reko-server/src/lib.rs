@@ -1328,6 +1328,10 @@ async fn handle_game_payload_inner(
             let Some(session) = world.as_mut().filter(|s| s.entered) else {
                 return;
             };
+            if payload.len() == 4 && payload[1] == 4 {
+                social::emote(lobby, session, payload, std::time::Instant::now());
+                return;
+            }
             if payload.len() == 4 && payload[1] == 1 {
                 match u16::from_le_bytes([payload[2], payload[3]]) {
                     1 => session.sitting = false,
