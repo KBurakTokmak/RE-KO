@@ -651,7 +651,7 @@ level check. Unlisted zones get the 1453 default (PvP ability, no flags).
 
 | Zone | PvP | Trade/talk other nation | Level | Entry | Notes |
 | --- | --- | --- | --- | --- | --- |
-| 1, 2 | other nation only while invaded | no/no | 30+ | own nation, or invaded | safe areas; relog gated |
+| 1, 2 | other nation only while invaded | no/no | 25+ (owner decision; 1453: 30+) | own nation, or invaded | safe areas; relog gated |
 | 11, 12 | other nation | no/no | 60+ | own nation | |
 | 21 | none | yes/yes | any | open | cross-nation party |
 | 30 Delos | siege: other clans (runtime) | yes/yes | 30+ | open (siege gate) | no XP loss; ability follows siege state |

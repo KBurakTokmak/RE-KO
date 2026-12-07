@@ -198,8 +198,7 @@ fn hp(lobby: &Lobby) -> u32 {
 }
 
 #[tokio::test]
-async fn spike_and_basic_melee_follow_recent_movement_without_extending_sideways_or_stopped_reach()
-{
+async fn basic_melee_follows_recent_movement_and_spike_uses_the_wider_skill_reach() {
     for (moving, target, accepted) in [
         (true, 10000, true),
         (false, 10000, false),
@@ -261,14 +260,12 @@ async fn spike_and_basic_melee_follow_recent_movement_without_extending_sideways
         };
         let before = health();
         let mana = s.skills.mana;
+        // Melee skills use the much wider known 1453 skill reach
+        // (`magic::skill_reach`, owner request), so Spike lands in all three
+        // cases where the tight basic reach above refuses two.
         cast(&lobby, &mut s, &mut socket, peer, 108655, target, 3).await;
-        if accepted {
-            assert!(health() < before);
-            assert!(s.skills.mana < mana);
-        } else {
-            assert_eq!(health(), before);
-            assert_eq!(s.skills.mana, mana);
-        }
+        assert!(health() < before, "moving={moving} target={target}");
+        assert!(s.skills.mana < mana);
     }
 }
 
@@ -1072,4 +1069,31 @@ async fn detection_packet_follows_the_active_eyes_buff() {
     );
     crate::travel::clear_zone_effects(&mut s.skills, lobby.skills.as_ref());
     assert_eq!(magic::detection_packet(&lobby, &s, now), [0x42, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn spike_lands_up_to_the_skill_reach_and_is_refused_uncharged_beyond_it() {
+    // 1 m weapon: 15 + 1 + 1 = 17 m reach plus the 2 m monster body allowance.
+    for (meters, lands) in [(18u16, true), (21, false)] {
+        let Some((lobby, mut s, mut socket, _client, peer)) = setup().await else {
+            return;
+        };
+        s.combat.range = 1.0;
+        s.combat.weapon_kind = 11;
+        s.base_combat = s.combat;
+        let world = lobby.monsters.as_ref().unwrap();
+        let mob = world
+            .position_if_valid(10000, s.position, 1000.0, 1)
+            .unwrap();
+        s.position = crate::movement::Position {
+            x: mob.x + meters * 10,
+            z: mob.z,
+            ..s.position
+        };
+        let before = hp(&lobby);
+        let mana = s.skills.mana;
+        cast(&lobby, &mut s, &mut socket, peer, 108655, 10000, 3).await;
+        assert_eq!(hp(&lobby) < before, lands, "{meters} m");
+        assert_eq!(s.skills.mana < mana, lands, "{meters} m");
+    }
 }

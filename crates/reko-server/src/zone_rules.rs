@@ -176,13 +176,15 @@ const ABILITY_CAITHAROS: u8 = 7;
 const ABILITY_PVP_NEUTRAL_NPCS: u8 = 8;
 
 const HOME: u8 = 30;
+/// Luferson and El Morad: owner decision lowers the 1453 level 30 to 25.
+const HOMELAND: u8 = 25;
 const ESLANT: u8 = 60;
 const BIFROST: u8 = 35;
 const WAR: u8 = 35;
 
 pub(crate) static RULES: [ZoneRule; 36] = [
     z(1, "Luferson (Karus)", ABILITY_PVP, Pvp::OtherNationInvasion)
-        .levels(HOME, MAX)
+        .levels(HOMELAND, MAX)
         .entry(Entry::Home {
             nation: 1,
             invadable: true,
@@ -190,7 +192,7 @@ pub(crate) static RULES: [ZoneRule; 36] = [
         .safe()
         .relog(Relog::Gated),
     z(2, "El Morad", ABILITY_PVP, Pvp::OtherNationInvasion)
-        .levels(HOME, MAX)
+        .levels(HOMELAND, MAX)
         .entry(Entry::Home {
             nation: 2,
             invadable: true,
@@ -484,7 +486,10 @@ mod tests {
         assert_eq!(c(11, 2, 70, 0, true), Err(Denied::Nation));
         assert_eq!(c(1, 2, 70, 0, false), Err(Denied::Nation));
         assert_eq!(c(1, 2, 70, 0, true), Ok(()));
-        assert_eq!(c(1, 1, 29, 0, false), Err(Denied::MinLevel(30)));
+        assert_eq!(c(1, 1, 24, 0, false), Err(Denied::MinLevel(25)));
+        assert_eq!(c(1, 1, 25, 0, false), Ok(()));
+        assert_eq!(c(2, 2, 25, 0, false), Ok(()));
+        assert_eq!(c(32, 1, 29, 0, false), Err(Denied::MinLevel(30)));
         assert_eq!(c(21, 1, 1, 0, false), Ok(()));
         // War and event zones are gated at runtime.
         assert_eq!(c(63, 1, 1, 0, false), Ok(()));

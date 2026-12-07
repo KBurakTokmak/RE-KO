@@ -450,10 +450,16 @@ LOS rule (matches 1453); inventing one would diverge from the original and
 conflict with monsters walking through walls (no terrain pathfinding).
 
 RE-KO ranges are 2D as well (positions are compared on x/z only; a regression
-covers height and zone). Existing reach (skeleton radii for basic attacks,
-spell range plus a small packet tolerance for skills) is intentionally tighter
-than the 15 m 1453 allowance, which the 1453 source itself calls far too
-generous; it stays as the owner-approved behavior. Unverified: whether the
+covers height and zone). Basic attacks keep the tighter skeleton-radius reach
+(owner-approved). Skills on the generic skill path (`magic.rs`: melee type 1
+skills such as rogue Jab/Thrust/Spike and warrior strikes, and type 3 drains)
+use the 1453 shape instead (`magic::skill_reach`, owner request 2026-12-07 so
+melee skills land while circling a target; logged refusals were 5-10 m against
+the old ~5 m limit): 15 m + skill range (weapon reach when 0; 15 m for type 3)
++ weapon reach for type 1, plus the 2 m body allowance against monsters or the
+4.5 m PvP slack. Weapon reach is RE-KO metres, so this is tighter than 1453
+(about 17 m with a 1 m dagger against 1453's ~35 m). Mage, priest and item
+skills keep their own spell-range checks. Unverified: whether the
 1453 client binary applies the same object-block test as the Open-KO source.
 
 ### Moving melee and false misses
@@ -486,12 +492,14 @@ time and choose the closest point to the target only for basic R and the current
 melee-skill path. After1.5seconds, on stop, zone change or mismatched report, use
 the ordinary reported position. Sideways distance is not expanded; rejected
 movement cannot replace the segment. Persistence, visibility, loot, projectiles,
-skill ranges, damage and payment-before-hit rules retain their existing rules.
+damage and payment-before-hit rules retain their existing rules.
 AI observation uses the elapsed current point instead of chasing the player
 forecast endpoint. This is a
 documented compatibility inference for native forecasts, not a recovered full
-retail movement simulation. Socket/SQLite Spike108655 and R regressions cover
-moving hits, stopped/sideways refusal and no resource charge on refusal.
+retail movement simulation. Socket/SQLite R regressions cover moving hits,
+stopped/sideways refusal and no resource charge on refusal; Spike108655 now
+lands in all three cases under the wider skill reach and is refused, uncharged,
+beyond it.
 
 Current basic NPC attacks do not roll a random hit/evasion miss: result0 also
 represents range/target/cooldown refusal. The reported R capture shows repeated range

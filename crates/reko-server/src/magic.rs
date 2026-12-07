@@ -101,6 +101,30 @@ pub(crate) async fn refused(
     tracing::info!(%peer,id,reason,"skill refused");
 }
 
+/// Lag allowance of known 1453 `isInAttackRange` for melee and magic skills.
+const SKILL_BASE_REACH: f32 = 15.0;
+
+/// Reach of a targeted type 1 (melee) or type 3 (magic) attack skill on the
+/// generic skill path, shaped like known 1453 `isInAttackRange`: 15 m plus the
+/// skill range, or when the skill has none the weapon reach (type 1) or
+/// another 15 m (type 3); type 1 adds the weapon reach once more. `weapon` is
+/// RE-KO's reach in metres (1453 adds the raw item range, 5-10 for daggers),
+/// so the result stays tighter than 1453. Rogue melee skills have range 0;
+/// this lets moving characters land them although the server's view of both
+/// positions lags the client (owner request; the client checks its own reach
+/// before sending). Monster and player checks add body size or slack on top.
+pub(crate) fn skill_reach(kind: u8, range: u16, weapon: f32) -> f32 {
+    let weapon = if kind == 1 { weapon } else { 0.0 };
+    let base = if range > 0 {
+        f32::from(range)
+    } else if kind == 1 {
+        weapon
+    } else {
+        SKILL_BASE_REACH
+    };
+    SKILL_BASE_REACH + base + weapon
+}
+
 /// Known 1453 Binding/Provoke table damage (`MAGIC_TYPE7.shDamage`), applied raw.
 pub(crate) fn provoke_damage(position: crate::movement::Position, range: f32) -> monsters::Attack {
     monsters::Attack {
@@ -957,12 +981,7 @@ pub(crate) async fn handle(
     };
     let attack = monsters::Attack {
         position: session.position,
-        range: 2.0
-            + if spell.range > 0 {
-                f32::from(spell.range)
-            } else {
-                session.combat.range
-            },
+        range: skill_reach(spell.types[0], spell.range, session.combat.range),
         attack: session.combat.attack,
         percent: combat::integer(effect, 3).clamp(0, 32767) as u16,
         extra: catalog.type1_add_damage.get(&id).copied().unwrap_or(0),
@@ -1194,6 +1213,19 @@ pub(crate) async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use super::skill_reach;
+
+    #[test]
+    fn skill_reach_follows_the_known_1453_attack_range() {
+        // Rogue Thrust (type 1, range 0) with a 1 m dagger: 15 + 1 + 1.
+        assert!((skill_reach(1, 0, 1.0) - 17.0).abs() < 1e-6);
+        // A type 1 skill with its own range adds the weapon once.
+        assert!((skill_reach(1, 4, 1.0) - 20.0).abs() < 1e-6);
+        // Type 3 ignores the weapon; range 0 means another 15 m.
+        assert!((skill_reach(3, 0, 1.0) - 30.0).abs() < 1e-6);
+        assert!((skill_reach(3, 20, 1.0) - 35.0).abs() < 1e-6);
+    }
+
     use super::*;
     use rusqlite::Connection;
     use std::sync::Arc;

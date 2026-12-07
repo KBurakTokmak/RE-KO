@@ -527,6 +527,41 @@ mod tests {
         assert_eq!(world.take_quest_kills("Tester").len(), 3);
     }
     #[test]
+    fn melee_skills_land_on_a_monster_the_server_sees_ten_meters_away() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return;
+        }
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        let world = World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let mob = world.inner.lock().unwrap().mobs[&12000].position;
+        let attack = |meters: u16| Attack {
+            position: crate::movement::Position {
+                x: mob.x - meters * 10,
+                ..mob
+            },
+            range: crate::magic::skill_reach(1, 0, 1.0),
+            attack: 0,
+            percent: 100,
+            extra: 0,
+            skill: true,
+            drain_percent: 0,
+            arrow: false,
+            penetrate: false,
+            hit: None,
+            magic: None,
+        };
+        // Logged refusals while circling were 5-10 m against a 5 m limit.
+        assert!(world.hit(12000, attack(10), || Ok(())).is_ok());
+        assert_eq!(
+            world.hit(12000, attack(25), || Ok(())).unwrap_err(),
+            "The target is too far away."
+        );
+    }
+
+    #[test]
     fn imported_monsters_use_database_timers_and_rectangles_for_hits_and_dots() {
         let game = reko_common::game_dir();
         if !game.join("Data/NPC_Looks.tbl").exists() {
