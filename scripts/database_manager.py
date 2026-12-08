@@ -693,6 +693,28 @@ def clan_marks(db, template):
             db.execute(statement)
 
 
+MONSTER_LOOT = ROOT / "data/monster-loot.json"
+
+
+def monster_loot(db, template):
+    """Applies the shipped monster loot (Open-KO 1298 data, see docs/re/world-services.md).
+    Missing groups are added. A drop table is replaced only while it still equals its shipped
+    previous state (rows with item 0 or chance 0 ignored); owner-edited tables are kept."""
+    data = json.loads(MONSTER_LOOT.read_text(encoding="utf-8"))
+    for group, items in data["groups"].items():
+        if not db.execute("SELECT 1 FROM world_drop_groups WHERE group_id=?", (int(group),)).fetchone():
+            db.executemany("INSERT INTO world_drop_groups VALUES(?,?,?)",
+                           [(int(group), slot, item) for slot, item in enumerate(items)])
+    live = lambda rows: sorted(tuple(r) for r in rows if r[1] != 0 and r[2] != 0)
+    for table in data["tables"]:
+        current = db.execute("SELECT slot,item,chance FROM world_drop_rules WHERE drop_id=?", (table["id"],)).fetchall()
+        if live(current) != live(table["before"]):
+            continue
+        db.execute("DELETE FROM world_drop_rules WHERE drop_id=?", (table["id"],))
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)",
+                       [(table["id"], slot, item, chance) for slot, item, chance in table["after"]])
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -716,7 +738,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('031-kecoon-kekuri-ring', kecoon_kekuri_ring),
               ('032-sundries-shop-items', sundries_shop_items),
               ('033-orc-talisman-drop', orc_talisman_drop),
-              ('034-clan-marks', clan_marks), ('035-accessory-recipes', accessory_recipes))
+              ('034-clan-marks', clan_marks), ('035-accessory-recipes', accessory_recipes),
+              ('036-monster-loot', monster_loot))
 
 
 def migrate_content(db, template=None):

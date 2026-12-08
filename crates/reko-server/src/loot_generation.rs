@@ -277,6 +277,12 @@ impl Generator {
                 let mut put =
                     |job: u32, race: u32, p: f64| *job_race.entry((job, race)).or_default() += p;
                 let r_total = 10001.0;
+                // Built once: it is the costly part of this loop.
+                let third = spread(0, 10000, |v| match v {
+                    0..3333 => 110000,
+                    3333..6666 => 120000,
+                    _ => 130000,
+                });
                 for r in 0..=10000u32 {
                     let pr = 1.0 / r_total;
                     if nation == 1 {
@@ -298,12 +304,7 @@ impl Generator {
                         };
                         match r {
                             0..3300 => {
-                                let third = spread(0, 10000, |v| match v {
-                                    0..3333 => 110000,
-                                    3333..6666 => 120000,
-                                    _ => 130000,
-                                });
-                                for (race, q) in third {
+                                for &(race, q) in &third {
                                     put(0, race, pr * q);
                                 }
                             }

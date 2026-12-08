@@ -400,6 +400,25 @@ Owner drop-rate rule (migration 031): ordinary Kecoon drop tables drop the
 Kekuri Ring at 10/10000 (1 in 1000) instead of the source 200/10000 (2%); the
 Kekurikekukaka boss tables keep 7500/10000.
 
+Monster loot (migration 036, data in `data/monster-loot.json`): monster loot follows the
+[Open-KO 1298 loot data](https://github.com/Open-KO/OpenKO-db); where that has none, ours is
+kept. Quest materials the 1453 quests need are kept at the higher of the two chances (displacing
+potions, arrows or rare scrolls); Abyss items and keys, Silver bar, stat enchant scrolls and
+equipment follow Open-KO. Blessed Upgrade Scroll is at most 3/10000, group 300 included, on
+ordinary werewolves, Cardinal and Haunga, and 3/10000 on Pincers scorpion, Bearded Ruminant,
+Dragon Tooth commander (8011) and the Apostles of Flames and Piercing Cold; Ronark Land's
+Apostle of Piercing Cold (8014) has 5%. Bulcans, Gavolts, Bandicoots and Kecoon bone collectors
+also drop the 1453 Low Class upgrade scroll. Ardream clones (prototypes 69xx) use the loot of
+the same monster elsewhere, and Ardream Dark eyes uses Loup-garou's. Monsters without loot in
+both sources stay empty ([Quest] monsters, Orc bandit archer 7002, Giant Rock, gates, towers).
+Worms drop no Sapphire, Opal or Crystal (group 20121 is 20120 without them). Saber tooth drops
+Silver Feather at 65%. Groups 20000+N hold Open-KO 1298 group N where it differs from ours;
+group 20140 also has the 1453 Low Class upgrade scroll. XP and coins are unchanged. A drop table
+is replaced only while it still equals its shipped previous state (rows with item 0 or chance 0
+ignored); tables edited through the admin tool are kept, and missing groups are added while
+existing ones are kept. The migration is idempotent and runs after 031 and 033, whose rows it
+supersedes.
+
 Supplied AIServer/Npc.cpp GiveNpcHaveItem/ItemProdution and GameServer delivery
 handlers are the reference. Each death generates once; the largest credited
 direct/DoT damage contributor owns the bundle. Training fixtures do not drop loot.

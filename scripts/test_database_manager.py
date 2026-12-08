@@ -599,6 +599,106 @@ class DatabaseTests(unittest.TestCase):
                              [(1671, 3, 910021000, 2500), (1672, 3, 379277000, 2500), (1672, 4, 389018000, 5000),
                               (1673, 3, 910021000, 2500)])
 
+    def loot_db(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER,PRIMARY KEY(drop_id,slot))")
+        db.execute("CREATE TABLE world_drop_groups(group_id INTEGER,slot INTEGER,item INTEGER,PRIMARY KEY(group_id,slot))")
+        return db
+
+    def loot_rows(self, db, drop):
+        return db.execute("SELECT slot,item,chance FROM world_drop_rules WHERE drop_id=? ORDER BY slot", (drop,)).fetchall()
+
+    def test_monster_loot_upgrades_matching_table_ignoring_zero_rows(self):
+        data = json.loads(manager.MONSTER_LOOT.read_text(encoding="utf-8"))
+        table = data["tables"][0]
+        db = self.loot_db()
+        rows = [tuple(r) for r in table["before"]] + [(9, 0, 5000), (10, 123, 0)]
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [(table["id"], *r) for r in rows])
+        manager.monster_loot(db, None)
+        self.assertEqual(self.loot_rows(db, table["id"]), [tuple(r) for r in table["after"]])
+
+    def test_monster_loot_keeps_customised_tables_and_is_idempotent(self):
+        data = json.loads(manager.MONSTER_LOOT.read_text(encoding="utf-8"))
+        custom, plain = data["tables"][0], data["tables"][1]
+        db = self.loot_db()
+        edited = [tuple(r) for r in custom["before"]]
+        edited[0] = (edited[0][0], edited[0][1], edited[0][2] + 1)
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [(custom["id"], *r) for r in edited])
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [(plain["id"], *r) for r in plain["before"]])
+        for _ in range(2):
+            manager.monster_loot(db, None)
+        self.assertEqual(self.loot_rows(db, custom["id"]), edited)
+        self.assertEqual(self.loot_rows(db, plain["id"]), [tuple(r) for r in plain["after"]])
+        for table in data["tables"]:  # tables already at "after" stay as they are
+            db.execute("DELETE FROM world_drop_rules WHERE drop_id=?", (table["id"],))
+            db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [(table["id"], *r) for r in table["after"]])
+        snapshot = db.execute("SELECT * FROM world_drop_rules ORDER BY 1,2").fetchall()
+        manager.monster_loot(db, None)
+        self.assertEqual(db.execute("SELECT * FROM world_drop_rules ORDER BY 1,2").fetchall(), snapshot)
+
+    def test_monster_loot_adds_missing_groups_and_keeps_existing_ones(self):
+        data = json.loads(manager.MONSTER_LOOT.read_text(encoding="utf-8"))
+        kept, other = list(data["groups"])[:2]
+        db = self.loot_db()
+        db.execute("INSERT INTO world_drop_groups VALUES(?,0,42)", (int(kept),))
+        for _ in range(2):
+            manager.monster_loot(db, None)
+        self.assertEqual(db.execute("SELECT slot,item FROM world_drop_groups WHERE group_id=?", (int(kept),)).fetchall(), [(0, 42)])
+        self.assertEqual(db.execute("SELECT item FROM world_drop_groups WHERE group_id=? ORDER BY slot", (int(other),)).fetchall(),
+                         [(i,) for i in data["groups"][other]])
+
+    def test_monster_loot_is_registered_after_accessory_recipes_and_fresh_save_applies_it(self):
+        names = [revision for revision, _ in self.shipped]
+        self.assertEqual(names[-2:], ['035-accessory-recipes', '036-monster-loot'])
+        db = self.loot_db()
+        db.execute("CREATE TABLE reko_content_migrations(revision TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+        with patch.object(manager, 'MIGRATIONS', ((manager.REVISION, lambda d, t: None), ('036-monster-loot', manager.monster_loot))):
+            manager.migrate_content(db)
+            manager.migrate_content(db)
+        self.assertEqual(db.execute("SELECT count(*) FROM reko_content_migrations").fetchone()[0], 2)
+        self.assertGreater(db.execute("SELECT count(*) FROM world_drop_groups").fetchone()[0], 0)
+
+    def test_monster_loot_failure_rolls_back_with_the_save(self):
+        def fail(db, template):
+            manager.monster_loot(db, template)
+            raise ValueError("later failure")
+        with manager.connect(self.save) as db:
+            db.execute("DROP TABLE world_drop_rules")
+            db.execute("DROP TABLE world_drop_groups")
+            db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER,PRIMARY KEY(drop_id,slot))")
+            db.execute("CREATE TABLE world_drop_groups(group_id INTEGER,slot INTEGER,item INTEGER,PRIMARY KEY(group_id,slot))")
+        before = self.save.read_bytes()
+        with patch.object(manager, 'MIGRATIONS', ((manager.REVISION, manager.delos), ('036-monster-loot', fail))):
+            with self.assertRaisesRegex(ValueError, "later failure"):
+                manager.prepare(self.save, self.template, Path("server"))
+        self.assertEqual(self.save.read_bytes(), before)
+
+    def test_monster_loot_data_is_sane(self):
+        data = json.loads(manager.MONSTER_LOOT.read_text(encoding="utf-8"))
+        template = manager.template_data(Path(__file__).resolve().parents[1] / "data/world-template.json")["tables"]
+        groups = {int(g) for g in data["groups"]} | {r[0] for r in template["world_drop_groups"]["rows"]}
+        for group, items in data["groups"].items():
+            self.assertEqual(len(items), 30, group)
+        tables = {t["id"]: t["after"] for t in data["tables"]}
+        for drop, rows in tables.items():
+            slots = [r[0] for r in rows]
+            self.assertEqual(len(slots), len(set(slots)), drop)
+            for slot, item, chance in rows:
+                self.assertTrue(0 <= slot <= 4, drop)
+                self.assertTrue(1 <= chance <= 10000, (drop, slot))
+                if slot <= 1:
+                    self.assertTrue(item < 100 or item in groups, (drop, slot, item))
+        for drop in (*range(500, 506), *range(550, 556), 510, 512, 6906, 6929, 1204, 1211, 1254, 6910,
+                     1303, 1310, 1353, 6911,
+                     7016, 8005, 8006, 8011, 8016):
+            members = {}
+            for group, _, item in template["world_drop_groups"]["rows"]:
+                members.setdefault(group, []).append(item)
+            rate = sum(chance * (members.get(item, []).count(379021000) / 30 if slot < 2 else item == 379021000)
+                       for slot, item, chance in tables.get(drop, ()))
+            self.assertLessEqual(rate, 3, drop)
+
     def test_kecoon_kekuri_ring_migration_lowers_only_ordinary_kecoons(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
