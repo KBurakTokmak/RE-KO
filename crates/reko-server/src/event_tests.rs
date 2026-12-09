@@ -1999,3 +1999,203 @@ fn the_last_winner_is_stored_and_sent_after_the_position_on_entry_and_zone_chang
     assert_eq!(packet[..4], [0x27, 3, 1, 0]);
     assert_eq!(*packet.last().unwrap(), 2);
 }
+
+/// A lobby with a world and three static NPCs in `zone`: a Karus sundry paying
+/// NP (K_NPC `iLoyalty` 300), a Karus NPC with no NP, and an El Morad sundry.
+fn service_lobby(zone: u8) -> Option<crate::lobby::Lobby> {
+    let mut lobby = crate::social::tests::lobby();
+    let mut world = world_fixture(&lobby)?;
+    world.social = Some(lobby.social.clone());
+    {
+        let db = lobby.db.lock().unwrap();
+        crate::population::initialize(&db).unwrap();
+        db.execute_batch("CREATE TABLE IF NOT EXISTS world_reference_rules (table_name TEXT NOT NULL, rule_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(table_name,rule_id));").unwrap();
+        for (id, prototype, nation, kind) in [
+            (12100u16, 15001u16, 1u8, 21u8),
+            (12101, 15002, 1, 21),
+            (12102, 15003, 2, 21),
+        ] {
+            db.execute(
+                "INSERT INTO world_spawns VALUES (?1,'t',?1,0,0,?2,?3,100,'Sundries',?4,0,?5,50,100,0,0,0,3000,3000,3000,3000,20,20,10,10,10,10,10,10,5000,0,0,'')",
+                rusqlite::params![id, zone, prototype, kind, nation],
+            )
+            .unwrap();
+            let loyalty = if prototype == 15002 { 0 } else { 300 };
+            db.execute(
+                "INSERT INTO world_reference_rules VALUES('OBJECT_NPC',?1,?2)",
+                rusqlite::params![
+                    prototype,
+                    format!(
+                        r#"{{"iLoyalty":"{loyalty}","iExp":"100","iHpPoint":"800","sAc":"500"}}"#
+                    )
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let merchants = crate::population::load(&lobby.db.lock().unwrap(), &reko_common::game_dir());
+    lobby.merchants = merchants
+        .map(|rows| rows.into_iter().map(crate::shops::merchant).collect())
+        .unwrap_or_default();
+    lobby.monsters = Some(std::sync::Arc::new(world));
+    Some(lobby)
+}
+
+fn enter_zone(lobby: &crate::lobby::Lobby, name: &str, nation: u8, zone: u8) {
+    let mut player = crate::social::tests::player(lobby, name, nation, 80);
+    player.position.zone = zone;
+    crate::social::synchronize(lobby, name, &mut player);
+}
+
+fn hit_in(zone: u8) -> crate::monsters::Attack {
+    let mut attack = strike();
+    attack.position.zone = zone;
+    attack
+}
+
+#[test]
+fn war_arms_enemy_sundries_with_np_only_and_releases_them() {
+    let Some(lobby) = service_lobby(61) else {
+        return;
+    };
+    assert_eq!(lobby.merchants.len(), 3, "fixture merchants must load");
+    enter_zone(&lobby, "svck", 1, 61);
+    enter_zone(&lobby, "svce", 2, 61);
+    let world = lobby.monsters.clone().unwrap();
+    let count = crate::event_runtime::arm_service_npcs(&lobby, 61, EventTag::War, true).unwrap();
+    assert_eq!(count, 2, "the 0-NP NPC stays static");
+    let armed = world.armed_ids();
+    assert!(armed.contains(&12100) && armed.contains(&12102) && !armed.contains(&12101));
+    // K_NPC HP/armor with the war scaling: half HP, a fifth of armor.
+    assert_eq!(world.target_attributes(12100), (400, 100));
+    assert!(
+        world
+            .hit_owned(12100, hit_in(61), Some("svck"), || Ok(()))
+            .is_err(),
+        "same nation cannot damage"
+    );
+    assert!(
+        world
+            .hit_owned(12101, hit_in(61), Some("svce"), || Ok(()))
+            .is_err(),
+        "static NPCs are not combat entities"
+    );
+    assert!(
+        world
+            .hit_owned(12100, hit_in(61), Some("svce"), || Ok(()))
+            .unwrap()
+            .dead
+    );
+    // Kill credit pays the prototype's XP/NP later; the war count ignores it.
+    let credits = world.take_experience("svce");
+    assert_eq!(credits.len(), 1);
+    assert_eq!(credits[0].prototype, 15001);
+    assert!(credits[0].npc);
+    assert!(world.take_quest_kills("svce").is_empty());
+    // A keeper killed beside the service NPC still counts toward victory.
+    let mut keeper = spawn(12500, 2, 61);
+    keeper.prototype = 11041;
+    assert_eq!(world.arm(vec![keeper], EventTag::War, false).len(), 1);
+    world
+        .hit_owned(12500, hit_in(61), Some("svck"), || Ok(()))
+        .unwrap();
+    let mut c = controller();
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let Rule::War(rule) = c.schedule[2].rule.clone() else {
+        panic!("war rule");
+    };
+    c.start_war(Kind::Lunar, rule, 61, start).unwrap();
+    for death in world.take_event_deaths() {
+        c.war_npc_killed(death.nation, death.prototype, "svce", "", start);
+    }
+    assert_eq!(
+        c.war.as_ref().unwrap().killed,
+        [0, 1],
+        "only the keeper counts"
+    );
+    // It respawns with its imported timer while the war runs.
+    let (respawn, _) = world.respawn_and_position_for_test(12100);
+    assert!(respawn > 0 && respawn < u64::MAX);
+    world.tick(respawn + 1);
+    assert_eq!(world.target_attributes(12100), (400, 100));
+    assert!(
+        world
+            .hit_owned(12100, hit_in(61), Some("svce"), || Ok(()))
+            .is_ok()
+    );
+    assert_eq!(world.despawn_event(EventTag::War), 3);
+    assert!(world.armed_ids().is_empty());
+}
+
+#[test]
+fn invasion_arms_homeland_service_npcs_passively_and_releases_them() {
+    let Some(lobby) = service_lobby(1) else {
+        return;
+    };
+    assert_eq!(lobby.merchants.len(), 3, "fixture merchants must load");
+    enter_zone(&lobby, "invk", 1, 1);
+    enter_zone(&lobby, "inve", 2, 1);
+    let world = lobby.monsters.clone().unwrap();
+    // Not invaded: nothing is armed and enemies cannot touch static NPCs.
+    crate::event_runtime::invade_homeland(&lobby, 1, false);
+    assert!(world.armed_ids().is_empty());
+    crate::event_runtime::invade_homeland(&lobby, 2, true);
+    assert!(world.armed_ids().is_empty(), "only the invaded homeland");
+    world.set_guard_invaded(1, true);
+    crate::event_runtime::invade_homeland(&lobby, 1, true);
+    let armed = world.armed_ids();
+    assert!(armed.contains(&12100) && armed.contains(&12102) && !armed.contains(&12101));
+    // Unscaled K_NPC values; only the enemy nation can damage them.
+    assert_eq!(world.target_attributes(12100), (800, 500));
+    assert!(
+        world
+            .hit_owned(12100, hit_in(1), Some("invk"), || Ok(()))
+            .is_err()
+    );
+    // They never attack or move.
+    let (_, before) = world.respawn_and_position_for_test(12100);
+    let mut now = crate::skills::now_ms();
+    for _ in 0..40 {
+        now += 250;
+        assert!(world.tick(now).iter().all(|e| e.packet[0] != 0x08));
+    }
+    assert_eq!(world.respawn_and_position_for_test(12100).1, before);
+    assert!(
+        world
+            .hit_owned(12100, hit_in(1), Some("inve"), || Ok(()))
+            .unwrap()
+            .dead
+    );
+    assert_eq!(world.take_experience("inve").len(), 1);
+    // Entities of other tags or zones are not released with the invasion.
+    world.arm_guards(vec![spawn(12600, 1, 1)]);
+    world.arm_passive(vec![spawn(12601, 2, 2)], EventTag::Invasion);
+    // The end of the invasion returns them to static NPCs; the killed one is
+    // cleared and shown again.
+    let mut events = world.events.subscribe();
+    world.set_guard_invaded(1, false);
+    crate::event_runtime::invade_homeland(&lobby, 1, false);
+    let armed = world.armed_ids();
+    assert!(armed.contains(&12600) && armed.contains(&12601));
+    assert!(!armed.contains(&12100) && !armed.contains(&12102));
+    let mut packets = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        packets.push(e.packet);
+    }
+    let out = [&[0x0a, 2][..], &12100u16.to_le_bytes()].concat();
+    let at = packets
+        .iter()
+        .position(|p| *p == out)
+        .expect("corpse cleared");
+    assert_eq!(packets[at + 1][..4], [0x0a, 1, 0x44, 0x2f]);
+    assert_eq!(
+        packets.iter().filter(|p| p[..2] == [0x0a, 2]).count(),
+        1,
+        "living released NPCs need no packets"
+    );
+    assert!(
+        world
+            .hit_owned(12100, hit_in(1), Some("inve"), || Ok(()))
+            .is_err()
+    );
+}

@@ -501,6 +501,7 @@ fn invade(lobby: &Lobby, args: &[u8]) -> Vec<u8> {
         return b"Monster world unavailable.".to_vec();
     };
     world.set_guard_invaded(zone, on);
+    crate::event_runtime::invade_homeland(lobby, zone, on);
     format!(
         "Zone {zone} guards now {} enemy-nation players.",
         if on { "attack" } else { "ignore" }

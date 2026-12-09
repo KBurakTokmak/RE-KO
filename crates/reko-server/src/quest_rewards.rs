@@ -125,16 +125,32 @@ fn apply_monster(
         return Ok(None);
     }
     let mut db = lobby.db.lock().unwrap();
-    let data: Option<String> = db.query_row("SELECT data FROM world_reference_rules WHERE table_name='MONSTER_REWARD' AND rule_id=?1", [credit.prototype], |r| r.get(0)).optional()?;
-    let Some(data) = data else {
-        return Ok(None);
+    let reward = |table: &str| -> rusqlite::Result<Option<String>> {
+        db.query_row(
+            "SELECT data FROM world_reference_rules WHERE table_name=?1 AND rule_id=?2",
+            rusqlite::params![table, credit.prototype],
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    // Known 1453 server behavior: any NPC death pays the prototype's `iExp` and
+    // `iLoyalty`. NPC entities read the NPC table and monsters the monster
+    // table (60 ids exist in both); a prototype in only one table uses it. A
+    // missing value in an NPC row means 0.
+    let (monster, object) = (reward("MONSTER_REWARD")?, reward("OBJECT_NPC")?);
+    let (data, npc) = match (monster, object) {
+        (Some(_), Some(data)) if credit.npc => (data, true),
+        (Some(data), _) => (data, false),
+        (None, Some(data)) => (data, true),
+        (None, None) => return Ok(None),
     };
     let data: serde_json::Value = serde_json::from_str(&data)?;
     let value = |name: &str| -> anyhow::Result<u32> {
-        Ok(data[name]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing monster reward {name}"))?
-            .parse()?)
+        match data[name].as_str() {
+            Some(text) => Ok(text.trim().parse()?),
+            None if npc => Ok(0),
+            None => anyhow::bail!("missing monster reward {name}"),
+        }
     };
     let (xp, np) = amounts(credit, s.progress.level, value("iExp")?, value("iLoyalty")?);
     let rates = *lobby.rates.lock().unwrap();
@@ -485,6 +501,7 @@ mod tests {
             position: crate::movement::Position::default(),
             damage: 90,
             total_damage: 100,
+            npc: false,
         };
         assert_eq!(amounts(&c, 80, 1000, 100), (585, 54));
         c.party = None;
@@ -558,6 +575,7 @@ mod tests {
             position: s.position,
             damage: 32,
             total_damage: 32,
+            npc: false,
         };
         assert_eq!(amounts(&credit, 6, 593, 7), (593, 7));
         assert_eq!(amounts(&credit, 8, 593, 7), (475, 7));
@@ -611,6 +629,73 @@ mod tests {
         );
     }
     #[test]
+    fn npc_prototype_pays_its_k_npc_xp_and_np_split_by_damage_share() {
+        let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+            return;
+        };
+        s.progress.level = 60;
+        s.entered = true;
+        s.skills.hp = 1;
+        let credit = |damage| crate::monsters::ExperienceCredit {
+            party: None,
+            prototype: 15001,
+            level: 60,
+            position: s.position,
+            damage,
+            total_damage: 100,
+            npc: false,
+        };
+        // No reward row for the prototype in either table: nothing is paid.
+        assert!(
+            apply_monster(&lobby, "test", &s, &credit(30))
+                .unwrap()
+                .is_none()
+        );
+        {
+            let db = lobby.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO world_reference_rules VALUES('OBJECT_NPC',15001,?1)",
+                [r#"{"sSid":"15001","iExp":"1000","iLoyalty":"500"}"#],
+            )
+            .unwrap();
+            // An NPC row without reward fields pays nothing instead of failing.
+            db.execute(
+                "INSERT INTO world_reference_rules VALUES('OBJECT_NPC',15002,?1)",
+                [r#"{"sSid":"15002"}"#],
+            )
+            .unwrap();
+        }
+        let before = load(&lobby.db.lock().unwrap(), "test", s.character.slot).unwrap();
+        let next = apply_monster(&lobby, "test", &s, &credit(30))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.rewards.loyalty, before.loyalty + 150);
+        assert_eq!(next.rewards.experience, before.experience + 300);
+        let mut other = credit(70);
+        other.prototype = 15002;
+        assert!(apply_monster(&lobby, "test", &s, &other).unwrap().is_none());
+        // MONSTER_REWARD still wins over an NPC row with the same id.
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO world_reference_rules VALUES('MONSTER_REWARD',15001,?1)",
+                [r#"{"iExp":"0","iLoyalty":"10"}"#],
+            )
+            .unwrap();
+        let next = apply_monster(&lobby, "test", &s, &credit(100))
+            .unwrap()
+            .unwrap();
+        // The first kill was committed: its 150 NP plus the 10 NP row.
+        assert_eq!(next.rewards.loyalty, before.loyalty + 150 + 10);
+        // The same id in both tables: an NPC entity reads the NPC table.
+        let mut npc = credit(100);
+        npc.npc = true;
+        let again = apply_monster(&lobby, "test", &s, &npc).unwrap().unwrap();
+        assert_eq!(again.rewards.loyalty, before.loyalty + 150 + 10 + 500);
+    }
+    #[test]
     fn costume_experience_stacks_for_monsters_and_leaves_quest_rewards_unmodified() {
         let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
             return;
@@ -646,6 +731,7 @@ mod tests {
             position: s.position,
             damage: 10,
             total_damage: 10,
+            npc: false,
         };
         let next = apply_monster(&lobby, "test", &s, &credit).unwrap().unwrap();
         assert_eq!(next.rewards.experience, 10600);
@@ -738,6 +824,7 @@ mod tests {
                 position: s.position,
                 damage: 1,
                 total_damage: 1,
+                npc: false,
             }],
         );
         settle_offline(&lobby);

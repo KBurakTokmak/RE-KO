@@ -480,6 +480,7 @@ fn set_invasion(lobby: &Lobby, zone: u8, open: bool) {
     if let Some(world) = &lobby.monsters {
         world.set_guard_invaded(zone, open);
     }
+    invade_homeland(lobby, zone, open);
 }
 
 /// Native zone ability of Delos: siege type 1 (members of different clans are
@@ -862,6 +863,148 @@ pub(crate) fn queue_rewards(
     tx.commit()
 }
 
+/// Loads the stored spawn rows of static NPCs at their listed positions.
+/// Rows whose prototype is in `objectives` are flagged as objective monsters.
+fn spawn_rows(
+    lobby: &Lobby,
+    positions: &HashMap<u16, Position>,
+    objectives: &[u16],
+) -> anyhow::Result<Vec<crate::population::Spawn>> {
+    let db = lobby.db.lock().unwrap();
+    let mut q = db.prepare("SELECT id,prototype,appearance,name,kind,selling_group,nation,level,size,weapon1,weapon2,direction,hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r,respawn_ms,regen_type,move_type FROM world_spawns WHERE id=?1")?;
+    let mut spawns = Vec::new();
+    for (&id, &position) in positions {
+        let row = q.query_row([id], |r| {
+            Ok(crate::population::Spawn {
+                id: r.get(0)?,
+                monster: objectives.contains(&r.get::<_, u16>(1)?),
+                position,
+                prototype: r.get(1)?,
+                appearance: r.get(2)?,
+                name: r.get(3)?,
+                kind: r.get(4)?,
+                group: r.get(5)?,
+                nation: r.get(6)?,
+                level: r.get(7)?,
+                size: r.get(8)?,
+                weapons: [r.get(9)?, r.get(10)?],
+                direction: r.get(11)?,
+                bounds: [position.x, position.z, position.x, position.z],
+                hp: r.get(12)?,
+                armor: r.get(13)?,
+                resistance: [
+                    r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                    r.get(17)?,
+                    r.get(18)?,
+                    r.get(19)?,
+                ],
+                respawn_ms: r.get(20)?,
+                regen_type: r.get(21)?,
+                move_type: r.get(22)?,
+                route: None,
+            })
+        });
+        // Objects and hand-placed merchants have no spawn row and are skipped.
+        match row {
+            Ok(spawn) => spawns.push(spawn),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(spawns)
+}
+
+/// Known 1453 behavior: a non-monster NPC is hostile to the other nation, and
+/// its death pays the prototype's `iExp`/`iLoyalty`. Arms the static nation
+/// NPCs of `zone` whose K_NPC `iLoyalty` is above zero (sundries, inn hosts,
+/// smiths; not gates, levers, monuments or spies) as passive entities that only
+/// enemy-nation players can damage. They keep their respawn rule and revert to
+/// static NPCs when `tag` is despawned. `scaled` applies the war's guard
+/// scaling (half HP, a fifth of armor, half resistance). Returns the count.
+pub(crate) fn arm_service_npcs(
+    lobby: &Lobby,
+    zone: u8,
+    tag: EventTag,
+    scaled: bool,
+) -> anyhow::Result<usize> {
+    let world = lobby
+        .monsters
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("monster world unavailable"))?;
+    let armed = world.armed_ids();
+    let positions: HashMap<u16, Position> = lobby
+        .merchants
+        .iter()
+        .filter(|m| {
+            m.position.zone == zone
+                && m.kind != 11
+                && !WAR_NPCS.contains(&m.prototype)
+                && !MONUMENTS.contains(&m.prototype)
+                && !armed.contains(&m.id)
+        })
+        .map(|m| (m.id, m.position))
+        .collect();
+    let mut spawns = spawn_rows(lobby, &positions, &[])?;
+    {
+        let db = lobby.db.lock().unwrap();
+        let mut q = db.prepare(
+            "SELECT CAST(json_extract(data,'$.iLoyalty') AS INTEGER),CAST(json_extract(data,'$.iHpPoint') AS INTEGER),CAST(json_extract(data,'$.sAc') AS INTEGER) FROM world_reference_rules WHERE table_name='OBJECT_NPC' AND rule_id=?1",
+        )?;
+        let mut kept = Vec::new();
+        for mut s in spawns {
+            if !matches!(s.nation, 1 | 2) || s.kind == 11 {
+                continue;
+            }
+            let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = q
+                .query_row([s.prototype], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((loyalty, hp, armor)) = row else {
+                continue;
+            };
+            if loyalty.unwrap_or(0) <= 0 {
+                continue;
+            }
+            if let Some(hp) = hp.filter(|hp| *hp > 0) {
+                s.hp = hp.min(i64::from(u32::MAX)) as u32;
+            }
+            if let Some(armor) = armor.filter(|a| *a >= 0) {
+                s.armor = armor.min(i64::from(u16::MAX)) as u16;
+            }
+            if scaled {
+                s.hp = (s.hp / 2).max(1);
+                s.armor /= 5;
+                s.resistance.iter_mut().for_each(|r| *r /= 2);
+            }
+            s.monster = false;
+            kept.push(s);
+        }
+        spawns = kept;
+    }
+    let count = spawns.len();
+    world.arm_passive(spawns, tag);
+    Ok(count)
+}
+
+/// Arms or releases a homeland's service NPCs for an invasion.
+pub(crate) fn invade_homeland(lobby: &Lobby, zone: u8, invaded: bool) {
+    if !matches!(zone, 1 | 2) {
+        return;
+    }
+    let Some(world) = &lobby.monsters else {
+        return;
+    };
+    if invaded {
+        match arm_service_npcs(lobby, zone, EventTag::Invasion, false) {
+            Ok(armed) => tracing::info!(zone, armed, "homeland service NPCs armed"),
+            Err(error) => tracing::error!(zone, %error, "homeland NPC arming failed"),
+        }
+    } else {
+        world.despawn_zone(EventTag::Invasion, zone);
+    }
+}
+
 /// Builds the combat entities of the war zone from its static NPCs.
 fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
     let world = lobby
@@ -876,46 +1019,7 @@ fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
         .filter(|m| m.position.zone == zone && (wanted.contains(&m.prototype) || m.kind == 11))
         .map(|m| (m.id, m.position))
         .collect();
-    let mut spawns = Vec::new();
-    {
-        let db = lobby.db.lock().unwrap();
-        let mut q = db.prepare("SELECT id,prototype,appearance,name,kind,selling_group,nation,level,size,weapon1,weapon2,direction,hp,armor,fire_r,cold_r,lightning_r,magic_r,disease_r,poison_r,respawn_ms,regen_type,move_type FROM world_spawns WHERE id=?1")?;
-        for (&id, &position) in &positions {
-            let spawn = q.query_row([id], |r| {
-                Ok(crate::population::Spawn {
-                    id: r.get(0)?,
-                    monster: wanted.contains(&r.get::<_, u16>(1)?),
-                    position,
-                    prototype: r.get(1)?,
-                    appearance: r.get(2)?,
-                    name: r.get(3)?,
-                    kind: r.get(4)?,
-                    group: r.get(5)?,
-                    nation: r.get(6)?,
-                    level: r.get(7)?,
-                    size: r.get(8)?,
-                    weapons: [r.get(9)?, r.get(10)?],
-                    direction: r.get(11)?,
-                    bounds: [position.x, position.z, position.x, position.z],
-                    hp: r.get(12)?,
-                    armor: r.get(13)?,
-                    resistance: [
-                        r.get(14)?,
-                        r.get(15)?,
-                        r.get(16)?,
-                        r.get(17)?,
-                        r.get(18)?,
-                        r.get(19)?,
-                    ],
-                    respawn_ms: r.get(20)?,
-                    regen_type: r.get(21)?,
-                    move_type: r.get(22)?,
-                    route: None,
-                })
-            })?;
-            spawns.push(spawn);
-        }
-    }
+    let mut spawns = spawn_rows(lobby, &positions, wanted)?;
     {
         // Known 1453 battle scaling; keep existing monument/objective rules.
         for s in spawns.iter_mut().filter(|s| !monuments || s.kind == 11) {
@@ -931,10 +1035,16 @@ fn arm_war(lobby: &Lobby, c: &mut Controller, zone: u8) -> anyhow::Result<()> {
         .partition(|s| wanted.contains(&s.prototype));
     world.arm_guards(guards);
     let armed = world.arm(objectives, EventTag::War, monuments);
-    tracing::info!(zone, armed = armed.len(), "war entities armed");
     if monuments {
         c.set_monuments(&armed);
     }
+    // Service NPCs are optional: a failure never breaks war or monument setup.
+    let services =
+        arm_service_npcs(lobby, zone, EventTag::War, !monuments).unwrap_or_else(|error| {
+            tracing::error!(zone, %error, "war service NPC arming failed");
+            0
+        });
+    tracing::info!(zone, armed = armed.len(), services, "war entities armed");
     Ok(())
 }
 

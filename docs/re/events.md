@@ -77,6 +77,19 @@ players inside closed event zones are moved out on their next tick.
   only takes damage from clan members outside the owning clan. Kill credit
   falls back to the last attacker's nation and clan when the top damager has
   logged out; a monument is never left dead.
+- Known 1453 behavior: any NPC death pays the prototype's K_NPC `iExp` and
+  `iLoyalty` (NP) by damage share, so armed keepers, warders, guards and
+  towers pay it too (killed guards still drop no loot and give no quest credit).
+  NPC entities read the NPC table and monsters the monster table (a prototype
+  in only one table uses it). The Center Artifact (541) therefore pays its
+  5,000 NP by damage share when destroyed, as the original does for every NPC.
+  A non-monster NPC is hostile to the other nation, so where enemies can be
+  present the static nation NPCs with `iLoyalty` above 0 (sundries, inn hosts,
+  smiths; not gates, levers, monuments or spies) are armed as passive entities:
+  they never attack or move, only enemy-nation players damage them, they keep
+  their respawn rule, and they return to static NPCs when the event ends
+  (during a Lunar/Dark Lunar war in zones 61-64, and in a homeland while it is
+  invaded).
 - Friendly skills follow the same hostility: no cross-nation buffs or heals in
   war zones or an invaded homeland, and none across clans in a siege battle.
 
@@ -117,6 +130,17 @@ Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). S
   nothing. The Lunar War then opens the loser's homeland: winners may enter by
   clicking a nearby Victory Gate (NPC type 53), homeland PvP and guards turn hostile (`set_guard_invaded`)
   until the war closes. The Dark Lunar War closes on its result.
+- The zone's static nation NPCs with K_NPC NP above 0 (sundries, inn hosts,
+  smiths) are armed too, with K_NPC HP/armor. Zones 61-63 apply the guard
+  scaling to them; in zone 64 the guards are scaled but these services are not.
+  They are passive, damageable by the enemy nation only, and never count toward
+  the three keeper/warder kills. They respawn with their imported rule, so zone
+  63 rows (regen type 1) stay dead for the war and zone 62 rows take about 4.4
+  hours. A homeland invaded by the Lunar War winners (or `op invade 1|2 on`)
+  arms its own NP-paying nation NPCs (captains, clerks, priests, class
+  masters, election/king NPCs, the Lunar Gate Sentinel, "of the Key" NPCs and
+  the services above) the same way, unscaled, until the invasion ends; an NPC
+  killed meanwhile reappears as the static NPC on release.
 - Close at 120 min (notice 133); 60 s later all war zones and invaders clear.
 
 Captains, result display and keepers (known 1453 server behavior, checked

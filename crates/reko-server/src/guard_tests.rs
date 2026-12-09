@@ -428,7 +428,7 @@ fn guard_strikes_revalidate_so_a_concurrent_kill_finalises_once() {
 }
 
 #[test]
-fn enemy_players_kill_guards_only_where_guards_attack_players_without_rewards() {
+fn enemy_players_kill_guards_only_where_guards_attack_players_for_xp_and_np_without_loot() {
     let Some((mut world, db)) = fixture() else {
         return;
     };
@@ -503,7 +503,10 @@ fn enemy_players_kill_guards_only_where_guards_attack_players_without_rewards() 
         .hit_owned(GUARD, lethal(ardream), Some("Raider"), || Ok(()))
         .unwrap();
     assert!(hit.dead);
-    assert!(world.take_experience("Raider").is_empty());
+    // XP/NP credit from the prototype (resolved later), but no quest credit.
+    let credits = world.take_experience("Raider");
+    assert_eq!(credits.len(), 1);
+    assert_eq!(credits[0].prototype, 21020);
     assert!(world.take_quest_kills("Raider").is_empty());
     let mut died = false;
     while let Ok(e) = events.try_recv() {

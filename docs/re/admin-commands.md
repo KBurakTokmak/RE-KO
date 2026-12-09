@@ -19,7 +19,7 @@ the same text is sent as ordinary chat. Details and evidence are in
 | `op unban` | `op unban <name\|@account>` | Lift an account ban |
 | `op bans` | `op bans [page]` | Active bans, five per page, with time left, operator and reason |
 | `op rate` | `op rate [exp\|np\|coin\|all <1-10>]` | Show or persist the server-wide multipliers for monster experience, monster national points and Noah pickups (default 1x; decimals such as 1.5 allowed) |
-| `op invade` | `op invade <zone> on\|off` | Make a zone's guards and towers attack enemy-nation players |
+| `op invade` | `op invade <zone> on\|off` | Make a zone's guards and towers attack enemy-nation players; for homelands 1 and 2 it also arms that nation's NP-paying NPCs (passive, enemy-damageable) until `off` |
 | `op weather` | `op weather clear\|rain\|snow <0-100>` | Set world weather until the next hour |
 | `op event list` | `op event list` | Configured event schedule rows |
 | `op event status` | `op event status` | Running events: phase, stage, scores, owner |

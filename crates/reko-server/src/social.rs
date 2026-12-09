@@ -1126,6 +1126,7 @@ impl Hub {
                         position,
                         damage: amount,
                         total_damage,
+                        npc: false,
                     },
                 ));
             }
@@ -1149,6 +1150,7 @@ impl Hub {
                             position,
                             damage: amount.min(u64::from(u32::MAX)) as u32,
                             total_damage,
+                            npc: false,
                         },
                     ));
                 }

@@ -27,6 +27,9 @@ pub(crate) struct ExperienceCredit {
     pub position: Position,
     pub damage: u32,
     pub total_damage: u64,
+    /// The dead entity is an NPC (armed static NPC or non-monster spawn): its
+    /// reward comes from the NPC table, not the monster table.
+    pub npc: bool,
 }
 
 /// Owner of an event-managed world entity.
@@ -34,6 +37,8 @@ pub(crate) struct ExperienceCredit {
 pub(crate) enum EventTag {
     Temple,
     War,
+    /// Homeland service NPCs armed while the homeland is invaded.
+    Invasion,
     Siege,
     Bdw,
 }
@@ -1849,6 +1854,12 @@ impl World {
         self.arm_entities(spawns, EventTag::War, false, Role::Guard);
     }
 
+    /// Arms passive nation NPCs (never attack or move; they keep their
+    /// respawn rule) under `tag`; only enemy-nation players can damage them.
+    pub(crate) fn arm_passive(&self, spawns: Vec<crate::population::Spawn>, tag: EventTag) {
+        self.arm_entities(spawns, tag, false, Role::Guard);
+    }
+
     fn arm_entities(
         &self,
         spawns: Vec<crate::population::Spawn>,
@@ -1886,20 +1897,29 @@ impl World {
     /// Removes every entity of an event. Temporary entities leave client view;
     /// armed static NPCs revert to their static entries.
     pub(crate) fn despawn_event(&self, tag: EventTag) -> usize {
-        self.despawn_matching(tag, None)
+        self.despawn_matching(tag, None, None)
     }
 
     /// Removes one Border Defence War room's entities of an event.
     pub(crate) fn despawn_room(&self, tag: EventTag, room: u16) -> usize {
-        self.despawn_matching(tag, Some(room))
+        self.despawn_matching(tag, Some(room), None)
     }
 
-    fn despawn_matching(&self, tag: EventTag, room: Option<u16>) -> usize {
+    /// Removes the entities of an event standing in one zone.
+    pub(crate) fn despawn_zone(&self, tag: EventTag, zone: u8) -> usize {
+        self.despawn_matching(tag, None, Some(zone))
+    }
+
+    fn despawn_matching(&self, tag: EventTag, room: Option<u16>, zone: Option<u8>) -> usize {
         let mut inner = self.inner.lock().unwrap();
         let ids: Vec<u16> = inner
             .mobs
             .values()
-            .filter(|m| m.event.tag == Some(tag) && room.is_none_or(|r| m.event.room == r))
+            .filter(|m| {
+                m.event.tag == Some(tag)
+                    && room.is_none_or(|r| m.event.room == r)
+                    && zone.is_none_or(|z| m.position.zone == z)
+            })
             .map(|m| m.id)
             .collect();
         let mut events = Vec::new();
@@ -1917,16 +1937,27 @@ impl World {
                     zone: mob.position.zone,
                     packet: out,
                 });
+            } else if mob.hp == 0 {
+                // A static NPC killed while armed stays a corpse on clients:
+                // clear it and show the restored static NPC.
+                let mut out = vec![0x0a, 2];
+                out.extend(id.to_le_bytes());
+                for packet in [out, mob.spawn()] {
+                    events.push(Event {
+                        personal_hp: Vec::new(),
+                        zone: mob.position.zone,
+                        packet,
+                    });
+                }
             }
         }
         drop(ai);
         drop(armed);
         // Deaths not yet reported belong to the despawned run (a death in the
         // same tick as the run's end is dropped with it).
-        self.event_deaths
-            .lock()
-            .unwrap()
-            .retain(|death| death.tag != tag || room.is_some() && !ids.contains(&death.id));
+        self.event_deaths.lock().unwrap().retain(|death| {
+            death.tag != tag || (room.is_some() || zone.is_some()) && !ids.contains(&death.id)
+        });
         self.recount(&inner);
         drop(inner);
         for event in events {
@@ -2095,6 +2126,11 @@ impl World {
                 packet.copy_from_slice(&personal);
             }
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn respawn_and_position_for_test(&self, id: u16) -> (u64, Position) {
+        let inner = self.inner.lock().unwrap();
+        (inner.mobs[&id].respawn, inner.mobs[&id].position)
     }
     #[cfg(test)]
     pub(crate) fn set_dead_for_test(&self, id: u16) {
@@ -2618,11 +2654,13 @@ impl World {
             packet,
         };
         let mut events = vec![event(crate::social::death_packet(mob.id).to_vec())];
-        // A killed guard or tower grants no XP, NP, loot or quest credit.
-        if mob.role == Role::Guard {
+        // A killed guard, tower or armed service NPC pays XP and NP from its
+        // prototype (damage-share credit), but no loot or quest credit.
+        let guard = mob.role == Role::Guard;
+        self.quest_death(mob, now, !guard);
+        if guard {
             return events;
         }
-        self.quest_death(mob, now);
         events.extend(mob.gate_out().map(event));
         events.extend(self.drop(mob).map(event));
         events
@@ -2692,12 +2730,16 @@ impl World {
         }
         events
     }
-    fn quest_death(&self, mob: &Mob, now: u64) {
+    /// Queues damage-share XP/NP credit and, when `quests`, quest kills.
+    fn quest_death(&self, mob: &Mob, now: u64, quests: bool) {
         self.suppression.lock().unwrap().death(mob.id, now);
         if mob.guarded {
             // Guard-damaged kills grant no XP, NP or quest credit to anyone.
             return;
         }
+        let npc = mob.role == Role::Guard
+            || mob.definition.as_ref().is_some_and(|d| !d.monster)
+            || (mob.event.tag.is_some() && !mob.event.summoned);
         if let (Some(hub), Some(definition)) = (&self.social, &mob.definition) {
             let hub = hub.lock().unwrap();
             let (credits, kills) = hub.death(
@@ -2707,13 +2749,16 @@ impl World {
                 &mob.damage_by,
             );
             let mut pending = self.experience.lock().unwrap();
-            for (owner, credit) in credits {
+            for (owner, mut credit) in credits {
+                credit.npc = npc;
                 pending.entry(owner).or_default().push(credit);
             }
             drop(pending);
-            let mut pending = self.quest_kills.lock().unwrap();
-            for owner in kills {
-                pending.entry(owner).or_default().push(definition.prototype);
+            if quests {
+                let mut pending = self.quest_kills.lock().unwrap();
+                for owner in kills {
+                    pending.entry(owner).or_default().push(definition.prototype);
+                }
             }
             return;
         }
@@ -2732,14 +2777,17 @@ impl World {
                             position: mob.position,
                             damage,
                             total_damage,
+                            npc,
                         });
                 }
             }
         }
-        if let (Some(definition), Some((owner, _))) = (
-            mob.definition.as_ref(),
-            mob.damage_by.iter().max_by_key(|(_, damage)| *damage),
-        ) {
+        if quests
+            && let (Some(definition), Some((owner, _))) = (
+                mob.definition.as_ref(),
+                mob.damage_by.iter().max_by_key(|(_, damage)| *damage),
+            )
+        {
             self.quest_kills
                 .lock()
                 .unwrap()
