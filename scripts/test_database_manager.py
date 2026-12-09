@@ -650,7 +650,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_monster_loot_is_registered_after_accessory_recipes_and_fresh_save_applies_it(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-2:], ['035-accessory-recipes', '036-monster-loot'])
+        self.assertEqual(names[-3:-1], ['035-accessory-recipes', '036-monster-loot'])
         db = self.loot_db()
         db.execute("CREATE TABLE reko_content_migrations(revision TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
         with patch.object(manager, 'MIGRATIONS', ((manager.REVISION, lambda d, t: None), ('036-monster-loot', manager.monster_loot))):
@@ -742,6 +742,25 @@ class DatabaseTests(unittest.TestCase):
                 schema(path)
         with patch.object(manager.subprocess, "run", side_effect=initialize):
             return super().run(result)
+
+    def test_war_service_respawn_updates_only_service_rows_and_is_idempotent(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_spawns(id INTEGER PRIMARY KEY,monster INTEGER,zone INTEGER,prototype INTEGER,respawn_ms INTEGER,regen_type INTEGER)")
+        rows = [(1, 0, 63, 12000, 600000, 1), (2, 0, 61, 22120, 600000, 0), (3, 0, 64, 16097, 360000, 0),
+                (4, 0, 62, 12120, 16000000, 0),
+                (5, 0, 63, 12001, 600000, 1),      # other prototype (keeper/guard) untouched
+                (6, 0, 21, 12000, 600000, 0),      # outside the war zones untouched
+                (7, 1, 63, 12000, 600000, 1)]      # monster row untouched
+        db.executemany("INSERT INTO world_spawns VALUES(?,?,?,?,?,?)", rows)
+        for _ in range(2):
+            manager.war_service_respawn(db, None)
+        got = db.execute("SELECT id,respawn_ms,regen_type FROM world_spawns ORDER BY id").fetchall()
+        self.assertEqual(got, [(1, 16000000, 0), (2, 16000000, 0), (3, 16000000, 0), (4, 16000000, 0),
+                               (5, 600000, 1), (6, 600000, 0), (7, 600000, 1)])
+
+    def test_war_service_respawn_is_registered_last(self):
+        self.assertEqual([r for r, _ in self.shipped][-2:], ['036-monster-loot', '037-war-service-respawn'])
 
 
 if __name__ == "__main__":

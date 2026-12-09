@@ -715,6 +715,22 @@ def monster_loot(db, template):
                        [(table["id"], slot, item, chance) for slot, item, chance in table["after"]])
 
 
+# Passive enemy service NPCs of the war zones (inn hosts, sundries, zone 64 services); owner
+# requirement: all of them respawn after 4.4 hours (the zone 62 value), see docs/re/events.md.
+WAR_SERVICE_ZONES = (61, 62, 63, 64)
+WAR_SERVICE_PROTOTYPES = (12000, 12120, 22000, 22120, 13003, 13005, 13007, 16096, 16097)
+WAR_SERVICE_RESPAWN_MS = 16000000
+
+
+def war_service_respawn(db, template):
+    """War-zone service NPCs respawn after 4.4 hours; zone 63 rows no longer stay dead."""
+    zones = ",".join("?" * len(WAR_SERVICE_ZONES))
+    protos = ",".join("?" * len(WAR_SERVICE_PROTOTYPES))
+    db.execute(f"UPDATE world_spawns SET respawn_ms=?, regen_type=0 WHERE monster=0 AND zone IN ({zones}) "
+               f"AND prototype IN ({protos})",
+               (WAR_SERVICE_RESPAWN_MS, *WAR_SERVICE_ZONES, *WAR_SERVICE_PROTOTYPES))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -739,7 +755,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('032-sundries-shop-items', sundries_shop_items),
               ('033-orc-talisman-drop', orc_talisman_drop),
               ('034-clan-marks', clan_marks), ('035-accessory-recipes', accessory_recipes),
-              ('036-monster-loot', monster_loot))
+              ('036-monster-loot', monster_loot),
+              ('037-war-service-respawn', war_service_respawn))
 
 
 def migrate_content(db, template=None):

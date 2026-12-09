@@ -134,9 +134,10 @@ Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). S
   smiths) are armed too, with K_NPC HP/armor. Zones 61-63 apply the guard
   scaling to them; in zone 64 the guards are scaled but these services are not.
   They are passive, damageable by the enemy nation only, and never count toward
-  the three keeper/warder kills. They respawn with their imported rule, so zone
-  63 rows (regen type 1) stay dead for the war and zone 62 rows take about 4.4
-  hours. A homeland invaded by the Lunar War winners (or `op invade 1|2 on`)
+  the three keeper/warder kills. By owner requirement (migration
+  `037-war-service-respawn`) all of them in zones 61-64 respawn after 4.4 hours
+  (16,000,000 ms, the zone 62 value; zone 63 no longer stays dead). A homeland
+  invaded by the Lunar War winners (or `op invade 1|2 on`)
   arms its own NP-paying nation NPCs (captains, clerks, priests, class
   masters, election/king NPCs, the Lunar Gate Sentinel, "of the Key" NPCs and
   the services above) the same way, unscaled, until the invasion ends; an NPC
