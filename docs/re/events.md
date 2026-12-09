@@ -41,7 +41,12 @@ players inside closed event zones are moved out on their next tick.
   without a running temple and Delos during the siege countdown go to Moradon;
   war zones without their war, the losing nation in a war zone, uninvited
   enemies in a homeland and the war lockout zones go to the nation castle.
-  Administrators are exempt. Dead players move after respawning.
+  Administrators are exempt from this standing policy. Dead players move after respawning.
+- Temple end (cleared, failed) and `op event stop temple` also emit a one-time
+  `Action::KickZone` for zone 55 (known 1453 `KickOutZoneUsers`): every entered
+  player there, administrators included, is marked in `Shared::kicks` and moved
+  to Moradon by their next session tick (a dead player keeps the mark until
+  respawn). Other zones and events keep the admin exemption.
 - Login (`Gates::login_exit`, known 1453 behavior): a character saved in the
   temple always starts in its homeland; one saved in a war zone does too unless
   that war is open to it (level window, nation cap, not the loser). Other closed

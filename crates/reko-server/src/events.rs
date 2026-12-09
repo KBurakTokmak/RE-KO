@@ -309,6 +309,12 @@ pub(crate) enum Action {
     },
     SpawnWave(Wave),
     Despawn(EventTag),
+    /// Known 1453 `KickOutZoneUsers`: every entered player in the zone leaves
+    /// on their next tick, administrators included (one-time, unlike the
+    /// standing `Gates::exit` policy, which exempts them).
+    KickZone {
+        zone: u8,
+    },
     /// Queue rewards for living players in a zone.
     RewardZone {
         zone: u8,
@@ -958,6 +964,7 @@ impl Controller {
             self.temple = Some(temple);
         } else {
             self.push(Action::Despawn(EventTag::Temple));
+            self.push(Action::KickZone { zone: TEMPLE_ZONE });
         }
     }
 
@@ -1384,6 +1391,7 @@ impl Controller {
             Kind::Temple => {
                 self.temple = None;
                 self.push(Action::Despawn(EventTag::Temple));
+                self.push(Action::KickZone { zone: TEMPLE_ZONE });
             }
             Kind::Lunar | Kind::DarkLunar => {
                 if let Some(zone) = self.invasion() {

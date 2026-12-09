@@ -44,6 +44,9 @@ pub(crate) struct Shared {
     /// Event repositioning per lowercase name, applied by the session tick
     /// while the player is still in that zone.
     moves: HashMap<String, Position>,
+    /// Lowercase names marked by a one-time zone kick (known 1453
+    /// `KickOutZoneUsers`, administrators included), consumed by the session tick.
+    pub(crate) kicks: HashSet<String>,
     /// Border Defence War room per lowercase name; the session tick moves a
     /// newly assigned player into zone 84 and out again once released.
     pub bdw_rooms: HashMap<String, u16>,
@@ -324,6 +327,10 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
                 }
                 Ok(())
             }
+            Action::KickZone { zone } => {
+                kick_zone(lobby, zone);
+                Ok(())
+            }
             Action::RewardZone {
                 zone,
                 items,
@@ -483,6 +490,19 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
             tracing::error!(?action, %error, "event action failed");
         }
     }
+}
+
+/// Marks every entered player in `zone` (administrators too) for a one-time
+/// move out; the session tick consumes the mark.
+fn kick_zone(lobby: &Lobby, zone: u8) {
+    let mut hub = lobby.social.lock().unwrap();
+    let names: Vec<String> = hub
+        .players
+        .values()
+        .filter(|p| p.s.entered && p.s.position.zone == zone)
+        .map(|p| p.s.character.name.to_ascii_lowercase())
+        .collect();
+    hub.events.kicks.extend(names);
 }
 
 fn set_invasion(lobby: &Lobby, zone: u8, open: bool) {
@@ -1330,6 +1350,12 @@ pub(crate) fn session_tick(
         // Zone 84 is only for players of a running Border Defence War room.
         if s.position.zone == events::BDW_ZONE && !s.is_admin && assigned.is_none() {
             exit = Some(Exit::Home);
+        }
+        // A one-time temple kick also moves administrators. The mark is spent
+        // here (a dead player keeps it until respawn); outside the temple it
+        // is just dropped.
+        if hub.events.kicks.remove(&name) && s.position.zone == events::TEMPLE_ZONE {
+            exit = Some(Exit::Moradon);
         }
         let moved = hub
             .events

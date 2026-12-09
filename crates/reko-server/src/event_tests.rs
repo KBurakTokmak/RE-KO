@@ -264,6 +264,75 @@ fn temple_signup_waves_clear_and_chest_follow_1453_timing() {
     assert_eq!(c.gates().exit(TEMPLE_ZONE, 2, true), None, "admins stay");
 }
 
+/// Applies `actions` and ticks an administrator standing in `zone`; true when
+/// the session moved out of the zone.
+fn admin_moved_by(actions: Vec<Action>, zone: u8, name: &str) -> bool {
+    let lobby = crate::social::tests::lobby();
+    town_starts(&lobby);
+    let mut s = crate::social::tests::player(&lobby, name, 1, 70);
+    s.is_admin = true;
+    s.skills.hp = 100;
+    s.position = crate::movement::Position {
+        zone,
+        x: 1500,
+        z: 1500,
+        y: 0,
+    };
+    crate::social::synchronize(&lobby, name, &mut s);
+    // The standing policy leaves administrators alone.
+    assert!(
+        crate::event_runtime::session_tick(&lobby, name, &mut s)
+            .unwrap()
+            .is_empty()
+    );
+    let mut c = controller();
+    crate::event_runtime::apply(&lobby, &mut c, actions);
+    let packets = crate::event_runtime::session_tick(&lobby, name, &mut s).unwrap();
+    if packets.is_empty() {
+        return false;
+    }
+    assert_eq!(packets[0][..3], [0x27, 3, 21], "to Moradon");
+    // The kick is one-time: nothing marked remains.
+    assert!(lobby.social.lock().unwrap().events.kicks.is_empty());
+    true
+}
+
+#[test]
+fn temple_end_and_stop_move_administrators_out_but_only_from_the_temple() {
+    let start = at(Weekday::Mon, 23, 30, 0);
+    // Failed run (killers never finish): the kick comes with the despawn.
+    let mut c = controller();
+    c.tick(start - Duration::seconds(1));
+    c.tick(start);
+    c.set_temple_alive(3);
+    let failed = run(&mut c, start, start + Duration::seconds(3230));
+    assert!(failed.contains(&Action::KickZone { zone: TEMPLE_ZONE }));
+    assert!(admin_moved_by(failed.clone(), TEMPLE_ZONE, "failedadmin"));
+    assert!(!admin_moved_by(failed, 21, "moradonadmin"));
+    // Cleared run.
+    let mut c = controller();
+    let start = at(Weekday::Mon, 22, 15, 0);
+    c.tick(start - Duration::seconds(1));
+    c.tick(start);
+    c.set_temple_alive(5);
+    let last = start + Duration::seconds(375 + 45 * 55);
+    run(&mut c, start, last + Duration::seconds(60));
+    c.set_temple_alive(0);
+    let end = last + Duration::seconds(60);
+    let cleared = run(&mut c, end, end + Duration::seconds(32));
+    assert!(cleared.contains(&Action::Despawn(EventTag::Temple)));
+    assert!(admin_moved_by(cleared, TEMPLE_ZONE, "clearedadmin"));
+    // Operator stop.
+    let mut c = controller();
+    let now = at(Weekday::Mon, 10, 0, 0);
+    c.command("start temple 70", now);
+    c.take_actions();
+    c.command("stop temple", now);
+    let stop = c.take_actions();
+    assert!(stop.contains(&Action::KickZone { zone: TEMPLE_ZONE }));
+    assert!(admin_moved_by(stop, TEMPLE_ZONE, "stopadmin"));
+}
+
 #[test]
 fn uncleared_temple_fails_without_chests_and_clears_the_zone() {
     let mut c = controller();
