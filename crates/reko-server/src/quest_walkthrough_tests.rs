@@ -1535,3 +1535,312 @@ async fn rothen_forges_the_lost_room_key_and_sends_the_party_inside() {
         Some((31, 9400, 1860))
     );
 }
+
+impl Harness {
+    /// Replies to the open dialog with the menu slot bound to `event` and the
+    /// reward selection the native client appends after the script file name.
+    async fn choose_reward(&mut self, event: i32, selection: u8) -> anyhow::Result<()> {
+        let context = self
+            .s
+            .npc_dialog
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no dialog"))?;
+        let index = context
+            .choices
+            .iter()
+            .position(|c| *c == event)
+            .ok_or_else(|| anyhow::anyhow!("menu lacks event {event}: {:?}", context.choices))?;
+        let mut p = vec![0x55, index as u8, context.file.len() as u8];
+        p.extend(context.file.as_bytes());
+        p.push(selection);
+        self.send(&p).await;
+        Ok(())
+    }
+}
+
+/// The level-70 "<selfname>" weapon quest (flag 441 El Morad / 440 Karus): the
+/// script passes its dialog id to `CountMonsterQuestSub`, so the kill counters
+/// stored under the quest flag must still be found.
+#[tokio::test]
+async fn level_70_selfname_weapon_quest_pays_the_selected_class_weapon_once() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    // (nation, flag, kill targets, per base class (job, reward exchange, weapons))
+    let nations: [(u16, u16, [u16; 4], [u32; 4]); 2] = [
+        (1, 440, [7018, 7019, 7022, 7021], [493, 494, 495, 496]),
+        (2, 441, [7025, 7029, 7027, 7028], [497, 498, 499, 500]),
+    ];
+    let weapons: [&[u32]; 4] = [
+        &[910120350, 910121300, 910126544],
+        &[910119300, 910122350],
+        &[910123355, 910124351],
+        &[910125324, 910126544],
+    ];
+    for (nation, flag, targets, exchanges) in nations {
+        for job in 1..=4u16 {
+            let rewards = weapons[usize::from(job) - 1];
+            // Master classes and novices (stage 5..12) share the base class branch.
+            for novice in [false, true] {
+                for (selected, &weapon) in rewards.iter().enumerate() {
+                    let class = class_for(nation, job, novice);
+                    h.prepare(class, 70);
+                    let exchange = exchanges[usize::from(job) - 1];
+                    let (kind, _, listed) = exchange_row(&h.db(), exchange);
+                    assert_eq!(kind, 12);
+                    assert_eq!(
+                        listed.iter().map(|r| r.0).collect::<Vec<_>>(),
+                        rewards,
+                        "class {class} exchange {exchange}"
+                    );
+                    let catalog = h.lobby.combat.as_ref().unwrap();
+                    let (_, extension) = catalog
+                        .item(weapon)
+                        .unwrap_or_else(|| panic!("client catalog lacks item {weapon}"));
+                    assert!(
+                        extension.is_some(),
+                        "client catalog lacks the extension of item {weapon}"
+                    );
+
+                    let (offer, entry) = h.entry(flag).unwrap_or_else(|| {
+                        panic!("class {class}: no offer for quest {flag} at level 70")
+                    });
+                    assert_eq!(h.state(flag), 0);
+                    h.go_to(offer.npc).unwrap();
+                    h.quest(3, entry.id).await;
+                    assert!(
+                        h.s.npc_dialog
+                            .as_ref()
+                            .is_some_and(|c| c.choices.contains(&ACCEPT)),
+                        "class {class}: list entry {} did not open the offer",
+                        entry.id
+                    );
+                    h.quest(6, entry.id).await;
+                    assert_eq!(h.state(flag), 1, "class {class}: accept failed");
+
+                    // Talking before any kill must not turn the quest in.
+                    h.quest(3, entry.id).await;
+                    assert!(
+                        !h.s.npc_dialog
+                            .as_ref()
+                            .is_some_and(|c| c.choices.contains(&TURN_IN)),
+                        "class {class}: reward offered without kills"
+                    );
+                    for target in targets {
+                        crate::quests::kill(&h.db(), "test", 0, target).unwrap();
+                    }
+                    assert_eq!(
+                        crate::quests::counts(&h.db(), "test", 0, flag).unwrap(),
+                        [1, 1, 1, 1]
+                    );
+
+                    h.go_to(offer.npc).unwrap();
+                    h.quest(3, entry.id).await;
+                    h.choose_reward(TURN_IN, selected as u8)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("class {class}: reward menu missing after kills: {e}")
+                        });
+                    assert_eq!(h.state(flag), 2, "class {class}: quest not completed");
+                    for &other in rewards {
+                        let expected = u32::from(other == weapon);
+                        assert_eq!(
+                            h.count(other),
+                            expected,
+                            "class {class} choice {selected}: item {other}"
+                        );
+                    }
+                    let bag = starter::inventory(&h.db(), "test", 0).unwrap();
+                    assert_eq!(bag.iter().filter(|i| i.id != 0).count(), 1);
+
+                    // Neither a replayed confirmation nor a new talk pays again.
+                    let _ = h.choose_reward(TURN_IN, selected as u8).await;
+                    h.go_to(offer.npc).unwrap();
+                    h.quest(3, entry.id).await;
+                    let _ = h.choose_reward(TURN_IN, selected as u8).await;
+                    h.quest(6, entry.id).await;
+                    assert_eq!(h.state(flag), 2, "class {class}: quest repeated");
+                    assert_eq!(
+                        starter::inventory(&h.db(), "test", 0)
+                            .unwrap()
+                            .iter()
+                            .filter(|i| i.id != 0)
+                            .count(),
+                        1,
+                        "class {class}: weapon paid twice"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn level_70_selfname_quest_monsters_spawn_in_the_nation_zones() {
+    let path = std::path::Path::new("../../reko.db");
+    if !path.exists() {
+        unavailable::<()>("../../reko.db is absent");
+        return;
+    }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    for (zone, targets) in [
+        (11u16, [7018u16, 7019, 7021, 7022]),
+        (12, [7025, 7027, 7028, 7029]),
+    ] {
+        for target in targets {
+            let spawned: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM world_spawns WHERE prototype=?1 AND zone=?2 AND monster=1)",
+                    params![target, zone],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                spawned,
+                "quest monster {target} does not spawn in zone {zone}"
+            );
+        }
+    }
+}
+
+/// With no talk text on its helpers the quest falls back to the reference Lua
+/// script, which passes its dialog id (339/338) to `CountMonsterQuestSub`
+/// instead of the quest flag: the counters must still resolve.
+#[tokio::test]
+async fn level_70_selfname_reference_script_counts_kills_under_the_quest_flag() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    for (nation, flag, targets, weapon) in [
+        (1u16, 440u16, [7018u16, 7019, 7022, 7021], 910120350u32),
+        (2, 441, [7025, 7029, 7027, 7028], 910120350),
+    ] {
+        {
+            let db = h.db();
+            db.execute(
+                "UPDATE world_reference_rules SET data=json_set(data,'$.nEventTalkIndex','0') WHERE table_name='QUEST_HELPER' AND json_extract(data,'$.sEventDataIndex')=?1",
+                [flag.to_string()],
+            )
+            .unwrap();
+            let all = helpers(&db).unwrap();
+            drop(db);
+            h.all = all;
+        }
+        h.prepare(class_for(nation, 1, false), 70);
+        let offer = h
+            .all
+            .iter()
+            .find(|x| x.flag == flag && x.status == 0 && offerable(x, &h.s))
+            .unwrap()
+            .clone();
+        assert!(
+            database_quest_script(
+                &h.all,
+                &Context {
+                    helper: offer.id,
+                    ..Context::default()
+                }
+            )
+            .is_none(),
+            "the reference script must own this quest"
+        );
+        let active = h
+            .all
+            .iter()
+            .find(|x| {
+                x.flag == flag
+                    && x.status == 1
+                    && x.class == offer.class
+                    && x.nation == offer.nation
+            })
+            .unwrap()
+            .clone();
+        h.go_to(offer.npc).unwrap();
+        h.quest(3, offer.id).await;
+        h.choose(633).await.unwrap();
+        assert_eq!(h.state(flag), 1, "script accept failed");
+        h.quest(3, active.id).await;
+        assert!(
+            h.s.npc_dialog
+                .as_ref()
+                .is_some_and(|c| !c.choices.contains(&637)),
+            "reward offered without kills"
+        );
+        for target in targets {
+            crate::quests::kill(&h.db(), "test", 0, target).unwrap();
+        }
+        h.go_to(offer.npc).unwrap();
+        h.quest(3, active.id).await;
+        h.choose_reward(637, 0).await.unwrap();
+        assert_eq!(h.state(flag), 2);
+        assert_eq!(h.count(weapon), 1);
+    }
+}
+
+/// Class skill-scroll quests (data-built from the 1453 tables): each must walk
+/// from the native list to its single scroll, for both nations.
+#[tokio::test]
+async fn class_skill_scroll_quests_pay_their_scroll_in_both_nations() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    // (job, El Morad flag, Karus flag, scroll)
+    let scrolls: [(u16, u16, u16, u32); 6] = [
+        (3, 119, 219, 379069000), // mage 53 Spell of Thorn
+        (3, 122, 222, 379070000), // mage 56 Spell of Impact
+        (3, 115, 215, 379065000), // mage 61 Absolute Power
+        (1, 310, 310, 379063000), // warrior 61 Scream
+        (2, 313, 313, 379064000), // rogue 61 Magic Shield
+        (4, 307, 307, 379066000), // priest 61 Judgment
+    ];
+    for (job, elmorad, karus, scroll) in scrolls {
+        for (nation, flag) in [(2u16, elmorad), (1, karus)] {
+            for novice in [false, true] {
+                h.prepare(class_for(nation, job, novice), 70);
+                {
+                    let catalog = h.lobby.combat.as_ref().unwrap();
+                    let (_, extension) = catalog
+                        .item(scroll)
+                        .unwrap_or_else(|| panic!("client catalog lacks scroll {scroll}"));
+                    assert!(extension.is_some(), "scroll {scroll} lacks its extension");
+                }
+                let state = h
+                    .walk(flag, 2)
+                    .await
+                    .unwrap_or_else(|e| panic!("flag {flag} nation {nation}: {e}"));
+                let repeatable = REPEATABLE_QUESTS.contains(&flag);
+                assert_eq!(
+                    state,
+                    if repeatable { 4 } else { 2 },
+                    "flag {flag} nation {nation}"
+                );
+                assert_eq!(h.count(scroll), 1, "flag {flag} nation {nation} scroll");
+                if !repeatable {
+                    // Completed scroll quests cannot be walked again.
+                    assert!(h.walk(flag, 2).await.is_err(), "flag {flag} repeated");
+                    assert_eq!(h.count(scroll), 1);
+                }
+            }
+        }
+    }
+}
+
+/// 70-level class skill quests (flags 51-54) unlock the master skills: the
+/// quest ends completed after the three scrolls are handed over.
+#[tokio::test]
+async fn level_70_class_skill_quests_complete_with_their_scrolls() {
+    let Some(mut h) = harness().await else {
+        return;
+    };
+    for (job, flag) in [(1u16, 51u16), (2, 52), (3, 53), (4, 54)] {
+        for nation in [2u16, 1] {
+            h.prepare(class_for(nation, job, false), 70);
+            let state = h
+                .walk(flag, 2)
+                .await
+                .unwrap_or_else(|e| panic!("flag {flag} nation {nation}: {e}"));
+            assert_eq!(state, 2, "flag {flag} nation {nation}");
+            assert_eq!(h.state(flag), 2);
+        }
+    }
+}

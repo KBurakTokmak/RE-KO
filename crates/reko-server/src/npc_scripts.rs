@@ -1366,6 +1366,9 @@ fn execute(
             state.borrow_mut().packets.push(p);
             Ok(())
         });
+        // Cosmetic effect on the player; scripts call it right after the reward
+        // and an unbound global would refuse the whole turn-in.
+        function!("ShowEffect", |_, _: Variadic<i64>| Ok(()));
         function!("ShowMap", |_, a: Variadic<i64>| {
             let mut p = vec![0x64, 11];
             p.extend((*a.get(1).unwrap_or(&0) as u32).to_le_bytes());
@@ -1408,7 +1411,14 @@ fn execute(
         });
         function!("CountMonsterQuestSub", |_, a: Variadic<i64>| {
             let st=state.borrow();
-            let flag=if a.len()>=3 {*a.get(1).unwrap_or(&0) as u16} else {all.iter().find(|h|h.id==st.context.helper).map_or(0,|h|h.flag)};
+            // Scripts often pass the dialog/save id instead of the quest flag; kill
+            // counters live under the helper flag that has a QUEST_MONSTER row.
+            let helper_flag=all.iter().find(|h|h.id==st.context.helper).map_or(0,|h|h.flag);
+            let flag=if a.len()>=3 {
+                let explicit=*a.get(1).unwrap_or(&0);
+                let kill_quest=u16::try_from(explicit).is_ok_and(|f|tx.query_row("SELECT EXISTS(SELECT 1 FROM world_reference_rules WHERE table_name='QUEST_MONSTER' AND rule_id=?1)",[f],|r|r.get::<_,bool>(0)).unwrap_or(false));
+                if kill_quest {explicit as u16} else {helper_flag}
+            } else {helper_flag};
             let group=if a.len()>=3 {*a.get(2).unwrap_or(&0) as u16} else {(*a.get(1).unwrap_or(&0) as u16).saturating_sub(32000)};
             if !(1..=4).contains(&group) {return Ok(0);}
             let counts=crate::quests::counts(&tx,account,s.character.slot,flag).map_err(mlua::Error::external)?;

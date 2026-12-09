@@ -366,7 +366,9 @@ same NPC and flag helper for the saved state: offer (0/4), active (1/3) or done
 - **Reference script typos:** Helena and Murka check exchange 162, absent from
   the imported rules, before running Water of Favors; it is read as 403 (1453 helper 4136).
   The El Morad spy saves Karus helper 4191 after the quest-63 scroll; it is read
-  as 4197, the El Morad 63 ready state.
+  as 4197, the El Morad 63 ready state. Many scripts pass their dialog id to
+  `CountMonsterQuestSub(UID, id, group)`; an id without a `QUEST_MONSTER` row reads
+  the running helper's quest flag instead. `ShowEffect` is a cosmetic no-op.
 - **Holy water (400, 410-412):** level-30+ priests brew at Helena (El Morad) or
   Murka (Karus). Healing points 30/40/50/60 unlock Water of life/love/grace/favors
   (90/180/360/720 HP). Every potion consumes one Holy water plus the matching
