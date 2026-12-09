@@ -731,6 +731,28 @@ def war_service_respawn(db, template):
                (WAR_SERVICE_RESPAWN_MS, *WAR_SERVICE_ZONES, *WAR_SERVICE_PROTOTYPES))
 
 
+# Owner requirement (known 1453 TempleEventFinish): every Border Defence War winner gets
+# 500 NP. The per-bracket 250 / 300 / 400 NP of migration 016 would override the rule
+# value, so shipped bracket values move to 500 too; edited rows are kept.
+BDW_WINNER_NP = 500
+
+
+def bdw_winner_np(db, template):
+    """BDW winners get 500 NP (rule row only while still 0, brackets only at shipped values)."""
+    def patch(table, key, old, new):
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name=? AND rule_id=?", (table, key)).fetchone()
+        if row is None:
+            return
+        data = json.loads(row[0])
+        if data.get("win_np") == old:
+            data["win_np"] = new
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name=? AND rule_id=?",
+                       (json.dumps(data, sort_keys=True), table, key))
+    patch('BDW_RULE', 1, 0, BDW_WINNER_NP)
+    for key, shipped in BDW_WIN_NP.items():
+        patch('BDW_BRACKET', key, shipped, BDW_WINNER_NP)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -756,7 +778,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('033-orc-talisman-drop', orc_talisman_drop),
               ('034-clan-marks', clan_marks), ('035-accessory-recipes', accessory_recipes),
               ('036-monster-loot', monster_loot),
-              ('037-war-service-respawn', war_service_respawn))
+              ('037-war-service-respawn', war_service_respawn),
+              ('038-bdw-winner-np', bdw_winner_np))
 
 
 def migrate_content(db, template=None):

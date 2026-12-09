@@ -348,11 +348,19 @@ amount, capped at its maximum; enemies and other rooms cannot heal it.
 - Result: room notices with the score, native `WIZ_EVENT` finish (`0x5F 0A`) for
   a decided room, and after 20 s everyone returns home. Rewards (owner decision,
   queued like other event rewards, only for players still in the room at the
-  end): each winner gets one Red Treasure Chest (379154000) and the bracket's NP
-  (250 / 300 / 400); losers and both sides of a draw get 75 NP; leavers and
-  disconnects get nothing. A room where a side never arrived (for example a
-  client that failed to load the map) is cancelled with no winner and no
-  rewards; a stop pays nothing.
+  end): each winner gets one Red Treasure Chest (379154000) and 500 NP (known
+  1453 `TempleEventFinish`; migration `038-bdw-winner-np` moves `win_np` of the
+  rule and of the brackets still at 250 / 300 / 400 to 500, edited rows kept).
+  A draw pays both sides the winner reward like 1453; losers get 75 NP; leavers
+  and disconnects get nothing. 1453 also gives winners a Certificate of Victory
+  (900017000, owner: no use) and every participant a Border Security Scroll
+  (900055000, losers get only it); neither item exists in the original client
+  item tables (nor the 1453 ITEM table) and nothing consumes them, so they are
+  not given. The 47-level "Border Security Scroll" quest of the supplementary
+  21510_Hwargo.lua checks item 900143000, also absent from the client, with
+  exchange 222, absent from the client exchange table. A room where a side never
+  arrived (for example a client that failed to load the map) is cancelled with
+  no winner and no rewards; a stop pays nothing.
 
 ## Pending
 
