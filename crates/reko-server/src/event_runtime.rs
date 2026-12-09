@@ -303,6 +303,16 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
                 send_where(lobby, &packet, |_| true);
                 Ok(())
             }
+            Action::AnnounceTo { zone, nation, text } => {
+                let packet = crate::operator_chat::announcement(&latin(&text));
+                send_where(lobby, &packet, |s| scoped(s, zone, nation));
+                Ok(())
+            }
+            Action::AnnounceLog { zone, text } => {
+                let packet = crate::operator_chat::announcement_log(&latin(&text));
+                send_where(lobby, &packet, |s| scoped(s, zone, None));
+                Ok(())
+            }
             Action::Notice { zone, nation, text } => {
                 notice(lobby, zone, nation, &text);
                 Ok(())
@@ -581,14 +591,15 @@ pub(crate) fn notice(lobby: &Lobby, zone: Option<u8>, nation: Option<u8>, text: 
     let ids: Vec<u16> = hub
         .players
         .iter()
-        .filter(|(_, p)| {
-            p.s.entered
-                && zone.is_none_or(|z| p.s.position.zone == z)
-                && nation.is_none_or(|n| p.s.character.nation() == n)
-        })
+        .filter(|(_, p)| p.s.entered && scoped(&p.s, zone, nation))
         .map(|(&id, _)| id)
         .collect();
     hub.send_many(&ids, &packet);
+}
+
+/// Zone and nation filter shared by the scoped announcements.
+fn scoped(s: &Session, zone: Option<u8>, nation: Option<u8>) -> bool {
+    zone.is_none_or(|z| s.position.zone == z) && nation.is_none_or(|n| s.character.nation() == n)
 }
 
 fn latin(text: &str) -> Vec<u8> {

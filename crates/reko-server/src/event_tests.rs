@@ -65,7 +65,10 @@ fn texts(actions: &[Action]) -> Vec<String> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Notice { text, .. } | Action::Announce(text) => Some(text.clone()),
+            Action::Notice { text, .. }
+            | Action::Announce(text)
+            | Action::AnnounceTo { text, .. }
+            | Action::AnnounceLog { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -634,7 +637,7 @@ fn siege_countdown_battle_artifact_owner_and_end() {
     assert_eq!(
         texts(&actions)
             .iter()
-            .filter(|t| t.contains("minutes remaining until the Castle Siege"))
+            .filter(|t| t.contains("minutes remaining in the Castle Siege"))
             .count(),
         4,
         "10, 3, 2 and 1 minutes"
@@ -653,20 +656,26 @@ fn siege_countdown_battle_artifact_owner_and_end() {
     c.artifact_destroyed(9, "Winners", captured);
     let actions = c.take_actions();
     assert!(actions.contains(&Action::CastleOwner { clan: 9 }));
-    assert!(
-        texts(&actions)
-            .iter()
-            .any(|t| t == "Winners clan has destroyed the Center Artifact.")
+    assert_eq!(
+        announcements(
+            &actions,
+            "The base of the Knights Winners has been destroyed."
+        ),
+        vec![(None, None)]
     );
+    assert!(announcements(&actions, "Center Artifact").is_empty());
     let actions = run(
         &mut c,
         start + Duration::seconds(600),
         start + Duration::seconds(4200),
     );
-    assert!(
-        texts(&actions)
-            .iter()
-            .any(|t| t == "The Knights Winners is victorious")
+    assert_eq!(
+        announcements(&actions, "The Castle Siege War has ended!").len(),
+        1
+    );
+    assert_eq!(
+        announcements(&actions, "The Knights Winners is victorious"),
+        vec![(None, None)]
     );
     assert!(actions.contains(&Action::Despawn(EventTag::Siege)));
     assert_eq!(c.castle_owner, Some((9, "Winners".into())));
@@ -2198,4 +2207,153 @@ fn invasion_arms_homeland_service_npcs_passively_and_releases_them() {
             .hit_owned(12100, hit_in(1), Some("inve"), || Ok(()))
             .is_err()
     );
+}
+
+/// Scope of every announcement containing `text` (so duplicates show up).
+fn announcements(actions: &[Action], text: &str) -> Vec<(Option<u8>, Option<u8>)> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Announce(t) if t.contains(text) => Some((None, None)),
+            Action::AnnounceTo {
+                zone,
+                nation,
+                text: t,
+            } if t.contains(text) => Some((*zone, *nation)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn position(actions: &[Action], text: &str) -> usize {
+    actions
+        .iter()
+        .position(|a| match a {
+            Action::Announce(t) | Action::AnnounceTo { text: t, .. } => t.contains(text),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("{text} not announced"))
+}
+
+fn logged(actions: &[Action], text: &str) -> Vec<Option<u8>> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::AnnounceLog { zone, text: t } if t.contains(text) => Some(*zone),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn temple_notices_are_top_screen_announcements_with_1453_scope() {
+    let everyone = vec![(None, None)];
+    let zone = vec![(Some(TEMPLE_ZONE), None)];
+    let mut c = controller();
+    let start = at(Weekday::Mon, 22, 15, 0);
+    c.tick(start - Duration::seconds(1));
+    let mut actions = c.tick(start);
+    actions.extend(run(&mut c, start, start + Duration::seconds(300)));
+    c.set_temple_alive(0);
+    let end = start + Duration::seconds(375 + 45 * 56 + 5);
+    actions.extend(run(&mut c, start + Duration::seconds(300), end));
+    assert_eq!(
+        announcements(&actions, "gate to the Forgotten Temple"),
+        everyone
+    );
+    assert_eq!(announcements(&actions, "Monsters are appearing"), zone);
+    assert_eq!(announcements(&actions, "eliminated all the monsters"), zone);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Notice { .. })));
+
+    // A failed run closes with notice 202 to everyone, once.
+    let mut c = controller();
+    c.tick(start - Duration::seconds(1));
+    c.tick(start);
+    c.set_temple_alive(5);
+    let actions = run(&mut c, start, start + Duration::seconds(3000 + 31));
+    assert_eq!(
+        announcements(&actions, "Forgotten Temple is now over"),
+        everyone
+    );
+    assert!(announcements(&actions, "eliminated all the monsters").is_empty());
+}
+
+#[test]
+fn war_notices_follow_1453_chat_type_and_nation_scope() {
+    let mut c = controller();
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let rule = match &c.schedule[2].rule {
+        Rule::War(r) => r.clone(),
+        _ => unreachable!(),
+    };
+    c.start_war(Kind::Lunar, rule, 61, start).unwrap();
+    let actions = c.take_actions();
+    assert_eq!(
+        announcements(&actions, "Lunar Gate is open"),
+        vec![(None, None)]
+    );
+    for (nation, prototype) in [(2, 11042), (2, 11047), (2, 11041)] {
+        c.war_npc_killed(nation, prototype, "Kar", "Clan", start);
+    }
+    let actions = c.take_actions();
+    // Keeper kills: announcement plus a wrapped chat-log copy, once, everywhere.
+    assert_eq!(
+        announcements(&actions, "gatekeeper is [Clan][Kar]"),
+        vec![(None, None)]
+    );
+    assert_eq!(logged(&actions, "gatekeeper"), vec![None]);
+    // Winner text only to the winner, loser text only to the loser, both
+    // before the kill text (the 1453 result runs first).
+    assert_eq!(
+        announcements(&actions, "Karus is victorious"),
+        vec![(None, Some(1))]
+    );
+    assert!(announcements(&actions, "Karus have lost").is_empty());
+    assert_eq!(
+        announcements(&actions, "El Morad have lost"),
+        vec![(None, Some(2))]
+    );
+    let kill = position(&actions, "gatekeeper");
+    assert!(position(&actions, "Karus is victorious") < kill);
+    assert!(position(&actions, "El Morad have lost") < kill);
+    // The invasion lines are RE-KO additions: plain chat notices.
+    assert!(announcements(&actions, "can invade").is_empty());
+    assert!(texts(&actions).iter().any(|t| t.contains("can invade")));
+    // The banish text after the close is always the 132 one.
+    let banish = "enemy's territory will be teleported";
+    assert!(announcements(&actions, banish).is_empty());
+    let end = run(&mut c, start, start + Duration::seconds(7200 + 21));
+    assert_eq!(announcements(&end, banish), vec![(None, None)]);
+    assert!(announcements(&end, "defeated nation").is_empty());
+}
+
+#[test]
+fn nereid_status_is_announced_and_logged_to_zone_64() {
+    let mut c = controller();
+    let start = at(Weekday::Fri, 20, 0, 0);
+    let rule = match &c.schedule[2].rule {
+        Rule::War(r) => r.clone(),
+        _ => unreachable!(),
+    };
+    c.start_war(Kind::Lunar, rule, 64, start).unwrap();
+    c.take_actions();
+    let actions = run(&mut c, start, start + Duration::seconds(151));
+    assert_eq!(announcements(&actions, "Points"), vec![(None, None)]);
+    assert_eq!(logged(&actions, "Points"), vec![Some(64)]);
+}
+
+#[test]
+fn siege_notices_are_announcements() {
+    let mut c = controller();
+    let rule = match &c.schedule[4].rule {
+        Rule::Siege(r) => r.clone(),
+        _ => unreachable!(),
+    };
+    let start = at(Weekday::Sun, 19, 50, 0);
+    c.start_siege(rule, start).unwrap();
+    let actions = c.take_actions();
+    let text = "There are 10 minutes remaining in the Castle Siege War.";
+    assert_eq!(announcements(&actions, text), vec![(None, None)]);
+    assert!(announcements(&actions, "about to begin").is_empty());
+    assert!(!actions.iter().any(|a| matches!(a, Action::Notice { .. })));
 }

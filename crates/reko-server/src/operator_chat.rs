@@ -13,10 +13,20 @@ pub(crate) fn notice(text: &[u8]) -> Vec<u8> {
 /// Known 1453 server behavior wraps the text as `#### NOTICE : %s ####`
 /// (`IDP_ANNOUNCEMENT`) for event announcements and GM announcements.
 pub(crate) fn announcement(text: &[u8]) -> Vec<u8> {
+    chat::packet(8, 0, u16::MAX, "", &wrapped(text))
+}
+
+/// The wrapped announcement text as a type-7 chat-log line: the 1453 server
+/// sends it beside some type-8 announcements (war keeper kills, Nereid status).
+pub(crate) fn announcement_log(text: &[u8]) -> Vec<u8> {
+    chat::packet(7, 0, u16::MAX, "", &wrapped(text))
+}
+
+fn wrapped(text: &[u8]) -> Vec<u8> {
     let mut message = b"#### NOTICE : ".to_vec();
     message.extend_from_slice(&text[..text.len().min(220)]);
     message.extend_from_slice(b" ####");
-    chat::packet(8, 0, u16::MAX, "", &message)
+    message
 }
 
 pub(crate) fn is_muted(hub: &mut Hub, account: &str) -> bool {

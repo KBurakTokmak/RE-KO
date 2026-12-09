@@ -289,6 +289,18 @@ pub(crate) enum Action {
     /// Server-wide announcement shown at the top of every player's screen
     /// (1453 `Announcement`, chat type 8).
     Announce(String),
+    /// `Announcement` limited to a zone and/or nation (1453 `Send_All` filters).
+    AnnounceTo {
+        zone: Option<u8>,
+        nation: Option<u8>,
+        text: String,
+    },
+    /// The same text as a wrapped type-7 chat-log line for a zone (or everyone),
+    /// as the 1453 server sends beside some type-8 announcements.
+    AnnounceLog {
+        zone: Option<u8>,
+        text: String,
+    },
     /// Native notice to everyone, a zone and/or a nation.
     Notice {
         zone: Option<u8>,
@@ -400,6 +412,19 @@ pub(crate) enum Action {
 
 fn announce(text: impl Into<String>) -> Action {
     Action::Announce(text.into())
+}
+
+/// Known 1453 siege time notice (`IDS_SIEGE_WAR_TIME_NOTICE`).
+fn siege_time_text(minutes: i64) -> String {
+    format!("There are {minutes} minutes remaining in the Castle Siege War.")
+}
+
+fn announce_to(zone: Option<u8>, nation: Option<u8>, text: impl Into<String>) -> Action {
+    Action::AnnounceTo {
+        zone,
+        nation,
+        text: text.into(),
+    }
 }
 
 /// Server-wide announcements before a scheduled start (owner rule).
@@ -871,7 +896,7 @@ impl Controller {
             next_summon: now + Duration::seconds(TEMPLE_FIRST_WAVE_S),
             phase: TemplePhase::Signup,
         });
-        self.push(notice("The gate to the Forgotten Temple is now open."));
+        self.push(announce("The gate to the Forgotten Temple is now open."));
         Ok(())
     }
 
@@ -885,7 +910,11 @@ impl Controller {
             TemplePhase::Signup => {
                 if elapsed >= TEMPLE_SIGNUP_S {
                     temple.phase = TemplePhase::Waves;
-                    self.push(notice("The Monsters are appearing, Get ready!!!"));
+                    self.push(announce_to(
+                        Some(TEMPLE_ZONE),
+                        None,
+                        "The Monsters are appearing, Get ready!!!",
+                    ));
                 }
             }
             TemplePhase::Waves => {
@@ -896,11 +925,11 @@ impl Controller {
                 }
                 let summoned = temple.next >= temple.waves.len() && now >= temple.next_summon;
                 if summoned && self.temple_alive == 0 {
-                    self.push(Action::Notice {
-                        zone: Some(TEMPLE_ZONE),
-                        nation: None,
-                        text: "You have eliminated all the monsters in the temple. You've received the treasure chest.".into(),
-                    });
+                    self.push(announce_to(
+                        Some(TEMPLE_ZONE),
+                        None,
+                        "You have eliminated all the monsters in the temple. You've received the treasure chest.",
+                    ));
                     self.push(Action::RewardZone {
                         zone: TEMPLE_ZONE,
                         items: vec![(temple.rule.chest, 1)],
@@ -919,7 +948,7 @@ impl Controller {
             TemplePhase::Cleared { end } => keep = now < end,
             TemplePhase::Failed { notice: at, end } => {
                 if at.is_some_and(|t| now >= t) {
-                    self.push(notice("Forgotten Temple is now over. Users remaining in the Forgotten Temple zone will be Teleported out."));
+                    self.push(announce("Forgotten Temple is now over. Users remaining in the Forgotten Temple zone will be Teleported out."));
                     temple.phase = TemplePhase::Failed { notice: None, end };
                 }
                 keep = now < end;
@@ -965,7 +994,7 @@ impl Controller {
         };
         war.next_status = now + war.status_interval();
         self.war = Some(war);
-        self.push(notice(if kind == Kind::DarkLunar {
+        self.push(announce(if kind == Kind::DarkLunar {
             "Dark Lunar Gate is now open. The war has begun."
         } else {
             "Lunar Gate is open. War has commenced."
@@ -1029,10 +1058,12 @@ impl Controller {
         };
         war.killed[usize::from(npc_nation - 1)] += 1;
         let decisive = war.killed[usize::from(npc_nation - 1)] >= 3;
-        self.push(notice(text));
+        // Known 1453 behavior: the result texts precede the kill text.
         if decisive {
             self.war_result(3 - npc_nation, now, true, Some(killer.to_string()));
         }
+        self.push(announce(text.clone()));
+        self.push(Action::AnnounceLog { zone: None, text });
     }
 
     /// A Nereid monument changed hands in zone 64.
@@ -1083,19 +1114,16 @@ impl Controller {
         let [karus_dead, elmorad_dead] = war.deaths;
         let (kind, rule) = (war.kind, war.rule.clone());
         let loser = 3 - winner;
-        self.push(notice(if winner == 1 {
+        self.push(announce_to(None, Some(winner), if winner == 1 {
             format!("Karus is victorious. They killed {elmorad_dead} warriors and lost {karus_dead} warriors")
         } else {
             format!("El Morad is victorious. They killed {karus_dead} warriors and lost {elmorad_dead} warriors")
         }));
-        self.push(notice(if loser == 1 {
+        self.push(announce_to(None, Some(loser), if loser == 1 {
             format!("Karus have lost the war. They killed [{elmorad_dead}] warriors and lost [{karus_dead}] warriors")
         } else {
             format!("El Morad have lost the war. They killed [{karus_dead}] warriors and lost [{elmorad_dead}] warriors")
         }));
-        self.push(notice(
-            "The users of the defeated nation in Lunar Valley will be teleported back to their native country.",
-        ));
         let items: Vec<_> = [(NOAH, rule.victory_noah), (EXPERIENCE, rule.victory_exp)]
             .into_iter()
             .filter(|(_, n)| *n > 0)
@@ -1113,6 +1141,7 @@ impl Controller {
         if kind == Kind::DarkLunar {
             self.close_war(now);
         } else if rule.invasion {
+            // RE-KO additions (the 1453 server has no announcement for them).
             self.push(notice(
                 "The victorious nation can invade the opposite nation.",
             ));
@@ -1139,7 +1168,7 @@ impl Controller {
             Some(now + Duration::seconds(20)),
             now + Duration::seconds(BANISH_S),
         ));
-        self.push(notice("Lunar Gate is closing."));
+        self.push(announce("Lunar Gate is closing."));
     }
 
     fn decide(war: &War) -> Option<u8> {
@@ -1159,7 +1188,11 @@ impl Controller {
         if let Some((banish_notice, end)) = war.closing {
             if banish_notice.is_some_and(|t| now >= t) {
                 war.closing = Some((None, end));
-                self.push(notice("Users in the Lunar Valley and the enemy's territory will be teleported back to their own Nations."));
+                // Known 1453 behavior: the battle zone is reset before the banish
+                // text, so it is always the "enemy territory" one (132).
+                self.push(announce(
+                    "Users in the Lunar Valley and the enemy's territory will be teleported back to their own Nations.",
+                ));
             }
             if now >= end {
                 if let Some(zone) = self.invasion() {
@@ -1211,6 +1244,7 @@ impl Controller {
         if now >= war.next_status {
             war.next_status = now + war.status_interval();
             let [karus_dead, elmorad_dead] = war.deaths;
+            let zone64_status = war.zone == 64 && war.winner.is_none();
             let text = match war.winner {
                 None if war.zone == 64 => format!(
                     "Karus : {} Points, El Morad {} Points, Number of Dead Karus Users : {karus_dead}, Number of Dead El Morad Users : {elmorad_dead}",
@@ -1222,7 +1256,13 @@ impl Controller {
                 Some(1) => "El Morad is being invaded.".into(),
                 Some(_) => "Karus is being invaded.".into(),
             };
-            self.push(notice(text));
+            if zone64_status {
+                self.push(Action::AnnounceLog {
+                    zone: Some(64),
+                    text: text.clone(),
+                });
+            }
+            self.push(announce(text));
         }
         if elapsed >= self.war.as_ref().unwrap().rule.duration_s {
             self.close_war(now);
@@ -1243,14 +1283,10 @@ impl Controller {
             battle: false,
             respawn_at: None,
         });
-        self.push(notice(
-            "Castle Siege War is about to begin. The designated Knights should enter the Castle Siege War zone.",
-        ));
+        // Known 1453 behavior: the opening announces only the countdown text.
         let minutes = rule.countdown_s / 60;
         if minutes > 0 {
-            self.push(notice(format!(
-                "There are {minutes} minutes remaining until the Castle Siege War. Knights should enter the CSW now."
-            )));
+            self.push(announce(siege_time_text(minutes)));
         }
         Ok(())
     }
@@ -1266,9 +1302,8 @@ impl Controller {
         siege.respawn_at = Some(now + Duration::seconds(ARTIFACT_RESPAWN_S));
         self.castle_owner = Some((clan, name.to_owned()));
         self.push(Action::CastleOwner { clan });
-        self.push(notice("Center Artifact has been destroyed"));
-        self.push(notice(format!(
-            "{name} clan has destroyed the Center Artifact."
+        self.push(announce(format!(
+            "The base of the Knights {name} has been destroyed."
         )));
         self.push(Action::DelosReposition { owner: clan });
     }
@@ -1286,14 +1321,12 @@ impl Controller {
                     && now < siege.battle_at
                 {
                     siege.warned.push(minutes);
-                    pending.push(notice(format!(
-                        "There are {minutes} minutes remaining until the Castle Siege War. Knights should enter the CSW now."
-                    )));
+                    pending.push(announce(siege_time_text(minutes)));
                 }
             }
             if now >= siege.battle_at {
                 siege.battle = true;
-                pending.push(notice("The Castle Siege War has begun!"));
+                pending.push(announce("The Castle Siege War has begun!"));
                 pending.push(Action::DelosAbility { battle: true });
                 pending.push(Action::SpawnArtifact {
                     owner: owner.as_ref().map_or(0, |(id, _)| *id),
@@ -1309,9 +1342,9 @@ impl Controller {
             }
         } else {
             self.siege = None;
-            pending.push(notice("The Castle Siege War has ended!"));
+            pending.push(announce("The Castle Siege War has ended!"));
             if let Some((_, name)) = owner {
-                pending.push(notice(format!("The Knights {name} is victorious")));
+                pending.push(announce(format!("The Knights {name} is victorious")));
             }
             pending.push(Action::Despawn(EventTag::Siege));
             pending.push(Action::DelosAbility { battle: false });
@@ -1359,13 +1392,13 @@ impl Controller {
                 self.war = None;
                 self.push(Action::Despawn(EventTag::War));
                 self.push(Action::ClearCaptains);
-                self.push(notice("Lunar Gate is closing."));
+                self.push(announce("Lunar Gate is closing."));
             }
             Kind::Siege => {
                 self.siege = None;
                 self.push(Action::Despawn(EventTag::Siege));
                 self.push(Action::DelosAbility { battle: false });
-                self.push(notice("The Castle Siege War has ended!"));
+                self.push(announce("The Castle Siege War has ended!"));
             }
             Kind::Bdw => self.stop_bdw(),
         }

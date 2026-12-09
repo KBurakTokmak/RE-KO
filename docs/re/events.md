@@ -55,10 +55,17 @@ players inside closed event zones are moved out on their next tick.
 - A character who died in the temple and relogs starts in its homeland still
   dead and respawns there. If a login relocation fails it is logged and the
   normal eviction still runs after entry.
-- Notices are native type-7 server notices with the 1453 resource texts.
-  Pre-start announcements, Border Defence War sign-up opening and its reminder,
-  and `op announce` are server announcements (`WIZ_CHAT` type 8, see
-  [protocol](protocol.md)) drawn at the top of the screen.
+- Event notices use the 1453 resource texts and chat type. Known 1453 behavior
+  sends the temple, war, siege and pre-start texts as announcements (`WIZ_CHAT`
+  type 8, wrapped, see [protocol](protocol.md)) drawn at the top of the screen,
+  scoped like the original: temple "monsters appearing" and victory only to zone
+  55, the war winner text only to the winner nation and the loser text only to the
+  loser nation. War keeper kills and the zone 64 status line also go to the chat
+  log as wrapped type 7. Plain type-7 lines remain for what the original sends
+  that way (Nereid monument capture, scoped to zone and nation) and for RE-KO additions (operator feedback, the war invasion lines, Border Defence War room and sign-up results).
+  The siege end sends only 172 and, when a clan owns the castle, 186 (RE-KO; 1453 sends it with an empty name otherwise), with no 20 s banish text yet. The original sends no countdown packet for the temple or siege; the Nereid
+  zone (64) and Border Defence War get native timers (the zone 64 timer is not
+  sent yet).
 - Rewards are written to `character_event_rewards` in one transaction, then
   delivered by the player's own session tick (items, Noah, XP, NP). If the bag
   is full or too heavy the reward stays queued in the save, the player is told,
@@ -142,7 +149,7 @@ Lunar War, Bifrost 31, Colony Zone 71/73 and zone 75, as known 1453 behavior). S
   masters, election/king NPCs, the Lunar Gate Sentinel, "of the Key" NPCs and
   the services above) the same way, unscaled, until the invasion ends; an NPC
   killed meanwhile reappears as the static NPC on release.
-- Close at 120 min (notice 133); 60 s later all war zones and invaders clear.
+- Close at 120 min (notice 133), then the banish notice (132) 20 s later; 60 s after the close all war zones and invaders clear. The invasion lines at the result ("can invade", "is being invaded") are RE-KO additions sent as plain chat lines.
 
 Captains, result display and keepers (known 1453 server behavior, checked
 against the native client dispatch):
@@ -214,13 +221,13 @@ levers are loaded; only the chief of the owning clan may pull them during the
 battle, and they return to their table state when the siege ends or stops. The
 three "Safety Zone" gates (type 52) are static.
 
-Countdown 10 min (from 19:50) with notices at 10/3/2/1 min while Delos is
+Countdown 10 min (from 19:50) with the 1453 time announcement (177) at 10/3/2/1 min while Delos is
 closed. The battle runs 20:00-21:00 (owner decision): the Center Artifact (541)
 is placed on its original Delos object position, players of different clans are
 hostile in Delos, and Delos sends zone ability hostility 3 (siege type 1: other
 clans hostile) instead of 6 (siege disabled) until the battle ends or stops.
 The clan whose member destroys the artifact becomes the persistent owner
-(`castle_siege_owner`, notices 179/194, native `WIZ_SIEGE` owner update). Like
+(`castle_siege_owner`, one announcement "The base of the Knights X has been destroyed" (178), native `WIZ_SIEGE` owner update). Like
 known 1453 behavior, everyone in Delos is then re-placed: the owner clan at the
 castle (455/555, 790 by nation) and everyone else at the Delos start position,
 on each player's next tick. Recapture (owner decision; the known 1453
