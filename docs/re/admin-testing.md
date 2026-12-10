@@ -185,6 +185,19 @@ clears stale cast/NPC/sitting/movement state and immediately refreshes regions.
 Supplied1453/Open-KO `User::Warp` is the packet/coordinate reference. Use bare
 commands: the original client may intercept unknown slash commands locally.
 
+## Player teleport
+
+`goto <name>` (or `tpto`) moves the admin to an online character; `summon
+<name>` (or `tphere`) brings that character to the admin. Names are
+case-insensitive; offline, dead, zone-loading or own names are refused. Both
+work across zones: the same zone uses the coordinate-teleport warp, another
+zone the normal zone change, and the destination is saved first. A summon is
+queued and applied by the summoned player's own connection on its next tick
+(a notice in the same zone; a zone change just loads); a pending summon is
+dropped if they die or relog first. The last admin's summon wins. Event zone rules
+still apply afterwards, so a player summoned into a closed event zone is moved
+out as usual.
+
 
 ## Scheduled events
 

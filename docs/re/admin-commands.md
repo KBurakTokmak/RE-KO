@@ -37,6 +37,8 @@ the same text is sent as ordinary chat. Details and evidence are in
 | `op event result bdw` | `op event result bdw <room> karus\|elmorad\|draw` | Decide one Border Defence War room (`op event status` lists rooms) |
 | `gmvisible` | `gmvisible on\|off\|status` | Show or hide this admin to normal players (session only) |
 | `teleport`, `tp` | `tp <x> <z>` | Warp within the current zone to map coordinates |
+| `goto`, `tpto` | `goto <name>` | Move yourself to an online character, in any zone |
+| `summon`, `tphere` | `summon <name>` | Bring an online character to you, in any zone; applied within a quarter second by their own connection (a dead player is refused) |
 | `zonechange` | `zonechange [id\|name]` | Move to a zone; no argument lists zones |
 | `spawn`, `+monsummon` | `spawn <id\|name>` | Summon one temporary monster next to you |
 | `mobfind` | `mobfind [page] <name>` | Search monster prototypes by name |

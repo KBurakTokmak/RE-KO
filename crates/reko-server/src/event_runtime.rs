@@ -1470,6 +1470,7 @@ pub(crate) fn login(lobby: &Lobby, account: &str, s: &mut Session) -> anyhow::Re
         let mut hub = lobby.social.lock().unwrap();
         hub.events.capped_told.remove(&name);
         hub.events.moves.remove(&name);
+        hub.summons.remove(&name);
         hub.events.captains.remove(&name);
         // Relogging leaves a Border Defence War match (no rejoin).
         if hub.events.bdw_rooms.remove(&name).is_some() {

@@ -69,6 +69,178 @@ pub(crate) async fn handle(
     true
 }
 
+/// `goto <name>` (admin to player) and `summon <name>` (player to admin).
+#[derive(Debug, PartialEq, Eq)]
+enum PlayerWarp<'a> {
+    Goto(&'a str),
+    Summon(&'a str),
+}
+
+fn parse_player(text: &str) -> Option<PlayerWarp<'_>> {
+    let text = text.trim();
+    let (command, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let name = args.trim();
+    match command
+        .trim_start_matches(['/', '+'])
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "goto" | "tpto" => Some(PlayerWarp::Goto(name)),
+        "summon" | "tphere" => Some(PlayerWarp::Summon(name)),
+        _ => None,
+    }
+}
+
+/// Moves `s` to `position`: a same-zone warp or a zone change.
+pub(crate) async fn move_to(
+    sock: &mut TcpStream,
+    peer: SocketAddr,
+    lobby: &Lobby,
+    account: &str,
+    s: &mut Session,
+    position: Position,
+) -> anyhow::Result<()> {
+    if position.zone == s.position.zone {
+        return Ok(town::relocate(sock, peer, lobby, account, s, position).await?);
+    }
+    crate::travel::save_destination(
+        &lobby.db.lock().unwrap(),
+        account,
+        s.character.slot,
+        s.position.zone,
+        position,
+        lobby.skills.as_ref(),
+    )?;
+    let packet = crate::travel::begin(lobby, s, position);
+    super::send_response(sock, peer, &None, &packet, "ADMIN_PLAYER_ZONE_CHANGE").await;
+    crate::social::refresh_region(lobby, account, s);
+    if s.entered {
+        crate::population::refresh(sock, peer, lobby, s).await;
+    }
+    Ok(())
+}
+
+/// Resolves the online target and where to go (goto) or queues the summon.
+/// Returns the admin's own destination for `goto`, `None` for `summon`.
+fn player_warp(
+    lobby: &Lobby,
+    account: &str,
+    s: &Session,
+    warp: &PlayerWarp<'_>,
+) -> anyhow::Result<(Option<Position>, String)> {
+    anyhow::ensure!(
+        admin::is_admin(&lobby.db.lock().unwrap(), account, s.character.slot)?,
+        "This requires an admin character."
+    );
+    anyhow::ensure!(
+        s.entered && !s.zone_loading && s.skills.hp > 0,
+        "Enter the world alive first."
+    );
+    let (PlayerWarp::Goto(name) | PlayerWarp::Summon(name)) = *warp;
+    anyhow::ensure!(!name.is_empty(), "Usage: goto <name> or summon <name>.");
+    let mut hub = lobby.social.lock().unwrap();
+    let target = hub
+        .players
+        .values()
+        .find(|p| p.s.character.name.eq_ignore_ascii_case(name))
+        .map(|p| &p.s)
+        .ok_or_else(|| anyhow::anyhow!("{name} is not online."))?;
+    anyhow::ensure!(target.player_id != s.player_id, "That is you.");
+    anyhow::ensure!(
+        target.entered && !target.zone_loading,
+        "{} is changing zones; try again.",
+        target.character.name
+    );
+    anyhow::ensure!(target.skills.hp > 0, "{} is dead.", target.character.name);
+    let found = target.character.name.clone();
+    match warp {
+        PlayerWarp::Goto(_) => Ok((Some(target.position), format!("Moved to {found}."))),
+        PlayerWarp::Summon(_) => {
+            hub.summons.insert(found.to_ascii_lowercase(), s.position);
+            Ok((None, format!("Summoning {found}.")))
+        }
+    }
+}
+
+pub(crate) async fn handle_player(
+    sock: &mut TcpStream,
+    peer: SocketAddr,
+    lobby: &Lobby,
+    account: &str,
+    s: &mut Session,
+    text: &[u8],
+) -> bool {
+    let text: String = text.iter().map(|b| char::from(*b)).collect();
+    let Some(warp) = parse_player(&text) else {
+        return false;
+    };
+    let message = match player_warp(lobby, account, s, &warp) {
+        Ok((Some(position), done)) => {
+            let same_zone = position.zone == s.position.zone;
+            match move_to(sock, peer, lobby, account, s, position).await {
+                Ok(()) => {
+                    tracing::info!(account, ?warp, zone = position.zone, "admin goto committed");
+                    if !same_zone {
+                        // The zone change shows the loading screen; no chat notice.
+                        return true;
+                    }
+                    done
+                }
+                Err(error) => format!("Goto: {error}"),
+            }
+        }
+        Ok((None, queued)) => {
+            tracing::info!(account, ?warp, "admin summon queued");
+            queued
+        }
+        Err(error) => format!("Teleport: {error}"),
+    };
+    let packet = chat::packet(7, s.character.nation(), u16::MAX, "", message.as_bytes());
+    super::send_response(sock, peer, &None, &packet, "ADMIN_PLAYER_WARP").await;
+    true
+}
+
+/// The summoned player's own task applies a queued admin `summon` once the
+/// player is in the world and alive (a dead player keeps it until revived).
+pub(crate) async fn summoned(
+    sock: &mut TcpStream,
+    peer: SocketAddr,
+    lobby: &Lobby,
+    account: &str,
+    s: &mut Session,
+) {
+    if !s.entered || s.zone_loading {
+        return;
+    }
+    let name = s.character.name.to_ascii_lowercase();
+    if s.skills.hp == 0 {
+        // Dying before the summon applied cancels it.
+        lobby.social.lock().unwrap().summons.remove(&name);
+        return;
+    }
+    let Some(position) = lobby.social.lock().unwrap().summons.remove(&name) else {
+        return;
+    };
+    let same_zone = position.zone == s.position.zone;
+    let message: &[u8] = match move_to(sock, peer, lobby, account, s, position).await {
+        // A zone change shows the loading screen; no chat notice meanwhile.
+        Ok(()) if !same_zone => {
+            tracing::info!(account, character = %s.character.name, zone = position.zone, "admin summon committed");
+            return;
+        }
+        Ok(()) => {
+            tracing::info!(account, character = %s.character.name, zone = position.zone, "admin summon committed");
+            b"An administrator summoned you."
+        }
+        Err(error) => {
+            tracing::error!(%error, "admin summon failed");
+            b"An administrator summon failed."
+        }
+    };
+    let packet = chat::packet(7, s.character.nation(), u16::MAX, "", message);
+    super::send_response(sock, peer, &None, &packet, "ADMIN_SUMMONED").await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +333,279 @@ mod tests {
             .unwrap();
         drop(db);
         assert!(destination(&lobby, "test", s, "320 400").is_err());
+    }
+
+    async fn pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        (client, socket, peer)
+    }
+
+    fn sees(lobby: &Lobby, viewer: u16, other: u16) -> bool {
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .take_queue(viewer)
+            .iter()
+            .any(|p| p.len() > 4 && p[..2] == [7, 1] && u16::from_le_bytes([p[2], p[3]]) == other)
+    }
+
+    #[test]
+    fn player_warp_commands_parse_with_aliases_and_prefixes() {
+        assert_eq!(parse_player("goto Elmo"), Some(PlayerWarp::Goto("Elmo")));
+        assert_eq!(parse_player("/TPTO  Elmo "), Some(PlayerWarp::Goto("Elmo")));
+        assert_eq!(
+            parse_player("summon Elmo"),
+            Some(PlayerWarp::Summon("Elmo"))
+        );
+        assert_eq!(
+            parse_player("+tphere Elmo"),
+            Some(PlayerWarp::Summon("Elmo"))
+        );
+        assert_eq!(parse_player("summon"), Some(PlayerWarp::Summon("")));
+        assert_eq!(parse_player("summoning stone"), None);
+        assert_eq!(parse_player("tp 445 555"), None);
+    }
+
+    #[tokio::test]
+    async fn admin_goto_and_summon_move_to_online_players_and_refuse_bad_targets() {
+        let lobby = crate::social::tests::lobby();
+        let mut admin = crate::social::tests::player(&lobby, "WarpAdmin", 1, 80);
+        let mut target = crate::social::tests::player(&lobby, "WarpTarget", 2, 60);
+        admin.position = Position {
+            zone: 21,
+            x: 4000,
+            z: 4000,
+            y: 0,
+        };
+        target.position = Position {
+            zone: 21,
+            x: 9000,
+            z: 9000,
+            y: 0,
+        };
+        for (account, s) in [("WarpAdmin", &admin), ("WarpTarget", &target)] {
+            lobby.social.lock().unwrap().synchronize(account, s);
+        }
+        let goto = PlayerWarp::Goto("warptarget");
+        let summon = PlayerWarp::Summon("WARPTARGET");
+        assert!(
+            player_warp(&lobby, "WarpAdmin", &admin, &goto).is_err(),
+            "not an admin"
+        );
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO character_privileges VALUES ('WarpAdmin',0,1)",
+                [],
+            )
+            .unwrap();
+        for bad in [
+            PlayerWarp::Goto("Nobody"),
+            PlayerWarp::Goto("WarpAdmin"),
+            PlayerWarp::Summon(""),
+        ] {
+            assert!(
+                player_warp(&lobby, "WarpAdmin", &admin, &bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        target.skills.hp = 0;
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .synchronize("WarpTarget", &target);
+        assert!(
+            player_warp(&lobby, "WarpAdmin", &admin, &summon).is_err(),
+            "dead target"
+        );
+        target.skills.hp = target.skills.max_hp;
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .synchronize("WarpTarget", &target);
+
+        // goto: the admin lands on the player and both see each other.
+        let (_client, mut socket, peer) = pair().await;
+        let (destination, _) = player_warp(&lobby, "WarpAdmin", &admin, &goto).unwrap();
+        assert_eq!(destination, Some(target.position));
+        move_to(
+            &mut socket,
+            peer,
+            &lobby,
+            "WarpAdmin",
+            &mut admin,
+            destination.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admin.position, target.position);
+        assert_eq!(
+            crate::movement::load(&lobby.db.lock().unwrap(), "WarpAdmin", 0).unwrap(),
+            target.position
+        );
+        assert!(sees(&lobby, admin.player_id, target.player_id));
+
+        // summon: queued for the player's own task, applied there, then gone.
+        admin.position = Position {
+            zone: 21,
+            x: 1200,
+            z: 1300,
+            y: 0,
+        };
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .synchronize("WarpAdmin", &admin);
+        let (destination, _) = player_warp(&lobby, "WarpAdmin", &admin, &summon).unwrap();
+        assert_eq!(destination, None);
+        let (_client2, mut socket2, peer2) = pair().await;
+        summoned(&mut socket2, peer2, &lobby, "WarpTarget", &mut target).await;
+        assert_eq!(target.position, admin.position);
+        assert_eq!(
+            crate::movement::load(&lobby.db.lock().unwrap(), "WarpTarget", 0).unwrap(),
+            admin.position
+        );
+        assert!(lobby.social.lock().unwrap().summons.is_empty());
+        assert!(sees(&lobby, target.player_id, admin.player_id));
+
+        // A summon queued for a player who relogs is dropped at login.
+        player_warp(&lobby, "WarpAdmin", &admin, &summon).unwrap();
+        crate::event_runtime::login(&lobby, "WarpTarget", &mut target).unwrap();
+        assert!(lobby.social.lock().unwrap().summons.is_empty());
+
+        // Dying before it applies cancels it (no pull after respawn).
+        player_warp(&lobby, "WarpAdmin", &admin, &summon).unwrap();
+        target.skills.hp = 0;
+        summoned(&mut socket2, peer2, &lobby, "WarpTarget", &mut target).await;
+        assert!(lobby.social.lock().unwrap().summons.is_empty());
+        target.skills.hp = target.skills.max_hp;
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .synchronize("WarpTarget", &target);
+
+        // Across zones: the target starts the zone change, saved first.
+        admin.position = Position {
+            zone: 1,
+            x: 4400,
+            z: 4500,
+            y: 0,
+        };
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .synchronize("WarpAdmin", &admin);
+        player_warp(&lobby, "WarpAdmin", &admin, &summon).unwrap();
+        summoned(&mut socket2, peer2, &lobby, "WarpTarget", &mut target).await;
+        assert!(target.zone_loading && !target.entered);
+        assert_eq!(target.position.zone, 1);
+        assert_eq!(
+            crate::movement::load(&lobby.db.lock().unwrap(), "WarpTarget", 0).unwrap(),
+            admin.position
+        );
+    }
+
+    #[tokio::test]
+    async fn stun_snap_back_sends_nearby_players_again() {
+        let lobby = crate::social::tests::lobby();
+        let mut victim = crate::social::tests::player(&lobby, "StunVictim", 1, 60);
+        let mut attacker = crate::social::tests::player(&lobby, "StunWarrior", 2, 60);
+        victim.position = Position {
+            zone: 21,
+            x: 4000,
+            z: 4000,
+            y: 0,
+        };
+        attacker.position = Position {
+            zone: 21,
+            x: 4020,
+            z: 4000,
+            y: 0,
+        };
+        for (account, s) in [("StunVictim", &victim), ("StunWarrior", &attacker)] {
+            lobby.social.lock().unwrap().synchronize(account, s);
+        }
+        assert!(sees(&lobby, victim.player_id, attacker.player_id));
+        attacker.skills.buffs.insert(
+            91,
+            crate::skills::Buff {
+                skill: 0,
+                until: crate::skills::now_ms() + 60_000,
+            },
+        );
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .synchronize("StunWarrior", &attacker);
+        victim.skills.buffs.insert(
+            47,
+            crate::skills::Buff {
+                skill: 206820,
+                until: crate::skills::now_ms() + 10_000,
+            },
+        );
+        let (mut client, mut socket, peer) = pair().await;
+        let mut packet = vec![0x06];
+        for value in [4050u16, 4000, 0, 90] {
+            packet.extend(value.to_le_bytes());
+        }
+        packet.push(3);
+        let mut session = Some(victim);
+        crate::handle_game_payload(
+            &mut socket,
+            peer,
+            &packet,
+            &lobby,
+            Some("StunVictim"),
+            &mut session,
+        )
+        .await;
+        let victim = session.unwrap();
+        assert_eq!(victim.position.x, 4000, "a stunned player stays put");
+        // The dispatcher flushes queued social packets to the client.
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(Ok(n)) = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.read(&mut buffer),
+        )
+        .await
+        {
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..n]);
+        }
+        let mut user_in = vec![7, 1];
+        user_in.extend(attacker.player_id.to_le_bytes());
+        let at = received.windows(4).position(|w| w == user_in);
+        assert!(
+            at.is_some(),
+            "the snap-back warp cleared the client's players; the attacker must be sent again"
+        );
+        // A stealthed player re-sent this way keeps the stealth flag (after USER_IN).
+        let mut stealth = vec![0x29];
+        stealth.extend(attacker.player_id.to_le_bytes());
+        stealth.extend([7, 1, 0, 0, 0]);
+        assert!(
+            received
+                .windows(8)
+                .position(|w| w == stealth)
+                .is_some_and(|s| s > at.unwrap()),
+            "stealth flag follows the fresh USER_IN"
+        );
     }
 }

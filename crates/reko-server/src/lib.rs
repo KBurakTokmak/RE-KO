@@ -973,10 +973,19 @@ async fn handle_game_payload_inner(
                     packet.extend(session.position.x.to_le_bytes());
                     packet.extend(session.position.z.to_le_bytes());
                     send_response(sock, peer, &None, &packet, "STUN_POSITION").await;
-                    // The warp clears the client's nearby monsters; let them be sent again.
+                    // The warp clears the client's nearby monsters and players;
+                    // let them be sent again (otherwise the attacker stays
+                    // invisible until he leaves and re-enters view).
                     session.visible_entities.clear();
                     session.entity_region = None;
                     population::refresh(sock, peer, lobby, session).await;
+                    lobby.social.lock().unwrap().forget_view(session.player_id);
+                    social::refresh_region(lobby, account, session);
+                    lobby
+                        .social
+                        .lock()
+                        .unwrap()
+                        .restore_stealth_view(session.player_id, skills::now_ms());
                 }
                 return;
             }
@@ -1476,6 +1485,8 @@ async fn handle_game_payload_inner(
                     }
                     if social::visibility_command(sock, peer, lobby, account, session, text).await
                         || gm_teleport::handle(sock, peer, lobby, account, session, text).await
+                        || gm_teleport::handle_player(sock, peer, lobby, account, session, text)
+                            .await
                         || gm_zone::handle(sock, peer, lobby, account, session, text).await
                         || gm_spawn::handle(sock, peer, lobby, account, session, text).await
                         || utility::training_command(sock, peer, lobby, account, session, text)
@@ -1750,6 +1761,7 @@ async fn tick_character(
         }
         Err(error) => tracing::error!(%error,"suppression return could not be saved"),
     }
+    gm_teleport::summoned(sock, peer, lobby, account, session).await;
     match event_runtime::session_tick(lobby, account, session) {
         Ok(packets) => {
             for p in packets {

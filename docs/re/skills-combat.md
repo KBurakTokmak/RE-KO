@@ -306,6 +306,12 @@ and the computed reflection value. This is a documented source correction,
 not proof of untouched retail reflection balance. Reflection currently uses
 actual incoming HP damage; player and monster-spell reflection remain separate.
 
+A stunned player's movement requests are answered with a warp back to the
+server position (at most every 750 ms). The client clears all nearby objects on
+that warp, so the server sends nearby monsters, NPCs and players again; without
+the players, the attacker stayed invisible until he left and re-entered view.
+Stealthed players among them get their stealth flag again right after.
+
 Control success against players follows the known 1453 roll for enemy-cast
 slow and stun (Cold Wave uses cold resistance, other speed curses and stun use
 lightning): resistance under 125 counts as 110, the roll is 0..=(250 or
