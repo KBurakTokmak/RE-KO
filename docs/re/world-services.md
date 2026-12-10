@@ -576,8 +576,12 @@ nearby generator, living/entered state, exact packet length, supported item,
 inventory capacity and weight are validated. Payment and one original-table
 reward commit together. Missing inputs, a foreign/distant NPC, full inventory,
 invalid reward data or SQLite failure leave all items unchanged. A final fragment
-may free its own slot; inventory replacement uses the existing remove/create
-icon update before the native result/effect. Repeated requests each require a
+may free its own slot. Known 1453 order per request: a count change for the
+fragment slot (real fragment ID, remaining count and durability; count 0 when
+emptied, never ID 0) so the client keeps the rest of a stack (durability 0 when emptied), then
+weight, then a separate count change for the reward (flag 100 only when its slot
+was empty, 0 with the merged total otherwise), weight, the native result and the
+object effect. Repeated requests each require a
 remaining fragment. For countable rewards, fill the first matching stack below
 9999 before choosing an empty slot, even when consuming the last fragment frees
 an earlier slot. This follows primary1453 User.cpp::FindSlotForItem/GiveItem;
@@ -831,6 +835,8 @@ The supplementary Asan dialog959 is absent from the original1453 talk table;
 only that scoped prompt maps to original English4071, "Do you want to leave?".
 Entry talk4470/4471 and menu4200/4199, and exit menu4071/4072 exist in the
 original tables. No original client text or assets are modified.
+
+The seven Chamber transport scrolls warp inside Bifrost to the boss chambers (owner decision, see [item skills](skills-combat.md)).
 
 The always-open policy is a local override, not an implemented scheduled event.
 **When the owner asks to switch to monument/event operation, implement and test

@@ -61,7 +61,7 @@ fn give(
     bag: &mut [starter::Item; 28],
     catalog: &combat::Catalog,
     id: u32,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, bool)> {
     let (row, ext) = catalog
         .item(id)
         .ok_or_else(|| anyhow::anyhow!("Unknown fragment reward"))?;
@@ -73,7 +73,8 @@ fn give(
         .or_else(|| bag.iter().position(|i| i.id == 0))
         .ok_or_else(|| anyhow::anyhow!("Inventory is full"))?;
     let item = &mut bag[slot];
-    if item.id == 0 {
+    let created = item.id == 0;
+    if created {
         *item = starter::Item {
             flag: 0,
             id,
@@ -83,10 +84,15 @@ fn give(
         };
     }
     item.count += 1;
-    Ok(slot)
+    Ok((slot, created))
 }
 struct Exchange {
-    before: [starter::Item; 28],
+    /// Known 1453 order: fragment count change (real id, count 0 when emptied).
+    payment: Vec<u8>,
+    /// Bag after paying but before the reward (for the intermediate weight).
+    paid: [starter::Item; 28],
+    /// Then the reward count change, flagged as a new item (100).
+    reward: Vec<u8>,
     bag: [starter::Item; 28],
     reply: Vec<u8>,
     effect: Vec<u8>,
@@ -149,7 +155,8 @@ fn attempt(
     } else {
         tx.execute("UPDATE character_inventory SET count=?4 WHERE account=?1 AND slot=?2 AND inventory_slot=?3",rusqlite::params![account,s.character.slot,source,payment.count])?;
     }
-    let destination = give(&mut bag, catalog, reward)?;
+    let paid = bag;
+    let (destination, created) = give(&mut bag, catalog, reward)?;
     let gear_weight = catalog
         .calculate(&s.character, &s.progress, &s.equipment)?
         .weight;
@@ -181,13 +188,38 @@ fn attempt(
     reply.extend([source as u8, effect]);
     let mut event = vec![0x33, 9, effect];
     event.extend(npc.to_le_bytes());
+    let remaining = before[source].count - 1;
+    let payment = inventory::count_packet(&[(
+        source,
+        starter::Item {
+            count: remaining,
+            durability: if remaining == 0 {
+                0
+            } else {
+                before[source].durability
+            },
+            ..before[source]
+        },
+    )]);
+    let mut reward_packet = inventory::count_packet(&[(destination, item)]);
+    reward_packet[13] = if created { 100 } else { 0 };
     tx.commit()?;
     Ok(Exchange {
-        before,
+        payment,
+        paid,
+        reward: reward_packet,
         bag,
         reply,
         effect: event,
     })
+}
+async fn weight(sock: &mut TcpStream, peer: SocketAddr, lobby: &Lobby, s: &mut Session) {
+    if let Some(c) = lobby.combat.as_ref() {
+        crate::durability::refresh(s, c, lobby.skills.as_ref());
+        let mut weight = vec![0x54];
+        weight.extend(s.combat.weight.to_le_bytes());
+        crate::send_response(sock, peer, &None, &weight, "FRAGMENT_WEIGHT").await;
+    }
 }
 pub(crate) async fn handle(
     sock: &mut TcpStream,
@@ -201,18 +233,15 @@ pub(crate) async fn handle(
     let result = attempt(lobby, account, s, p, crate::loot::roll(&mut seed, 0, 9999));
     match result {
         Ok(result) => {
+            // Known 1453 order: each stack change is followed by a weight update.
+            s.inventory = result.paid;
+            crate::send_response(sock, peer, &None, &result.payment, "FRAGMENT_PAYMENT").await;
+            weight(sock, peer, lobby, s).await;
             s.inventory = result.bag;
-            if let Some(update) = inventory::reward_packet(&result.before, &result.bag) {
-                crate::send_response(sock, peer, &None, &update, "FRAGMENT_INVENTORY").await;
-            }
+            crate::send_response(sock, peer, &None, &result.reward, "FRAGMENT_INVENTORY").await;
+            weight(sock, peer, lobby, s).await;
             crate::send_response(sock, peer, &None, &result.reply, "FRAGMENT_RESULT").await;
             crate::send_response(sock, peer, &None, &result.effect, "FRAGMENT_EFFECT").await;
-            if let Some(c) = lobby.combat.as_ref() {
-                crate::durability::refresh(s, c, lobby.skills.as_ref());
-                let mut weight = vec![0x54];
-                weight.extend(s.combat.weight.to_le_bytes());
-                crate::send_response(sock, peer, &None, &weight, "FRAGMENT_WEIGHT").await;
-            }
         }
         Err(error) => {
             tracing::info!(%peer,%error,"fragment exchange refused atomically");

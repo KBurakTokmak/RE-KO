@@ -465,6 +465,53 @@ fn call_party_and_teleport_friend_scrolls_move_members_and_pay_once() {
 }
 
 #[tokio::test]
+async fn bifrost_chamber_scrolls_warp_to_their_boss_chamber_only_inside_bifrost() {
+    let Some(mut f) = fixture().await else {
+        return;
+    };
+    for (i, (skill, x, z)) in crate::mage_special::BIFROST_CHAMBERS.iter().enumerate() {
+        let item = 389175000 + 1000 * i as u32;
+        assert_eq!(
+            f.lobby.skills.as_ref().unwrap().spells[skill].use_item,
+            item
+        );
+        assert!(f.lobby.skills.as_ref().unwrap().spells[skill].item_use);
+        give(&mut f, item, 2);
+        // Outside Bifrost: refused, not consumed, not moved.
+        f.session.position.zone = 21;
+        let before = f.session.position;
+        assert!(failed(&cast(&mut f, *skill, SELF, 3).await), "{skill}");
+        assert_eq!((uses(&f), f.session.position), (2, before));
+        // Inside Bifrost: warps within the zone and consumes exactly one scroll.
+        f.session.position.zone = 31;
+        f.session.skills.cooldowns.clear();
+        let packets = cast(&mut f, *skill, SELF, 3).await;
+        assert!(!failed(&packets), "{skill}: {packets:?}");
+        assert!(
+            packets.iter().any(|p| p.first() == Some(&0x1e)),
+            "{packets:?}"
+        );
+        assert_eq!(
+            (
+                f.session.position.zone,
+                f.session.position.x,
+                f.session.position.z
+            ),
+            (31, *x, *z)
+        );
+        assert_eq!(uses(&f), 1, "{skill} consumes one scroll");
+        let saved = crate::movement::load(&f.lobby.db.lock().unwrap(), "test", 0).unwrap();
+        assert_eq!((saved.zone, saved.x, saved.z), (31, *x, *z));
+        // The 30 second recast is respected: the second scroll stays.
+        assert!(
+            failed(&cast(&mut f, *skill, SELF, 3).await),
+            "{skill} recast"
+        );
+        assert_eq!(uses(&f), 1);
+    }
+}
+
+#[tokio::test]
 async fn abyss_eye_grants_timed_detection_once_per_item_and_rejects_overlap() {
     let Some(mut f) = fixture().await else {
         return;

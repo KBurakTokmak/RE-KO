@@ -41,7 +41,12 @@ pub(crate) fn supported(
     }
     let row = |kind: u8| effects.get(&(kind, spell.id));
     match spell.types {
-        [8, 0] => matches!(spell.id, 490042 | 490050 | 500022 | 500038 | 500106),
+        [8, 0] => {
+            matches!(spell.id, 490042 | 490050 | 500022 | 500038 | 500106)
+                || crate::mage_special::BIFROST_CHAMBERS
+                    .iter()
+                    .any(|c| c.0 == spell.id)
+        }
         [5, 0] => {
             spell.moral == 1
                 && (480002..=480009).contains(&spell.id)

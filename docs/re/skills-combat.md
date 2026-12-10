@@ -231,8 +231,15 @@ Laying on of Hands heals a friendly player through the friendly route, Abyss Eye
 the Cat's Eye detection state (category 92) for its table duration, and the Lunar New
 Year fireworks are an effect-only ground item.
 
-Still unsupported (refused before payment): Chamber "Piece of ..." transport scrolls
-(no MAGIC_TYPE8 row in the known data), siege weapon scrolls (moral 31, needs a siege
+The seven Bifrost Chamber transport scrolls (skills 490301-490307, items
+389175000-389181000) have no MAGIC_TYPE8 row or handling in any reference, so
+their destinations are an **owner decision**: usable only inside Bifrost (zone 31),
+one scroll per use, same-zone warp to the matching boss's chamber (Arrogance/Ego,
+Gluttony/Glutton, Rage/Wratch, Sloth, Lechery/Lust, Jealousy/Envy, Avarice/Greed),
+a spawn-rectangle center of that boss. The table is `BIFROST_CHAMBERS` in
+`mage_special.rs`; elsewhere the scroll is refused unpaid. Recast 30 s as in the table.
+
+Still unsupported (refused before payment): siege weapon scrolls (moral 31, needs a siege
 transformation), MP/HP shells (direct types 3/5 with ambiguous signs), Chief/Vice Chief
 Guardian and pet summons (Type 9 event NPC spawns), Monster Summons Staff (summon list
 data absent), Maximize/basic scrolls (size curse), Continuance Item (Type 4 duration

@@ -174,6 +174,80 @@ fn gate_destination(
     }
 }
 
+/// Bifrost zone, the only place the Chamber transport scrolls work.
+const BIFROST_ZONE: u8 = 31;
+
+/// Owner decision: no reference data names a destination for the Chamber of
+/// Sin transport scrolls (client skills 490301-490307), so each warps inside
+/// Bifrost to a point in the matching boss's spawn area (spawn rectangle
+/// centers of the Ego, Glutton, Wratch, Sloth, Lust, Envy and Greed bosses;
+/// spawn coordinates share the player coordinate units).
+pub(crate) const BIFROST_CHAMBERS: [(u32, u16, u16); 7] = [
+    (490301, 2270, 7685),
+    (490302, 7975, 7885),
+    (490303, 6435, 3670),
+    (490304, 4530, 4625),
+    (490305, 1605, 1620),
+    (490306, 5025, 1465),
+    (490307, 7880, 1795),
+];
+
+fn chamber_transport(
+    lobby: &Lobby,
+    account: &str,
+    s: &Session,
+    spell: &skills::Spell,
+    target: u16,
+    (x, z): (u16, u16),
+) -> Result<(resources::Paid, Option<Position>), &'static str> {
+    if s.position.zone != BIFROST_ZONE {
+        return Err("This scroll only works inside Bifrost.");
+    }
+    if active(s, 22) {
+        return Err("Teleport is unavailable in this state or zone.");
+    }
+    if target != s.player_id {
+        return Err("Invalid teleport target.");
+    }
+    let db = lobby.db.lock().unwrap();
+    let source: Option<String> = db
+        .query_row(
+            "SELECT data FROM world_reference_rules WHERE table_name='MAP_BOUNDS' AND rule_id=?1",
+            [BIFROST_ZONE],
+            |r| r.get(0),
+        )
+        .ok()
+        .and_then(|d: String| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v["source"].as_str().map(str::to_owned));
+    let y = source
+        .as_deref()
+        .and_then(GtdTerrain::load)
+        .and_then(|t| t.sample(x, z))
+        .map_or(0, |h| (h * 10.0).round().clamp(-32768.0, 32767.0) as i16);
+    let destination = Position {
+        zone: BIFROST_ZONE,
+        x,
+        z,
+        y,
+    };
+    let tx = db
+        .unchecked_transaction()
+        .map_err(|_| "Unable to start teleport transaction.")?;
+    let paid = resources::commit_in(
+        &tx,
+        account,
+        s.character.slot,
+        spell,
+        1,
+        lobby.combat.as_ref(),
+        |_| Ok(()),
+    )?;
+    crate::movement::save(&tx, account, s.character.slot, destination)
+        .map_err(|_| "Unable to save teleport destination.")?;
+    tx.commit().map_err(|_| "Unable to commit teleport.")?;
+    Ok((paid, Some(destination)))
+}
+
 pub(crate) fn transport(
     lobby: &Lobby,
     account: &str,
@@ -181,6 +255,9 @@ pub(crate) fn transport(
     spell: &skills::Spell,
     target: u16,
 ) -> Result<(resources::Paid, Option<Position>), &'static str> {
+    if let Some(&(_, x, z)) = BIFROST_CHAMBERS.iter().find(|c| c.0 == spell.id) {
+        return chamber_transport(lobby, account, s, spell, target, (x, z));
+    }
     let mut db = lobby.db.lock().unwrap();
     let (kind, radius) = match db.query_row(
         "SELECT data FROM world_reference_rules WHERE table_name='MAGIC_TYPE8' AND rule_id=?1",

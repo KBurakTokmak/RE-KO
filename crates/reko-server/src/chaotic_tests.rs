@@ -93,12 +93,15 @@ async fn captured_fragment_request_uses_its_selected_slot_and_rejects_malformed_
     let captured = [0x5b, 0x05, 0xc4, 0x2f, 0x40, 0x1c, 0x32, 0x17, 0x05];
     let (mut sock, mut client, peer) = socket().await;
     crate::upgrading::handle(&mut sock, peer, &lobby, "test", &mut s, &captured).await;
+    let paid = read(&mut client).await;
+    assert_eq!((paid[0], paid[1], paid[3], paid[4]), (0x3d, 1, 1, 5));
+    assert_eq!(read(&mut client).await[0], 0x54);
     assert_eq!(read(&mut client).await[0], 0x3d);
+    assert_eq!(read(&mut client).await[0], 0x54);
     let reply = read(&mut client).await;
     assert_eq!(&reply[..3], &[0x5b, 5, 1]);
     assert_eq!(reply[12], 5);
     assert_eq!(read(&mut client).await[..2], [0x33, 9]);
-    assert_eq!(read(&mut client).await[0], 0x54);
     assert_eq!(s.inventory[0].count, 3);
     assert_eq!((s.inventory[5].id, s.inventory[5].count), (389160000, 1));
     let before = s.inventory;
@@ -220,6 +223,13 @@ fn fragment_rewards_prefer_existing_stacks_before_empty_slots_and_respect_stack_
         assert_eq!(result.reply[7], destination as u8);
         assert_eq!(result.bag[destination].id, reward);
         assert_eq!(result.bag[destination].count, expected_count);
+        // Known 1453 GiveItem: 100 only when the slot was empty; a merge sends
+        // flag 0 with the merged total.
+        assert_eq!(result.reward[13], if destination == 10 { 0 } else { 100 });
+        assert_eq!(
+            &result.reward[9..13],
+            &u32::from(expected_count).to_le_bytes()
+        );
         if destination == 10 {
             assert_eq!(result.bag[10].durability, 123);
             assert_eq!(result.bag[0].count, fragments - 1);
@@ -286,6 +296,34 @@ fn all_seven_fragment_pools_use_complete_primary_weights_and_original_rewards() 
 }
 
 #[tokio::test]
+async fn repeated_breaks_from_one_stack_report_each_remaining_fragment_count() {
+    let Some((lobby, mut s)) = setup() else {
+        return;
+    };
+    at(&lobby, &mut s, 603);
+    item(&lobby, &mut s, 389160000, 3);
+    let (mut sock, mut client, peer) = socket().await;
+    let p = request(&s, 389160000);
+    for remaining in [2u32, 1, 0] {
+        crate::upgrading::handle(&mut sock, peer, &lobby, "test", &mut s, &p).await;
+        let paid = read(&mut client).await;
+        assert_eq!((paid[0], u16::from_le_bytes([paid[1], paid[2]])), (0x3d, 1));
+        assert_eq!(&paid[3..5], &[1, 0]);
+        assert_eq!(&paid[5..9], &389160000u32.to_le_bytes());
+        assert_eq!(&paid[9..13], &remaining.to_le_bytes());
+        assert_eq!(paid[13], 0);
+        // Known 1453: the emptied slot is cleared first, so durability is 0.
+        assert_eq!(paid[14..16] == [0, 0], remaining == 0);
+        assert_eq!(read(&mut client).await[0], 0x54);
+        let reward = read(&mut client).await;
+        assert_eq!(reward[0], 0x3d);
+        assert_eq!(read(&mut client).await[0], 0x54);
+        assert_eq!(&read(&mut client).await[..3], &[0x5b, 5, 1]);
+        assert_eq!(read(&mut client).await[..2], [0x33, 9]);
+    }
+}
+
+#[tokio::test]
 async fn chaotic_generator_native_window_and_exchange_refresh_reused_inventory_slot() {
     let Some((lobby, mut s)) = setup() else {
         return;
@@ -300,14 +338,22 @@ async fn chaotic_generator_native_window_and_exchange_refresh_reused_inventory_s
     );
     let p = request(&s, 389160000);
     crate::upgrading::handle(&mut sock, peer, &lobby, "test", &mut s, &p).await;
+    let paid = read(&mut client).await;
+    assert_eq!(paid[0], 0x3d);
+    assert_eq!(u16::from_le_bytes([paid[1], paid[2]]), 1);
+    assert_eq!(&paid[5..9], &389160000u32.to_le_bytes());
+    assert_eq!(&paid[9..13], &0u32.to_le_bytes());
+    assert_eq!(&paid[14..16], &[0, 0]);
+    assert_eq!(read(&mut client).await[0], 0x54);
     let update = read(&mut client).await;
     assert_eq!(update[0], 0x3d);
-    assert_eq!(u16::from_le_bytes([update[1], update[2]]), 2);
+    assert_eq!(u16::from_le_bytes([update[1], update[2]]), 1);
+    assert_eq!(update[13], 100);
+    assert_eq!(read(&mut client).await[0], 0x54);
     let result = read(&mut client).await;
     assert_eq!(&result[..3], &[0x5b, 5, 1]);
     assert_eq!(result.len(), 14);
     assert_eq!(read(&mut client).await[..2], [0x33, 9]);
-    assert_eq!(read(&mut client).await[0], 0x54);
     assert_eq!(
         starter::inventory(&lobby.db.lock().unwrap(), "test", 0).unwrap(),
         s.inventory
