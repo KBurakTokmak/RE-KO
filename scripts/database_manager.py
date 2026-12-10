@@ -753,6 +753,39 @@ def bdw_winner_np(db, template):
         patch('BDW_BRACKET', key, shipped, BDW_WINNER_NP)
 
 
+# Owner decision: the Border Defence War reward returns to the previous owner rule
+# (bracket NP 250 / 300 / 400, rule win_np 0); migration 038's 500 NP is reverted
+# where it is still the shipped 038 value, edited rows are kept.
+def bdw_reward_restore(db, template):
+    """Reverts 038: bracket win_np 500 -> shipped 250/300/400 and rule win_np 500 -> 0."""
+    def patch(table, key, old, new):
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name=? AND rule_id=?", (table, key)).fetchone()
+        if row is None:
+            return
+        data = json.loads(row[0])
+        if data.get("win_np") == old:
+            data["win_np"] = new
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name=? AND rule_id=?",
+                       (json.dumps(data, sort_keys=True), table, key))
+    patch('BDW_RULE', 1, BDW_WINNER_NP, 0)
+    for key, shipped in BDW_WIN_NP.items():
+        patch('BDW_BRACKET', key, BDW_WINNER_NP, shipped)
+
+
+# Owner decision: the troll family's generated-item slot (slot 0, item 8) drops at 3800
+# like other grade-8 monsters (Apostle, Harpy) instead of 7200. Troll King is not listed.
+TROLL_DROP_IDS = (1721, 1722, 1723, 1724, 1741, 1742, 1743, 1744, 1771, 1772, 1773, 1774, 6915, 6918)
+TROLL_GENERATED_ITEM = 8
+TROLL_GENERATED_OLD, TROLL_GENERATED_NEW = 7200, 3800
+
+
+def troll_generated_drop(db, template):
+    """Troll / Warrior / Berserker / Captain slot 0 item 8: chance 7200 -> 3800 (only rows still at 7200)."""
+    marks = ",".join("?" * len(TROLL_DROP_IDS))
+    db.execute(f"UPDATE world_drop_rules SET chance=? WHERE slot=0 AND item=? AND chance=? AND drop_id IN ({marks})",
+               (TROLL_GENERATED_NEW, TROLL_GENERATED_ITEM, TROLL_GENERATED_OLD, *TROLL_DROP_IDS))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -779,7 +812,9 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('034-clan-marks', clan_marks), ('035-accessory-recipes', accessory_recipes),
               ('036-monster-loot', monster_loot),
               ('037-war-service-respawn', war_service_respawn),
-              ('038-bdw-winner-np', bdw_winner_np))
+              ('038-bdw-winner-np', bdw_winner_np),
+              ('039-bdw-reward-restore', bdw_reward_restore),
+              ('040-troll-generated-drop', troll_generated_drop))
 
 
 def migrate_content(db, template=None):

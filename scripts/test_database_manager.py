@@ -650,7 +650,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_monster_loot_is_registered_after_accessory_recipes_and_fresh_save_applies_it(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-4:-2], ['035-accessory-recipes', '036-monster-loot'])
+        self.assertEqual(names[names.index('035-accessory-recipes'):][:2], ['035-accessory-recipes', '036-monster-loot'])
         db = self.loot_db()
         db.execute("CREATE TABLE reko_content_migrations(revision TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
         with patch.object(manager, 'MIGRATIONS', ((manager.REVISION, lambda d, t: None), ('036-monster-loot', manager.monster_loot))):
@@ -759,8 +759,9 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(got, [(1, 16000000, 0), (2, 16000000, 0), (3, 16000000, 0), (4, 16000000, 0),
                                (5, 600000, 1), (6, 600000, 0), (7, 600000, 1)])
 
-    def test_war_service_respawn_is_registered_last(self):
-        self.assertEqual([r for r, _ in self.shipped][-3:-1], ['036-monster-loot', '037-war-service-respawn'])
+    def test_war_service_respawn_is_registered_after_monster_loot(self):
+        names = [r for r, _ in self.shipped]
+        self.assertEqual(names[names.index('037-war-service-respawn') - 1:][:2], ['036-monster-loot', '037-war-service-respawn'])
 
     def test_bdw_winner_np_updates_only_shipped_values_and_is_idempotent(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
@@ -780,15 +781,60 @@ class DatabaseTests(unittest.TestCase):
             manager.bdw_winner_np(db, None)
             self.assertEqual(json.loads(db.execute(rule).fetchone()[0])["win_np"], 123, "an owner-edited rule is kept")
 
-    def test_bdw_winner_np_is_registered_last(self):
-        self.assertEqual([r for r, _ in self.shipped][-1], '038-bdw-winner-np')
+    def test_bdw_winner_np_038_stays_registered_before_the_revert(self):
+        names = [r for r, _ in self.shipped]
+        self.assertEqual(names[-3:], ['038-bdw-winner-np', '039-bdw-reward-restore', '040-troll-generated-drop'])
 
-    def test_committed_template_pays_bdw_winners_500_np(self):
+    def test_bdw_reward_restore_reverts_only_the_038_values_and_is_idempotent(self):
+        rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
+        bracket = "SELECT data FROM world_reference_rules WHERE table_name='BDW_BRACKET' AND rule_id=?"
+        with manager.connect(self.save) as db:
+            manager.border_defence(db, None)
+            manager.border_defence_owner(db, None)
+            manager.bdw_winner_np(db, None)
+            edited = dict(manager.BDW_BRACKETS[2], win_np=321)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_BRACKET' AND rule_id=2",
+                       (json.dumps(edited, sort_keys=True),))
+            for _ in range(2):
+                manager.bdw_reward_restore(db, None)
+            self.assertEqual(json.loads(db.execute(rule).fetchone()[0])["win_np"], 0)
+            self.assertEqual(json.loads(db.execute(rule).fetchone()[0])["win_item"], 379154000)
+            self.assertEqual([json.loads(db.execute(bracket, (k,)).fetchone()[0])["win_np"] for k in (1, 2, 3)], [250, 321, 400])
+            db.execute("UPDATE world_reference_rules SET data='{\"win_np\": 123}' WHERE table_name='BDW_RULE'")
+            manager.bdw_reward_restore(db, None)
+            self.assertEqual(json.loads(db.execute(rule).fetchone()[0])["win_np"], 123, "an owner-edited rule is kept")
+
+    def test_committed_template_has_the_restored_bdw_reward(self):
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         table = data["tables"]["world_reference_rules"]
         rows = {(r[0], r[1]): json.loads(r[2]) for r in table["rows"] if r[0].startswith("BDW")}
-        self.assertEqual(rows[("BDW_RULE", 1)]["win_np"], 500)
-        self.assertEqual([rows[("BDW_BRACKET", k)]["win_np"] for k in (1, 2, 3)], [500, 500, 500])
+        self.assertEqual(rows[("BDW_RULE", 1)]["win_np"], 0)
+        self.assertEqual([rows[("BDW_BRACKET", k)]["win_np"] for k in (1, 2, 3)], [250, 300, 400])
+
+    def test_troll_generated_drop_lowers_only_shipped_rows_and_is_idempotent(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+        rows = [(1721, 0, 8, 7200), (6918, 0, 8, 7200),
+                (1722, 0, 8, 5000),    # owner-edited chance kept
+                (1723, 0, 2, 7200),    # other item kept
+                (1724, 1, 8, 7200),    # other slot kept
+                (1725, 0, 8, 7200), (1775, 0, 8, 7200),   # Troll King untouched
+                (1701, 0, 8, 7200)]    # not in the list
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", rows)
+        for _ in range(2):
+            manager.troll_generated_drop(db, None)
+        got = db.execute("SELECT drop_id,slot,item,chance FROM world_drop_rules").fetchall()
+        self.assertEqual(got, [(1721, 0, 8, 3800), (6918, 0, 8, 3800), (1722, 0, 8, 5000), (1723, 0, 2, 7200),
+                               (1724, 1, 8, 7200), (1725, 0, 8, 7200), (1775, 0, 8, 7200), (1701, 0, 8, 7200)])
+
+    def test_committed_template_has_the_troll_generated_drop(self):
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        slot0 = {r[0]: r for r in data["tables"]["world_drop_rules"]["rows"] if r[1] == 0}
+        for drop_id in manager.TROLL_DROP_IDS:
+            self.assertEqual(slot0[drop_id][2:], [8, 3800])
+        for drop_id in (1725, 1726, 1727, 1775):
+            self.assertEqual(slot0[drop_id][2:], [8, 7200])
 
 
 if __name__ == "__main__":

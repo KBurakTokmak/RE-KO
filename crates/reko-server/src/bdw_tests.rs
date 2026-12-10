@@ -348,11 +348,7 @@ fn time_out_decides_by_kills_or_draws() {
     );
     assert_eq!(
         rewards(&actions),
-        vec![(
-            vec!["k1".into(), "k2".into(), "e1".into(), "e2".into()],
-            200
-        )],
-        "a draw pays everyone the winner reward like 1453"
+        vec![(vec!["k1".into(), "k2".into(), "e1".into(), "e2".into()], 50)]
     );
 }
 
@@ -658,11 +654,11 @@ fn a_side_that_never_arrived_cancels_the_room() {
 #[test]
 fn owner_rewards_schedule_and_registration_announcements() {
     let mut rule = parse_rule(
-        r#"{"signup_minutes":10,"signup_reminder_minutes":5,"prepare_seconds":30,"fight_minutes":20,"result_seconds":20,"room_size":8,"win_np":500,"win_item":379154000,"participation_np":75}"#,
+        r#"{"signup_minutes":10,"signup_reminder_minutes":5,"prepare_seconds":30,"fight_minutes":20,"result_seconds":20,"room_size":8,"win_np":0,"win_item":379154000,"participation_np":75}"#,
         [
-            r#"{"level_min":50,"level_max":59,"monument_hp":50000,"win_np":500}"#,
-            r#"{"level_min":60,"level_max":69,"monument_hp":80000,"win_np":500}"#,
-            r#"{"level_min":70,"level_max":80,"monument_hp":120000,"win_np":500}"#,
+            r#"{"level_min":50,"level_max":59,"monument_hp":50000,"win_np":250}"#,
+            r#"{"level_min":60,"level_max":69,"monument_hp":80000,"win_np":300}"#,
+            r#"{"level_min":70,"level_max":80,"monument_hp":120000,"win_np":400}"#,
         ],
     )
     .unwrap();
@@ -756,15 +752,12 @@ fn owner_rewards_schedule_and_registration_announcements() {
         vec![
             (
                 vec!["k".into()],
-                vec![(379154000, 1), (NATIONAL_POINTS, 500)]
+                vec![(379154000, 1), (NATIONAL_POINTS, 250)]
             ),
             (vec!["e".into()], vec![(NATIONAL_POINTS, 75)]),
-            (
-                vec!["k2".into(), "e2".into()],
-                vec![(379154000, 1), (NATIONAL_POINTS, 500)]
-            ),
+            (vec!["k2".into(), "e2".into()], vec![(NATIONAL_POINTS, 75)]),
         ],
-        "winners and both sides of a draw (known 1453): Red Treasure Chest and 500 NP; losers 75 NP"
+        "winners: Red Treasure Chest and bracket NP; losers and draws: 75 NP"
     );
 }
 

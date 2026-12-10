@@ -531,8 +531,7 @@ impl Controller {
             self.push(Action::BdwDespawnRoom { room });
             return;
         }
-        // Known 1453 `TempleEventFinish`: a draw pays both sides the winner reward.
-        let winners = winner.map_or_else(|| everyone.clone(), |n| r.active_keys(Some(n)));
+        let winners = winner.map(|n| r.active_keys(Some(n))).unwrap_or_default();
         let others: Vec<String> = everyone
             .iter()
             .filter(|k| !winners.contains(k))
@@ -558,8 +557,7 @@ impl Controller {
             Action::BdwDespawnRoom { room },
         ];
         // Owner rule: only players still in the room count; winners get the
-        // chest and bracket NP (a draw pays everyone that), losers the
-        // participation NP.
+        // chest and bracket NP, losers and draws the participation NP.
         let mut reward = |names: Vec<String>, item: u32, np: u32| {
             let items: Vec<(u32, u32)> = [(item, 1), (NATIONAL_POINTS, np)]
                 .into_iter()
