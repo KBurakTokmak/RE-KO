@@ -408,6 +408,7 @@ Kekuri Ring at 10/10000 (1 in 1000) instead of the source 200/10000 (2%); the
 Kekurikekukaka boss tables keep 7500/10000.
 
 Troll, Troll Warrior, Troll Berserker and Troll Captain (drop tables 1721-1724, 1741-1744, 1771-1774, 6915, 6918) drop their generated item (slot 0, grade code 8) at 3800 instead of 7200, like other grade-8 monsters such as Apostle and Harpy (migration `040-troll-generated-drop`; Troll King is unchanged).
+Scolar and Cardinal (drop tables 1204, 1211, 1250, 1254, 6910) also drop their generated item at 3800 at most (migration `043-scholar-cardinal-generated-drop`; owner rule, Scolar 1200 was already 3800).
 
 Monster loot (migration 036, data in `data/monster-loot.json`): monster loot follows the
 [Open-KO 1298 loot data](https://github.com/Open-KO/OpenKO-db); where that has none, ours is

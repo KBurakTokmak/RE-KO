@@ -837,6 +837,29 @@ class DatabaseTests(unittest.TestCase):
         for drop_id in (1725, 1726, 1727, 1775):
             self.assertEqual(slot0[drop_id][2:], [8, 7200])
 
+    def test_scholar_cardinal_generated_drop_lowers_only_shipped_rows_and_is_idempotent(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+        rows = [(1204, 0, 6, 10000), (1250, 0, 5, 6200), (6910, 0, 5, 5100),
+                (1211, 0, 5, 4000),    # owner-edited chance kept
+                (1254, 1, 6, 6200),    # other slot kept
+                (1200, 0, 5, 3800)]    # already 3800
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", rows)
+        for _ in range(2):
+            manager.scholar_cardinal_generated_drop(db, None)
+        got = db.execute("SELECT drop_id,slot,item,chance FROM world_drop_rules").fetchall()
+        self.assertEqual(got, [(1204, 0, 6, 3800), (1250, 0, 5, 3800), (6910, 0, 5, 3800),
+                               (1211, 0, 5, 4000), (1254, 1, 6, 6200), (1200, 0, 5, 3800)])
+
+    def test_scholar_cardinal_migration_is_registered_last_and_in_the_template(self):
+        names = [revision for revision, _ in self.shipped]
+        self.assertEqual(names[-2:], ["042-item-requirements", "043-scholar-cardinal-generated-drop"])
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        slot0 = {r[0]: r for r in data["tables"]["world_drop_rules"]["rows"] if r[1] == 0}
+        for drop_id, item, _ in manager.SCHOLAR_CARDINAL_DROPS:
+            self.assertEqual(slot0[drop_id][2:], [item, 3800])
+
     def test_bdw_monument_decay_adds_the_default_only_when_missing(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
         with manager.connect(self.save) as db:
@@ -860,7 +883,8 @@ class DatabaseTests(unittest.TestCase):
 
     def test_item_requirements_are_registered_after_bdw_monument_decay(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-2:], ["041-bdw-monument-decay", "042-item-requirements"])
+        index = names.index("042-item-requirements")
+        self.assertEqual(names[index - 1], "041-bdw-monument-decay")
 
     def test_item_requirements_insert_once_and_keep_edited_rows(self):
         data = json.loads(manager.ITEM_REQUIREMENTS.read_text(encoding="utf-8"))["rules"]

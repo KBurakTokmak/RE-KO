@@ -786,6 +786,19 @@ def troll_generated_drop(db, template):
                (TROLL_GENERATED_NEW, TROLL_GENERATED_ITEM, TROLL_GENERATED_OLD, *TROLL_DROP_IDS))
 
 
+# Owner rule: Scolar and Cardinal drop their generated item (slot 0) at most at 3800, like the
+# trolls in 040; (drop_id, grade code, shipped chance).
+SCHOLAR_CARDINAL_DROPS = ((1204, 6, 10000), (1211, 5, 5100), (1250, 5, 6200), (1254, 6, 6200), (6910, 5, 5100))
+SCHOLAR_CARDINAL_CHANCE = 3800
+
+
+def scholar_cardinal_generated_drop(db, template):
+    """Scolar / Cardinal slot 0 generated item: shipped chance -> 3800 (only rows still at it)."""
+    for drop_id, item, old in SCHOLAR_CARDINAL_DROPS:
+        db.execute("UPDATE world_drop_rules SET chance=? WHERE drop_id=? AND slot=0 AND item=? AND chance=?",
+                   (SCHOLAR_CARDINAL_CHANCE, drop_id, item, old))
+
+
 # Owner rule: BDW monuments weaken late in the fight: 75% of their starting armor and
 # resistances with 10 minutes left, 50% with 5 (`[minutes_left, percent]` steps; an
 # empty list disables it). Added only where the rule row has no such field yet.
@@ -848,7 +861,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('039-bdw-reward-restore', bdw_reward_restore),
               ('040-troll-generated-drop', troll_generated_drop),
               ('041-bdw-monument-decay', bdw_monument_decay),
-              ('042-item-requirements', item_requirements))
+              ('042-item-requirements', item_requirements),
+              ('043-scholar-cardinal-generated-drop', scholar_cardinal_generated_drop))
 
 
 def migrate_content(db, template=None):
