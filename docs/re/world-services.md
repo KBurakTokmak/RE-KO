@@ -76,6 +76,16 @@ the leash is an owner rule):
   is ready may swing while chasing when the target is within reach + 1.0 m
   (`CHASE_HIT_MARGIN_M`, owner-chosen small margin). It sets the cooldown but
   does not freeze movement.
+- Hold margin (owner-chosen anti-jitter rule): a monster already standing in
+  reach keeps its place, and keeps swinging, until the target is farther than
+  reach + 1.0 m (`CHASE_HIT_MARGIN_M`); the flag also survives an aggro switch.
+  Without it, neighbouring players that alternate as target (or a target
+  that shifts a few decimetres) made monsters, notably 2.5 m-bulk Harpies,
+  take tiny chase legs forward and snap back after every swing. The hold
+  applies to melee monsters only (like the tracing swing); casters, ranged and
+  stationary monsters keep their exact reach. Magic-capable
+  melee monsters (byMagicAttack 2) use the same melee reach and are unaffected
+  otherwise; the known servers likewise truncate range checks to whole metres.
 - Aggro and leash (owner rule): a monster gives up and returns home once it has
   chased 30 m (`CHASE_GIVE_UP_M`; search range + 2 m for monsters that search
   farther, so they reach a target they picked up) without being damaged. The count restarts at the

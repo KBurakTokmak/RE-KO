@@ -1404,7 +1404,11 @@ impl Brain {
             if agent.target != agent.engaged {
                 agent.engaged = agent.target;
                 agent.leg = None;
-                agent.in_reach = false;
+                // `in_reach` survives a target switch: the hold margin below
+                // keeps a monster standing when the new target is about as far.
+                if agent.target.is_none() {
+                    agent.in_reach = false;
+                }
                 if agent.target.is_some() {
                     agent.act_at = now.saturating_add(REACTION_MS);
                 }
@@ -1482,7 +1486,18 @@ impl Brain {
                 // Positions round to 0.1 m per axis. The final diagonal step
                 // can land just outside reach with no further representable move.
                 let fudge = std::f32::consts::FRAC_1_SQRT_2 / 10.0;
-                let in_reach = dist <= reach + fudge;
+                // A monster already standing at its target holds its place until
+                // the gap exceeds the tracing-swing margin, so a target that
+                // shifts or alternates by a few decimetres (aggro switches
+                // between neighbouring players) never makes it shuffle forward
+                // and back with tiny chase steps. Melee only, like the tracing
+                // swing: casters, ranged and stationary monsters keep their reach.
+                let hold = if agent.in_reach && s.move_type != 4 && rule.direct == 0 && !long_cast {
+                    CHASE_HIT_MARGIN_M
+                } else {
+                    0.0
+                };
+                let in_reach = dist <= reach + fudge + hold;
                 if !in_reach {
                     agent.in_reach = false;
                 } else if !agent.in_reach {
@@ -2921,6 +2936,101 @@ mod tests {
             stats: combat::Stats::default(),
             at: 1000,
         }
+    }
+    /// Harpy profile (act 5, range 5 m, bulk 2.5 m, run 6 m/s, byDirectAttack 0).
+    fn harpy_fixture() -> Option<(super::super::World, Brain, Position)> {
+        let game = reko_common::game_dir();
+        if !game.join("Data/NPC_Looks.tbl").exists() {
+            return None;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        crate::population::tests::seed(&db);
+        db.execute_batch(include_str!("npc_ai.sql")).unwrap();
+        db.execute(
+            "INSERT INTO world_monster_ai VALUES(100,5,1180,100,1500,2,6,5,15,45,250,0,0,0,0,1,1000)",
+            [],
+        )
+        .unwrap();
+        let world = super::super::World::load(&game).unwrap();
+        world.load_population(&db, &game).unwrap();
+        let mut brain = Brain::default();
+        brain.load(&db, None).unwrap();
+        let home = world.inner.lock().unwrap().mobs[&12000].position;
+        Some((world, brain, home))
+    }
+    #[test]
+    fn a_harpy_beside_stationary_players_stands_still_when_the_target_alternates() {
+        let Some((world, mut brain, home)) = harpy_fixture() else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        // Two players 5 m apart, both about 10 m away; the harpy walks up
+        // to melee reach (1 m + 2.5 m bulk) of the first.
+        let mut a = chase_target(home, 100);
+        let mut b = chase_target(home, 100);
+        b.name = "Other".into();
+        b.position.z = home.z + 50;
+        let mut standing_at = None;
+        for step in 0..600u64 {
+            let now = 1000 + step * 125;
+            for (id, p) in [(1u16, &mut a), (2, &mut b)] {
+                p.at = now;
+                brain.players.insert(id, p.clone());
+            }
+            // Aggro alternates between the two players every 1.5 s.
+            let target = 1 + (now / 1500 % 2) as u16;
+            if let Some(agent) = brain.agents.get_mut(&12000)
+                && agent.target.is_some()
+            {
+                agent.target = Some(target);
+            } else {
+                brain.provoke(12000, target);
+            }
+            let events = brain.tick(mobs, now);
+            brain.take(1);
+            brain.take(2);
+            let moved = events.iter().any(|e| e.packet[0] == 0x0b);
+            let here = mobs[&12000].position;
+            match standing_at {
+                None => {
+                    if brain.agents[&12000].in_reach && !moved {
+                        standing_at = Some((here, now));
+                    }
+                }
+                Some((spot, since)) if now > since + 1000 => {
+                    assert!(!moved, "no movement packet while attacking at {now}");
+                    assert_eq!(here, spot, "no position change while attacking at {now}");
+                }
+                _ => {}
+            }
+        }
+        assert!(standing_at.is_some(), "the harpy reached its targets");
+    }
+    #[test]
+    fn a_harpy_next_to_a_stationary_player_sends_no_alternating_moves() {
+        let Some((world, mut brain, home)) = harpy_fixture() else {
+            return;
+        };
+        let mut inner = world.inner.lock().unwrap();
+        let mobs = &mut inner.mobs;
+        let mut target = chase_target(home, 100);
+        let mut arrived = None;
+        let mut moves_after = 0;
+        for step in 0..240u64 {
+            let now = 1000 + step * 125;
+            let events = chase_tick(&mut brain, mobs, &mut target, 0, home.x + 100, now);
+            brain.take(1);
+            let moved = events.iter().filter(|e| e.packet[0] == 0x0b).count();
+            if arrived.is_none() && distance(mobs[&12000].position, target.position) <= 3.6 {
+                arrived = Some(now);
+            }
+            if arrived.is_some_and(|at| now > at + 500) {
+                moves_after += moved;
+            }
+        }
+        assert!(arrived.is_some());
+        assert_eq!(moves_after, 0, "no move packets once in range");
     }
     fn goal_of(brain: &Brain) -> Option<Position> {
         brain.agents[&12000].leg.map(|leg| leg.goal)
