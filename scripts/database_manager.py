@@ -799,6 +799,20 @@ def scholar_cardinal_generated_drop(db, template):
                    (SCHOLAR_CARDINAL_CHANCE, drop_id, item, old))
 
 
+# Owner rule: Harpy and Raven Harpy drop Mirage Dagger(+1) at 500; (drop_id, shipped chance).
+HARPY_DAGGER = 111110001
+HARPY_DAGGER_DROPS = ((2201, 1500), (2221, 1500), (2251, 1500), (6928, 1500),
+                      (2202, 1800), (2222, 1800), (2252, 1800), (6919, 1800))
+HARPY_DAGGER_CHANCE = 500
+
+
+def harpy_dagger_drop(db, template):
+    """Harpy / Raven Harpy Mirage Dagger(+1): shipped chance -> 500 (only rows still at it)."""
+    for drop_id, old in HARPY_DAGGER_DROPS:
+        db.execute("UPDATE world_drop_rules SET chance=? WHERE drop_id=? AND item=? AND chance=?",
+                   (HARPY_DAGGER_CHANCE, drop_id, HARPY_DAGGER, old))
+
+
 # Owner rule: BDW monuments weaken late in the fight: 75% of their starting armor and
 # resistances with 10 minutes left, 50% with 5 (`[minutes_left, percent]` steps; an
 # empty list disables it). Added only where the rule row has no such field yet.
@@ -862,7 +876,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('040-troll-generated-drop', troll_generated_drop),
               ('041-bdw-monument-decay', bdw_monument_decay),
               ('042-item-requirements', item_requirements),
-              ('043-scholar-cardinal-generated-drop', scholar_cardinal_generated_drop))
+              ('043-scholar-cardinal-generated-drop', scholar_cardinal_generated_drop),
+              ('044-harpy-dagger-drop', harpy_dagger_drop))
 
 
 def migrate_content(db, template=None):

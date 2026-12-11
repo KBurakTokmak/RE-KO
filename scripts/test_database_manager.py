@@ -854,11 +854,35 @@ class DatabaseTests(unittest.TestCase):
 
     def test_scholar_cardinal_migration_is_registered_last_and_in_the_template(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-2:], ["042-item-requirements", "043-scholar-cardinal-generated-drop"])
+        index = names.index("043-scholar-cardinal-generated-drop")
+        self.assertEqual(names[index - 1], "042-item-requirements")
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         slot0 = {r[0]: r for r in data["tables"]["world_drop_rules"]["rows"] if r[1] == 0}
         for drop_id, item, _ in manager.SCHOLAR_CARDINAL_DROPS:
             self.assertEqual(slot0[drop_id][2:], [item, 3800])
+
+    def test_harpy_dagger_drop_lowers_only_shipped_rows_and_is_idempotent(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+        rows = [(2201, 2, 111110001, 1500), (2252, 2, 111110001, 1800),
+                (2221, 2, 111110001, 900),         # owner-edited chance kept
+                (2202, 3, 379046000, 1800),        # other item kept
+                (2205, 2, 111110001, 1500)]        # Harpy Queen not in the list
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", rows)
+        for _ in range(2):
+            manager.harpy_dagger_drop(db, None)
+        got = db.execute("SELECT drop_id,slot,item,chance FROM world_drop_rules").fetchall()
+        self.assertEqual(got, [(2201, 2, 111110001, 500), (2252, 2, 111110001, 500), (2221, 2, 111110001, 900),
+                               (2202, 3, 379046000, 1800), (2205, 2, 111110001, 1500)])
+
+    def test_harpy_dagger_migration_is_registered_last_and_in_the_template(self):
+        names = [revision for revision, _ in self.shipped]
+        self.assertEqual(names[-2:], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        dagger = {r[0]: r[3] for r in data["tables"]["world_drop_rules"]["rows"] if r[2] == manager.HARPY_DAGGER}
+        for drop_id, _ in manager.HARPY_DAGGER_DROPS:
+            self.assertEqual(dagger[drop_id], 500)
 
     def test_bdw_monument_decay_adds_the_default_only_when_missing(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
