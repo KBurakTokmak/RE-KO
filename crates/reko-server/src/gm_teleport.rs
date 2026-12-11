@@ -518,38 +518,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stun_snap_back_sends_nearby_players_again() {
+    async fn a_stunned_client_that_still_walks_ends_the_server_stun_instead_of_being_warped() {
         let lobby = crate::social::tests::lobby();
         let mut victim = crate::social::tests::player(&lobby, "StunVictim", 1, 60);
-        let mut attacker = crate::social::tests::player(&lobby, "StunWarrior", 2, 60);
         victim.position = Position {
             zone: 21,
             x: 4000,
             z: 4000,
             y: 0,
         };
-        attacker.position = Position {
-            zone: 21,
-            x: 4020,
-            z: 4000,
-            y: 0,
-        };
-        for (account, s) in [("StunVictim", &victim), ("StunWarrior", &attacker)] {
-            lobby.social.lock().unwrap().synchronize(account, s);
-        }
-        assert!(sees(&lobby, victim.player_id, attacker.player_id));
-        attacker.skills.buffs.insert(
-            91,
-            crate::skills::Buff {
-                skill: 0,
-                until: crate::skills::now_ms() + 60_000,
-            },
-        );
         lobby
             .social
             .lock()
             .unwrap()
-            .synchronize("StunWarrior", &attacker);
+            .synchronize("StunVictim", &victim);
         victim.skills.buffs.insert(
             47,
             crate::skills::Buff {
@@ -557,55 +539,71 @@ mod tests {
                 until: crate::skills::now_ms() + 10_000,
             },
         );
+        crate::skills::save(&lobby.db.lock().unwrap(), "StunVictim", 0, &victim.skills).unwrap();
         let (mut client, mut socket, peer) = pair().await;
-        let mut packet = vec![0x06];
-        for value in [4050u16, 4000, 0, 90] {
-            packet.extend(value.to_le_bytes());
-        }
-        packet.push(3);
+        let movement = |x: u16, speed: u16| {
+            let mut packet = vec![0x06];
+            for value in [x, 4000, 0, speed] {
+                packet.extend(value.to_le_bytes());
+            }
+            packet.push(if speed == 0 { 0 } else { 3 });
+            packet
+        };
         let mut session = Some(victim);
+        // A frozen client only reports its stop; the stun stays.
         crate::handle_game_payload(
             &mut socket,
             peer,
-            &packet,
+            &movement(4000, 0),
             &lobby,
             Some("StunVictim"),
             &mut session,
         )
         .await;
-        let victim = session.unwrap();
-        assert_eq!(victim.position.x, 4000, "a stunned player stays put");
-        // The dispatcher flushes queued social packets to the client.
-        let mut received = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while let Ok(Ok(n)) = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            client.read(&mut buffer),
-        )
-        .await
-        {
-            if n == 0 {
-                break;
-            }
-            received.extend_from_slice(&buffer[..n]);
-        }
-        let mut user_in = vec![7, 1];
-        user_in.extend(attacker.player_id.to_le_bytes());
-        let at = received.windows(4).position(|w| w == user_in);
         assert!(
-            at.is_some(),
-            "the snap-back warp cleared the client's players; the attacker must be sent again"
+            session
+                .as_ref()
+                .unwrap()
+                .skills
+                .stunned(crate::skills::now_ms())
         );
-        // A stealthed player re-sent this way keeps the stealth flag (after USER_IN).
-        let mut stealth = vec![0x29];
-        stealth.extend(attacker.player_id.to_le_bytes());
-        stealth.extend([7, 1, 0, 0, 0]);
+        // A client that lost its stun roll walks: the server stun ends and the move counts.
+        crate::handle_game_payload(
+            &mut socket,
+            peer,
+            &movement(4010, 45),
+            &lobby,
+            Some("StunVictim"),
+            &mut session,
+        )
+        .await;
+        let mut victim = session.unwrap();
+        assert!(!victim.skills.stunned(crate::skills::now_ms()));
+        assert_eq!(victim.position.x, 4010);
+        // The expiry tick reloads the save: the stun stays ended and is removed.
+        let now = crate::skills::now_ms();
+        crate::tick_character(&mut socket, peer, &lobby, "StunVictim", &mut victim, now).await;
         assert!(
-            received
-                .windows(8)
-                .position(|w| w == stealth)
-                .is_some_and(|s| s > at.unwrap()),
-            "stealth flag follows the fresh USER_IN"
+            !victim.skills.buffs.contains_key(&47),
+            "the stun does not come back"
+        );
+        let saved = crate::skills::load(&lobby.db.lock().unwrap(), "StunVictim", 0).unwrap();
+        assert!(!saved.stunned(now));
+        drop(socket);
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.read_to_end(&mut received),
+        )
+        .await;
+        assert!(
+            !received.windows(5).any(|w| w == [0xAA, 0x55, 5, 0, 0x1e]),
+            "a stunned player is never warped back"
+        );
+        assert!(
+            received.windows(3).any(|w| w == [0x31, 5, 47])
+                && received.windows(4).any(|w| w == [0x5e, 2, 3, 0]),
+            "the client is told the stun ended"
         );
     }
 }

@@ -185,36 +185,6 @@ impl Hub {
         self.send_many(&viewers, packet);
     }
 
-    /// Forgets what `id`'s client shows after a warp already cleared it, so the
-    /// next `synchronize` sends every nearby player again (no `USER_OUT` needed,
-    /// and others' view of `id` is unchanged).
-    pub fn forget_view(&mut self, id: u16) {
-        self.visible.remove(&id);
-    }
-    /// After `forget_view`: queue the stealth flag (`[0x29, id, 7, 1u32]`)
-    /// for every stealthed player `id` sees again, since `USER_IN` does not
-    /// carry it. Queued after the fresh `USER_IN` records.
-    pub fn restore_stealth_view(&mut self, id: u16, now: u64) {
-        let stealthed: Vec<u16> = self
-            .visible
-            .get(&id)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|other| {
-                self.players
-                    .get(other)
-                    .is_some_and(|p| p.s.skills.buffs.get(&91).is_some_and(|b| now < b.until))
-            })
-            .collect();
-        for other in stealthed {
-            let mut p = vec![0x29];
-            p.extend(other.to_le_bytes());
-            p.push(7);
-            p.extend(1u32.to_le_bytes());
-            self.send(id, p);
-        }
-    }
     pub fn reset_view(&mut self, id: u16) {
         crate::merchant::close(self, id);
         if let Some(old) = self.visible.remove(&id) {

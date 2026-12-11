@@ -306,11 +306,15 @@ and the computed reflection value. This is a documented source correction,
 not proof of untouched retail reflection balance. Reflection currently uses
 actual incoming HP damage; player and monster-spell reflection remain separate.
 
-A stunned player's movement requests are answered with a warp back to the
-server position (at most every 750 ms). The client clears all nearby objects on
-that warp, so the server sends nearby monsters, NPCs and players again; without
-the players, the attacker stayed invisible until he left and re-entered view.
-Stealthed players among them get their stealth flag again right after.
+A player's lightning stun is decided by the native 1453 client: each `0x31/3`
+effect with data[1]=1 of a lightning Type 3 skill rolls its own stun (Shock
+Stun about 50%), then blocks movement, attacks and skills for 3 seconds. No
+packet forces or ends that freeze. So a landed server stun sends the victim
+`STUN_ROLLS` (5) copies of the effect (about 97% for Shock Stun; mage
+lightning stuns roll lower on the client). If the client
+still sends a moving packet (speed above 0) during the stun, it did not freeze;
+the server ends its stun and accepts the move. Earlier versions warped the
+player back instead, which looked like teleporting.
 
 Control success against players follows the known 1453 roll for enemy-cast
 slow and stun (Cold Wave uses cold resistance, other speed curses and stun use

@@ -964,30 +964,32 @@ async fn handle_game_payload_inner(
                 return;
             }
             let now_instant = std::time::Instant::now();
-            if session.skills.stunned(skills::now_ms()) {
-                if session.last_stun_snap.is_none_or(|at| {
-                    now_instant.saturating_duration_since(at) >= Duration::from_millis(750)
-                }) {
-                    session.last_stun_snap = Some(now_instant);
-                    let mut packet = vec![0x1e];
-                    packet.extend(session.position.x.to_le_bytes());
-                    packet.extend(session.position.z.to_le_bytes());
-                    send_response(sock, peer, &None, &packet, "STUN_POSITION").await;
-                    // The warp clears the client's nearby monsters and players;
-                    // let them be sent again (otherwise the attacker stays
-                    // invisible until he leaves and re-enters view).
-                    session.visible_entities.clear();
-                    session.entity_region = None;
-                    population::refresh(sock, peer, lobby, session).await;
-                    lobby.social.lock().unwrap().forget_view(session.player_id);
-                    social::refresh_region(lobby, account, session);
-                    lobby
-                        .social
-                        .lock()
-                        .unwrap()
-                        .restore_stealth_view(session.player_id, skills::now_ms());
+            // The 1453 client decides a lightning stun itself (its own roll on
+            // the 0x31/3 effect) and then blocks movement; the server cannot
+            // force or end that freeze. A moving packet (speed above 0) during
+            // the server's stun means the client did not freeze, so the
+            // server's stun ends instead of warping the player back.
+            let now_ms = skills::now_ms();
+            if session.skills.stunned(now_ms)
+                && payload.len() == 10
+                && i16::from_le_bytes([payload[7], payload[8]]) != 0
+                && let Some(stun) = session.skills.buffs.get_mut(&47)
+            {
+                // Saved too: the expiry tick reloads skills from the save, then
+                // removes the stun and tells the client (31 05 2F, slow end).
+                stun.until = now_ms;
+                let db = lobby.db.lock().unwrap();
+                let released =
+                    skills::load(&db, account, session.character.slot).and_then(|mut saved| {
+                        if let Some(stun) = saved.buffs.get_mut(&47) {
+                            stun.until = stun.until.min(now_ms);
+                        }
+                        skills::save(&db, account, session.character.slot, &saved)
+                    });
+                if let Err(error) = released {
+                    tracing::error!(%error, "stun release could not be saved");
                 }
-                return;
+                tracing::info!(%peer, name = %session.character.name, "client did not freeze for the stun; server stun ended");
             }
             let Some(position) = session.movement.validate(
                 payload,

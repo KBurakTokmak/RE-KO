@@ -11,6 +11,9 @@ use crate::{
 };
 use rusqlite::params;
 
+/// Stun effect copies sent to the victim; see the stun note in `debuff_applied`.
+pub(crate) const STUN_ROLLS: usize = 5;
+
 pub(crate) const fn is_player_id(id: u16) -> bool {
     id < 10_000
 }
@@ -1052,6 +1055,15 @@ pub(crate) fn hit_player(
             let speed = combat::integer(row, 5).clamp(0, 200) as u16;
             effect[20..22].copy_from_slice(&speed.to_le_bytes());
         }
+        // The 1453 client freezes itself only if its own roll on this effect
+        // succeeds (Shock Stun: 50%). Each extra copy is another roll, so
+        // STUN_ROLLS copies make the client agree with the server's stun (about
+        // 97% for Shock Stun; less for mage lightning, whose client roll is
+        // lower); if it still moves, the server stun ends (0x06).
+        let copies = if category == 47 { STUN_ROLLS } else { 1 };
+        for _ in 1..copies {
+            hub.send(target_id, effect.clone());
+        }
         hub.send(target_id, effect);
         if category == 20 {
             hub.send(target_id, vec![0x5e, 2, 4, 1]);
@@ -2073,6 +2085,64 @@ mod tests {
             hit: None,
             magic: None,
         }
+    }
+
+    #[test]
+    fn a_landed_stun_sends_the_victim_several_client_stun_rolls_and_other_curses_one() {
+        let lobby = test_lobby();
+        let mut a = spawn(&lobby, "ssatk", "StunAttacker", 1, 71, 5000, 5000);
+        // Concentration never misses, so the hit (and its debuff) always lands.
+        a.skills.buffs.insert(
+            9,
+            skills::Buff {
+                skill: 108775,
+                until: skills::now_ms() + 60_000,
+            },
+        );
+        let b = spawn(&lobby, "ssdef", "StunDefender", 2, 71, 5010, 5000);
+        let effects = |skill: u32| {
+            lobby
+                .social
+                .lock()
+                .unwrap()
+                .take_queue(b.player_id)
+                .iter()
+                .filter(|p| p.len() > 10 && p[..2] == [0x31, 3] && p[2..6] == skill.to_le_bytes())
+                .count()
+        };
+        let _ = effects(0);
+        let stun = Some((47, 206820, 3000));
+        hit_player(
+            &lobby,
+            "ssatk",
+            &a,
+            b.player_id,
+            poke(a.position),
+            false,
+            stun,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(effects(206820), STUN_ROLLS);
+        assert!(
+            lobby.social.lock().unwrap().players[&b.player_id]
+                .s
+                .skills
+                .stunned(skills::now_ms())
+        );
+        let blind = Some((20, 208780, 10_000));
+        hit_player(
+            &lobby,
+            "ssatk",
+            &a,
+            b.player_id,
+            poke(a.position),
+            false,
+            blind,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(effects(208780), 1, "only stuns are repeated");
     }
 
     #[test]

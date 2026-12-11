@@ -89,7 +89,6 @@ pub(crate) struct Session {
     pub magic_projectiles: std::collections::HashMap<u32, crate::mage::Flight>,
     pub arrows: std::collections::HashMap<u32, Vec<crate::archery::Volley>>,
     pub last_position_save: Option<std::time::Instant>,
-    pub last_stun_snap: Option<std::time::Instant>,
     /// Last client yaw (radians x 100) from the native rotate packet.
     pub heading: i16,
     pub last_rotate: Option<std::time::Instant>,
@@ -145,7 +144,6 @@ impl Session {
             magic_projectiles: std::collections::HashMap::new(),
             arrows: std::collections::HashMap::new(),
             last_position_save: None,
-            last_stun_snap: None,
             heading: 0,
             last_rotate: None,
             last_emote: None,
@@ -388,7 +386,6 @@ mod tests {
             magic_projectiles: std::collections::HashMap::new(),
             arrows: std::collections::HashMap::new(),
             last_position_save: None,
-            last_stun_snap: None,
             heading: 0,
             last_rotate: None,
             last_emote: None,
