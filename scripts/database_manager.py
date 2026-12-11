@@ -804,6 +804,20 @@ def bdw_monument_decay(db, template):
                    (json.dumps(rule, sort_keys=True),))
 
 
+# Owner decision: gear is never stricter than the known 1453 server, which checks each item's own
+# ITEM row. The rows hold the stats (str, sta, dex, int, cha) of items where that row is lower
+# than the client formula (base plus extension; only INT occurs), and the server takes the lower
+# value.
+ITEM_REQUIREMENTS = ROOT / "data/item-requirements.json"
+
+
+def item_requirements(db, template):
+    """Adds ITEM_REQUIREMENT rule rows (item id -> lower stat needs); existing rows are kept."""
+    rules = json.loads(ITEM_REQUIREMENTS.read_text(encoding="utf-8"))["rules"]
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('ITEM_REQUIREMENT',?,?)",
+                   [(int(item), json.dumps(need, sort_keys=True)) for item, need in rules.items()])
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -833,7 +847,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('038-bdw-winner-np', bdw_winner_np),
               ('039-bdw-reward-restore', bdw_reward_restore),
               ('040-troll-generated-drop', troll_generated_drop),
-              ('041-bdw-monument-decay', bdw_monument_decay))
+              ('041-bdw-monument-decay', bdw_monument_decay),
+              ('042-item-requirements', item_requirements))
 
 
 def migrate_content(db, template=None):

@@ -46,6 +46,28 @@ mod tests {
         );
         assert!(catalog.eligible(246002001, &c, 80).is_ok());
         assert!(catalog.eligible(246002001, &c, 59).is_err());
+        // Mage Cotton Robe(+7): the client formula asks INT 74, the 1453 server INT 62 / CHA 63.
+        let mut mage = c.clone();
+        mage.race = 1;
+        mage.class = 109;
+        mage.stats = [0, 0, 0, 70, 213];
+        assert!(
+            catalog.eligible(261001007, &mage, 80).is_err(),
+            "without the rule the client formula applies"
+        );
+        db.execute_batch(
+            "INSERT INTO world_reference_rules VALUES ('ITEM_REQUIREMENT',261001007,'{\"int\":62}');",
+        )
+        .unwrap();
+        catalog.load_level_bounds(&db).unwrap();
+        assert!(catalog.eligible(261001007, &mage, 80).is_ok());
+        mage.stats[3] = 61;
+        assert!(catalog.eligible(261001007, &mage, 80).is_err());
+        mage.stats = [0, 0, 0, 70, 62];
+        assert!(
+            catalog.eligible(261001007, &mage, 80).is_err(),
+            "charisma still gates"
+        );
         assert!(
             catalog.eligible(206002001, &c, 80).is_err(),
             "warrior pads cannot equip on rogue"
@@ -121,6 +143,7 @@ mod tests {
         }
         let catalog = Catalog {
             level_bounds: HashMap::new(),
+            stat_requirements: HashMap::new(),
             coefficients: HashMap::from([(103, [0.001; 14])]),
             items: HashMap::from([(330310000, base)]),
             extensions: HashMap::from([(23, HashMap::from([(1, ext)]))]),
@@ -466,6 +489,9 @@ pub(crate) struct Enchantments {
 
 pub(crate) struct Catalog {
     level_bounds: HashMap<u32, (u8, u8)>,
+    /// Per item, the stat needs (str, sta, dex, int, cha) of the known 1453 server where
+    /// they are lower than the client formula (`ITEM_REQUIREMENT` rules).
+    stat_requirements: HashMap<u32, [Option<i32>; 5]>,
     coefficients: HashMap<u16, [f64; 14]>,
     items: HashMap<u32, Vec<CellValue>>,
     extensions: HashMap<u8, HashMap<u32, Vec<CellValue>>>,
@@ -618,6 +644,24 @@ impl Catalog {
             let (id, data) = row?;
             self.level_bounds.insert(id, serde_json::from_str(&data)?);
         }
+        let mut q = db.prepare(
+            "SELECT rule_id,data FROM world_reference_rules WHERE table_name='ITEM_REQUIREMENT'",
+        )?;
+        for row in q.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, data) = row?;
+            let rule: HashMap<String, i32> = serde_json::from_str(&data)?;
+            let stat = |name: &str| rule.get(name).copied();
+            self.stat_requirements.insert(
+                id,
+                [
+                    stat("str"),
+                    stat("sta"),
+                    stat("dex"),
+                    stat("int"),
+                    stat("cha"),
+                ],
+            );
+        }
         Ok(())
     }
     pub fn eligible(&self, id: u32, character: &Character, level: u8) -> anyhow::Result<()> {
@@ -668,13 +712,21 @@ impl Catalog {
                 "equipment level requirement"
             );
         }
-        for ((&stat, column), ext_column) in character.stats.iter().zip(30..35).zip(48..53) {
+        // Owner rule: never stricter than the known 1453 server's own ITEM row.
+        // `ITEM_REQUIREMENT` holds that row where it is below the formula (INT only).
+        let lower = self.stat_requirements.get(&id);
+        for (index, ((&stat, column), ext_column)) in
+            character.stats.iter().zip(30..35).zip(48..53).enumerate()
+        {
             let base_need = integer(base, column);
-            let need = if base_need == 0 {
+            let mut need = if base_need == 0 {
                 0
             } else {
                 base_need + integer(ext, ext_column)
             };
+            if let Some(known) = lower.and_then(|rule| rule[index]) {
+                need = need.min(known);
+            }
             anyhow::ensure!(i32::from(stat) >= need, "equipment stat requirement");
         }
         // Known 1453 server: rank >= required rank (the king has rank 1, e.g. for the
@@ -793,6 +845,7 @@ impl Catalog {
         }
         Ok(Self {
             level_bounds: HashMap::new(),
+            stat_requirements: HashMap::new(),
             coefficients: HashMap::new(),
             items,
             extensions,

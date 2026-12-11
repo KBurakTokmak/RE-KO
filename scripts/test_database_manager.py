@@ -858,6 +858,31 @@ class DatabaseTests(unittest.TestCase):
         rows = {(r[0], r[1]): json.loads(r[2]) for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "BDW_RULE"}
         self.assertEqual(rows[("BDW_RULE", 1)]["monument_decay"], [[10, 75], [5, 50]])
 
+    def test_item_requirements_are_registered_after_bdw_monument_decay(self):
+        names = [revision for revision, _ in self.shipped]
+        self.assertEqual(names[-2:], ["041-bdw-monument-decay", "042-item-requirements"])
+
+    def test_item_requirements_insert_once_and_keep_edited_rows(self):
+        data = json.loads(manager.ITEM_REQUIREMENTS.read_text(encoding="utf-8"))["rules"]
+        self.assertEqual(data["261001007"], {"int": 62})
+        self.assertTrue(all(set(need) <= {"str", "sta", "dex", "int", "cha"} and need for need in data.values()))
+        with manager.connect(self.save) as db:
+            db.execute("INSERT INTO world_reference_rules VALUES('ITEM_REQUIREMENT',261001007,'{\"int\": 10}')")
+            for _ in range(2):
+                manager.item_requirements(db, None)
+            count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='ITEM_REQUIREMENT'").fetchone()[0]
+            self.assertEqual(count, len(data))
+            row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='ITEM_REQUIREMENT' AND rule_id=261001007").fetchone()
+            self.assertEqual(json.loads(row[0]), {"int": 10}, "an edited rule is kept")
+            row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='ITEM_REQUIREMENT' AND rule_id=261001006").fetchone()
+            self.assertEqual(json.loads(row[0]), {"int": 62})
+
+    def test_committed_template_has_the_item_requirements(self):
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        rows = {r[1]: json.loads(r[2]) for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "ITEM_REQUIREMENT"}
+        shipped = json.loads(manager.ITEM_REQUIREMENTS.read_text(encoding="utf-8"))["rules"]
+        self.assertEqual(rows, {int(k): v for k, v in shipped.items()})
+
 
 if __name__ == "__main__":
     unittest.main()

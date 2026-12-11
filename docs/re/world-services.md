@@ -274,8 +274,15 @@ equipment is not automatically removed; slot mapping and displacement are unchan
 Evidence: Open-KO `UIInventory.cpp::IsValidRaceAndClass` checks ItemOrg13/14
 and stats30..34 plus conditional Item_Ext48..52; bonuses do not satisfy base-stat
 requirements. Rank/title use ItemOrg28/29 plus Item_Ext46/47, against currently
-modeled zero rank/title. Supplied1453 `ItemHandler.cpp::ItemEquipAvailable` adds
-server ITEM level bounds. Native UI does not enforce ItemOrg level on ordinary
+modeled zero rank/title. The known 1453 server checks each item's own ITEM row
+(level bounds and ReqStr..ReqCha). For INT those rows keep the base value, while
+the extension formula adds the upgrade increment, so the formula can demand more
+than that server. Owner rule: never stricter than the 1453 server. Migration 042
+imports `ITEM_REQUIREMENT` rows (5640 items, all INT needs, for example Mage
+Cotton Robe(+7) 62 not 74; data in `data/item-requirements.json`) and the server
+takes the lower value per stat. A 1453 client was observed sending the equip
+request for that robe at INT 70.
+Native UI does not enforce ItemOrg level on ordinary
 equipment: the starting dagger has client level8 but server level1, so client
 level is not substituted for missing server rules. Other special weapon effects
 remain incomplete.
