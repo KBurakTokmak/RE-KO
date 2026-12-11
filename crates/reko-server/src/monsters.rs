@@ -130,6 +130,45 @@ fn permits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defence_percent_scales_armor_and_resistances() {
+        let position = crate::movement::Position {
+            zone: 84,
+            x: 440,
+            z: 1280,
+            y: 0,
+        };
+        let spawn = crate::population::Spawn {
+            id: 30001,
+            monster: true,
+            position,
+            prototype: 1,
+            appearance: 1,
+            name: "Monument".into(),
+            kind: 0,
+            group: 0,
+            nation: 1,
+            level: 80,
+            size: 100,
+            weapons: [0; 2],
+            direction: 0,
+            bounds: [position.x, position.z, position.x, position.z],
+            hp: 100,
+            armor: 500,
+            resistance: [100; 6],
+            respawn_ms: 1000,
+            regen_type: 1,
+            move_type: 0,
+            route: None,
+        };
+        let mut mob = Mob::from_spawn(spawn, Role::Monster);
+        assert_eq!((mob.defence(), mob.resistance(3)), (500, 100));
+        mob.defence_percent = 75;
+        assert_eq!((mob.defence(), mob.resistance(3)), (375, 75));
+        mob.defence_percent = 50;
+        assert_eq!((mob.defence(), mob.resistance(1)), (250, 50));
+    }
     #[test]
     fn damage_events_attribute_only_actual_direct_and_periodic_damage_to_each_owner() {
         let game = reko_common::game_dir();
@@ -729,6 +768,7 @@ mod tests {
             damage_by: HashMap::new(),
             role: Role::Monster,
             guarded: false,
+            defence_percent: 100,
             event: EventMark::default(),
         };
         let packet = mob.spawn();
@@ -1129,6 +1169,9 @@ struct Mob {
     /// A guard damaged this monster: its death rewards nobody until it respawns.
     guarded: bool,
     event: EventMark,
+    /// Share of the armor and resistances that applies (Border Defence War
+    /// monuments weaken late in the fight; 100 for everything else).
+    defence_percent: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1167,6 +1210,7 @@ impl Mob {
             damage_by: HashMap::new(),
             role,
             guarded: false,
+            defence_percent: 100,
             event: EventMark::default(),
         }
     }
@@ -1210,11 +1254,12 @@ impl Mob {
         (delay * 100 / u64::from(self.curse_percent(5, now).max(1))).max(1)
     }
     fn defence(&self) -> u32 {
+        let armor = u32::from(self.armor) * u32::from(self.defence_percent) / 100;
         self.modifiers
             .get(&2)
             .filter(|m| skills::now_ms() < m.until)
-            .map_or(u32::from(self.armor), |m| {
-                (u64::from(self.armor) * u64::from(m.percent) / 100).min(u64::from(u32::MAX)) as u32
+            .map_or(armor, |m| {
+                (u64::from(armor) * u64::from(m.percent) / 100).min(u64::from(u32::MAX)) as u32
             })
     }
     fn spawn(&self) -> Vec<u8> {
@@ -1268,7 +1313,9 @@ impl Mob {
                     .checked_sub(1)
                     .and_then(|e| s.resistance.get(usize::from(e)).copied())
             })
-            .unwrap_or(0)
+            .map_or(0, |r| {
+                (u32::from(r) * u32::from(self.defence_percent) / 100) as u16
+            })
     }
     fn health(&self, delta: i16, immediate: bool) -> Vec<u8> {
         let mut p = vec![0x22];
@@ -1700,6 +1747,7 @@ impl World {
                     damage_by: HashMap::new(),
                     role: Role::Monster,
                     guarded: false,
+                    defence_percent: 100,
                     event: EventMark::default(),
                 },
             );
@@ -1898,6 +1946,22 @@ impl World {
     /// armed static NPCs revert to their static entries.
     pub(crate) fn despawn_event(&self, tag: EventTag) -> usize {
         self.despawn_matching(tag, None, None)
+    }
+
+    /// Sets the share of armor and resistances that applies to an event
+    /// room's entities (Border Defence War monuments). Returns how many changed.
+    pub(crate) fn set_room_defence(&self, tag: EventTag, room: u16, percent: u16) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let mut changed = 0;
+        for mob in inner
+            .mobs
+            .values_mut()
+            .filter(|m| m.event.tag == Some(tag) && m.event.room == room)
+        {
+            mob.defence_percent = percent;
+            changed += 1;
+        }
+        changed
     }
 
     /// Removes one Border Defence War room's entities of an event.

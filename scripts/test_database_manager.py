@@ -783,7 +783,8 @@ class DatabaseTests(unittest.TestCase):
 
     def test_bdw_winner_np_038_stays_registered_before_the_revert(self):
         names = [r for r, _ in self.shipped]
-        self.assertEqual(names[-3:], ['038-bdw-winner-np', '039-bdw-reward-restore', '040-troll-generated-drop'])
+        start = names.index('038-bdw-winner-np')
+        self.assertEqual(names[start:start + 3], ['038-bdw-winner-np', '039-bdw-reward-restore', '040-troll-generated-drop'])
 
     def test_bdw_reward_restore_reverts_only_the_038_values_and_is_idempotent(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
@@ -835,6 +836,27 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(slot0[drop_id][2:], [8, 3800])
         for drop_id in (1725, 1726, 1727, 1775):
             self.assertEqual(slot0[drop_id][2:], [8, 7200])
+
+    def test_bdw_monument_decay_adds_the_default_only_when_missing(self):
+        rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
+        with manager.connect(self.save) as db:
+            manager.border_defence(db, None)
+            manager.border_defence_owner(db, None)
+            for _ in range(2):
+                manager.bdw_monument_decay(db, None)
+            data = json.loads(db.execute(rule).fetchone()[0])
+            self.assertEqual(data["monument_decay"], [[10, 75], [5, 50]])
+            self.assertEqual(data["win_item"], 379154000, "other rule fields are kept")
+            data["monument_decay"] = []
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_RULE' AND rule_id=1",
+                       (json.dumps(data, sort_keys=True),))
+            manager.bdw_monument_decay(db, None)
+            self.assertEqual(json.loads(db.execute(rule).fetchone()[0])["monument_decay"], [], "an owner-set value is kept")
+
+    def test_committed_template_has_the_bdw_monument_decay(self):
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        rows = {(r[0], r[1]): json.loads(r[2]) for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "BDW_RULE"}
+        self.assertEqual(rows[("BDW_RULE", 1)]["monument_decay"], [[10, 75], [5, 50]])
 
 
 if __name__ == "__main__":

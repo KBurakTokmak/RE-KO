@@ -398,6 +398,11 @@ pub(crate) enum Action {
     BdwDespawnRoom {
         room: u16,
     },
+    /// Monuments of the room keep this share of their armor and resistances.
+    BdwDefence {
+        room: u16,
+        percent: u16,
+    },
     BdwTimer {
         room: u16,
         seconds: u16,

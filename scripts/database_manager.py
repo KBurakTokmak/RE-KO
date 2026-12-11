@@ -786,6 +786,24 @@ def troll_generated_drop(db, template):
                (TROLL_GENERATED_NEW, TROLL_GENERATED_ITEM, TROLL_GENERATED_OLD, *TROLL_DROP_IDS))
 
 
+# Owner rule: BDW monuments weaken late in the fight: 75% of their starting armor and
+# resistances with 10 minutes left, 50% with 5 (`[minutes_left, percent]` steps; an
+# empty list disables it). Added only where the rule row has no such field yet.
+BDW_MONUMENT_DECAY = [[10, 75], [5, 50]]
+
+
+def bdw_monument_decay(db, template):
+    """Adds monument_decay to BDW_RULE row 1 when missing (owner-set values are kept)."""
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1").fetchone()
+    if row is None:
+        return
+    rule = json.loads(row[0])
+    if "monument_decay" not in rule:
+        rule["monument_decay"] = BDW_MONUMENT_DECAY
+        db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='BDW_RULE' AND rule_id=1",
+                   (json.dumps(rule, sort_keys=True),))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -814,7 +832,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('037-war-service-respawn', war_service_respawn),
               ('038-bdw-winner-np', bdw_winner_np),
               ('039-bdw-reward-restore', bdw_reward_restore),
-              ('040-troll-generated-drop', troll_generated_drop))
+              ('040-troll-generated-drop', troll_generated_drop),
+              ('041-bdw-monument-decay', bdw_monument_decay))
 
 
 def migrate_content(db, template=None):

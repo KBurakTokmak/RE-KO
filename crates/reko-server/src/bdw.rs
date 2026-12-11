@@ -68,6 +68,10 @@ pub(crate) struct BdwRule {
     pub elmorad_monument: [u16; 2],
     /// Native timer and result packets (disable if the client misbehaves).
     pub native_ui: bool,
+    /// Owner rule: `[minutes left, percent]` steps; once the fight has at most
+    /// that many minutes left, monuments keep that share of their starting
+    /// armor and resistances.
+    pub monument_decay: Vec<[u16; 2]>,
     #[serde(skip)]
     pub brackets: Vec<Bracket>,
 }
@@ -87,6 +91,7 @@ impl Default for BdwRule {
             karus_monument: [44, 128],
             elmorad_monument: [212, 136],
             native_ui: true,
+            monument_decay: vec![[10, 75], [5, 50]],
             brackets: Vec::new(),
         }
     }
@@ -123,6 +128,10 @@ pub(crate) fn parse_rule<'a>(
             && rule.fight_minutes >= 1
             && rule.result_seconds >= 0
             && (1..=8).contains(&rule.room_size)
+            && rule
+                .monument_decay
+                .iter()
+                .all(|[_, percent]| (1..=100).contains(percent))
             && !rule.brackets.is_empty(),
         "invalid Border Defence War rule"
     );
@@ -228,6 +237,8 @@ struct Room {
     /// Kills scored by Karus and El Morad.
     kills: [u32; 2],
     phase: Phase,
+    /// Current monument defence share (see `BdwRule::monument_decay`).
+    defence_percent: u16,
 }
 
 impl Room {
@@ -669,6 +680,7 @@ impl Controller {
                         members,
                         monuments: Vec::new(),
                         kills: [0; 2],
+                        defence_percent: 100,
                         phase: Phase::Prepare {
                             fight_at: now + Duration::seconds(rule.prepare_seconds),
                         },
@@ -737,6 +749,30 @@ impl Controller {
                 Phase::Fight { end_at } if now >= end_at => {
                     let winner = super::compare(u64::from(room.kills[0]), u64::from(room.kills[1]));
                     finished.push((room.id, winner, "time is up"));
+                }
+                Phase::Fight { end_at } => {
+                    let left = end_at - now;
+                    let percent = rule
+                        .monument_decay
+                        .iter()
+                        .filter(|[minutes, _]| left <= Duration::minutes(i64::from(*minutes)))
+                        .map(|[_, percent]| *percent)
+                        .min()
+                        .unwrap_or(100);
+                    if percent < room.defence_percent {
+                        room.defence_percent = percent;
+                        pending.push(Action::BdwDefence {
+                            room: room.id,
+                            percent,
+                        });
+                        pending.push(Action::BdwRoomNotice {
+                            room: room.id,
+                            text: format!(
+                                "The monuments weaken: their defence drops to {percent}% with {} minute(s) left.",
+                                (left.num_seconds() + 59) / 60
+                            ),
+                        });
+                    }
                 }
                 Phase::Finished { release_at } if now >= release_at => {
                     room.phase = Phase::Released;
@@ -874,7 +910,11 @@ impl Controller {
                     format!("preparing, {} s", (fight_at - now).num_seconds())
                 }
                 Phase::Fight { end_at } => {
-                    format!("fight, {} s left", (end_at - now).num_seconds())
+                    format!(
+                        "fight, {} s left, monument defence {}%",
+                        (end_at - now).num_seconds(),
+                        r.defence_percent
+                    )
                 }
                 Phase::Finished { .. } => "finished".into(),
                 Phase::Released => "closed".into(),

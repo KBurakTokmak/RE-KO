@@ -153,6 +153,18 @@ fn rule_rows_parse_and_reject_invalid_data() {
     ];
     assert!(parse_rule("{}", overlap).is_err());
     assert!(parse_rule(r#"{"room_size":9}"#, [overlap[0]]).is_err());
+    assert_eq!(
+        rule.monument_decay,
+        vec![[10, 75], [5, 50]],
+        "owner default"
+    );
+    let single = [r#"{"level_min":50,"level_max":59,"monument_hp":1}"#];
+    assert!(parse_rule(r#"{"monument_decay":[[10,0]]}"#, single).is_err());
+    assert!(parse_rule(r#"{"monument_decay":[[10,101]]}"#, single).is_err());
+    assert!(
+        parse_rule(r#"{"monument_decay":[]}"#, single).is_ok(),
+        "empty: no weakening"
+    );
     // The schedule is empty by default; an owner row only opens sign-up.
     let entry = parse_entry(6, r#"{"event":"bdw","days":["sat"],"time":"21:00"}"#)
         .unwrap()
@@ -914,6 +926,8 @@ fn monuments_are_per_room_and_immune_to_their_own_side() {
     expected.sort_unstable();
     assert_eq!(room_1, expected);
     assert_eq!(ids(2), vec![elmo_2]);
+    // Late-fight weakening reaches only that room's monuments.
+    assert_eq!(world.set_room_defence(EventTag::Bdw, 1, 100), 2);
     let area = |nation: u8, room: u16| -> Vec<u16> {
         world
             .area_targets(karus.position, 20.0, nation, room)
@@ -1259,4 +1273,36 @@ fn disconnect_and_relog_leave_the_match_for_good() {
         )
         .unwrap();
     assert_eq!(queued, 0, "leavers are not rewarded");
+}
+
+#[test]
+fn monuments_weaken_to_75_then_50_percent_in_the_last_ten_and_five_minutes() {
+    // Fight runs from 330 s to 1530 s (20 minutes).
+    let (mut c, room) = fighting();
+    let defence = |actions: &[Action]| -> Vec<u16> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::BdwDefence { room: r, percent } if *r == room => Some(*percent),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(
+        defence(&run(&mut c, 330, 929)).is_empty(),
+        "full defence first"
+    );
+    let ten = run(&mut c, 929, 930);
+    assert_eq!(defence(&ten), vec![75]);
+    assert!(
+        room_notices(&ten, room)
+            .iter()
+            .any(|t| t.contains("75%") && t.contains("10 minute"))
+    );
+    assert!(
+        defence(&run(&mut c, 930, 1229)).is_empty(),
+        "announced once"
+    );
+    assert_eq!(defence(&run(&mut c, 1229, 1230)), vec![50]);
+    assert!(defence(&run(&mut c, 1230, 1600)).is_empty());
 }

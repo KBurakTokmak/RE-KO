@@ -448,6 +448,18 @@ pub(crate) fn apply(lobby: &Lobby, c: &mut Controller, actions: Vec<Action>) {
                 (hp, armor, resistance, level),
                 [karus, elmorad],
             ),
+            Action::BdwDefence { room, percent } => {
+                if let Some(world) = &lobby.monsters {
+                    let changed = world.set_room_defence(EventTag::Bdw, room, percent);
+                    tracing::info!(
+                        room,
+                        percent,
+                        changed,
+                        "Border Defence War monument defence"
+                    );
+                }
+                Ok(())
+            }
             Action::BdwDespawnRoom { room } => {
                 if let Some(world) = &lobby.monsters {
                     world.despawn_room(EventTag::Bdw, room);

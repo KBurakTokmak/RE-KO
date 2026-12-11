@@ -310,6 +310,10 @@ times the original: 200000 / 320000 / 480000, and
 Owner rule: an instant single-target HP heal (Type 3, moral 2/3) cast on the
 caster's own nation's monument in the same room restores its HP by the heal
 amount, capped at its maximum; enemies and other rooms cannot heal it.
+Owner rule: monuments weaken late in the fight. With 10 minutes left they keep
+75% of their starting armor and resistances, with 5 minutes left 50% (a room
+notice announces each step). The steps are `BDW_RULE` `monument_decay`
+(`[[minutes_left, percent], ...]`, default `[[10,75],[5,50]]`, `[]` disables).
 `op event start bdw` also opens sign-up.
 
 - Sign-up (10 min, `signup_minutes`): each player types `cmd bdw` (or the 1453
