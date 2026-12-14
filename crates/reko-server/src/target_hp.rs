@@ -24,7 +24,12 @@ pub(crate) fn query(lobby: &Lobby, s: &Session, id: u16) -> Option<Vec<u8>> {
     }
     if id < 10000 {
         let hub = lobby.social.lock().unwrap();
-        let target = &hub.players.get(&id)?.s;
+        // Hunting bots are shown like players; merchant bots have no bar.
+        let target = &hub
+            .players
+            .get(&id)
+            .map(|p| &p.s)
+            .or_else(|| hub.hunters.get(&id).map(|h| &h.session))?;
         return (target.entered
             && !target.zone_loading
             && hub.can_see(s.player_id, id)

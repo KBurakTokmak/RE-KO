@@ -15,10 +15,8 @@ pub(crate) const MERCHANT_FIRST: u16 = FIRST_ID;
 /// Most merchant bots.
 pub(crate) const MERCHANT_MAX: usize = 110;
 /// Id of the first hunting bot.
-#[allow(dead_code)] // used by the hunters
 pub(crate) const HUNTER_FIRST: u16 = MERCHANT_FIRST + MERCHANT_MAX as u16;
 /// Most hunting bots.
-#[allow(dead_code)] // used by the hunters
 pub(crate) const HUNTER_MAX: usize = 250;
 
 // Monsters and NPCs start at 10000 (`pvp::is_player_id`): the range must end below.
@@ -26,7 +24,6 @@ const _: () = assert!(FIRST_ID as usize + MAX_BOTS <= 10_000);
 const _: () = assert!(MERCHANT_MAX + HUNTER_MAX <= MAX_BOTS);
 
 /// Whether `id` belongs to the bot range.
-#[allow(dead_code)] // used by the hunters
 pub(crate) fn is_bot_id(id: u16) -> bool {
     (FIRST_ID..FIRST_ID + MAX_BOTS as u16).contains(&id)
 }
@@ -92,7 +89,6 @@ impl Rng {
 /// Every entry is ASCII letters (words, first names, suffixes, tags) or digits
 /// (numbers), already capitalised the way it should appear.
 #[derive(Deserialize, Clone, Debug, Default)]
-#[allow(dead_code)] // loaded by the hunters
 pub(crate) struct NameStyles {
     /// Turkish words and epithets (Kurt, Kartal, Gece).
     pub turkish: Vec<String>,
@@ -212,7 +208,6 @@ fn build(shape: Shape, rng: &mut Rng, parts: &NameStyles, words: &[&String]) -> 
 /// when no free name was found. ASCII, 4 to 20 characters, starts with a
 /// letter, and neither in `taken` (lowercase names) nor reserved. The result is
 /// not reserved here. Deterministic for a given generator state.
-#[allow(dead_code)] // used by the hunters
 pub(crate) fn nickname(
     rng: &mut Rng,
     parts: &NameStyles,

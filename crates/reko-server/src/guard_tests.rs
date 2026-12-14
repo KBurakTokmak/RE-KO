@@ -14,6 +14,11 @@ pub(super) const POST: Position = Position {
 
 /// A world with one passive monster far from one Moradon guard (move type 0).
 pub(super) fn fixture() -> Option<(World, Connection)> {
+    fixture_act(1)
+}
+
+/// Like `fixture`, with the monster's AI act type (1 passive, 5 aggressive).
+pub(super) fn fixture_act(act: u8) -> Option<(World, Connection)> {
     let game = reko_common::game_dir();
     let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
     if !game.join("Data/NPC_Looks.tbl").exists() || !rules.exists() {
@@ -31,7 +36,7 @@ pub(super) fn fixture() -> Option<(World, Connection)> {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO world_monster_ai VALUES(100,1,100,100,1500,3,4,5,5,35,100,0,0,0,0,1,1500)",
+        &format!("INSERT INTO world_monster_ai VALUES(100,{act},100,100,1500,3,4,5,5,35,100,0,0,0,0,1,1500)"),
         [],
     )
     .unwrap();

@@ -218,6 +218,16 @@ static. Combat stats come from the imported 1453 NPC table (`OBJECT_NPC`).
   fighting back. War zones 61-64 have guard entities only while their event runs.
   Supplied 1453 data flags Moradon guards friendly to monsters;
   RE-KO follows Open-KO and the owner requirement instead.
+- Hunting bot attackers: a hunting bot (`docs/re/social.md`, "Hunting bots") is a
+  monster target registered each tick (`World::observe_bots`, drains the strikes
+  queued for it) and a damage source applied by `World::bot_strikes` (the guard
+  strike pattern: revalidated in range, huntable, `finish_death` on a kill).
+  Only ordinary monsters qualify (`hunt_view`: kind 0, normal regeneration, no
+  event owner, not summoned, not a rare-boss candidate, with an attack rule).
+  Bot damage is stored under `#<id>`; every reward reader goes through
+  `Mob::reward_damage`, which drops those keys, so a bot-only kill grants nothing
+  and a mixed kill credits only players. Guards never target bots, and the
+  monster scans group observed players by zone first.
 - Live checks pending: native guard attack animation on a monster, the death
   animation on result2 with `0x11`, smooth speed-7 runs and tower spell visuals
   on enemy players.

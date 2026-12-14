@@ -39,6 +39,9 @@ struct Player {
     is_admin: bool,
     stats: combat::Stats,
     at: u64,
+    /// Server-only hunting bot (its `name` is the damage key `#<id>`); guards
+    /// never attack it and it does not count as a player for roaming.
+    bot: bool,
 }
 
 #[cfg(test)]
@@ -69,6 +72,7 @@ async fn monster_disguise_blocks_proximity_aggro_but_keeps_damage_retaliation() 
         hp: 100,
         invisible: false,
         disguised: true,
+        bot: false,
         is_admin: false,
         stats: combat::Stats::default(),
         at: 1000,
@@ -116,6 +120,7 @@ async fn monster_switches_aggro_when_another_player_deals_higher_damage() {
             hp: 500,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at: 1000,
@@ -130,6 +135,7 @@ async fn monster_switches_aggro_when_another_player_deals_higher_damage() {
             hp: 500,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats {
                 attack: 500,
@@ -267,6 +273,14 @@ pub(crate) struct GuardStrike {
     /// Melee reach in metres used for re-validation.
     pub reach: f32,
 }
+/// A hunting bot as the monsters see it.
+#[derive(Clone)]
+pub(crate) struct BotView {
+    pub nation: u8,
+    pub position: Position,
+    pub hp: u16,
+    pub stats: combat::Stats,
+}
 struct GuardAgent {
     post: Position,
     target: Option<u16>,
@@ -292,6 +306,11 @@ pub(super) struct Brain {
     rules: HashMap<u16, Rule>,
     spells: HashMap<u32, npc_magic::Spell>,
     players: HashMap<u16, Player>,
+    /// Ids of `players` by zone (all of them, bots included), rebuilt at the
+    /// start of every tick for target scans.
+    by_zone: HashMap<u8, Vec<u16>>,
+    /// Same, real players only (monsters roam only near a person).
+    real_by_zone: HashMap<u8, Vec<u16>>,
     agents: HashMap<u16, Agent>,
     strikes: HashMap<u16, VecDeque<Strike>>,
     rng: u64,
@@ -871,7 +890,8 @@ impl Brain {
             rule.search
         };
         let enemy = |p: &Player| {
-            pvp && p.hp > 0
+            pvp && !p.bot
+                && p.hp > 0
                 && !p.invisible
                 && !p.is_admin
                 && p.nation != nation
@@ -1041,9 +1061,16 @@ impl Brain {
             }
         } else if (matches!(move_type, 1 | 2)
             || (move_type == 3 && route.is_some() && !agent.patrol.done))
-            && self.players.values().any(|p| {
-                p.position.zone == mob.position.zone && distance(p.position, mob.position) < 100.0
-            })
+            && self
+                .real_by_zone
+                .get(&mob.position.zone)
+                .is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        self.players
+                            .get(id)
+                            .is_some_and(|p| distance(p.position, mob.position) < 100.0)
+                    })
+                })
         {
             if agent.roam.is_none() && now >= agent.next_roam {
                 let destination = if move_type == 3 {
@@ -1095,10 +1122,61 @@ impl Brain {
                 hp: s.skills.hp,
                 invisible: s.skills.buffs.get(&91).is_some_and(|b| now < b.until),
                 disguised: crate::transformation::appearance(s) != 1,
+                bot: false,
                 stats: s.combat,
                 at: now,
             },
         );
+    }
+    /// Registers a hunting bot as a target (`bot` players use the key `#<id>`
+    /// in `damage_by`).
+    pub fn observe_bot(&mut self, id: u16, view: &BotView, now: u64) {
+        self.players.insert(
+            id,
+            Player {
+                name: format!("#{id}"),
+                nation: view.nation,
+                position: view.position,
+                hp: view.hp,
+                invisible: false,
+                disguised: false,
+                is_admin: false,
+                stats: view.stats,
+                at: now,
+                bot: true,
+            },
+        );
+    }
+    /// An ordinary monster hunting bots may fight (see `World::hunt_view`);
+    /// rare-boss pool members are excluded by `exempt` and by the world.
+    pub fn huntable(&self, mob: &Mob) -> bool {
+        mob.role == Role::Monster
+            && mob.event.tag.is_none()
+            && !mob.event.summoned
+            && !self.exempt.contains(&mob.id)
+            && mob.definition.as_ref().is_some_and(|s| {
+                s.monster
+                    && s.kind == 0
+                    && s.regen_type == 0
+                    && self.rules.get(&s.prototype).is_some_and(|r| r.damage > 0)
+            })
+    }
+    /// Who a monster is chasing.
+    pub fn agent_target(&self, id: u16) -> Option<u16> {
+        self.agents.get(&id).and_then(|a| a.target)
+    }
+    #[cfg(test)]
+    pub fn observed_bots(&self) -> usize {
+        self.players.values().filter(|p| p.bot).count()
+    }
+    /// Takes the queued monster strikes of several victims at once.
+    pub fn take_many(&mut self, ids: &[u16]) -> Vec<(u16, Vec<Strike>)> {
+        ids.iter()
+            .filter_map(|&id| {
+                let queue = self.strikes.remove(&id)?;
+                Some((id, queue.into_iter().collect()))
+            })
+            .collect()
     }
     pub fn provoke(&mut self, mob_id: u16, player_id: u16) {
         if !self.players.contains_key(&player_id) {
@@ -1142,6 +1220,17 @@ impl Brain {
     }
     pub fn tick(&mut self, mobs: &mut HashMap<u16, Mob>, now: u64) -> Vec<Event> {
         self.players.retain(|_, p| now.saturating_sub(p.at) < 2000);
+        self.by_zone.values_mut().for_each(Vec::clear);
+        self.real_by_zone.values_mut().for_each(Vec::clear);
+        for (&id, p) in &self.players {
+            self.by_zone.entry(p.position.zone).or_default().push(id);
+            if !p.bot {
+                self.real_by_zone
+                    .entry(p.position.zone)
+                    .or_default()
+                    .push(id);
+            }
+        }
         let mut events = Vec::new();
         let prey = self.prey(mobs);
         let mut shouts: Vec<Shout> = Vec::new();
@@ -1232,6 +1321,10 @@ impl Brain {
                 continue;
             }
             let damage = mob.damage_by.values().map(|v| u64::from(*v)).sum();
+            let zone_ids: &[u16] = self
+                .by_zone
+                .get(&mob.position.zone)
+                .map_or(&[], Vec::as_slice);
             let new_damage_detected = damage > agent.damage_seen;
             if new_damage_detected {
                 agent.returning = false;
@@ -1303,10 +1396,10 @@ impl Brain {
                     agent.damage_floor = mob.damage_by.clone();
                 } else if new_damage_detected && let Some(current) = self.players.get(&id) {
                     // 1453/Open-KO CNpc::ChangeTarget aggro switch when another player deals damage.
-                    let challenger = self
-                        .players
+                    let challenger = zone_ids
                         .iter()
-                        .filter_map(|(&other_id, other)| {
+                        .filter_map(|other_id| Some((*other_id, self.players.get(other_id)?)))
+                        .filter_map(|(other_id, other)| {
                             if other_id == id || !valid(other) {
                                 return None;
                             }
@@ -1359,9 +1452,9 @@ impl Brain {
                     })
                 };
                 let aggressive = !matches!(rule.act, 1 | 2);
-                agent.target = self
-                    .players
+                agent.target = zone_ids
                     .iter()
+                    .filter_map(|id| Some((id, self.players.get(id)?)))
                     .filter(|(_, p)| {
                         valid(p)
                             && distance(mob.position, p.position)
@@ -1662,10 +1755,16 @@ impl Brain {
             } else if (matches!(s.move_type, 1 | 2)
                 || (s.move_type == 3 && s.route.is_some() && !agent.patrol.done))
                 && rule.search > 0.0
-                && self.players.values().any(|p| {
-                    p.position.zone == mob.position.zone
-                        && distance(p.position, mob.position) < 100.0
-                })
+                && self
+                    .real_by_zone
+                    .get(&mob.position.zone)
+                    .is_some_and(|ids| {
+                        ids.iter().any(|id| {
+                            self.players
+                                .get(id)
+                                .is_some_and(|p| distance(p.position, mob.position) < 100.0)
+                        })
+                    })
             {
                 if agent.roam.is_none() && now >= agent.next_roam {
                     let destination = if s.move_type == 3 {
@@ -1842,6 +1941,7 @@ mod tests {
                 hp: 100,
                 invisible: false,
                 disguised: false,
+                bot: false,
                 is_admin: true,
                 stats: combat::Stats::default(),
                 at: 1000,
@@ -1912,6 +2012,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at: 1000,
@@ -2058,6 +2159,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at: 1000,
@@ -2157,6 +2259,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at: now,
@@ -2318,6 +2421,7 @@ mod tests {
                 hp: 100,
                 invisible: false,
                 disguised: false,
+                bot: false,
                 is_admin: false,
                 stats: combat::Stats::default(),
                 at: now,
@@ -2424,6 +2528,7 @@ mod tests {
                     hp: 100,
                     invisible: false,
                     disguised: false,
+                    bot: false,
                     is_admin: false,
                     stats: combat::Stats::default(),
                     at: now,
@@ -2775,6 +2880,7 @@ mod tests {
             },
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             at: 1000,
         };
@@ -2932,6 +3038,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at: 1000,
@@ -3383,6 +3490,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at: 1000,
@@ -3448,6 +3556,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats {
                 evasion: 100.0,
@@ -3478,6 +3587,7 @@ mod tests {
             hp: 100,
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             stats: combat::Stats::default(),
             at,
@@ -3774,6 +3884,7 @@ mod tests {
             stats: combat::Stats::default(),
             invisible: false,
             disguised: false,
+            bot: false,
             is_admin: false,
             at: 1000,
         };

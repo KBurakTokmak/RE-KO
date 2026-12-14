@@ -8,9 +8,13 @@ fn basic_reach(weapon: f32, body: f32) -> f32 {
 }
 #[path = "npc_ai.rs"]
 mod ai;
+pub(crate) use ai::BotView;
 #[cfg(test)]
 #[path = "guard_tests.rs"]
 mod guard_tests;
+#[cfg(test)]
+#[path = "hunt_bot_tests.rs"]
+mod hunt_bot_tests;
 
 #[derive(Clone)]
 pub(crate) struct Event {
@@ -1227,6 +1231,18 @@ impl Mob {
         p.extend(self.id.to_le_bytes());
         Some(p)
     }
+    /// Damage that earns rewards: what real players did. Server-only hunting
+    /// bots (keys start with `#`, which no character name can) never earn loot,
+    /// coins, experience, NP, quest or event credit, but stay in `damage_by`
+    /// so the monster AI still fights them. Every reader of `damage_by` that
+    /// decides a reward must use this.
+    fn reward_damage(&self) -> HashMap<String, u32> {
+        self.damage_by
+            .iter()
+            .filter(|(owner, _)| !owner.starts_with('#'))
+            .map(|(owner, damage)| (owner.clone(), *damage))
+            .collect()
+    }
     fn maximum(&self) -> u32 {
         self.modifiers
             .get(&1)
@@ -1331,6 +1347,46 @@ impl Mob {
 struct Inner {
     mobs: HashMap<u16, Mob>,
     rng: u64,
+}
+
+/// A living ordinary monster a hunting bot may fight (see `World::hunt_view`).
+#[derive(Clone, Debug)]
+pub(crate) struct MobView {
+    pub id: u16,
+    pub zone: u8,
+    pub x: u16,
+    pub z: u16,
+    pub hp: u32,
+    pub max_hp: u32,
+    pub level: u8,
+    pub prototype: u16,
+    /// A real player damaged it or it is chasing one.
+    pub player_engaged: bool,
+    /// Seconds until it comes back after a kill.
+    pub respawn_seconds: u64,
+}
+
+/// One hunting bot swing, validated and applied by `World::bot_strikes`.
+#[derive(Clone, Debug)]
+pub(crate) struct BotStrike {
+    pub bot: u16,
+    pub target: u16,
+    pub amount: u32,
+    /// Reach in metres from `from`.
+    pub reach: f32,
+    pub from: Position,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BotOutcome {
+    pub bot: u16,
+    pub target: u16,
+    pub damage: u32,
+    pub dead: bool,
+    /// The strike was refused (not a huntable monster, dead or out of reach).
+    pub refused: bool,
+    /// Health bar packet of the monster after the hit.
+    pub health: Vec<u8>,
 }
 
 /// Most pending credits kept per character while saving keeps failing.
@@ -1472,6 +1528,161 @@ impl World {
     }
     pub fn observe(&self, s: &crate::world_entry::Session, now: u64) {
         self.ai.lock().unwrap().observe(s, now);
+    }
+    /// Registers hunting bots as monster targets and takes the strikes the
+    /// monsters queued against them since the last call.
+    pub(crate) fn observe_bots(
+        &self,
+        bots: &[(u16, ai::BotView)],
+        now: u64,
+    ) -> Vec<(u16, Vec<ai::Strike>)> {
+        let mut ai = self.ai.lock().unwrap();
+        let ids: Vec<u16> = bots.iter().map(|(id, _)| *id).collect();
+        let strikes = ai.take_many(&ids);
+        for (id, view) in bots {
+            ai.observe_bot(*id, view, now);
+        }
+        strikes
+    }
+    /// Drops hunting bots from the monsters' target list (death, zone left).
+    pub(crate) fn forget_bots(&self, ids: &[u16]) {
+        let mut ai = self.ai.lock().unwrap();
+        for &id in ids {
+            ai.remove(id);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn observed_bots(&self) -> usize {
+        self.ai.lock().unwrap().observed_bots()
+    }
+    /// Whether the monster belongs to a rare-boss pool.
+    fn is_boss(&self, id: u16) -> bool {
+        self.bosses
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|b| b.contains(id))
+    }
+    /// Ordinary monsters hunting bots may fight in the given zones: alive,
+    /// monster role, kind 0, normal regeneration, no event owner, not summoned,
+    /// not a member of a rare-boss pool (checked against the boss scheduler),
+    /// and with an attack rule (they fight back).
+    pub(crate) fn hunt_view(&self, zones: &[u8]) -> Vec<MobView> {
+        let inner = self.inner.lock().unwrap();
+        let bosses = self
+            .bosses
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(crate::bosses::Scheduler::members)
+            .unwrap_or_default();
+        let ai = self.ai.lock().unwrap();
+        inner
+            .mobs
+            .values()
+            .filter(|m| {
+                m.hp > 0
+                    && zones.contains(&m.position.zone)
+                    && !bosses.contains(&m.id)
+                    && ai.huntable(m)
+            })
+            .map(|m| {
+                let target = ai.agent_target(m.id);
+                MobView {
+                    id: m.id,
+                    zone: m.position.zone,
+                    x: m.position.x,
+                    z: m.position.z,
+                    hp: m.hp,
+                    max_hp: m.max_hp,
+                    level: m.level,
+                    prototype: m.definition.as_ref().map_or(0, |d| d.prototype),
+                    respawn_seconds: m.respawn_delay() / 1000,
+                    player_engaged: m
+                        .damage_by
+                        .iter()
+                        .any(|(owner, damage)| *damage > 0 && !owner.starts_with('#'))
+                        || target.is_some_and(|id| !crate::bots::is_bot_id(id)),
+                }
+            })
+            .collect()
+    }
+    /// Applies hunting bot swings under the world lock (the guard strike
+    /// pattern). Damage is credited to the key `#<bot id>`, which the monster
+    /// AI counts but `reward_damage` ignores; a monster hit this way fights
+    /// back. A kill gives no loot, coins, experience or quest credit unless a
+    /// real player also damaged the monster.
+    pub(crate) fn bot_strikes(&self, strikes: &[BotStrike], now: u64) -> Vec<BotOutcome> {
+        let mut outcomes = Vec::with_capacity(strikes.len());
+        let mut events = Vec::new();
+        let mut provoked = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for strike in strikes {
+                let refused = BotOutcome {
+                    bot: strike.bot,
+                    target: strike.target,
+                    damage: 0,
+                    dead: false,
+                    refused: true,
+                    health: Vec::new(),
+                };
+                let Some(mob) = inner.mobs.get_mut(&strike.target) else {
+                    outcomes.push(refused);
+                    continue;
+                };
+                let huntable = mob.hp > 0
+                    && mob.position.zone == strike.from.zone
+                    && !self.is_boss(mob.id)
+                    && self.ai.lock().unwrap().huntable(mob)
+                    && f32::from(mob.position.x.abs_diff(strike.from.x))
+                        .hypot(f32::from(mob.position.z.abs_diff(strike.from.z)))
+                        <= (strike.reach + 2.0) * 10.0;
+                if !huntable {
+                    outcomes.push(refused);
+                    continue;
+                }
+                let damage = strike.amount.min(mob.hp);
+                let natural_boss = if damage == mob.hp {
+                    match self.boss_death(mob.id, now) {
+                        Ok(boss) => boss,
+                        Err(_) => {
+                            outcomes.push(refused);
+                            continue;
+                        }
+                    }
+                } else {
+                    false
+                };
+                mob.hp -= damage;
+                *mob.damage_by.entry(format!("#{}", strike.bot)).or_default() += damage;
+                let dead = mob.hp == 0;
+                let health = mob.health(-(damage.min(32767) as i16), false);
+                if dead {
+                    events.extend(self.finish_death(mob, now, natural_boss));
+                } else {
+                    provoked.push((strike.target, strike.bot));
+                }
+                outcomes.push(BotOutcome {
+                    bot: strike.bot,
+                    target: strike.target,
+                    damage,
+                    dead,
+                    refused: false,
+                    health,
+                });
+            }
+        }
+        if !provoked.is_empty() {
+            let mut ai = self.ai.lock().unwrap();
+            for (mob, bot) in provoked {
+                ai.provoke(mob, bot);
+            }
+        }
+        for event in events {
+            let _ = self.events.send(event);
+        }
+        outcomes
     }
     pub fn incoming(&self, id: u16) -> Vec<ai::Strike> {
         self.ai.lock().unwrap().take(id)
@@ -1773,7 +1984,7 @@ impl World {
                 mobs,
                 rng: skills::now_ms().max(1),
             }),
-            events: tokio::sync::broadcast::channel(256).0,
+            events: tokio::sync::broadcast::channel(4096).0,
             event_deaths: Mutex::new(Vec::new()),
             armed: Mutex::new(std::collections::HashSet::new()),
             restricted: std::sync::atomic::AtomicUsize::new(0),
@@ -2687,10 +2898,10 @@ impl World {
         mob.event.dead_since = now;
         if let Some(tag) = mob.event.tag {
             let killer = mob
-                .damage_by
-                .iter()
-                .max_by_key(|(_, damage)| **damage)
-                .map(|(name, _)| name.clone());
+                .reward_damage()
+                .into_iter()
+                .max_by_key(|(_, damage)| *damage)
+                .map(|(name, _)| name);
             if mob.event.capture {
                 let events = self.capture(mob, killer.as_ref());
                 return events;
@@ -2804,14 +3015,15 @@ impl World {
         let npc = mob.role == Role::Guard
             || mob.definition.as_ref().is_some_and(|d| !d.monster)
             || (mob.event.tag.is_some() && !mob.event.summoned);
+        let rewarded = mob.reward_damage();
+        if rewarded.is_empty() {
+            // Only hunting bots (or nobody) damaged it: no credit for anyone.
+            return;
+        }
         if let (Some(hub), Some(definition)) = (&self.social, &mob.definition) {
             let hub = hub.lock().unwrap();
-            let (credits, kills) = hub.death(
-                definition.prototype,
-                mob.level,
-                mob.position,
-                &mob.damage_by,
-            );
+            let (credits, kills) =
+                hub.death(definition.prototype, mob.level, mob.position, &rewarded);
             let mut pending = self.experience.lock().unwrap();
             for (owner, mut credit) in credits {
                 credit.npc = npc;
@@ -2827,9 +3039,9 @@ impl World {
             return;
         }
         if let Some(definition) = &mob.definition {
-            let total_damage = mob.damage_by.values().map(|v| u64::from(*v)).sum();
+            let total_damage = rewarded.values().map(|v| u64::from(*v)).sum();
             let mut credits = self.experience.lock().unwrap();
-            for (owner, &damage) in &mob.damage_by {
+            for (owner, &damage) in &rewarded {
                 if damage > 0 {
                     credits
                         .entry(owner.clone())
@@ -2849,7 +3061,7 @@ impl World {
         if quests
             && let (Some(definition), Some((owner, _))) = (
                 mob.definition.as_ref(),
-                mob.damage_by.iter().max_by_key(|(_, damage)| *damage),
+                rewarded.iter().max_by_key(|(_, damage)| *damage),
             )
         {
             self.quest_kills
@@ -2894,7 +3106,8 @@ impl World {
         if mob.guarded {
             return None;
         }
-        let owner = mob.damage_by.iter().max_by_key(|(_, damage)| *damage)?.0;
+        let rewarded = mob.reward_damage();
+        let owner = rewarded.iter().max_by_key(|(_, damage)| **damage)?.0;
         self.loot.as_ref()?.create(
             mob.definition.as_ref()?.prototype,
             mob.id,

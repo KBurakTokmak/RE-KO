@@ -934,7 +934,7 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_merchant_bots_are_registered_last_and_insert_once_keeping_edits(self):
-        self.assertEqual(self.shipped[-1][0], "050-merchant-bots-110")
+        self.assertIn("050-merchant-bots-110", [r[0] for r in self.shipped])
         self.assertIn("049-merchant-bot-premium", [r[0] for r in self.shipped])
         self.assertIn("048-merchant-bot-value", [r[0] for r in self.shipped])
         self.assertIn("047-merchant-bot-tuning", [r[0] for r in self.shipped])
@@ -1171,6 +1171,45 @@ class DatabaseTests(unittest.TestCase):
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         rows = {r[1]: r[2] for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "MERCHANT_BOT"}
         self.assertEqual({k: json.loads(v) for k, v in rows.items()}, {k: json.loads(v) for k, v in manager.merchant_bot_rows()})
+
+
+    def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
+        self.assertEqual(self.shipped[-1][0], "051-hunt-bots")
+        rows = manager.hunt_bot_rows()
+        ids = [rule_id for rule_id, _ in rows]
+        self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
+        with manager.connect(self.save) as db:
+            for _ in range(2):
+                manager.hunt_bots(db, None)
+            count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='HUNT_BOT'").fetchone()[0]
+            self.assertEqual(count, len(rows))
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"edited\"}' WHERE table_name='HUNT_BOT' AND rule_id=1")
+            manager.hunt_bots(db, None)
+            row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=1").fetchone()
+            self.assertEqual(json.loads(row[0]), {"kind": "edited"})
+
+    def test_update_applies_the_hunt_bot_migration_once(self):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos), self.shipped[-1])):
+            manager.prepare(self.save, self.template, Path("server"))
+            manager.prepare(self.save, self.template, Path("server"))
+        with manager.connect(self.save, True) as db:
+            count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='HUNT_BOT'").fetchone()[0]
+        self.assertEqual(count, len(manager.hunt_bot_rows()))
+
+    def test_hunt_bot_data_has_the_owner_head_counts(self):
+        rules = [json.loads(data) for _, data in manager.hunt_bot_rows()]
+        areas = [r for r in rules if r["kind"] == "area"]
+        totals = {}
+        for area in areas:
+            karus, elmorad = area["hunters"]
+            totals[area["zone"]] = totals.get(area["zone"], (0, 0))
+            totals[area["zone"]] = (totals[area["zone"]][0] + karus, totals[area["zone"]][1] + elmorad)
+        self.assertEqual(totals, {21: (45, 45), 1: (80, 0), 2: (0, 80)})
+
+    def test_committed_template_has_the_hunt_bot_rows(self):
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        rows = {r[1]: r[2] for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "HUNT_BOT"}
+        self.assertEqual({k: json.loads(v) for k, v in rows.items()}, {k: json.loads(v) for k, v in manager.hunt_bot_rows()})
 
 
 if __name__ == "__main__":

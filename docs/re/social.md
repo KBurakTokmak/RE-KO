@@ -331,6 +331,53 @@ and character creation and renaming refuse it while the server runs.
   bots are off. Not verifiable without a client: the sitting pose, advert
   bubbles and icons, re-publish on restock and the face and hair models.
 
+### Hunting bots
+
+Owner rule: 250 server-only hunters leave town, walk to a hunting area, fight
+ordinary monsters, get hit back, die and come back, so a small server looks
+populated. Moradon has 90 (45 per nation), Luferson 80 (Karus) and El Morad 80
+(El Morad). Ids 9710 to 9959 (`bots.rs`). A hunter has a name, look, race-legal
+class, stats and gear (`Session` mirror in `Hub.hunters`, never in
+`Hub.players`) and no socket, account or database row. Counts, rankings,
+parties, trades, whispers and player attacks cannot reach it; its target bar
+works. `place_hunter` sends user-in `0x07 1`, user-out `0x07 2` and the region
+list `0x15` as players cross its region; movement (`0x06` with the point 1.5 s
+ahead), attacks `0x08`, skill effects and death `0x11` go through
+`broadcast_visual`, never `World.events`.
+
+- Data (`hunt_bot.rs`): `world_reference_rules` rows `HUNT_BOT` from
+  `data/hunt-bots.json`, shipped by `051-hunt-bots` (insert-only; edited rows
+  stay) and mirrored in the template: settings, 24 areas (centre, radius, level
+  band, monster prototypes, head counts per nation), routes (town start and
+  waypoints), looks (race and job), gear tiers, skill rules and name parts. A bad
+  row only disables hunters with a warning. Areas hold ordinary monsters only
+  (kind 0, normal regeneration, respawn up to 120 s, level up to 75).
+- Behaviour: a 500 ms task. A hunter keeps the level drawn from its area band.
+  Idle, then rest below 40 % HP, else the nearest monster of the area within
+  5 levels below to 4 above that no real player is fighting and that carries at
+  most one other hunter; otherwise it wanders. A hunter leaves a mob as soon as a
+  player damages it or it targets a player (it releases it and picks another
+  target), so players are never handed a nearly dead mob; a mob chasing the
+  hunter itself is kept. Rare-boss pool members are never fought. Damage is the monster's maximum HP over 4 to 9
+  hits (+-15 %, misses, a skill now and then at 1.5 to 2 times). Hunter damage is
+  credited to the key `#<id>`, so a hunter-only kill gives no loot, coins,
+  experience, NP, quest or event credit and a mixed kill credits only the
+  players (`Mob::reward_damage`). Monsters see hunters as targets
+  (`World::observe_bots`): aggressive ones attack, passive ones fight back, and
+  their damage (times `damage_taken_percent`) can kill a hunter. A dead hunter
+  shows `0x11`, then respawns at the town start after `corpse_seconds` and walks
+  back. Monster swings at hunters are shown to viewers (`0x08`). Guards
+  ignore hunters.
+- Abstract mode: in a zone without a real player, hunters make no `World` call
+  and no broadcast; they only move timers and positions along, and the full
+  simulation resumes on the next tick a player is in the zone.
+- Not yet (next tiers): leveling, parties, area changes, persistence, priest
+  healing and mana costs, hunter heading packets, sitting to rest. Hooks:
+  `Brain::next_area` and the unused rule fields.
+- Not verifiable without a client: walking along the real terrain (routes
+  have no waypoints yet), attack and skill animations, corpse display and the
+  respawn pop-in.
+
 ## Parties
 
 Use the client's party controls to invite by player name. Native0x2F supports

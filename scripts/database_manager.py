@@ -927,6 +927,34 @@ def merchant_bots_110(db, template):
                        (json.dumps(settings, sort_keys=True), MERCHANT_BOT_BASES["settings"]))
 
 
+# Owner request: hunting bots (250 server-only characters that fight monsters in Moradon,
+# Luferson and El Morad). One row per rule: settings, areas, routes, looks, gear tiers, skills
+# and name parts, keyed by kind (1 settings, 1000+ areas, 2000+ routes, 3000+ looks, 4000+
+# gear, 5000+ skills, 6000 names). Existing and edited rows stay. See docs/re/social.md,
+# "Hunting bots".
+HUNT_BOTS = ROOT / "data/hunt-bots.json"
+HUNT_BOT_BASES = {"settings": 1, "area": 1000, "route": 2000, "look": 3000, "gear": 4000,
+                  "skill": 5000, "names": 6000}
+
+
+def hunt_bot_rows():
+    """The shipped rule rows as (rule_id, data) pairs, in file order."""
+    rules = json.loads(HUNT_BOTS.read_text(encoding="utf-8"))["rules"]
+    counts = {}
+    rows = []
+    for rule in rules:
+        kind = rule["kind"]
+        index = counts.get(kind, 0)
+        counts[kind] = index + 1
+        rows.append((HUNT_BOT_BASES[kind] + index, json.dumps(rule, sort_keys=True)))
+    return rows
+
+
+def hunt_bots(db, template):
+    """Adds the HUNT_BOT rule rows (idempotent; edited rows are kept)."""
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", hunt_bot_rows())
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -965,7 +993,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('047-merchant-bot-tuning', merchant_bot_tuning),
               ('048-merchant-bot-value', merchant_bot_value),
               ('049-merchant-bot-premium', merchant_bot_premium),
-              ('050-merchant-bots-110', merchant_bots_110))
+              ('050-merchant-bots-110', merchant_bots_110),
+              ('051-hunt-bots', hunt_bots))
 
 
 def migrate_content(db, template=None):

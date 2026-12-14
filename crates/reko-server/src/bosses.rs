@@ -133,6 +133,17 @@ impl Scheduler {
         );
         Ok(result)
     }
+    pub fn contains(&self, id: u16) -> bool {
+        self.members.contains_key(&id)
+    }
+    #[cfg(test)]
+    pub fn with_member(id: u16) -> Self {
+        Self {
+            pools: HashMap::new(),
+            members: HashMap::from([(id, "test".to_owned())]),
+            rng: 1,
+        }
+    }
     pub fn members(&self) -> HashSet<u16> {
         self.members.keys().copied().collect()
     }

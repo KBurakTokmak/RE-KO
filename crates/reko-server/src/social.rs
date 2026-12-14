@@ -21,6 +21,9 @@ pub(crate) struct Hub {
     /// Server-only merchant bots (no socket, never in `players`, so they are
     /// not online players for counts, parties, trades, whispers or combat).
     pub bots: HashMap<u16, crate::merchant_bot::Bot>,
+    /// Server-only hunting bots: the visible part of each hunter (its session);
+    /// the simulation itself runs in `hunt_bot`. Like `bots`, never in `players`.
+    pub hunters: HashMap<u16, crate::hunt_bot::Hunter>,
     pub parties: HashMap<u16, Vec<u16>>,
     pub party_invites: HashMap<u16, (u16, u64)>,
     pub party_board: crate::party_board::Board,
@@ -135,7 +138,7 @@ impl Hub {
     }
 
     pub fn notify_target_hp(&mut self, target_id: u16, exclude_viewer: u16, max_hp: u32, hp: u32) {
-        let Some(target_pos) = self.players.get(&target_id).map(|p| p.s.position) else {
+        let Some((_, target_pos)) = self.presence(target_id) else {
             return;
         };
         let viewers: Vec<_> = self
@@ -212,8 +215,9 @@ impl Hub {
     /// Player visibility: hidden operators, and Border Defence War rooms that
     /// never see each other (operators see every room).
     pub fn can_see(&self, viewer: u16, target: u16) -> bool {
-        // Merchant bots are shown to every player nearby, whatever the nation or room.
-        if self.bots.contains_key(&target) {
+        // Merchant and hunting bots are shown to every player nearby, whatever
+        // the nation or room.
+        if self.bots.contains_key(&target) || self.hunters.contains_key(&target) {
             return self.players.contains_key(&viewer);
         }
         self.identity_visible(viewer, target)
@@ -448,6 +452,10 @@ impl Hub {
                     crate::population::same_region_view(seen_from.position, b.session.position)
                         .then_some(bot)
                 }));
+                now.extend(self.hunters.iter().filter_map(|(&bot, h)| {
+                    crate::population::same_region_view(seen_from.position, h.session.position)
+                        .then_some(bot)
+                }));
             }
             let old = self.visible.insert(viewer, now.clone()).unwrap_or_default();
             if old != now && !self.players[&viewer].s.zone_loading {
@@ -617,19 +625,76 @@ impl Hub {
             self.send(viewer, p);
         }
     }
-    /// Session of a player or a merchant bot (for the user-in record).
+    /// Session of a merchant bot or hunter.
+    pub(crate) fn bot_session(&self, id: u16) -> Option<&Session> {
+        self.bots
+            .get(&id)
+            .map(|b| &b.session)
+            .or_else(|| self.hunters.get(&id).map(|h| &h.session))
+    }
+    /// Session of a player or a bot (for the user-in record).
     fn appearance_of(&self, id: u16) -> &Session {
         self.players
             .get(&id)
-            .map_or_else(|| &self.bots[&id].session, |player| &player.s)
+            .map(|player| &player.s)
+            .or_else(|| self.bot_session(id))
+            .expect("user-in of an unknown id")
     }
     /// Whether the player or bot is loading a zone, and where it stands.
     pub(crate) fn presence(&self, id: u16) -> Option<(bool, Position)> {
         self.players
             .get(&id)
             .map(|p| &p.s)
-            .or_else(|| self.bots.get(&id).map(|b| &b.session))
+            .or_else(|| self.bot_session(id))
             .map(|s| (s.zone_loading, s.position))
+    }
+    /// Moves a hunter and shows or hides it for players whose view of it
+    /// changed (user-in `0x07 1`, user-out `0x07 2`, region list `0x15`).
+    /// `announce` also re-sends the record to viewers that keep seeing it (a
+    /// respawn in view). Packets about its actions go through `broadcast_visual`.
+    pub(crate) fn place_hunter(&mut self, id: u16, position: Position, announce: bool) {
+        let Some(hunter) = self.hunters.get_mut(&id) else {
+            return;
+        };
+        hunter.session.position = position;
+        let viewers: Vec<(u16, bool)> = self
+            .players
+            .iter()
+            .map(|(&viewer, p)| {
+                (
+                    viewer,
+                    !p.s.zone_loading
+                        && crate::population::same_region_view(p.s.position, position),
+                )
+            })
+            .collect();
+        for (viewer, sees) in viewers {
+            let was = self
+                .visible
+                .get(&viewer)
+                .is_some_and(|seen| seen.contains(&id));
+            if sees == was && !(sees && announce) {
+                continue;
+            }
+            if sees != was {
+                let seen = self.visible.entry(viewer).or_default();
+                if sees {
+                    seen.insert(id);
+                } else {
+                    seen.remove(&id);
+                }
+                self.region(viewer);
+            }
+            if was {
+                let mut gone = vec![7, 2];
+                gone.extend(id.to_le_bytes());
+                self.send(viewer, gone);
+            }
+            if sees {
+                let record = self.user_in(id);
+                self.send(viewer, record);
+            }
+        }
     }
     pub fn user_in(&self, id: u16) -> Vec<u8> {
         let s = self.appearance_of(id);

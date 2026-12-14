@@ -55,6 +55,7 @@ mod gm_teleport;
 mod gm_zone;
 mod hemes;
 mod hotkeys;
+mod hunt_bot;
 mod inventory;
 #[cfg(test)]
 mod inventory_service_tests;
@@ -2358,6 +2359,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 None
             });
     }
+    if let (Some(catalog), Some(spells)) = (lobby.combat.as_ref(), lobby.skills.as_ref()) {
+        // A bad HUNT_BOT row only disables the hunters; the server still starts.
+        lobby.hunt_bots =
+            hunt_bot::Config::load(&lobby.db.lock().unwrap(), catalog, &lobby.rules, spells)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "hunting bots disabled: invalid HUNT_BOT rules");
+                    None
+                });
+    }
     let mut target_world = monsters::World::load(&cfg.game_dir)?;
     target_world.social = Some(lobby.social.clone());
     if let Some(catalog) = lobby.combat.as_ref() {
@@ -2386,6 +2396,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(king::run(lobby.clone()));
     merchant_bot::start(&lobby);
     tokio::spawn(merchant_bot::run(lobby.clone()));
+    tokio::spawn(hunt_bot::run(lobby.clone()));
     let login_listener = TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, "listening for login client connections");
 
