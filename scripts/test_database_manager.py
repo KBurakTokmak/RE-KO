@@ -878,7 +878,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_harpy_dagger_migration_is_registered_last_and_in_the_template(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-4:-2], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
+        self.assertEqual(names[-5:-3], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         dagger = {r[0]: r[3] for r in data["tables"]["world_drop_rules"]["rows"] if r[2] == manager.HARPY_DAGGER}
         for drop_id, _ in manager.HARPY_DAGGER_DROPS:
@@ -933,7 +933,8 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_merchant_bots_are_registered_last_and_insert_once_keeping_edits(self):
-        self.assertEqual(self.shipped[-1][0], "046-merchant-bot-stock")
+        self.assertEqual(self.shipped[-1][0], "047-merchant-bot-tuning")
+        self.assertIn("046-merchant-bot-stock", [r[0] for r in self.shipped])
         self.assertIn("045-merchant-bots", [r[0] for r in self.shipped])
         rows = manager.merchant_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
@@ -965,15 +966,51 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual([i["id"] for i in pools["fragments"]["items"]], list(range(389160000, 389167000, 1000)))
         self.assertEqual({i["id"] for i in pools["chests"]["items"]}, {379154000, 379155000, 379156000})
 
+    def test_merchant_bot_tuning_rules_follow_the_owner_retune(self):
+        rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
+        settings = next(r for r in rules if r["kind"] == "settings")
+        self.assertEqual(settings["equipment_grades"], [2, 3])
+        self.assertEqual(settings["normal_plus"], [1, 6])
+        self.assertEqual(settings["weights"]["equipment"], 3)
+        self.assertEqual(settings["max_per_stall"]["equipment"], 3)
+        self.assertEqual(settings["high_plus_bands"]["2"], [100000000, 500000000])
+        self.assertEqual(settings["high_plus_bands"]["3"], [100000000, 999000000])
+        self.assertEqual((settings["fixed_price_round"], settings["advert_minutes"]), (50000, [8, 15]))
+        self.assertNotIn("chest_price", settings)
+        self.assertNotIn("chest_round", settings)
+        pools = {r["name"]: {i["id"]: i for i in r["items"]} for r in rules if r["kind"] == "pool"}
+        bands = {379154000: [2000000, 2500000], 379155000: [3500000, 4500000], 379156000: [5500000, 7000000]}
+        self.assertEqual({k: v["price"] for k, v in pools["chests"].items()}, bands)
+        boss = {379040000, 379041000, 379042000, 379046000, 379047000}
+        fixed = {k: v for k, v in pools["materials"].items() if "price" in v}
+        self.assertEqual(set(fixed), boss)
+        for item in fixed.values():
+            self.assertEqual((item["price"], item["min"], item["max"]), ([1000000, 2000000], 1, 3))
+
+    def test_merchant_bot_tuning_migration_replaces_settings_and_pools_and_repeats(self):
+        rows = dict(manager.merchant_bot_rows())
+        settings = next(i for i, d in rows.items() if json.loads(d)["kind"] == "settings")
+        spot = next(i for i, d in rows.items() if json.loads(d)["kind"] == "spot")
+        with manager.connect(self.save) as db:
+            manager.merchant_bots(db, None)
+            old = json.loads(rows[settings])
+            old.update(equipment_grades=[3], normal_plus=[0, 6], chest_price=[4000000, 5000000], chest_round=100000)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MERCHANT_BOT' AND rule_id=?", (json.dumps(old), settings))
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"edited\"}' WHERE table_name='MERCHANT_BOT' AND rule_id=?", (spot,))
+            for _ in range(2):
+                manager.merchant_bot_tuning(db, None)
+            get = lambda rule_id: db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=?", (rule_id,)).fetchone()[0]
+            self.assertEqual(json.loads(get(settings)), json.loads(rows[settings]))
+            self.assertEqual(json.loads(get(spot)), {"kind": "edited"})
+
     def test_merchant_bot_stock_rules_follow_the_owner_retune(self):
         rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
         settings = next(r for r in rules if r["kind"] == "settings")
-        self.assertEqual(settings["equipment_grades"], [3])
         self.assertFalse(settings["respect_shop_rules"])
-        self.assertEqual(settings["weights"], {"materials": 5, "scrolls": 3, "equipment": 2, "high_plus": 3, "chests": 1, "fragments": 1})
+        self.assertEqual(settings["weights"], {"materials": 5, "scrolls": 3, "equipment": 3, "high_plus": 3, "chests": 1, "fragments": 1})
         self.assertEqual(settings["max_per_stall"]["high_plus"], 3)
         self.assertEqual(settings["listings"], [4, 12])
-        self.assertEqual((settings["chest_price"], settings["chest_round"], settings["min_price"]), ([4000000, 5000000], 100000, 10000))
+        self.assertEqual(settings["min_price"], 10000)
         pools = {r["name"]: [i["id"] for i in r["items"]] for r in rules if r["kind"] == "pool"}
         self.assertEqual(sorted(pools["scrolls"]), sorted([379221000, 379205000, 379016000, 379021000, 379025000, 379024000,
                                                            379022000, 379030000, 379031000, 379032000, 379033000]))
@@ -992,7 +1029,7 @@ class DatabaseTests(unittest.TestCase):
             old["equipment_grades"] = [1, 2, 3]
             old["respect_shop_rules"] = True
             for key in ("min_price", "min_equipment_level", "chest_price", "chest_round"):
-                old.pop(key)
+                old.pop(key, None)
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MERCHANT_BOT' AND rule_id=?", (json.dumps(old), settings))
             db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"pool\",\"name\":\"scrolls\",\"items\":[]}' WHERE table_name='MERCHANT_BOT' AND rule_id=?", (pool,))
             db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"edited\"}' WHERE table_name='MERCHANT_BOT' AND rule_id=?", (spot,))

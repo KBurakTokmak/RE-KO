@@ -150,7 +150,112 @@ fn shipped_rules_load_with_the_owner_counts_and_every_pool_has_items() {
     assert_eq!(market.fragments.len(), 7);
     assert!(market.chests.len() == 3);
     assert!(market.high_plus.iter().all(|h| (7..=10).contains(&h.plus)));
-    assert!(market.equipment.iter().all(|p| p.id % 1000 <= 6));
+    assert!(
+        market
+            .equipment
+            .iter()
+            .all(|p| (1..=6).contains(&(p.id % 1000)))
+    );
+}
+
+#[test]
+fn gear_is_middle_and_high_class_and_never_plus_zero() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let catalog = lobby.combat.as_ref().unwrap();
+    let grade = |id: u32| combat::integer(catalog.item(id).unwrap().0, 36);
+    let gear: Vec<u32> = market
+        .equipment
+        .iter()
+        .map(|p| p.id)
+        .chain(market.high_plus.iter().map(|h| h.product.id))
+        .collect();
+    for grades in [[2], [3]] {
+        assert!(
+            gear.iter().any(|&id| grades.contains(&grade(id))),
+            "no grade {grades:?} gear"
+        );
+    }
+    assert!(
+        gear.iter()
+            .all(|&id| matches!(grade(id), 2 | 3) && id % 1000 != 0)
+    );
+    for h in &market.high_plus {
+        assert_eq!(h.grade, grade(h.product.id));
+    }
+    // Both classes also reach real stalls.
+    let mut classes = HashSet::new();
+    for stock in stocks(&lobby, 300) {
+        classes.extend(
+            stock
+                .lines
+                .iter()
+                .filter(|l| gear.contains(&l.item.id))
+                .map(|l| grade(l.item.id)),
+        );
+    }
+    assert_eq!(classes, HashSet::from([2, 3]));
+}
+
+#[test]
+fn chests_and_boss_materials_use_their_fixed_price_bands() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let chest = |id: u32| market.chests.iter().find(|p| p.id == id).unwrap().fixed;
+    assert_eq!(chest(379154000), Some([2_000_000, 2_500_000]));
+    assert_eq!(chest(379155000), Some([3_500_000, 4_500_000]));
+    assert_eq!(chest(379156000), Some([5_500_000, 7_000_000]));
+    let boss = [379040000, 379041000, 379042000, 379046000, 379047000];
+    for p in &market.materials {
+        if boss.contains(&p.id) {
+            assert_eq!(p.fixed, Some([1_000_000, 2_000_000]), "{}", p.id);
+            assert_eq!((p.min, p.max), (1, 3), "{}", p.id);
+        } else {
+            assert_eq!(p.fixed, None, "{}", p.id);
+        }
+    }
+    assert_eq!(
+        market
+            .materials
+            .iter()
+            .filter(|p| boss.contains(&p.id))
+            .count(),
+        5
+    );
+    let mut seen = HashSet::new();
+    for stock in stocks(&lobby, 600) {
+        for line in &stock.lines {
+            if boss.contains(&line.item.id) {
+                assert!((1..=3).contains(&line.item.count));
+                assert!((1_000_000..=2_000_000).contains(&line.price) && line.price % 50_000 == 0);
+                seen.insert(line.item.id);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 5, "every boss material shows up: {seen:?}");
+}
+
+#[test]
+fn neighbouring_seeds_give_different_streams_and_stocks() {
+    for seed in 0..64u64 {
+        let (mut a, mut b) = (Rng::new(seed), Rng::new(seed + 1));
+        assert_ne!(a.next(), b.next(), "seed {seed}");
+    }
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let lines = |stock: &Stock| -> Vec<(u32, u32)> {
+        stock.lines.iter().map(|l| (l.item.id, l.price)).collect()
+    };
+    for seed in [2u64, 4, 10] {
+        let a = market(&lobby).generate(&mut Rng::new(seed));
+        let b = market(&lobby).generate(&mut Rng::new(seed + 1));
+        assert_ne!(lines(&a), lines(&b), "seed {seed}");
+    }
 }
 
 #[test]
@@ -169,7 +274,7 @@ fn scroll_pool_is_the_useful_upgrade_scrolls_and_materials_are_quest_items() {
     );
     let settings = &market.config.settings;
     assert!(settings.weights["materials"] > settings.weights["scrolls"]);
-    assert!(settings.weights["scrolls"] > settings.weights["equipment"]);
+    assert!(settings.weights["scrolls"] >= settings.weights["equipment"]);
     assert!(market.materials.len() >= 40);
     // Every material is an origin item of a quest exchange: none is a scroll,
     // chest or fragment, and quest materials may cost less than the minimum.
@@ -250,6 +355,7 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
         .fragments
         .iter()
         .chain(market.chests.iter())
+        .chain(market.materials.iter().filter(|p| p.fixed.is_some()))
         .map(|p| p.id)
         .chain(market.high_plus.iter().map(|h| h.product.id))
         .collect();
@@ -281,13 +387,21 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
             if !market.materials.iter().any(|p| p.id == id) {
                 assert!(unit >= 10_000, "{id} is cheaper than the minimum price");
             }
-            if market.chests.iter().any(|p| p.id == id) {
+            if let Some(band) = market
+                .chests
+                .iter()
+                .chain(&market.materials)
+                .find(|p| p.id == id)
+                .and_then(|p| p.fixed)
+            {
                 assert!(
-                    (4_000_000..=5_000_000).contains(&u64::from(line.price))
-                        && line.price % 100_000 == 0,
-                    "chest {id} price {}",
+                    (band[0]..=band[1]).contains(&u64::from(line.price))
+                        && line.price % 50_000 == 0,
+                    "{id} price {}",
                     line.price
                 );
+            }
+            if market.chests.iter().any(|p| p.id == id) {
                 assert_eq!(line.item.count, 1);
             }
             if special.contains(&id) {
@@ -353,7 +467,10 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
     for product in &market.equipment {
         let (row, _) = catalog.item(product.id).unwrap();
         assert!(kinds.contains(&combat::integer(row, 10)));
-        assert_eq!(combat::integer(row, 36), 3, "High Class gear only");
+        assert!(
+            matches!(combat::integer(row, 36), 2 | 3),
+            "Middle or High Class only"
+        );
         assert!(combat::integer(row, 26) >= 40, "{}", product.id);
         assert!(product.unit >= 10_000);
         assert_ne!(combat::integer(row, 35), 0, "shop-sold items only");
@@ -364,12 +481,13 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
         );
     }
     let plus: BTreeSet<_> = market.equipment.iter().map(|p| p.id % 1000).collect();
-    assert_eq!(plus, (0..=6).collect());
+    assert_eq!(plus, (1..=6).collect());
     let high: BTreeSet<_> = market.high_plus.iter().map(|h| h.plus).collect();
     assert_eq!(high, (7..=10).collect());
     for h in &market.high_plus {
         let (row, _) = catalog.item(h.product.id).unwrap();
-        assert_eq!((h.grade, combat::integer(row, 36)), (3, 3));
+        assert_eq!(h.grade, combat::integer(row, 36));
+        assert!(matches!(h.grade, 2 | 3));
         assert!(combat::integer(row, 26) >= 40 && kinds.contains(&combat::integer(row, 10)));
     }
 }
@@ -429,7 +547,7 @@ fn fragments_cost_three_to_five_million_more_per_level() {
 }
 
 #[test]
-fn high_plus_gear_is_high_class_costs_up_to_999m_and_rises_with_plus() {
+fn high_plus_gear_is_middle_or_high_class_with_grade_bands_and_rises_with_plus() {
     let Some((lobby, _)) = world() else {
         return;
     };
@@ -439,7 +557,12 @@ fn high_plus_gear_is_high_class_costs_up_to_999m_and_rises_with_plus() {
     let mut seen: BTreeMap<(i32, u32), (u64, u64)> = BTreeMap::new();
     for item in market.high_plus.iter().cycle().take(20_000) {
         let price = market.high_plus_price(item, &mut rng);
-        assert!((100_000_000..=999_000_000).contains(&price), "{price}");
+        let top = if item.grade == 2 {
+            500_000_000
+        } else {
+            999_000_000
+        };
+        assert!((100_000_000..=top).contains(&price), "{price}");
         assert!(price.is_multiple_of(1_000_000) && price < u64::from(trade::COIN_MAX));
         let range = seen
             .entry((item.grade, item.plus))
@@ -448,11 +571,12 @@ fn high_plus_gear_is_high_class_costs_up_to_999m_and_rises_with_plus() {
         range.1 = range.1.max(price);
     }
     let keys: Vec<_> = seen.keys().copied().collect();
-    for pair in keys.windows(2) {
-        // Higher plus (and, across grades, higher grade) never costs less.
+    for pair in keys.windows(2).filter(|p| p[0].0 == p[1].0) {
+        // Within a grade a higher plus always costs more.
         assert!(seen[&pair[0]].1 < seen[&pair[1]].0, "{pair:?} {seen:?}");
     }
-    assert!(seen.keys().all(|(grade, _)| *grade == 3));
+    assert!(seen.keys().all(|(grade, _)| matches!(grade, 2 | 3)));
+    assert!(seen.keys().any(|(grade, _)| *grade == 2) && seen.keys().any(|(grade, _)| *grade == 3));
     // High-plus lines do appear in stalls, at most three per stall.
     let mut appeared = 0;
     for stock in stocks(&lobby, 800) {
@@ -545,8 +669,8 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
             .iter()
             .filter(|p| p.starts_with(&[0x10, chat::MERCHANT_CHANNEL]))
             .count(),
-        20,
-        "each bot repeats its merchant message"
+        0,
+        "messages come later on each bot's timer, not as a burst"
     );
     let region = packets.iter().rev().find(|p| p[0] == 0x15).unwrap();
     assert!(u16::from_le_bytes([region[1], region[2]]) >= 21);
@@ -593,6 +717,96 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
         close.is_some() && publish.is_some() && close < publish,
         "{packets:?}"
     );
+}
+
+#[test]
+fn entering_the_region_shows_icons_but_no_adverts() {
+    let Some((lobby, player)) = world() else {
+        return;
+    };
+    spawn_bots(&lobby, 31);
+    queue(&lobby, player);
+    let ids: Vec<u16> = lobby.social.lock().unwrap().bots.keys().copied().collect();
+    merchant::show_region(&mut lobby.social.lock().unwrap(), player, ids.into_iter());
+    let packets = queue(&lobby, player);
+    assert_eq!(
+        packets.iter().filter(|p| p.starts_with(&[0x69, 1])).count(),
+        1
+    );
+    assert!(
+        !packets
+            .iter()
+            .any(|p| p.starts_with(&[0x10, chat::MERCHANT_CHANNEL])),
+        "no advert dump for newcomers"
+    );
+}
+
+#[test]
+fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
+    let Some((lobby, player)) = world() else {
+        return;
+    };
+    spawn_bots(&lobby, 41);
+    let adverts = |lobby: &Lobby| {
+        queue(lobby, player)
+            .iter()
+            .filter(|p| p.starts_with(&[0x10, chat::MERCHANT_CHANNEL]))
+            .count()
+    };
+    {
+        let hub = lobby.social.lock().unwrap();
+        let times: BTreeSet<u64> = hub.bots.values().map(|b| b.next_advert).collect();
+        assert!(times.len() > 10, "advert times differ per bot");
+        assert!(
+            times
+                .iter()
+                .all(|t| (1_000 + 60_000..=1_000 + 15 * 60_000).contains(t))
+        );
+    }
+    queue(&lobby, player);
+    let now = 1_000 + 16 * 60_000;
+    // Everyone is due: only two go out, the rest stay due.
+    assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
+    assert_eq!(adverts(&lobby), 2);
+    {
+        let hub = lobby.social.lock().unwrap();
+        let due = hub.bots.values().filter(|b| b.next_advert <= now).count();
+        assert_eq!(due, 26);
+        let later: Vec<u64> = hub
+            .bots
+            .values()
+            .map(|b| b.next_advert)
+            .filter(|&t| t > now)
+            .collect();
+        assert_eq!(later.len(), 2);
+        assert!(
+            later
+                .iter()
+                .all(|t| (now + 8 * 60_000..=now + 15 * 60_000).contains(t))
+        );
+    }
+    // Repeated ticks drain the backlog two at a time.
+    for _ in 0..13 {
+        assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
+    }
+    assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 0);
+    // A restock reschedules the bot's next message.
+    let id = FIRST_ID;
+    {
+        let mut hub = lobby.social.lock().unwrap();
+        let bot = hub.bots.get_mut(&id).unwrap();
+        bot.next_restock = now;
+        bot.next_advert = now;
+    }
+    restock_due(&mut lobby.social.lock().unwrap(), market(&lobby), now);
+    let hub = lobby.social.lock().unwrap();
+    assert!(hub.bots[&id].next_advert >= now + 8 * 60_000);
+    drop(hub);
+    // Unpublished or empty messages are skipped.
+    let mut hub = lobby.social.lock().unwrap();
+    hub.bots.get_mut(&id).unwrap().next_advert = now;
+    merchant::restock_bot(&mut hub, id, &[], b"");
+    assert_eq!(advertise_due(&mut hub, now), 0);
 }
 
 #[test]
@@ -732,8 +946,8 @@ fn bots_are_not_players_for_counts_whispers_parties_trades_or_combat() {
 fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
     let tiny = |value: &mut serde_json::Value| {
         if value["kind"] == "names" {
-            value["karus"] = serde_json::json!({"first":["Ka","Zo"],"last":["gan","dak"]});
-            value["elmorad"] = serde_json::json!({"first":["Ael","Ari"],"last":["wen","dor"]});
+            value["karus"] = serde_json::json!({"first":["Qu","Xo"],"last":["gan","dak"]});
+            value["elmorad"] = serde_json::json!({"first":["Yae","Yar"],"last":["wen","dor"]});
         }
     };
     let Some((lobby, _)) = world_with(tiny) else {
@@ -742,16 +956,16 @@ fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
     {
         // Existing characters already use some of the few possible names.
         let mut db = lobby.db.lock().unwrap();
-        for (slot, name) in ["Kagan", "ZODAK", "Aelwen"].into_iter().enumerate() {
+        for (slot, name) in ["Qugan", "XODAK", "Yaewen"].into_iter().enumerate() {
             let account = format!("holder{slot}");
             characters::ensure_account(&db, &account).unwrap();
-            characters::set_nation(&db, &account, if name.starts_with("Ael") { 2 } else { 1 })
+            characters::set_nation(&db, &account, if name.starts_with("Yae") { 2 } else { 1 })
                 .unwrap();
             let character = characters::Character {
                 slot: 0,
                 name: name.into(),
-                race: if name.starts_with("Ael") { 12 } else { 2 },
-                class: if name.starts_with("Ael") { 208 } else { 108 },
+                race: if name.starts_with("Yae") { 12 } else { 2 },
+                class: if name.starts_with("Yae") { 208 } else { 108 },
                 face: 0,
                 hair: 0,
                 stats: [60, 150, 255, 50, 50],
@@ -771,7 +985,7 @@ fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
         .collect();
     let unique: HashSet<_> = names.iter().collect();
     assert_eq!(unique.len(), 28, "bot names are unique");
-    for taken in ["kagan", "zodak", "aelwen"] {
+    for taken in ["qugan", "xodak", "yaewen"] {
         assert!(!names.iter().any(|n| n == taken), "{taken}");
     }
     let sample = hub.bots[&FIRST_ID].session.character.name.clone();

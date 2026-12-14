@@ -11,7 +11,7 @@
 //!
 //! The data (stall spots, counts, product pools, prices, gear looks, names and
 //! messages) lives in `world_reference_rules` rows of table `MERCHANT_BOT`,
-//! shipped by migrations 045 and 046 from `data/merchant-bots.json`. Equipment is not
+//! shipped by migrations 045, 046 and 047 from `data/merchant-bots.json`. Equipment is not
 //! listed: it is drawn from the item catalog by the filters in the settings row.
 //! Stock is runtime state, generated at server start and again every few hours
 //! (a random interval per bot), or soon after a stall sells out.
@@ -77,7 +77,11 @@ pub(crate) struct Rng(u64);
 
 impl Rng {
     pub(crate) fn new(seed: u64) -> Self {
-        Self((seed ^ 0x9E37_79B9_7F4A_7C15) | 1)
+        // splitmix64 finaliser: neighbouring seeds give unrelated streams.
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Self((z ^ (z >> 31)) | 1)
     }
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
@@ -125,19 +129,20 @@ pub(crate) struct Settings {
     /// Gear below this required level (item table column 26) is not stocked.
     #[serde(default)]
     min_equipment_level: i32,
-    /// Chests ignore the NPC price: a fixed random band, rounded to `chest_round`.
-    #[serde(default = "default_chest_price")]
-    chest_price: [u64; 2],
-    #[serde(default = "default_chest_round")]
-    chest_round: u64,
+    /// Pool items with a `price` band are priced in that band, rounded to this.
+    #[serde(default = "default_fixed_price_round")]
+    fixed_price_round: u64,
+    /// Minutes between a bot's merchant messages (random in this range).
+    #[serde(default = "default_advert_minutes")]
+    advert_minutes: [u64; 2],
 }
 
-fn default_chest_price() -> [u64; 2] {
-    [4_000_000, 5_000_000]
+fn default_fixed_price_round() -> u64 {
+    50_000
 }
 
-fn default_chest_round() -> u64 {
-    100_000
+fn default_advert_minutes() -> [u64; 2] {
+    [8, 15]
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -155,6 +160,9 @@ struct PoolItem {
     id: u32,
     min: u16,
     max: u16,
+    /// Fixed price band; ignores the NPC price.
+    #[serde(default)]
+    price: Option<[u64; 2]>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -269,9 +277,9 @@ impl Config {
                 && ordered(s.fragment_step)
                 && s.fragment_round > 0
                 && s.high_plus_round > 0
-                && ordered(s.chest_price)
-                && s.chest_round > 0
-                && s.chest_price[1] < u64::from(trade::COIN_MAX)
+                && s.fixed_price_round > 0
+                && ordered(s.advert_minutes)
+                && s.advert_minutes[0] > 0
                 && s.normal_plus[0] <= s.normal_plus[1]
                 && s.high_plus[0] <= s.high_plus[1]
                 && s.high_plus[0] > s.normal_plus[1]
@@ -286,6 +294,15 @@ impl Config {
                 band[0] <= band[1] && band[1] < u64::from(trade::COIN_MAX),
                 "invalid high-plus price band"
             );
+        }
+        for item in self.pools.values().flatten() {
+            if let Some(band) = item.price {
+                anyhow::ensure!(
+                    band[0] > 0 && band[0] <= band[1] && band[1] < u64::from(trade::COIN_MAX),
+                    "invalid fixed price band for {}",
+                    item.id
+                );
+            }
         }
         for look in &self.looks {
             anyhow::ensure!(
@@ -381,6 +398,8 @@ struct Product {
     min: u16,
     max: u16,
     durability: u16,
+    /// Fixed price band from the pool row.
+    fixed: Option<[u64; 2]>,
 }
 
 /// A high-plus gear candidate and its price band key.
@@ -399,7 +418,13 @@ pub(crate) fn npc_unit_price(catalog: &Catalog, id: u32) -> Option<u64> {
         .checked_mul(u64::try_from(combat::integer(ext?, 13)).ok()?)
 }
 
-fn product(catalog: &Catalog, id: u32, min: u16, max: u16) -> Option<Product> {
+fn product(
+    catalog: &Catalog,
+    id: u32,
+    min: u16,
+    max: u16,
+    fixed: Option<[u64; 2]>,
+) -> Option<Product> {
     let (row, ext) = catalog.item(id)?;
     let ext = ext?;
     // An NPC paying the full price back (sell flag 1) could never be undercut.
@@ -420,6 +445,7 @@ fn product(catalog: &Catalog, id: u32, min: u16, max: u16) -> Option<Product> {
         min,
         max,
         durability: u16::try_from(combat::integer(row, 19) + combat::integer(ext, 12)).ok()?,
+        fixed,
     })
 }
 
@@ -523,8 +549,8 @@ impl Market {
                 .get(name)
                 .into_iter()
                 .flatten()
-                .filter_map(|item| product(catalog, item.id, item.min, item.max))
-                .filter(|p| p.unit >= min_price)
+                .filter_map(|item| product(catalog, item.id, item.min, item.max, item.price))
+                .filter(|p| p.fixed.is_some() || p.unit >= min_price)
                 .collect();
             items.sort_by_key(|p| p.id);
             items.dedup_by_key(|p| p.id);
@@ -548,18 +574,17 @@ impl Market {
             {
                 continue;
             }
-            for plus in s.normal_plus[0]..=s.high_plus[1] {
+            for plus in s.normal_plus[0].max(1)..=s.high_plus[1] {
                 let id = base + plus;
                 let Some((_, Some(ext))) = catalog.item(id) else {
                     continue;
                 };
-                // Plus levels are the extension rows named "Upgrade" (row 0 is +0).
-                let named =
-                    |name: &str| matches!(ext.get(1), Some(CellValue::String(n)) if n == name);
-                if !(named("Upgrade") && plus > 0 || named("") && plus == 0) {
+                // Plus levels are the extension rows named "Upgrade". Only they print
+                // an item class in the native tooltip, so +0 gear is never stocked.
+                if !matches!(ext.get(1), Some(CellValue::String(n)) if n == "Upgrade") {
                     continue;
                 }
-                let Some(product) = product(catalog, id, 1, 1) else {
+                let Some(product) = product(catalog, id, 1, 1, None) else {
                     continue;
                 };
                 if product.unit < s.min_price {
@@ -615,6 +640,18 @@ impl Market {
         let (min, max) = price_bounds(product.unit, settings.price_percent);
         let raw =
             product.unit * rng.range(settings.price_percent[0], settings.price_percent[1]) / 100;
+        if let Some(band) = product.fixed {
+            let price = round_within(rng, band[0], band[1], settings.fixed_price_round);
+            return Line {
+                item: Item {
+                    id: product.id,
+                    durability: product.durability,
+                    count,
+                    flag: 0,
+                },
+                price: u32::try_from(price).unwrap_or(u32::MAX),
+            };
+        }
         Line {
             item: Item {
                 id: product.id,
@@ -716,17 +753,7 @@ impl Market {
                 Category::Scrolls => rng.pick(&self.scrolls).map(|p| self.ordinary(p, rng)),
                 Category::Materials => rng.pick(&self.materials).map(|p| self.ordinary(p, rng)),
                 Category::Equipment => rng.pick(&self.equipment).map(|p| self.ordinary(p, rng)),
-                Category::Chests => rng.pick(&self.chests).map(|p| {
-                    let mut line = self.ordinary(p, rng);
-                    line.price = u32::try_from(round_within(
-                        rng,
-                        s.chest_price[0],
-                        s.chest_price[1],
-                        s.chest_round,
-                    ))
-                    .unwrap_or(u32::MAX);
-                    line
-                }),
+                Category::Chests => rng.pick(&self.chests).map(|p| self.ordinary(p, rng)),
                 Category::Fragments => rng.pick(&self.fragments).map(|p| {
                     let index = self
                         .fragments
@@ -784,8 +811,11 @@ pub(crate) struct Bot {
     pub session: Session,
     /// Wall clock (ms) of the next stock change.
     pub next_restock: u64,
+    /// Wall clock (ms) of the next merchant message.
+    pub next_advert: u64,
     restock_minutes: [u64; 2],
     sold_out_minutes: [u64; 2],
+    advert_minutes: [u64; 2],
     rng: Rng,
 }
 
@@ -917,13 +947,16 @@ pub(crate) fn spawn(
         reserve(&name);
         let session = bot_session(market, catalog, spot, id, name, &mut own)?;
         let first = own.range(s.restock_minutes[0], s.restock_minutes[1]) * 60_000;
+        let first_advert = own.range(60_000, s.advert_minutes[1].max(1) * 60_000);
         hub.bots.insert(
             id,
             Bot {
                 session,
                 next_restock: now + first,
+                next_advert: now + first_advert,
                 restock_minutes: s.restock_minutes,
                 sold_out_minutes: s.sold_out_restock_minutes,
+                advert_minutes: s.advert_minutes,
                 rng: own,
             },
         );
@@ -969,9 +1002,43 @@ pub(crate) fn restock_due(hub: &mut Hub, market: &Market, now: u64) -> usize {
             .rng
             .range(bot.restock_minutes[0], bot.restock_minutes[1]);
         bot.next_restock = now + minutes * 60_000;
+        // The restock broadcast the message already.
+        bot.next_advert =
+            now + bot.rng.range(bot.advert_minutes[0], bot.advert_minutes[1]) * 60_000;
         stock(hub, market, id);
     }
     due.len()
+}
+
+/// Most merchant messages sent in one tick, so they never arrive in a burst.
+const MAX_ADVERTS_PER_TICK: usize = 2;
+
+/// Broadcasts the stall message of bots whose time has come (at most
+/// `MAX_ADVERTS_PER_TICK`, earliest due first; the rest wait for the next tick)
+/// and schedules their next one. Returns how many were sent.
+pub(crate) fn advertise_due(hub: &mut Hub, now: u64) -> usize {
+    let mut due: Vec<(u64, u16)> = hub
+        .bots
+        .iter()
+        .filter(|(_, bot)| bot.next_advert <= now)
+        .map(|(&id, bot)| (bot.next_advert, id))
+        .collect();
+    due.sort_unstable();
+    let mut sent = 0;
+    for (_, id) in due {
+        if sent >= MAX_ADVERTS_PER_TICK {
+            break;
+        }
+        if !merchant::advertise_bot(hub, id) {
+            continue;
+        }
+        if let Some(bot) = hub.bots.get_mut(&id) {
+            bot.next_advert =
+                now + bot.rng.range(bot.advert_minutes[0], bot.advert_minutes[1]) * 60_000;
+        }
+        sent += 1;
+    }
+    sent
 }
 
 /// Spawns the bots after startup. Failure only logs: the server runs without them.
@@ -1004,11 +1071,11 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
         let Some(market) = lobby.merchant_bots.as_ref() else {
             return;
         };
-        let restocked = restock_due(
-            &mut lobby.social.lock().unwrap(),
-            market,
-            crate::skills::now_ms(),
-        );
+        let now = crate::skills::now_ms();
+        let mut hub = lobby.social.lock().unwrap();
+        let restocked = restock_due(&mut hub, market, now);
+        advertise_due(&mut hub, now);
+        drop(hub);
         if restocked > 0 {
             tracing::info!(restocked, "merchant bots restocked");
         }

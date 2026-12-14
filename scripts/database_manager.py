@@ -882,6 +882,13 @@ def merchant_bot_stock(db, template):
     db.executemany("INSERT OR REPLACE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", rows)
 
 
+# Owner retune after in-game testing: Middle and High Class gear only (+1 and up, the only
+# rows whose native tooltip prints a class), per-item fixed price bands (chests, boss quest
+# materials), advert timing. Replaces only the settings and pool rows.
+def merchant_bot_tuning(db, template):
+    merchant_bot_stock(db, template)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -916,7 +923,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('043-scholar-cardinal-generated-drop', scholar_cardinal_generated_drop),
               ('044-harpy-dagger-drop', harpy_dagger_drop),
               ('045-merchant-bots', merchant_bots),
-              ('046-merchant-bot-stock', merchant_bot_stock))
+              ('046-merchant-bot-stock', merchant_bot_stock),
+              ('047-merchant-bot-tuning', merchant_bot_tuning))
 
 
 def migrate_content(db, template=None):

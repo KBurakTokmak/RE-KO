@@ -233,6 +233,26 @@ pub(crate) fn restock_bot(hub: &mut Hub, id: u16, lines: &[(Item, u32)], advert:
     }
 }
 
+/// Broadcasts a bot's current stall message to everyone who sees it. Returns
+/// false when the bot has no published stall or the message is empty.
+pub(crate) fn advertise_bot(hub: &mut Hub, id: u16) -> bool {
+    let (Some(bot), Some(stall)) = (hub.bots.get(&id), hub.stalls.get(&id)) else {
+        return false;
+    };
+    if !stall.published || stall.advert.is_empty() {
+        return false;
+    }
+    let chat = chat::packet(
+        chat::MERCHANT_CHANNEL,
+        bot.session.character.nation(),
+        id,
+        &bot.session.character.name,
+        &stall.advert,
+    );
+    hub.broadcast_visual(id, None, None, &chat);
+    true
+}
+
 fn append_icons(packet: &mut Vec<u8>, stall: &Stall) {
     for entry in &stall.listings[..4] {
         packet.extend(entry.map_or(0, |listing| listing.original.id).to_le_bytes());
@@ -242,31 +262,17 @@ fn append_icons(packet: &mut Vec<u8>, stall: &Stall) {
 pub(crate) fn show_region(hub: &mut Hub, viewer: u16, sellers: impl Iterator<Item = u16>) {
     let mut packet = vec![0x69, 1, 0, 0];
     let mut count = 0u16;
-    let mut adverts = Vec::new();
     for seller in sellers {
         if let Some(stall) = hub.stalls.get(&seller).filter(|s| s.published) {
             count += 1;
             packet.extend(seller.to_le_bytes());
             packet.push(0); // Normal selling merchant.
             append_icons(&mut packet, stall);
-            // Bots repeat their message for newcomers, who missed the broadcast.
-            if let Some(bot) = hub.bots.get(&seller).filter(|_| !stall.advert.is_empty()) {
-                adverts.push(chat::packet(
-                    chat::MERCHANT_CHANNEL,
-                    bot.session.character.nation(),
-                    seller,
-                    &bot.session.character.name,
-                    &stall.advert,
-                ));
-            }
         }
     }
     if count > 0 {
         packet[2..4].copy_from_slice(&count.to_le_bytes());
         hub.send(viewer, packet);
-        for advert in adverts {
-            hub.send(viewer, advert);
-        }
     }
 }
 
