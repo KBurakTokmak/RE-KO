@@ -339,6 +339,12 @@ fn above_grade_cap(db: &Connection, group: i32, grade: i32) -> rusqlite::Result<
     Ok(cap.is_some_and(|cap| grade > cap))
 }
 
+/// Noah an NPC pays for items worth `price` at its buy price: the full price
+/// for sell flag 1, a quarter otherwise.
+pub(crate) fn sell_value(price: u64, flag: i32) -> u64 {
+    if flag == 1 { price } else { price / 4 }
+}
+
 pub(crate) fn trade(
     db: &Connection,
     merchant: &Merchant,
@@ -456,11 +462,7 @@ pub(crate) fn trade(
             // Known 1453 behavior: sealed items cannot be sold to an NPC.
             anyhow::ensure!(!bag[pos].sealed(), "item is sealed");
             // Full-price sale flag is 1; ordinary shop sales return a quarter.
-            let value = if combat::integer(row, 21) == 1 {
-                price
-            } else {
-                price / 4
-            };
+            let value = sell_value(price, combat::integer(row, 21));
             let total = u64::from(coins) + value;
             anyhow::ensure!(total <= i32::MAX as u64, "currency limit");
             coins = total as u32;

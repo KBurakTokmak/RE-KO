@@ -145,7 +145,7 @@ fn change(
 ) -> rusqlite::Result<Vec<(usize, starter::Item)>> {
     let tx = db.unchecked_transaction()?;
     // Unique (case-insensitive) names are enforced by the table; a clash fails here.
-    if old.eq_ignore_ascii_case(new) {
+    if old.eq_ignore_ascii_case(new) || crate::merchant_bot::name_reserved(new) {
         return Err(rusqlite::Error::StatementChangedRows(0));
     }
     let updated = tx.execute(

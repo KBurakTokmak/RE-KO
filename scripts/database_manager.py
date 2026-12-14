@@ -845,6 +845,34 @@ def item_requirements(db, template):
                    [(int(item), json.dumps(need, sort_keys=True)) for item, need in rules.items()])
 
 
+# Owner rule: server-only merchant bots stand in towns with an open native selling stall
+# (Moradon 20, Luferson 4, El Morad 4). The data file holds the settings, stall positions,
+# product pools, visible gear sets, name parts and merchant messages; rows are keyed by kind
+# (1 settings, 1000+ positions, 2000+ pools, 3000+ looks, 4000 names, 4001 messages).
+# Editing a row in the save re-tunes the bots at the next server start; deleting all rows
+# turns them off. See docs/re/social.md, "Merchant bots".
+MERCHANT_BOTS = ROOT / "data/merchant-bots.json"
+MERCHANT_BOT_BASES = {"settings": 1, "spot": 1000, "pool": 2000, "look": 3000, "names": 4000, "adverts": 4001}
+
+
+def merchant_bot_rows():
+    """The shipped rule rows as (rule_id, data) pairs, in file order."""
+    rules = json.loads(MERCHANT_BOTS.read_text(encoding="utf-8"))["rules"]
+    counts = {}
+    rows = []
+    for rule in rules:
+        kind = rule["kind"]
+        index = counts.get(kind, 0)
+        counts[kind] = index + 1
+        rows.append((MERCHANT_BOT_BASES[kind] + index, json.dumps(rule, sort_keys=True)))
+    return rows
+
+
+def merchant_bots(db, template):
+    """Adds the MERCHANT_BOT rule rows (idempotent; edited rows are kept)."""
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", merchant_bot_rows())
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -877,7 +905,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('041-bdw-monument-decay', bdw_monument_decay),
               ('042-item-requirements', item_requirements),
               ('043-scholar-cardinal-generated-drop', scholar_cardinal_generated_drop),
-              ('044-harpy-dagger-drop', harpy_dagger_drop))
+              ('044-harpy-dagger-drop', harpy_dagger_drop),
+              ('045-merchant-bots', merchant_bots))
 
 
 def migrate_content(db, template=None):

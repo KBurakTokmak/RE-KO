@@ -75,6 +75,7 @@ mod mage_special;
 mod mage_tests;
 mod magic;
 mod merchant;
+mod merchant_bot;
 mod model_radius;
 mod monsters;
 mod movement;
@@ -499,7 +500,8 @@ async fn handle_game_payload_inner(
                 && payload.len() >= 3
             {
                 let count = usize::from(u16::from_le_bytes([payload[1], payload[2]]));
-                if count <= MAX_PLAYERS && payload.len() == 3 + 2 * count {
+                // Merchant bots share the region list with the players.
+                if count <= MAX_PLAYERS + merchant_bot::MAX_BOTS && payload.len() == 3 + 2 * count {
                     let mut h = lobby.social.lock().unwrap();
                     let mut seen = std::collections::HashSet::new();
                     let mut records = Vec::new();
@@ -508,9 +510,8 @@ async fn handle_game_payload_inner(
                         if id != s.player_id
                             && h.can_see(s.player_id, id)
                             && seen.insert(id)
-                            && h.players.get(&id).is_some_and(|p| {
-                                !p.s.zone_loading
-                                    && population::same_region_view(p.s.position, s.position)
+                            && h.presence(id).is_some_and(|(loading, position)| {
+                                !loading && population::same_region_view(position, s.position)
                             })
                         {
                             records.push(h.user_in(id)[2..].to_vec());
@@ -2348,6 +2349,14 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .unwrap()
             .load_set_items(&lobby.db.lock().unwrap())?;
     }
+    if let Some(catalog) = lobby.combat.as_ref() {
+        // A bad MERCHANT_BOT row only disables the bots; the server still starts.
+        lobby.merchant_bots = merchant_bot::Market::load(&lobby.db.lock().unwrap(), catalog)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "merchant bots disabled: invalid MERCHANT_BOT rules");
+                None
+            });
+    }
     let mut target_world = monsters::World::load(&cfg.game_dir)?;
     target_world.social = Some(lobby.social.clone());
     if let Some(catalog) = lobby.combat.as_ref() {
@@ -2374,6 +2383,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(event_runtime::run(lobby.clone()));
     tokio::spawn(np_ranks::run(lobby.clone()));
     tokio::spawn(king::run(lobby.clone()));
+    merchant_bot::start(&lobby);
+    tokio::spawn(merchant_bot::run(lobby.clone()));
     let login_listener = TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, "listening for login client connections");
 

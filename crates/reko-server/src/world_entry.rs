@@ -99,10 +99,16 @@ pub(crate) struct Session {
 impl Session {
     pub fn new(character: Character) -> Option<Self> {
         let player_id = NEXT_PLAYER.fetch_add(1, Ordering::Relaxed);
-        if player_id >= 10000 {
+        // Ids from `merchant_bot::FIRST_ID` up are reserved for server-only bots.
+        if player_id >= u32::from(crate::merchant_bot::FIRST_ID) {
             return None;
         }
-        Some(Self {
+        Some(Self::with_id(character, player_id as u16))
+    }
+
+    /// A session with a fixed id (server-only merchant bots).
+    pub fn with_id(character: Character, player_id: u16) -> Self {
+        Self {
             sky: Default::default(),
             transformation_visual: 1,
             autoloot: None,
@@ -124,7 +130,7 @@ impl Session {
             seal_last: None,
             stat_points: 0,
             character,
-            player_id: player_id as u16,
+            player_id,
             snapshot_sent: false,
             entered: false,
             position: crate::movement::Position::default(),
@@ -148,7 +154,7 @@ impl Session {
             last_rotate: None,
             last_emote: None,
             last_clan_mark_relay: None,
-        })
+        }
     }
 
     /// `victory` is the last war's winning nation (0 = none), as in the known

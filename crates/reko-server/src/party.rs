@@ -119,7 +119,11 @@ pub(crate) fn zone_leave(h: &mut Hub, id: u16) {
     h.take_transfer(id);
 }
 pub(crate) fn invite(h: &mut Hub, id: u16, target: u16, sub: u8, now: u64, board: bool) {
-    if target == id || h.party(target).is_some() || h.party_invites.contains_key(&target) {
+    if target == id
+        || !h.players.contains_key(&target)
+        || h.party(target).is_some()
+        || h.party_invites.contains_key(&target)
+    {
         fail(h, id, -1);
         return;
     }

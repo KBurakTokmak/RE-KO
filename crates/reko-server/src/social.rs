@@ -18,6 +18,9 @@ pub(crate) struct Hub {
     pub challenges: Vec<crate::challenge::Pending>,
     pub stalls: HashMap<u16, crate::merchant::Stall>,
     pub merchant_views: HashMap<u16, u16>,
+    /// Server-only merchant bots (no socket, never in `players`, so they are
+    /// not online players for counts, parties, trades, whispers or combat).
+    pub bots: HashMap<u16, crate::merchant_bot::Bot>,
     pub parties: HashMap<u16, Vec<u16>>,
     pub party_invites: HashMap<u16, (u16, u64)>,
     pub party_board: crate::party_board::Board,
@@ -209,6 +212,10 @@ impl Hub {
     /// Player visibility: hidden operators, and Border Defence War rooms that
     /// never see each other (operators see every room).
     pub fn can_see(&self, viewer: u16, target: u16) -> bool {
+        // Merchant bots are shown to every player nearby, whatever the nation or room.
+        if self.bots.contains_key(&target) {
+            return self.players.contains_key(&viewer);
+        }
         self.identity_visible(viewer, target)
             && self
                 .players
@@ -392,6 +399,17 @@ impl Hub {
             self.send(viewer, p);
         }
     }
+    /// Recomputes every player's view (after bots appear or change).
+    pub(crate) fn refresh_views(&mut self) {
+        let players: Vec<_> = self
+            .players
+            .values()
+            .map(|p| (p.account.clone(), p.s.clone()))
+            .collect();
+        for (account, session) in players {
+            self.synchronize(&account, &session);
+        }
+    }
     pub fn synchronize(&mut self, account: &str, s: &Session) {
         let id = s.player_id;
         if !s.is_admin {
@@ -409,7 +427,7 @@ impl Hub {
         crate::merchant::maintain(self, id);
         let ids: Vec<_> = self.players.keys().copied().collect();
         for viewer in ids {
-            let now: HashSet<_> = self
+            let mut now: HashSet<_> = self
                 .players
                 .iter()
                 .filter(|(other, p)| {
@@ -424,6 +442,13 @@ impl Hub {
                 })
                 .map(|(&id, _)| id)
                 .collect();
+            let seen_from = &self.players[&viewer].s;
+            if !seen_from.zone_loading {
+                now.extend(self.bots.iter().filter_map(|(&bot, b)| {
+                    crate::population::same_region_view(seen_from.position, b.session.position)
+                        .then_some(bot)
+                }));
+            }
             let old = self.visible.insert(viewer, now.clone()).unwrap_or_default();
             if old != now && !self.players[&viewer].s.zone_loading {
                 self.region(viewer);
@@ -592,8 +617,22 @@ impl Hub {
             self.send(viewer, p);
         }
     }
+    /// Session of a player or a merchant bot (for the user-in record).
+    fn appearance_of(&self, id: u16) -> &Session {
+        self.players
+            .get(&id)
+            .map_or_else(|| &self.bots[&id].session, |player| &player.s)
+    }
+    /// Whether the player or bot is loading a zone, and where it stands.
+    pub(crate) fn presence(&self, id: u16) -> Option<(bool, Position)> {
+        self.players
+            .get(&id)
+            .map(|p| &p.s)
+            .or_else(|| self.bots.get(&id).map(|b| &b.session))
+            .map(|s| (s.zone_loading, s.position))
+    }
     pub fn user_in(&self, id: u16) -> Vec<u8> {
-        let s = &self.players[&id].s;
+        let s = self.appearance_of(id);
         let mut p = vec![7, 1];
         p.extend(id.to_le_bytes());
         p.push(s.character.name.len() as u8);

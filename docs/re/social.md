@@ -243,6 +243,51 @@ as reference. Native `68/3` adds an item with the item ID, quantity, unit
 price, relative bag slot and listing slot. Its request ends at the listing
 slot. Normal stalls show the first four item icons over the character.
 
+### Merchant bots
+
+Owner rule: server-only merchants stand in the towns so a solo or LAN player
+always has a market. Moradon has 20 (both nations), Luferson 4 (Karus) and
+El Morad 4 (El Morad). A bot is a fake character with a name, look and gear but
+no client, socket, account or database row. It sits in a published stall that
+players open, list and buy from with the normal merchant packets, with the
+advert (also relayed on chat channel 14) and the first four item icons shown.
+Buying follows the player rules: the buyer pays, items arrive in the buyer's bag
+atomically after capacity and weight checks, and the line shrinks or disappears.
+The Noah paid to a bot leaves the economy.
+
+Bots live in `Hub.bots`, never in `Hub.players` (ids 9900 and up are reserved,
+`Session::new` refuses them). Online counts, `/online`, rankings, the party
+board, letters, whispers (not found), trades, parties and skill or attack
+targeting never see them. Players see them enter and leave through the regular
+region lists and user-in records. A bot name never matches a saved character
+and character creation and renaming refuse it while the server runs.
+
+- Stock is runtime-only. It is generated at server start and re-rolled for each
+  bot every 2 to 4 hours (random per bot, so they are staggered) with a new
+  merchant message. A bot that sells out restocks 10 to 20 minutes later.
+- A stall holds 4 to 12 listings, one per item, stacks of 1 to 5 scrolls or
+  1 to 10 materials. Pools: upgrade and enchant scrolls, quest materials,
+  normal gear +0 to +6, high-plus gear +7 to +10, fragments 389160000 to
+  389166000 and treasure chests 379154000, 379155000, 379156000. Gear must be
+  tradable catalog gear of kinds, grades and plain special flags listed in the
+  settings row (no quest, unique, event, bound or cash items). Normal gear also
+  follows the NPC shop owner rules (`respect_shop_rules`, default on).
+- Ordinary prices are a random 85 to 99 percent of the NPC buy price, rounded to
+  a tidy figure. Items whose NPC sell-back is the full price, and items under
+  100 Noah, are never stocked, so buying from a bot and selling to an NPC never
+  profits (covered by a test). Fragment prices start near 5 million and rise by
+  3 to 5 million per level. High-plus gear costs 100 to 999 million by item
+  grade, dearer with each plus. No line passes the coin limit.
+- Spots are flat plateau positions at least 5.5 m from any NPC and spaced
+  apart, checked against the terrain height maps. Wall collision is not
+  available server-side, so buildings need an in-game check.
+- Configuration is data: `data/merchant-bots.json`, shipped by migration
+  `045-merchant-bots` as `world_reference_rules` rows `MERCHANT_BOT` (settings,
+  spot, pool, look, names, adverts) and mirrored in the world template. Edit
+  the rows in a save to tune counts, pools, prices or timing; with no rows,
+  bots are off. Not verifiable without a client: the sitting pose, advert
+  bubbles and icons, re-publish on restock and the face and hair models.
+
 ## Parties
 
 Use the client's party controls to invite by player name. Native0x2F supports

@@ -878,7 +878,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_harpy_dagger_migration_is_registered_last_and_in_the_template(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-2:], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
+        self.assertEqual(names[-3:-1], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         dagger = {r[0]: r[3] for r in data["tables"]["world_drop_rules"]["rows"] if r[2] == manager.HARPY_DAGGER}
         for drop_id, _ in manager.HARPY_DAGGER_DROPS:
@@ -930,6 +930,44 @@ class DatabaseTests(unittest.TestCase):
         rows = {r[1]: json.loads(r[2]) for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "ITEM_REQUIREMENT"}
         shipped = json.loads(manager.ITEM_REQUIREMENTS.read_text(encoding="utf-8"))["rules"]
         self.assertEqual(rows, {int(k): v for k, v in shipped.items()})
+
+
+    def test_merchant_bots_are_registered_last_and_insert_once_keeping_edits(self):
+        self.assertEqual(self.shipped[-1][0], "045-merchant-bots")
+        rows = manager.merchant_bot_rows()
+        ids = [rule_id for rule_id, _ in rows]
+        self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
+        with manager.connect(self.save) as db:
+            for _ in range(2):
+                manager.merchant_bots(db, None)
+            count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MERCHANT_BOT'").fetchone()[0]
+            self.assertEqual(count, len(rows))
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"edited\"}' WHERE table_name='MERCHANT_BOT' AND rule_id=1")
+            manager.merchant_bots(db, None)
+            row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=1").fetchone()
+            self.assertEqual(json.loads(row[0]), {"kind": "edited"})
+
+    def test_merchant_bot_data_has_the_owner_counts_and_valid_adverts(self):
+        rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
+        spots = [r for r in rules if r["kind"] == "spot"]
+        by_zone = {zone: [s for s in spots if s["zone"] == zone] for zone in (21, 1, 2)}
+        self.assertEqual({zone: len(v) for zone, v in by_zone.items()}, {21: 20, 1: 4, 2: 4})
+        self.assertTrue(all(s["nation"] == 1 for s in by_zone[1]) and all(s["nation"] == 2 for s in by_zone[2]))
+        self.assertEqual({s["nation"] for s in by_zone[21]}, {1, 2})
+        spread = {(s["zone"], s["x"], s["z"]) for s in spots}
+        self.assertEqual(len(spread), len(spots), "no two bots share a spot")
+        adverts = next(r for r in rules if r["kind"] == "adverts")
+        for key, texts in adverts.items():
+            if key != "kind":
+                self.assertTrue(texts and all(len(t) <= 40 and t.isascii() and t.isprintable() for t in texts), key)
+        pools = {r["name"]: r for r in rules if r["kind"] == "pool"}
+        self.assertEqual([i["id"] for i in pools["fragments"]["items"]], list(range(389160000, 389167000, 1000)))
+        self.assertEqual({i["id"] for i in pools["chests"]["items"]}, {379154000, 379155000, 379156000})
+
+    def test_committed_template_has_the_merchant_bot_rows(self):
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        rows = {r[1]: r[2] for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "MERCHANT_BOT"}
+        self.assertEqual({k: json.loads(v) for k, v in rows.items()}, {k: json.loads(v) for k, v in manager.merchant_bot_rows()})
 
 
 if __name__ == "__main__":

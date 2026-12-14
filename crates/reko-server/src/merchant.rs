@@ -25,6 +25,9 @@ pub(crate) struct Stall {
     position: Position,
     published: bool,
     listings: [Option<Listing>; SLOTS],
+    /// Merchant message; only kept for server-only bots, which re-announce it
+    /// to players who come into view later.
+    advert: Vec<u8>,
 }
 
 /// Test helper: opens an empty stall for a player.
@@ -36,8 +39,22 @@ pub(crate) fn open_for_test(h: &mut Hub, id: u16, position: Position) {
             position,
             published: false,
             listings: [None; SLOTS],
+            advert: Vec::new(),
         },
     );
+}
+
+/// Test helper: a published stall's listings as (item, count, price) by slot.
+#[cfg(test)]
+pub(crate) fn stall_lines(h: &Hub, id: u16) -> Option<Vec<(u32, u16, u32)>> {
+    h.stalls.get(&id).filter(|s| s.published).map(|stall| {
+        stall
+            .listings
+            .iter()
+            .flatten()
+            .map(|l| (l.original.id, l.count, l.price))
+            .collect()
+    })
 }
 
 fn answer(op: u8, result: i16) -> Vec<u8> {
@@ -51,15 +68,21 @@ fn eligible(player: &Player) -> bool {
 }
 
 fn reachable(hub: &Hub, buyer: u16, seller: u16) -> bool {
+    let Some(a) = hub.players.get(&buyer) else {
+        return false;
+    };
+    // A server-only bot has no session state to check, only a position.
+    let near = match hub.players.get(&seller) {
+        Some(b) => eligible(b) && social::near(a.s.position, b.s.position, 10),
+        None => hub
+            .bots
+            .get(&seller)
+            .is_some_and(|bot| social::near(a.s.position, bot.session.position, 10)),
+    };
     buyer != seller
         && hub.can_see(buyer, seller)
-        && hub
-            .players
-            .get(&buyer)
-            .zip(hub.players.get(&seller))
-            .is_some_and(|(a, b)| {
-                eligible(a) && eligible(b) && social::near(a.s.position, b.s.position, 10)
-            })
+        && eligible(a)
+        && near
         && hub.stalls.get(&seller).is_some_and(|stall| stall.published)
 }
 
@@ -168,6 +191,48 @@ pub(crate) fn before_action(hub: &mut Hub, id: u16, opcode: u8) {
     }
 }
 
+/// Server-only merchant bot stall: published at once, stocked from `lines`
+/// (item, unit price), at most `SLOTS`. Replaces and announces over any stall
+/// the bot already had, like a player closing and reopening a shop.
+pub(crate) fn restock_bot(hub: &mut Hub, id: u16, lines: &[(Item, u32)], advert: &[u8]) {
+    let Some(bot) = hub.bots.get(&id) else {
+        return;
+    };
+    let (position, nation, name) = (
+        bot.session.position,
+        bot.session.character.nation(),
+        bot.session.character.name.clone(),
+    );
+    close(hub, id);
+    let mut listings = [None; SLOTS];
+    for (slot, &(item, price)) in lines.iter().take(SLOTS).enumerate() {
+        listings[slot] = Some(Listing {
+            source: 0,
+            original: item,
+            count: item.count,
+            price,
+        });
+    }
+    let stall = Stall {
+        position,
+        published: true,
+        listings,
+        advert: advert.to_vec(),
+    };
+    let mut packet = answer(7, 1);
+    packet.extend((advert.len() as u16).to_le_bytes());
+    packet.extend(advert);
+    packet.extend(id.to_le_bytes());
+    packet.push(0);
+    append_icons(&mut packet, &stall);
+    hub.stalls.insert(id, stall);
+    hub.broadcast_visual(id, None, None, &packet);
+    if !advert.is_empty() {
+        let chat = chat::packet(chat::MERCHANT_CHANNEL, nation, id, &name, advert);
+        hub.broadcast_visual(id, None, None, &chat);
+    }
+}
+
 fn append_icons(packet: &mut Vec<u8>, stall: &Stall) {
     for entry in &stall.listings[..4] {
         packet.extend(entry.map_or(0, |listing| listing.original.id).to_le_bytes());
@@ -177,17 +242,31 @@ fn append_icons(packet: &mut Vec<u8>, stall: &Stall) {
 pub(crate) fn show_region(hub: &mut Hub, viewer: u16, sellers: impl Iterator<Item = u16>) {
     let mut packet = vec![0x69, 1, 0, 0];
     let mut count = 0u16;
+    let mut adverts = Vec::new();
     for seller in sellers {
         if let Some(stall) = hub.stalls.get(&seller).filter(|s| s.published) {
             count += 1;
             packet.extend(seller.to_le_bytes());
             packet.push(0); // Normal selling merchant.
             append_icons(&mut packet, stall);
+            // Bots repeat their message for newcomers, who missed the broadcast.
+            if let Some(bot) = hub.bots.get(&seller).filter(|_| !stall.advert.is_empty()) {
+                adverts.push(chat::packet(
+                    chat::MERCHANT_CHANNEL,
+                    bot.session.character.nation(),
+                    seller,
+                    &bot.session.character.name,
+                    &stall.advert,
+                ));
+            }
         }
     }
     if count > 0 {
         packet[2..4].copy_from_slice(&count.to_le_bytes());
         hub.send(viewer, packet);
+        for advert in adverts {
+            hub.send(viewer, advert);
+        }
     }
 }
 
@@ -208,6 +287,7 @@ fn open(hub: &mut Hub, id: u16) {
                     position,
                     published: false,
                     listings: [None; SLOTS],
+                    advert: Vec::new(),
                 });
                 1
             }
@@ -372,16 +452,26 @@ fn buy(
         .flatten()
         .filter(|line| line.original.id == item && count > 0 && count <= line.count)
         .ok_or_else(|| anyhow::anyhow!("This item or quantity is no longer listed."))?;
-    let [a, b] = [&hub.players[&buyer], &hub.players[&seller]];
+    let a = &hub.players[&buyer];
+    // `None` for a server-only bot: its stock is runtime state, it has no bag or
+    // wallet to update, and the Noah paid to it leaves the economy.
+    let b = hub.players.get(&seller);
+    let seller_is_player = b.is_some();
     let name = a.s.character.name.clone();
     let tx = db.transaction()?;
     let mut buyer_bag = starter::inventory(&tx, &a.account, a.s.character.slot)?;
     let buyer_before = buyer_bag;
-    let mut seller_bag = starter::inventory(&tx, &b.account, b.s.character.slot)?;
-    anyhow::ensure!(
-        seller_bag[listing.source] == listing.original,
-        "The listed inventory changed."
-    );
+    let mut seller_bag = match b {
+        Some(b) => {
+            let bag = starter::inventory(&tx, &b.account, b.s.character.slot)?;
+            anyhow::ensure!(
+                bag[listing.source] == listing.original,
+                "The listed inventory changed."
+            );
+            Some(bag)
+        }
+        None => None,
+    };
     let previous = *buyer_bag
         .get(dest)
         .ok_or_else(|| anyhow::anyhow!("Invalid destination slot."))?;
@@ -429,29 +519,25 @@ fn buy(
         .price
         .checked_mul(u32::from(count))
         .ok_or_else(|| anyhow::anyhow!("Invalid price."))?;
-    let wallet_before = [
-        starter::coins(&tx, &a.account, a.s.character.slot)?,
-        starter::coins(&tx, &b.account, b.s.character.slot)?,
-    ];
-    let wallet_after = [
-        wallet_before[0]
-            .checked_sub(cost)
-            .ok_or_else(|| anyhow::anyhow!("Not enough Noah."))?,
-        wallet_before[1]
-            .checked_add(cost)
-            .filter(|&n| n <= trade::COIN_MAX)
-            .ok_or_else(|| anyhow::anyhow!("The seller's Noah limit would be exceeded."))?,
-    ];
+    let buyer_wallet = starter::coins(&tx, &a.account, a.s.character.slot)?;
+    let buyer_after = buyer_wallet
+        .checked_sub(cost)
+        .ok_or_else(|| anyhow::anyhow!("Not enough Noah."))?;
+    let seller_wallets = match b {
+        Some(b) => {
+            let before = starter::coins(&tx, &b.account, b.s.character.slot)?;
+            let after = before
+                .checked_add(cost)
+                .filter(|&n| n <= trade::COIN_MAX)
+                .ok_or_else(|| anyhow::anyhow!("The seller's Noah limit would be exceeded."))?;
+            Some((before, after))
+        }
+        None => None,
+    };
     listing.count -= count;
     listing.original.count -= count;
-    seller_bag[listing.source] = if listing.original.count == 0 {
-        Item::default()
-    } else {
-        listing.original
-    };
     save_slot(&tx, a, dest, buyer_bag[dest])?;
-    save_slot(&tx, b, listing.source, seller_bag[listing.source])?;
-    for (player, balance) in [a, b].into_iter().zip(wallet_after) {
+    let set_wallet = |player: &Player, balance: u32| -> anyhow::Result<()> {
         anyhow::ensure!(
             tx.execute(
                 "UPDATE character_wallets SET coins=?3 WHERE account=?1 AND slot=?2",
@@ -459,21 +545,30 @@ fn buy(
             )? == 1,
             "Missing character wallet."
         );
+        Ok(())
+    };
+    set_wallet(a, buyer_after)?;
+    if let (Some(b), Some(bag), Some((_, after))) = (b, seller_bag.as_mut(), seller_wallets) {
+        bag[listing.source] = if listing.original.count == 0 {
+            Item::default()
+        } else {
+            listing.original
+        };
+        save_slot(&tx, b, listing.source, bag[listing.source])?;
+        set_wallet(b, after)?;
     }
     tx.commit()?;
 
     hub.stalls.get_mut(&seller).unwrap().listings[index] = (listing.count > 0).then_some(listing);
     let buyer_update = inventory::reward_packet(&buyer_before, &buyer_bag);
-    let seller_update = inventory::count_packet(&[(listing.source, listing.original)]);
-    for (side, (id, after, inventory_update)) in [
-        (buyer, buyer_bag, buyer_update),
-        (seller, seller_bag, Some(seller_update)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let mut sides = vec![(buyer, buyer_bag, buyer_update, (buyer_wallet, buyer_after))];
+    if let (Some(bag), Some(wallets)) = (seller_bag, seller_wallets) {
+        let update = inventory::count_packet(&[(listing.source, listing.original)]);
+        sides.push((seller, bag, Some(update), wallets));
+    }
+    for (id, after, inventory_update, (before, balance)) in sides {
         hub.refresh.insert(id);
-        hub.send(id, wallet::change(wallet_before[side], wallet_after[side]));
+        hub.send(id, wallet::change(before, balance));
         if let Some(packet) = inventory_update {
             hub.send(id, packet);
         }
@@ -494,10 +589,12 @@ fn buy(
     packet.extend(listing.count.to_le_bytes());
     packet.extend([index as u8, dest as u8]);
     hub.send(buyer, packet);
-    let mut packet = vec![0x68, 9];
-    packet.extend(item.to_le_bytes());
-    social::string(&mut packet, &name);
-    hub.send(seller, packet);
+    if seller_is_player {
+        let mut packet = vec![0x68, 9];
+        packet.extend(item.to_le_bytes());
+        social::string(&mut packet, &name);
+        hub.send(seller, packet);
+    }
     if listing.count == 0 && index < 4 {
         let mut packet = vec![0x69, 2];
         packet.extend(seller.to_le_bytes());
@@ -515,6 +612,7 @@ fn buy(
     );
     if hub.stalls[&seller].listings.iter().all(Option::is_none) {
         close(hub, seller);
+        crate::merchant_bot::sold_out(hub, seller, crate::skills::now_ms());
     }
     Ok(())
 }

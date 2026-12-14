@@ -25,6 +25,8 @@ pub(crate) struct Lobby {
     pub starters: Option<super::starter::Catalog>,
     pub skills: Option<super::skills::Catalog>,
     pub combat: Option<super::combat::Catalog>,
+    /// Server-only merchant bots' rules and stock tables (`None`: bots are off).
+    pub merchant_bots: Option<super::merchant_bot::Market>,
     pub monsters: Option<std::sync::Arc<super::monsters::World>>,
     pub login_slots: Arc<tokio::sync::Semaphore>,
     /// Scheduled events; never hold while locking `db` or `social`.
@@ -115,6 +117,7 @@ impl Lobby {
             starters: None,
             skills: None,
             combat: None,
+            merchant_bots: None,
             monsters: None,
             login_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             events: Mutex::default(),
