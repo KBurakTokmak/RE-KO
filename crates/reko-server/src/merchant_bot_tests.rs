@@ -143,7 +143,7 @@ fn shipped_rules_load_with_the_owner_counts_and_every_pool_has_items() {
     let market = market(&lobby);
     let spots = &market.config.spots;
     let per_zone = |zone| spots.iter().filter(|s| s.zone == zone).count();
-    assert_eq!((per_zone(21), per_zone(1), per_zone(2)), (20, 4, 4));
+    assert_eq!((per_zone(21), per_zone(1), per_zone(2)), (30, 6, 6));
     for (category, size) in market.sizes() {
         assert!(size > 0, "{category:?} has no products");
     }
@@ -154,7 +154,7 @@ fn shipped_rules_load_with_the_owner_counts_and_every_pool_has_items() {
         market
             .equipment
             .iter()
-            .all(|p| (1..=6).contains(&(p.id % 1000)))
+            .all(|g| (1..=6).contains(&(g.product.id % 1000)))
     );
 }
 
@@ -169,7 +169,7 @@ fn gear_is_middle_and_high_class_and_never_plus_zero() {
     let gear: Vec<u32> = market
         .equipment
         .iter()
-        .map(|p| p.id)
+        .map(|g| g.product.id)
         .chain(market.high_plus.iter().map(|h| h.product.id))
         .collect();
     for grades in [[2], [3]] {
@@ -182,9 +182,6 @@ fn gear_is_middle_and_high_class_and_never_plus_zero() {
         gear.iter()
             .all(|&id| matches!(grade(id), 2 | 3) && id % 1000 != 0)
     );
-    for h in &market.high_plus {
-        assert_eq!(h.grade, grade(h.product.id));
-    }
     // Both classes also reach real stalls.
     let mut classes = HashSet::new();
     for stock in stocks(&lobby, 300) {
@@ -290,7 +287,7 @@ fn spawned_bots_have_matching_looks_and_spaced_walkable_spots() {
     let Some((lobby, _)) = world() else {
         return;
     };
-    assert_eq!(spawn_bots(&lobby, 3), 28);
+    assert_eq!(spawn_bots(&lobby, 3), 42);
     let hub = lobby.social.lock().unwrap();
     let mut nations = HashMap::new();
     for (&id, bot) in &hub.bots {
@@ -325,12 +322,12 @@ fn spawned_bots_have_matching_looks_and_spaced_walkable_spots() {
     }
     assert_eq!(
         nations[&(21, 1)] + nations[&(21, 2)],
-        20,
+        30,
         "Moradon has both nations"
     );
     assert!(nations[&(21, 1)] > 0 && nations[&(21, 2)] > 0);
-    assert_eq!(nations[&(1, 1)], 4);
-    assert_eq!(nations[&(2, 2)], 4);
+    assert_eq!(nations[&(1, 1)], 6);
+    assert_eq!(nations[&(2, 2)], 6);
     let spots: Vec<_> = hub.bots.values().map(|b| b.session.position).collect();
     for (i, a) in spots.iter().enumerate() {
         for b in &spots[i + 1..] {
@@ -345,7 +342,7 @@ fn spawned_bots_have_matching_looks_and_spaced_walkable_spots() {
 use crate::social;
 
 #[test]
-fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sell_back() {
+fn listings_are_modest_unique_and_never_profit_an_npc_sell_back() {
     let Some((lobby, _)) = world() else {
         return;
     };
@@ -357,7 +354,9 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
         .chain(market.chests.iter())
         .chain(market.materials.iter().filter(|p| p.fixed.is_some()))
         .map(|p| p.id)
+        .chain(market.uniques.iter().map(|p| p.id))
         .chain(market.high_plus.iter().map(|h| h.product.id))
+        .chain(market.equipment.iter().map(|g| g.product.id))
         .collect();
     let mut seen = BTreeSet::new();
     for stock in stocks(&lobby, 400) {
@@ -384,7 +383,9 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
             );
             assert!(u64::from(line.price) * count > npc_sell_back(catalog, id, count).unwrap());
             let unit = npc_unit_price(catalog, id).unwrap();
-            if !market.materials.iter().any(|p| p.id == id) {
+            if !market.materials.iter().any(|p| p.id == id)
+                && !market.uniques.iter().any(|p| p.id == id)
+            {
                 assert!(unit >= 10_000, "{id} is cheaper than the minimum price");
             }
             if let Some(band) = market
@@ -403,6 +404,10 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
             }
             if market.chests.iter().any(|p| p.id == id) {
                 assert_eq!(line.item.count, 1);
+            }
+            if let Some(gear) = market.equipment.iter().find(|g| g.product.id == id) {
+                assert_eq!(u64::from(line.price), market.gear_price(gear), "{id}");
+                assert!(line.price >= 100_000, "{id} price {}", line.price);
             }
             if special.contains(&id) {
                 continue;
@@ -447,7 +452,9 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
     let gear = market
         .equipment
         .iter()
+        .map(|g| &g.product)
         .chain(market.high_plus.iter().map(|h| &h.product))
+        .chain(market.uniques.iter())
         .chain(market.scrolls.iter())
         .chain(market.materials.iter())
         .chain(market.chests.iter())
@@ -462,9 +469,10 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
             product.id
         );
         assert_ne!(combat::integer(row, 13), 20, "cash item {}", product.id);
-        assert!(product.unit >= MIN_UNIT_PRICE);
+        assert!(product.unit >= MIN_UNIT_PRICE || product.fixed.is_some());
     }
-    for product in &market.equipment {
+    for gear in &market.equipment {
+        let product = &gear.product;
         let (row, _) = catalog.item(product.id).unwrap();
         assert!(kinds.contains(&combat::integer(row, 10)));
         assert!(
@@ -479,14 +487,17 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
             "no quest, unique or bound items"
         );
     }
-    let plus: BTreeSet<_> = market.equipment.iter().map(|p| p.id % 1000).collect();
+    let plus: BTreeSet<_> = market
+        .equipment
+        .iter()
+        .map(|g| g.product.id % 1000)
+        .collect();
     assert_eq!(plus, (1..=6).collect());
     let high: BTreeSet<_> = market.high_plus.iter().map(|h| h.plus).collect();
     assert_eq!(high, (7..=10).collect());
     for h in &market.high_plus {
         let (row, _) = catalog.item(h.product.id).unwrap();
-        assert_eq!(h.grade, combat::integer(row, 36));
-        assert!(matches!(h.grade, 2 | 3));
+        assert!(matches!(combat::integer(row, 36), 2 | 3));
         assert!(combat::integer(row, 26) >= 40 && kinds.contains(&combat::integer(row, 10)));
     }
 }
@@ -545,38 +556,175 @@ fn fragments_cost_three_to_five_million_more_per_level() {
     assert!(checked > 20);
 }
 
+fn gear_of(market: &Market, id: u32) -> &Gear {
+    market
+        .equipment
+        .iter()
+        .find(|g| g.product.id == id)
+        .unwrap_or_else(|| panic!("{id} is not normal gear"))
+}
+
 #[test]
-fn high_plus_gear_is_middle_or_high_class_with_grade_bands_and_rises_with_plus() {
+fn gear_prices_are_at_least_100k_and_rise_with_value_and_plus() {
     let Some((lobby, _)) = world() else {
         return;
     };
     let market = market(&lobby);
+    let s = &market.config.settings;
+    assert_eq!(
+        (s.min_gear_price, s.gear_base_price),
+        (100_000, [150_000, 1_000_000])
+    );
+    for gear in &market.equipment {
+        let price = market.gear_price(gear);
+        assert!(
+            price >= 100_000 && price < u64::from(trade::COIN_MAX) && price.is_multiple_of(10_000),
+            "{} price {price}",
+            gear.product.id
+        );
+        assert!((0.0..=1.0).contains(&gear.value));
+    }
+    // Same item: a higher plus never costs less, and +6 is far above +1.
+    for gear in &market.equipment {
+        if let Some(next) = market
+            .equipment
+            .iter()
+            .find(|g| g.product.id == gear.product.id + 1)
+        {
+            assert!(market.gear_price(next) >= market.gear_price(gear));
+        }
+    }
+    let (low, high) = (
+        market.gear_price(gear_of(market, 206001001)),
+        market.gear_price(gear_of(market, 206001006)),
+    );
+    assert!(high >= low * 8, "+6 {high} against +1 {low}");
+    // The same plus: a worthier item never costs less.
+    for plus in 1..=6 {
+        let mut gear: Vec<_> = market.equipment.iter().filter(|g| g.plus == plus).collect();
+        gear.sort_by(|a, b| a.value.total_cmp(&b.value));
+        for pair in gear.windows(2) {
+            assert!(
+                market.gear_price(pair[0]) <= market.gear_price(pair[1]),
+                "+{plus}: {} against {}",
+                pair[0].product.id,
+                pair[1].product.id
+            );
+        }
+    }
+    // Every price stays above what an NPC pays back.
+    let catalog = lobby.combat.as_ref().unwrap();
+    for gear in market.equipment.iter().chain(&market.high_plus) {
+        assert!(market.gear_price(gear) > npc_sell_back(catalog, gear.product.id, 1).unwrap());
+    }
+}
+
+#[test]
+fn armour_prices_follow_tier_and_part() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let price = |id: u32| market.gear_price(gear_of(market, id));
+    // Full Plate < Chitin < Chitin Shell, for the same part and plus.
+    for plus in [1, 3, 6] {
+        for (full, chitin, shell) in [
+            (204001000, 205001000, 206001000),
+            (204002000, 205002000, 206002000),
+            (264001000, 265001000, 266001000),
+            (284001000, 285001000, 286001000),
+        ] {
+            assert!(price(full + plus) < price(chitin + plus), "{full}");
+            assert!(price(chitin + plus) < price(shell + plus), "{chitin}");
+        }
+    }
+    // Chitin Shell Pauldron +1 is dearer than Full Plate Armor Pads +1.
+    assert!(price(206001001) > price(204002001));
+    // Parts: pauldron > pads > helmet > gauntlet and boots.
+    for plus in [1, 4] {
+        let part = |n: u32| price(206000000 + n * 1000 + plus);
+        assert!(part(1) > part(2) && part(2) > part(3) && part(3) > part(4));
+        assert!(part(3) > part(5));
+    }
+    for part in [1, 2, 3, 4, 5] {
+        assert!(price(205000000 + part * 1000 + 1) < price(206000000 + part * 1000 + 1));
+    }
+}
+
+#[test]
+fn rare_plus_levels_are_picked_less_often() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let s = &market.config.settings;
+    assert_eq!(s.normal_plus_weights, [6, 5, 4, 3, 2, 1]);
+    assert_eq!(s.high_plus_weights, [12, 5, 2, 1]);
+    let mut rng = Rng::new(17);
+    let mut count: BTreeMap<u32, u32> = BTreeMap::new();
+    for _ in 0..30_000 {
+        let gear = pick_gear(&market.high_plus, 7, &s.high_plus_weights, &mut rng).unwrap();
+        *count.entry(gear.plus).or_default() += 1;
+    }
+    assert!(count[&7] > 6 * count[&10], "{count:?}");
+    assert!(count[&7] > count[&8] && count[&8] > count[&9] && count[&9] > count[&10]);
+    assert!(count[&10] > 500, "{count:?}");
+    count.clear();
+    for _ in 0..30_000 {
+        let gear = pick_gear(&market.equipment, 1, &s.normal_plus_weights, &mut rng).unwrap();
+        *count.entry(gear.plus).or_default() += 1;
+    }
+    assert!(count[&1] > 4 * count[&6], "{count:?}");
+    assert!((1..6).all(|p| count[&p] > count[&(p + 1)]));
+    // The same holds in real stalls.
+    let (mut plus, mut normal) = (BTreeMap::new(), BTreeMap::new());
+    for stock in stocks(&lobby, 3000) {
+        for line in &stock.lines {
+            let id = line.item.id;
+            if market.high_plus.iter().any(|h| h.product.id == id) {
+                *plus.entry(id % 1000).or_insert(0u32) += 1;
+            } else if market.equipment.iter().any(|g| g.product.id == id) {
+                *normal.entry(id % 1000).or_insert(0u32) += 1;
+            }
+        }
+    }
+    assert!(plus[&7] > 4 * plus[&10] && plus[&10] > 0, "{plus:?}");
+    assert!(normal[&1] > 3 * normal[&6] && normal[&6] > 0, "{normal:?}");
+}
+
+#[test]
+fn high_plus_prices_stay_in_the_plus_band_and_rise_with_value() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let bands = &market.config.settings.high_plus_price;
+    assert_eq!(bands["7"], [30_000_000, 150_000_000]);
+    assert_eq!(bands["10"], [400_000_000, 999_000_000]);
     let mut rng = Rng::new(5);
-    // (grade, plus) -> lowest and highest price seen.
-    let mut seen: BTreeMap<(i32, u32), (u64, u64)> = BTreeMap::new();
-    for item in market.high_plus.iter().cycle().take(20_000) {
-        let price = market.high_plus_price(item, &mut rng);
-        let top = if item.grade == 2 {
-            500_000_000
-        } else {
-            999_000_000
+    for plus in 7..=10u32 {
+        let [low, high] = bands[&plus.to_string()];
+        let mut gear: Vec<_> = market.high_plus.iter().filter(|g| g.plus == plus).collect();
+        assert!(!gear.is_empty());
+        gear.sort_by(|a, b| a.value.total_cmp(&b.value));
+        let mean = |g: &Gear, rng: &mut Rng| -> u64 {
+            (0..60)
+                .map(|_| {
+                    let price = market.high_plus_price(g, rng);
+                    assert!((low..=high).contains(&price), "+{plus} {price}");
+                    assert!(price.is_multiple_of(1_000_000) && price < u64::from(trade::COIN_MAX));
+                    price
+                })
+                .sum::<u64>()
+                / 60
         };
-        assert!((100_000_000..=top).contains(&price), "{price}");
-        assert!(price.is_multiple_of(1_000_000) && price < u64::from(trade::COIN_MAX));
-        let range = seen
-            .entry((item.grade, item.plus))
-            .or_insert((price, price));
-        range.0 = range.0.min(price);
-        range.1 = range.1.max(price);
+        let (cheap, dear) = (gear[0], gear[gear.len() - 1]);
+        assert!(dear.value > cheap.value + 0.3);
+        let (cheap, dear) = (mean(cheap, &mut rng), mean(dear, &mut rng));
+        assert!(dear > cheap, "+{plus}: {dear} against {cheap}");
     }
-    let keys: Vec<_> = seen.keys().copied().collect();
-    for pair in keys.windows(2).filter(|p| p[0].0 == p[1].0) {
-        // Within a grade a higher plus always costs more.
-        assert!(seen[&pair[0]].1 < seen[&pair[1]].0, "{pair:?} {seen:?}");
-    }
-    assert!(seen.keys().all(|(grade, _)| matches!(grade, 2 | 3)));
-    assert!(seen.keys().any(|(grade, _)| *grade == 2) && seen.keys().any(|(grade, _)| *grade == 3));
-    // High-plus lines do appear in stalls, at most three per stall.
+    // The bands are separate steps: a +8 of high value costs more than a +7 of low value.
+    // In real stalls: at most one per stall, always inside its band.
     let mut appeared = 0;
     for stock in stocks(&lobby, 800) {
         let high: Vec<_> = stock
@@ -584,14 +732,97 @@ fn high_plus_gear_is_middle_or_high_class_with_grade_bands_and_rises_with_plus()
             .iter()
             .filter(|l| market.high_plus.iter().any(|h| h.product.id == l.item.id))
             .collect();
-        assert!(high.len() <= 3);
-        assert!(
-            high.iter()
-                .all(|l| l.item.count == 1 && l.price >= 100_000_000)
-        );
+        assert!(high.len() <= 1);
+        for line in &high {
+            let [low, top] = bands[&(line.item.id % 1000).to_string()];
+            assert_eq!(line.item.count, 1);
+            assert!(
+                (low..=top).contains(&u64::from(line.price)),
+                "{}",
+                line.price
+            );
+        }
         appeared += high.len();
     }
     assert!(appeared > 50);
+}
+
+#[test]
+fn unique_items_are_stocked_with_fixed_bands_and_weighted_picks() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let catalog = lobby.combat.as_ref().unwrap();
+    let settings = &market.config.settings;
+    assert_eq!(settings.weights["uniques"], 2);
+    assert_eq!(settings.max_per_stall["uniques"], 2);
+    assert_eq!(settings.weights["high_plus"], 1);
+    assert_eq!(settings.max_per_stall["high_plus"], 1);
+    assert_eq!(market.uniques.len(), 85, "every shipped unique resolves");
+    for p in &market.uniques {
+        let (row, ext) = catalog.item(p.id).unwrap();
+        assert_eq!(combat::integer(ext.unwrap(), 7), 4, "{} is a unique", p.id);
+        assert!(trade::tradable(catalog, p.id).is_ok());
+        assert_ne!(combat::integer(row, 21), 1);
+        assert_eq!((p.min, p.max), (1, 1));
+        let band = p.fixed.unwrap();
+        assert!(band[0] <= band[1] && band[1] < u64::from(trade::COIN_MAX));
+    }
+    let weights: Vec<u64> = market.uniques.iter().map(|p| p.weight).collect();
+    assert!(weights.iter().min() < weights.iter().max());
+    // Weighted pick: a heavy item comes up far more often than a rare one.
+    let mut rng = Rng::new(3);
+    let mut picked: HashMap<u32, u32> = HashMap::new();
+    for _ in 0..40_000 {
+        *picked
+            .entry(rng.pick_weighted(&market.uniques).unwrap().id)
+            .or_default() += 1;
+    }
+    let heavy = market.uniques.iter().max_by_key(|p| p.weight).unwrap();
+    let light = market.uniques.iter().min_by_key(|p| p.weight).unwrap();
+    let count = |p: &Product| picked.get(&p.id).copied().unwrap_or(0);
+    assert!(
+        count(heavy) > count(light) * 5,
+        "{} x{} against {} x{}",
+        heavy.weight,
+        count(heavy),
+        light.weight,
+        count(light)
+    );
+    assert!(count(light) > 0 || light.weight < 3);
+    // Equal weights stay a uniform pick over the same random stream.
+    let (mut a, mut b) = (Rng::new(9), Rng::new(9));
+    for _ in 0..200 {
+        assert_eq!(
+            a.pick_weighted(&market.scrolls).map(|p| p.id),
+            b.pick(&market.scrolls).map(|p| p.id)
+        );
+    }
+    // Real stalls: at most two uniques, priced inside their bands.
+    let mut seen = HashSet::new();
+    for stock in stocks(&lobby, 1000) {
+        let mut found = 0;
+        for line in &stock.lines {
+            if let Some(p) = market.uniques.iter().find(|p| p.id == line.item.id) {
+                let band = p.fixed.unwrap();
+                assert!((band[0]..=band[1]).contains(&u64::from(line.price)));
+                assert!(line.price % 50_000 == 0 && line.item.count == 1);
+                seen.insert(p.id);
+                found += 1;
+            }
+        }
+        assert!(found <= 2);
+    }
+    assert!(seen.len() > 30, "uniques show up: {}", seen.len());
+    assert!(
+        market
+            .config
+            .adverts
+            .by_category
+            .get("uniques")
+            .is_some_and(|list| !list.is_empty())
+    );
 }
 
 #[test]
@@ -619,14 +850,14 @@ fn restock_changes_products_message_and_staggers_the_next_change() {
     }
     let now = *due.iter().max().unwrap();
     let restocked = restock_due(&mut lobby.social.lock().unwrap(), market, now);
-    assert_eq!(restocked, 28);
+    assert_eq!(restocked, 42);
     let hub = lobby.social.lock().unwrap();
     let changed = hub
         .bots
         .keys()
         .filter(|id| merchant::stall_lines(&hub, **id).unwrap() != before[id])
         .count();
-    assert!(changed >= 27, "{changed} stalls changed");
+    assert!(changed >= 41, "{changed} stalls changed");
     let later: BTreeSet<u64> = hub.bots.values().map(|b| b.next_restock).collect();
     assert!(later.len() > 10 && later.iter().all(|t| *t > now + 119 * 60_000));
     drop(hub);
@@ -646,7 +877,7 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
     spawn_bots(&lobby, 21);
     let packets = queue(&lobby, player);
     let user_in = packets.iter().filter(|p| p.starts_with(&[7, 1])).count();
-    assert_eq!(user_in, 20, "every Moradon bot appears");
+    assert_eq!(user_in, 30, "every Moradon bot appears");
     let icons: Vec<_> = packets
         .iter()
         .filter(|p| p.starts_with(&[0x69, 1]))
@@ -656,7 +887,7 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
             .iter()
             .map(|p| u16::from_le_bytes([p[2], p[3]]))
             .sum::<u16>(),
-        20
+        30
     );
     assert!(
         icons
@@ -681,9 +912,9 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
     let packets = queue(&lobby, player);
     assert_eq!(
         packets.iter().filter(|p| p.starts_with(&[7, 2])).count(),
-        20
+        30
     );
-    // Another zone: the four Luferson bots, whatever the player's nation.
+    // Another zone: the six Luferson bots, whatever the player's nation.
     away.position = Position {
         zone: 1,
         x: 4400,
@@ -692,7 +923,7 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
     };
     lobby.social.lock().unwrap().synchronize("test", &away);
     let packets = queue(&lobby, player);
-    assert_eq!(packets.iter().filter(|p| p.starts_with(&[7, 1])).count(), 4);
+    assert_eq!(packets.iter().filter(|p| p.starts_with(&[7, 1])).count(), 6);
     // A restock re-announces: close, then the new stall and message.
     let (id, minutes) = {
         let hub = lobby.social.lock().unwrap();
@@ -759,18 +990,32 @@ fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
         assert!(
             times
                 .iter()
-                .all(|t| (1_000 + 60_000..=1_000 + 15 * 60_000).contains(t))
+                .all(|t| (1_000 + 60_000..=1_000 + 20 * 60_000).contains(t))
         );
     }
     queue(&lobby, player);
-    let now = 1_000 + 16 * 60_000;
-    // Everyone is due: only two go out, the rest stay due.
+    let now = 1_000 + 21 * 60_000;
+    // Everyone is due: only the two earliest go out, the rest stay due. The
+    // player in Moradon hears the ones that stand in Moradon.
+    let earliest_in_town = {
+        let hub = lobby.social.lock().unwrap();
+        let mut due: Vec<_> = hub
+            .bots
+            .iter()
+            .map(|(&id, b)| (b.next_advert, id))
+            .collect();
+        due.sort_unstable();
+        due.iter()
+            .take(2)
+            .filter(|(_, id)| hub.bots[id].session.position.zone == 21)
+            .count()
+    };
     assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
-    assert_eq!(adverts(&lobby), 2);
+    assert_eq!(adverts(&lobby), earliest_in_town);
     {
         let hub = lobby.social.lock().unwrap();
         let due = hub.bots.values().filter(|b| b.next_advert <= now).count();
-        assert_eq!(due, 26);
+        assert_eq!(due, 40);
         let later: Vec<u64> = hub
             .bots
             .values()
@@ -781,11 +1026,11 @@ fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
         assert!(
             later
                 .iter()
-                .all(|t| (now + 8 * 60_000..=now + 15 * 60_000).contains(t))
+                .all(|t| (now + 12 * 60_000..=now + 20 * 60_000).contains(t))
         );
     }
     // Repeated ticks drain the backlog two at a time.
-    for _ in 0..13 {
+    for _ in 0..20 {
         assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
     }
     assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 0);
@@ -799,7 +1044,7 @@ fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
     }
     restock_due(&mut lobby.social.lock().unwrap(), market(&lobby), now);
     let hub = lobby.social.lock().unwrap();
-    assert!(hub.bots[&id].next_advert >= now + 8 * 60_000);
+    assert!(hub.bots[&id].next_advert >= now + 12 * 60_000);
     drop(hub);
     // Unpublished or empty messages are skipped.
     let mut hub = lobby.social.lock().unwrap();
@@ -975,7 +1220,7 @@ fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
             );
         }
     }
-    assert_eq!(spawn_bots(&lobby, 41), 28);
+    assert_eq!(spawn_bots(&lobby, 41), 42);
     let hub = lobby.social.lock().unwrap();
     let names: Vec<String> = hub
         .bots
@@ -983,7 +1228,7 @@ fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
         .map(|b| b.session.character.name.to_ascii_lowercase())
         .collect();
     let unique: HashSet<_> = names.iter().collect();
-    assert_eq!(unique.len(), 28, "bot names are unique");
+    assert_eq!(unique.len(), 42, "bot names are unique");
     for taken in ["qugan", "xodak", "yaewen"] {
         assert!(!names.iter().any(|n| n == taken), "{taken}");
     }

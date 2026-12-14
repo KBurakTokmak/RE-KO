@@ -11,7 +11,7 @@
 //!
 //! The data (stall spots, counts, product pools, prices, gear looks, names and
 //! messages) lives in `world_reference_rules` rows of table `MERCHANT_BOT`,
-//! shipped by migrations 045, 046 and 047 from `data/merchant-bots.json`. Equipment is not
+//! shipped by migrations 045 to 048 from `data/merchant-bots.json`. Equipment is not
 //! listed: it is drawn from the item catalog by the filters in the settings row.
 //! Stock is runtime state, generated at server start and again every few hours
 //! (a random interval per bot), or soon after a stall sells out.
@@ -97,6 +97,19 @@ impl Rng {
             lo + self.next() % (hi - lo + 1)
         }
     }
+    /// Picks a pool item by weight; uniform when every weight is 1.
+    fn pick_weighted<'a>(&mut self, items: &'a [Product]) -> Option<&'a Product> {
+        let total: u64 = items.iter().map(|p| p.weight).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut roll = self.range(0, total - 1);
+        items.iter().find(|p| {
+            let hit = roll < p.weight;
+            roll = roll.saturating_sub(p.weight);
+            hit
+        })
+    }
     fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
         (!items.is_empty()).then(|| &items[self.range(0, items.len() as u64 - 1) as usize])
     }
@@ -120,8 +133,23 @@ pub(crate) struct Settings {
     fragment_first_price: [u64; 2],
     fragment_step: [u64; 2],
     fragment_round: u64,
-    high_plus_bands: BTreeMap<String, [u64; 2]>,
     high_plus_round: u64,
+    /// Price band of each high plus level (`"7"` .. `"10"`); an item's value
+    /// places its price inside the band.
+    high_plus_price: BTreeMap<String, [u64; 2]>,
+    /// Relative chance of each normal plus level (+1, +2, ...).
+    normal_plus_weights: Vec<u64>,
+    /// Relative chance of each high plus level (+7, +8, ...).
+    high_plus_weights: Vec<u64>,
+    /// No gear is listed below this price.
+    min_gear_price: u64,
+    /// Price of a +0 item of value 0 and of value 1 (see `Gear::value`).
+    gear_base_price: [u64; 2],
+    /// Price factor of normal gear per plus level (+1, +2, ...).
+    plus_multipliers: Vec<f64>,
+    /// Normal gear prices are rounded to this.
+    #[serde(default = "default_gear_round")]
+    gear_round: u64,
     level: [u8; 2],
     /// Ordinary items (not quest materials) whose NPC price is lower are not stocked.
     #[serde(default)]
@@ -135,6 +163,10 @@ pub(crate) struct Settings {
     /// Minutes between a bot's merchant messages (random in this range).
     #[serde(default = "default_advert_minutes")]
     advert_minutes: [u64; 2],
+}
+
+fn default_gear_round() -> u64 {
+    10_000
 }
 
 fn default_fixed_price_round() -> u64 {
@@ -163,6 +195,13 @@ struct PoolItem {
     /// Fixed price band; ignores the NPC price.
     #[serde(default)]
     price: Option<[u64; 2]>,
+    /// Relative chance of being picked within the pool.
+    #[serde(default = "default_weight")]
+    weight: u64,
+}
+
+fn default_weight() -> u64 {
+    1
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -284,15 +323,30 @@ impl Config {
                 && s.high_plus[0] <= s.high_plus[1]
                 && s.high_plus[0] > s.normal_plus[1]
                 && s.high_plus[1] <= 10
+                && s.min_gear_price > 0
+                && s.min_gear_price < u64::from(trade::COIN_MAX)
+                && ordered(s.gear_base_price)
+                && s.gear_base_price[1] < u64::from(trade::COIN_MAX)
+                && s.gear_round > 0
+                && s.plus_multipliers.len() >= s.normal_plus[1] as usize
+                && s.plus_multipliers.iter().all(|m| m.is_finite() && *m > 0.0)
+                && s.normal_plus_weights.iter().sum::<u64>() > 0
+                && s.high_plus_weights.iter().sum::<u64>() > 0
                 && s.listings[0] >= 1
                 && s.listings[0] <= s.listings[1]
                 && s.level[0] <= s.level[1],
             "invalid merchant bot settings"
         );
-        for band in s.high_plus_bands.values() {
+        for band in s.high_plus_price.values() {
             anyhow::ensure!(
-                band[0] <= band[1] && band[1] < u64::from(trade::COIN_MAX),
+                band[0] > 0 && band[0] <= band[1] && band[1] < u64::from(trade::COIN_MAX),
                 "invalid high-plus price band"
+            );
+        }
+        for plus in s.high_plus[0]..=s.high_plus[1] {
+            anyhow::ensure!(
+                s.high_plus_price.contains_key(&plus.to_string()),
+                "no price band for +{plus}"
             );
         }
         for item in self.pools.values().flatten() {
@@ -303,6 +357,7 @@ impl Config {
                     item.id
                 );
             }
+            anyhow::ensure!(item.weight > 0, "zero weight for {}", item.id);
         }
         for look in &self.looks {
             anyhow::ensure!(
@@ -400,14 +455,40 @@ struct Product {
     durability: u16,
     /// Fixed price band from the pool row.
     fixed: Option<[u64; 2]>,
+    /// Relative chance within its pool.
+    weight: u64,
 }
 
-/// A high-plus gear candidate and its price band key.
+/// A gear candidate: one upgrade row of a base item.
 #[derive(Clone, Debug)]
-struct HighPlus {
+struct Gear {
     product: Product,
-    grade: i32,
     plus: u32,
+    /// Worth of the base item in `0..=1`: required level and NPC price.
+    value: f64,
+    /// Lowest price that is still above what an NPC pays back.
+    floor: u64,
+}
+
+/// Share of an item's value that comes from its required level (the rest is
+/// its NPC price relative to the other gear of the same kind).
+const LEVEL_WEIGHT: f64 = 0.7;
+/// Random spread of a high-plus price around its value position.
+const HIGH_PLUS_JITTER: f64 = 0.05;
+/// Required levels from which the level score starts and where it is full.
+const VALUE_LEVELS: [f64; 2] = [40.0, 64.0];
+
+/// Value of an item in `0..=1` from its required level and the position of
+/// its NPC price among the eligible items of its kind.
+fn gear_value(level: i32, price: u64, range: (u64, u64)) -> f64 {
+    let level_score = ((f64::from(level) - VALUE_LEVELS[0]) / (VALUE_LEVELS[1] - VALUE_LEVELS[0]))
+        .clamp(0.0, 1.0);
+    let price_score = if range.1 > range.0 {
+        ((price.saturating_sub(range.0)) as f64 / (range.1 - range.0) as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    LEVEL_WEIGHT * level_score + (1.0 - LEVEL_WEIGHT) * price_score
 }
 
 /// NPC buy price of one unit, as `shops::trade` computes it before tariffs.
@@ -424,6 +505,7 @@ fn product(
     min: u16,
     max: u16,
     fixed: Option<[u64; 2]>,
+    weight: u64,
 ) -> Option<Product> {
     let (row, ext) = catalog.item(id)?;
     let ext = ext?;
@@ -432,7 +514,9 @@ fn product(
         return None;
     }
     let stackable = trade::tradable(catalog, id).ok()?;
-    let unit = npc_unit_price(catalog, id).filter(|&unit| unit >= MIN_UNIT_PRICE)?;
+    // A fixed price band replaces the NPC price, so such items need none.
+    let unit =
+        npc_unit_price(catalog, id).filter(|&unit| unit >= MIN_UNIT_PRICE || fixed.is_some())?;
     let (min, max) = if stackable {
         let limit = trade::stack_limit(catalog, id);
         (min.clamp(1, limit), max.clamp(min.max(1), limit))
@@ -446,7 +530,40 @@ fn product(
         max,
         durability: u16::try_from(combat::integer(row, 19) + combat::integer(ext, 12)).ok()?,
         fixed,
+        weight,
     })
+}
+
+/// Picks a plus level by its weight (levels without items are skipped), then
+/// a random item of that level.
+fn pick_gear<'a>(gear: &'a [Gear], first: u32, weights: &[u64], rng: &mut Rng) -> Option<&'a Gear> {
+    let levels: Vec<(u32, u64)> = gear
+        .iter()
+        .map(|g| g.plus)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|plus| {
+            let weight = weights.get((plus - first) as usize).copied().unwrap_or(1);
+            (plus, weight)
+        })
+        .collect();
+    let total: u64 = levels.iter().map(|&(_, w)| w).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut roll = rng.range(0, total - 1);
+    let plus = levels
+        .iter()
+        .find(|&&(_, w)| {
+            let hit = roll < w;
+            roll = roll.saturating_sub(w);
+            hit
+        })?
+        .0;
+    let count = gear.iter().filter(|g| g.plus == plus).count();
+    gear.iter()
+        .filter(|g| g.plus == plus)
+        .nth(rng.range(0, count as u64 - 1) as usize)
 }
 
 /// Rounds `raw` to the coarsest tidy value (two significant digits first)
@@ -498,16 +615,18 @@ pub(crate) enum Category {
     Chests,
     Fragments,
     HighPlus,
+    Uniques,
 }
 
 impl Category {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Scrolls,
         Self::Materials,
         Self::Equipment,
         Self::Chests,
         Self::Fragments,
         Self::HighPlus,
+        Self::Uniques,
     ];
     fn key(self) -> &'static str {
         match self {
@@ -517,6 +636,7 @@ impl Category {
             Self::Chests => "chests",
             Self::Fragments => "fragments",
             Self::HighPlus => "high_plus",
+            Self::Uniques => "uniques",
         }
     }
 }
@@ -529,8 +649,10 @@ pub(crate) struct Market {
     chests: Vec<Product>,
     /// Ordered by item id (Arrogance first).
     fragments: Vec<Product>,
-    equipment: Vec<Product>,
-    high_plus: Vec<HighPlus>,
+    equipment: Vec<Gear>,
+    high_plus: Vec<Gear>,
+    /// Unique items (monster drops) with fixed price bands.
+    uniques: Vec<Product>,
 }
 
 impl Market {
@@ -549,7 +671,16 @@ impl Market {
                 .get(name)
                 .into_iter()
                 .flatten()
-                .filter_map(|item| product(catalog, item.id, item.min, item.max, item.price))
+                .filter_map(|item| {
+                    product(
+                        catalog,
+                        item.id,
+                        item.min,
+                        item.max,
+                        item.price,
+                        item.weight,
+                    )
+                })
                 .filter(|p| p.fixed.is_some() || p.unit >= min_price)
                 .collect();
             items.sort_by_key(|p| p.id);
@@ -561,20 +692,39 @@ impl Market {
         let mut high_plus = Vec::new();
         let mut bases: Vec<u32> = catalog.base_ids().collect();
         bases.sort_unstable();
-        for base in bases {
+        // The selling group (column 35) is not a filter: a client copy
+        // may zero it, and every eligible original item has one.
+        let eligible: Vec<(u32, i32, i32, i32)> = bases
+            .into_iter()
+            .filter_map(|base| {
+                let (row, _) = catalog.item(base)?;
+                let (grade, group) = (combat::integer(row, 36), combat::integer(row, 35));
+                (s.equipment_kinds.contains(&combat::integer(row, 10))
+                    && s.equipment_grades.contains(&grade)
+                    && combat::integer(row, 13) == 0
+                    && combat::integer(row, 26) >= s.min_equipment_level)
+                    .then_some((base, grade, group, combat::integer(row, 10)))
+            })
+            .collect();
+        // NPC price range of the eligible items of each kind.
+        let mut ranges: HashMap<i32, (u64, u64)> = HashMap::new();
+        for &(base, _, _, kind) in &eligible {
+            let price = catalog
+                .item(base)
+                .map_or(0, |(row, _)| combat::integer(row, 20).max(0) as u64);
+            let range = ranges.entry(kind).or_insert((price, price));
+            range.0 = range.0.min(price);
+            range.1 = range.1.max(price);
+        }
+        for (base, grade, group, kind) in eligible {
             let Some((row, _)) = catalog.item(base) else {
                 continue;
             };
-            // The selling group (column 35) is not a filter: a client copy
-            // may zero it, and every eligible original item has one.
-            let (grade, group) = (combat::integer(row, 36), combat::integer(row, 35));
-            if !s.equipment_kinds.contains(&combat::integer(row, 10))
-                || !s.equipment_grades.contains(&grade)
-                || combat::integer(row, 13) != 0
-                || combat::integer(row, 26) < s.min_equipment_level
-            {
-                continue;
-            }
+            let value = gear_value(
+                combat::integer(row, 26),
+                combat::integer(row, 20).max(0) as u64,
+                ranges[&kind],
+            );
             for plus in s.normal_plus[0].max(1)..=s.high_plus[1] {
                 let id = base + plus;
                 let Some((_, Some(ext))) = catalog.item(id) else {
@@ -585,23 +735,25 @@ impl Market {
                 if !matches!(ext.get(1), Some(CellValue::String(n)) if n == "Upgrade") {
                     continue;
                 }
-                let Some(product) = product(catalog, id, 1, 1, None) else {
+                let Some(product) = product(catalog, id, 1, 1, None, 1) else {
                     continue;
                 };
                 if product.unit < s.min_price {
                     continue;
                 }
+                let gear = Gear {
+                    floor: crate::shops::sell_value(product.unit, combat::integer(row, 21)) + 1,
+                    product,
+                    plus,
+                    value,
+                };
+                if plus >= s.high_plus[0] {
+                    high_plus.push(gear.clone());
+                }
                 if plus <= s.normal_plus[1]
                     && (!s.respect_shop_rules || shop.allows(id, group, grade))
                 {
-                    equipment.push(product.clone());
-                }
-                if plus >= s.high_plus[0] {
-                    high_plus.push(HighPlus {
-                        product,
-                        grade,
-                        plus,
-                    });
+                    equipment.push(gear);
                 }
             }
         }
@@ -611,6 +763,7 @@ impl Market {
             materials: pool("materials", 0),
             chests: pool("chests", s.min_price),
             fragments: pool("fragments", s.min_price),
+            uniques: pool("uniques", 0),
             equipment,
             high_plus,
             config,
@@ -619,7 +772,7 @@ impl Market {
 
     /// Number of items in each product category.
     #[cfg(test)]
-    pub(crate) fn sizes(&self) -> [(Category, usize); 6] {
+    pub(crate) fn sizes(&self) -> [(Category, usize); 7] {
         Category::ALL.map(|category| {
             (
                 category,
@@ -630,6 +783,7 @@ impl Market {
                     Category::Chests => self.chests.len(),
                     Category::Fragments => self.fragments.len(),
                     Category::HighPlus => self.high_plus.len(),
+                    Category::Uniques => self.uniques.len(),
                 },
             )
         })
@@ -683,24 +837,48 @@ impl Market {
         prices
     }
 
-    /// Price of a high-plus item: its grade's band is cut into one slice per
-    /// plus level, so a higher plus is always dearer within the grade.
-    fn high_plus_price(&self, item: &HighPlus, rng: &mut Rng) -> u64 {
+    /// Price of normal gear: a base price from the item's value, times the
+    /// plus level's factor, never under the minimum gear price nor what an NPC
+    /// pays back.
+    fn gear_price(&self, gear: &Gear) -> u64 {
         let s = &self.config.settings;
-        let band = s
-            .high_plus_bands
-            .get(&item.grade.to_string())
-            .or_else(|| s.high_plus_bands.values().next_back())
+        let [low, high] = s.gear_base_price;
+        let base = low as f64 + gear.value * (high - low) as f64;
+        let factor = s
+            .plus_multipliers
+            .get(gear.plus as usize - 1)
+            .or(s.plus_multipliers.last())
+            .copied()
+            .unwrap_or(1.0);
+        let raw = (base * factor).round() as u64;
+        let step = s.gear_round;
+        let price = (raw.max(s.min_gear_price).max(gear.floor) + step / 2) / step * step;
+        price
+            .max(s.min_gear_price)
+            .max(gear.floor.div_ceil(step) * step)
+    }
+
+    /// Price of a high-plus item: its value places it inside its plus
+    /// level's band, with a small random jitter, rounded to `high_plus_round`.
+    fn high_plus_price(&self, gear: &Gear, rng: &mut Rng) -> u64 {
+        let s = &self.config.settings;
+        let [low, high] = s
+            .high_plus_price
+            .get(&gear.plus.to_string())
             .copied()
             .unwrap_or([100_000_000, 999_000_000]);
-        let levels = u64::from(s.high_plus[1] - s.high_plus[0] + 1);
-        let index = u64::from(item.plus - s.high_plus[0]);
-        let span = band[1] - band[0];
-        let low = band[0] + span * index / levels;
-        let high = (band[0] + span * (index + 1) / levels)
-            .saturating_sub(1)
-            .max(low);
-        round_within(rng, low, high, s.high_plus_round)
+        let step = s.high_plus_round;
+        let center = low as f64 + gear.value * (high - low) as f64;
+        let jitter = 1.0 + (rng.range(0, 1000) as f64 / 500.0 - 1.0) * HIGH_PLUS_JITTER;
+        let raw = ((center * jitter).round() as u64).clamp(low, high);
+        let (first, last) = (low.div_ceil(step) * step, high / step * step);
+        let price = if first > last {
+            raw
+        } else {
+            ((raw + step / 2) / step * step).clamp(first, last)
+        };
+        // Never at or under what an NPC pays back, whatever the band says.
+        price.max(gear.floor.div_ceil(step) * step)
     }
 
     fn available(&self, category: Category) -> bool {
@@ -711,6 +889,7 @@ impl Market {
             Category::Chests => !self.chests.is_empty(),
             Category::Fragments => !self.fragments.is_empty(),
             Category::HighPlus => !self.high_plus.is_empty(),
+            Category::Uniques => !self.uniques.is_empty(),
         }
     }
 
@@ -751,11 +930,30 @@ impl Market {
                 })
                 .map_or(choices[0].0, |&(c, _)| c);
             let line = match category {
-                Category::Scrolls => rng.pick(&self.scrolls).map(|p| self.ordinary(p, rng)),
-                Category::Materials => rng.pick(&self.materials).map(|p| self.ordinary(p, rng)),
-                Category::Equipment => rng.pick(&self.equipment).map(|p| self.ordinary(p, rng)),
-                Category::Chests => rng.pick(&self.chests).map(|p| self.ordinary(p, rng)),
-                Category::Fragments => rng.pick(&self.fragments).map(|p| {
+                Category::Scrolls => rng
+                    .pick_weighted(&self.scrolls)
+                    .map(|p| self.ordinary(p, rng)),
+                Category::Materials => rng
+                    .pick_weighted(&self.materials)
+                    .map(|p| self.ordinary(p, rng)),
+                Category::Equipment => pick_gear(
+                    &self.equipment,
+                    s.normal_plus[0],
+                    &s.normal_plus_weights,
+                    rng,
+                )
+                .map(|g| {
+                    let mut line = self.ordinary(&g.product, rng);
+                    line.price = u32::try_from(self.gear_price(g)).unwrap_or(u32::MAX);
+                    line
+                }),
+                Category::Chests => rng
+                    .pick_weighted(&self.chests)
+                    .map(|p| self.ordinary(p, rng)),
+                Category::Uniques => rng
+                    .pick_weighted(&self.uniques)
+                    .map(|p| self.ordinary(p, rng)),
+                Category::Fragments => rng.pick_weighted(&self.fragments).map(|p| {
                     let index = self
                         .fragments
                         .iter()
@@ -766,11 +964,16 @@ impl Market {
                     line.price = u32::try_from(prices[index]).unwrap_or(u32::MAX);
                     line
                 }),
-                Category::HighPlus => rng.pick(&self.high_plus).map(|h| {
-                    let mut line = self.ordinary(&h.product, rng);
-                    line.price = u32::try_from(self.high_plus_price(h, rng)).unwrap_or(u32::MAX);
-                    line
-                }),
+                Category::HighPlus => {
+                    { pick_gear(&self.high_plus, s.high_plus[0], &s.high_plus_weights, rng) }.map(
+                        |h| {
+                            let mut line = self.ordinary(&h.product, rng);
+                            line.price =
+                                u32::try_from(self.high_plus_price(h, rng)).unwrap_or(u32::MAX);
+                            line
+                        },
+                    )
+                }
             };
             if let Some(line) = line
                 && u64::from(line.price) * u64::from(line.item.count) <= u64::from(trade::COIN_MAX)

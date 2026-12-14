@@ -878,7 +878,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_harpy_dagger_migration_is_registered_last_and_in_the_template(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-5:-3], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
+        self.assertEqual(names[-6:-4], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         dagger = {r[0]: r[3] for r in data["tables"]["world_drop_rules"]["rows"] if r[2] == manager.HARPY_DAGGER}
         for drop_id, _ in manager.HARPY_DAGGER_DROPS:
@@ -933,7 +933,8 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_merchant_bots_are_registered_last_and_insert_once_keeping_edits(self):
-        self.assertEqual(self.shipped[-1][0], "047-merchant-bot-tuning")
+        self.assertEqual(self.shipped[-1][0], "048-merchant-bot-value")
+        self.assertIn("047-merchant-bot-tuning", [r[0] for r in self.shipped])
         self.assertIn("046-merchant-bot-stock", [r[0] for r in self.shipped])
         self.assertIn("045-merchant-bots", [r[0] for r in self.shipped])
         rows = manager.merchant_bot_rows()
@@ -953,7 +954,7 @@ class DatabaseTests(unittest.TestCase):
         rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
         spots = [r for r in rules if r["kind"] == "spot"]
         by_zone = {zone: [s for s in spots if s["zone"] == zone] for zone in (21, 1, 2)}
-        self.assertEqual({zone: len(v) for zone, v in by_zone.items()}, {21: 20, 1: 4, 2: 4})
+        self.assertEqual({zone: len(v) for zone, v in by_zone.items()}, {21: 30, 1: 6, 2: 6})
         self.assertTrue(all(s["nation"] == 1 for s in by_zone[1]) and all(s["nation"] == 2 for s in by_zone[2]))
         self.assertEqual({s["nation"] for s in by_zone[21]}, {1, 2})
         spread = {(s["zone"], s["x"], s["z"]) for s in spots}
@@ -973,9 +974,8 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(settings["normal_plus"], [1, 6])
         self.assertEqual(settings["weights"]["equipment"], 3)
         self.assertEqual(settings["max_per_stall"]["equipment"], 3)
-        self.assertEqual(settings["high_plus_bands"]["2"], [100000000, 500000000])
-        self.assertEqual(settings["high_plus_bands"]["3"], [100000000, 999000000])
-        self.assertEqual((settings["fixed_price_round"], settings["advert_minutes"]), (50000, [8, 15]))
+        self.assertNotIn("high_plus_bands", settings)
+        self.assertEqual(settings["fixed_price_round"], 50000)
         self.assertNotIn("chest_price", settings)
         self.assertNotIn("chest_round", settings)
         pools = {r["name"]: {i["id"]: i for i in r["items"]} for r in rules if r["kind"] == "pool"}
@@ -1007,8 +1007,8 @@ class DatabaseTests(unittest.TestCase):
         rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
         settings = next(r for r in rules if r["kind"] == "settings")
         self.assertFalse(settings["respect_shop_rules"])
-        self.assertEqual(settings["weights"], {"materials": 5, "scrolls": 3, "equipment": 3, "high_plus": 3, "chests": 1, "fragments": 1})
-        self.assertEqual(settings["max_per_stall"]["high_plus"], 3)
+        self.assertEqual(settings["weights"], {"materials": 5, "scrolls": 3, "equipment": 3, "high_plus": 1, "chests": 1, "fragments": 1, "uniques": 2})
+        self.assertEqual(settings["max_per_stall"]["high_plus"], 1)
         self.assertEqual(settings["listings"], [4, 12])
         self.assertEqual(settings["min_price"], 10000)
         pools = {r["name"]: [i["id"] for i in r["items"]] for r in rules if r["kind"] == "pool"}
@@ -1039,6 +1039,61 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(json.loads(get(settings)), json.loads(rows[settings]))
             self.assertEqual(json.loads(get(pool)), json.loads(rows[pool]))
             self.assertEqual(json.loads(get(spot)), {"kind": "edited"}, "other rows are untouched")
+            count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MERCHANT_BOT'").fetchone()[0]
+            self.assertEqual(count, len(rows))
+
+    def test_merchant_bot_value_rules_follow_the_owner_retune(self):
+        rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
+        settings = next(r for r in rules if r["kind"] == "settings")
+        self.assertEqual(settings["min_gear_price"], 100000)
+        self.assertEqual(settings["gear_base_price"], [150000, 1000000])
+        self.assertEqual(settings["plus_multipliers"], [1.0, 1.5, 2.2, 3.5, 6.0, 10.0])
+        self.assertEqual(settings["normal_plus_weights"], [6, 5, 4, 3, 2, 1])
+        self.assertEqual(settings["high_plus_weights"], [12, 5, 2, 1])
+        self.assertEqual(settings["high_plus_price"], {
+            "7": [30000000, 150000000], "8": [80000000, 350000000],
+            "9": [200000000, 650000000], "10": [400000000, 999000000]})
+        self.assertEqual(settings["advert_minutes"], [12, 20])
+        self.assertEqual((settings["weights"]["uniques"], settings["max_per_stall"]["uniques"]), (2, 2))
+        pools = {r["name"]: r for r in rules if r["kind"] == "pool"}
+        items = pools["uniques"]["items"]
+        self.assertEqual(len(items), 85)
+        self.assertEqual(len({i["id"] for i in items}), 85)
+        for item in items:
+            self.assertEqual((item["min"], item["max"]), (1, 1))
+            self.assertTrue(0 < item["price"][0] <= item["price"][1] < 2**31)
+            self.assertGreaterEqual(item["weight"], 1)
+        self.assertLess(min(i["weight"] for i in items), max(i["weight"] for i in items))
+        adverts = next(r for r in rules if r["kind"] == "adverts")
+        self.assertTrue(adverts["uniques"])
+        spots = [r for r in rules if r["kind"] == "spot"]
+        self.assertEqual(len(spots), 42)
+        self.assertLess(len(spots), 100, "bot ids stay below the 9900-9999 range")
+
+    def test_merchant_bot_value_migration_replaces_rows_adds_spots_keeps_edits_and_repeats(self):
+        rows = dict(manager.merchant_bot_rows())
+        kinds = {rule_id: json.loads(data)["kind"] for rule_id, data in rows.items()}
+        spots = sorted(i for i, k in kinds.items() if k == "spot")
+        settings = next(i for i, k in kinds.items() if k == "settings")
+        adverts = next(i for i, k in kinds.items() if k == "adverts")
+        uniques = next(i for i, d in rows.items() if kinds[i] == "pool" and json.loads(d)["name"] == "uniques")
+        with manager.connect(self.save) as db:
+            manager.merchant_bots(db, None)
+            # An older save: 28 spots, the old settings, no uniques pool.
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id IN (%s)" % ",".join(str(i) for i in spots[28:] + [uniques]))
+            old = json.loads(rows[settings])
+            old["high_plus_bands"] = {"2": [100000000, 500000000]}
+            old["advert_minutes"] = [8, 15]
+            old.pop("high_plus_price")
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MERCHANT_BOT' AND rule_id=?", (json.dumps(old), settings))
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"adverts\"}' WHERE table_name='MERCHANT_BOT' AND rule_id=?", (adverts,))
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"edited\"}' WHERE table_name='MERCHANT_BOT' AND rule_id=?", (spots[0],))
+            for _ in range(2):
+                manager.merchant_bot_value(db, None)
+            get = lambda rule_id: db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=?", (rule_id,)).fetchone()[0]
+            for rule_id in (settings, adverts, uniques, spots[28], spots[-1]):
+                self.assertEqual(json.loads(get(rule_id)), json.loads(rows[rule_id]))
+            self.assertEqual(json.loads(get(spots[0])), {"kind": "edited"}, "edited spots stay")
             count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MERCHANT_BOT'").fetchone()[0]
             self.assertEqual(count, len(rows))
 

@@ -246,8 +246,8 @@ slot. Normal stalls show the first four item icons over the character.
 ### Merchant bots
 
 Owner rule: server-only merchants stand in the towns so a solo or LAN player
-always has a market. Moradon has 20 (both nations), Luferson 4 (Karus) and
-El Morad 4 (El Morad). A bot is a fake character with a name, look and gear but
+always has a market. Moradon has 30 (both nations), Luferson 6 (Karus) and
+El Morad 6 (El Morad). A bot is a fake character with a name, look and gear but
 no client, socket, account or database row. It sits in a published stall that
 players open, list and buy from with the normal merchant packets, with the
 advert (also relayed on chat channel 14) and the first four item icons shown.
@@ -266,43 +266,54 @@ and character creation and renaming refuse it while the server runs.
   bot every 2 to 4 hours (random per bot, so they are staggered) with a new
   merchant message. A bot that sells out restocks 10 to 20 minutes later.
 - Merchant messages (chat channel 14) are not sent in a burst. Each bot has its
-  own timer: the first message comes 1 to 15 minutes after start, then one every
-  8 to 15 minutes (`advert_minutes`); a restock sends one and resets the timer.
+  own timer: the first message comes 1 to 20 minutes after start, then one every
+  12 to 20 minutes (`advert_minutes`); a restock sends one and resets the timer.
   At most 2 timed messages go out per 30-second tick, the rest wait for the
   next tick (restock messages are extra but rare, as restock timers are random).
   Players entering a region get the stall icons only, no message replay.
 - A stall holds 4 to 12 listings, one per item. Category weights are materials
-  5, scrolls 3, high-plus gear 3, normal gear 3, chests 1 and fragments 1, with
-  per-stall caps (6 materials, 3 normal gear, 3 high-plus, 3 fragments, 2 chests). Pools: eleven
-  upgrade scrolls (Low, Middle and High Class upgrade, Blessed Upgrade,
-  Elemental and Reduce, Blessed Enchant STR, HP, DEX, INT and MAGIC), quest
-  materials (monster parts and other origin items of quest exchanges, stacks of
-  1 to 10, boss-only parts 1 to 3), normal gear +1 to +6, high-plus gear +7 to +10, fragments 389160000
-  to 389166000 and treasure chests 379154000, 379155000, 379156000. Gear is Middle
-  and High Class (item table grade 2 and 3) and always upgraded (+1 and up):
-  the native tooltip prints "Item Grade" only for upgrade rows, so +0 gear would
-  show no class. Gear has a required level of at least 40, tradable and without quest,
-  unique, event, bound or cash flags; the NPC shop caps do not apply
+  5, scrolls 3, normal gear 3, uniques 2, high-plus gear 1, chests 1 and fragments 1, with
+  per-stall caps (6 materials, 3 normal gear, 2 uniques, 1 high-plus, 3 fragments, 2 chests).
+  Pool items carry an optional `weight` (default 1) for the pick within a pool.
+  Pools: eleven upgrade scrolls (Low, Middle and High Class upgrade, Blessed
+  Upgrade, Elemental and Reduce, Blessed Enchant STR, HP, DEX, INT and MAGIC),
+  quest materials (monster parts and other origin items of quest exchanges, stacks of
+  1 to 10, boss-only parts 1 to 3), fragments 389160000 to 389166000, treasure
+  chests 379154000, 379155000, 379156000, and 85 unique items (monster drops, rings,
+  belts and other jewellery, extension attribute 4) with fixed price bands and weights
+  taken from their stat bonuses and the level of the monster that drops them (rare
+  ones sell for hundreds of millions at weight 1, common belts for a few million at weight 25).
+  Gear is Middle and High Class (item table grade 2 and 3) and always upgraded
+  (+1 and up): the native tooltip prints "Item Grade" only for upgrade rows, so
+  +0 gear would show no class. Gear has a required level of at least 40, tradable and
+  without quest, unique, event, bound or cash flags; the NPC shop caps do not apply
   (`respect_shop_rules` is off). Items with an NPC price under `min_price`
   (10,000) are not stocked, except quest materials.
-- Ordinary prices are a random 85 to 99 percent of the NPC buy price, rounded to
-  a tidy figure. A pool item with a `price` band ignores the NPC price (and
-  `min_price`): a random value in the band rounded to `fixed_price_round`
+- Scroll and material prices are a random 85 to 99 percent of the NPC buy
+  price, rounded to a tidy figure. A pool item with a `price` band ignores the NPC
+  price (and `min_price`): a random value in the band rounded to `fixed_price_round`
   (50,000). Chests: Red 2.0 to 2.5 million, Green 3.5 to 4.5 million, Blue 5.5 to
-  7 million. Boss-only quest parts (Tail of Shaula, Tail of Lesath, Fang of
-  Bakirra, Feather of Harpy Queen, Holy water of Temple): 1 to 2 million. Items whose NPC sell-back
-  is the full price, and items under 100 Noah, are never stocked, so buying from
+  7 million. Boss-only quest parts: 1 to 2 million. Items whose NPC sell-back
+  is the full price, and items under 100 Noah (unless fixed-band), are never stocked, so buying from
   a bot and selling to an NPC never profits (covered by a test). Fragment prices
-  start near 5 million and rise by 3 to 5 million per level. High-plus gear
-  costs 100 to 500 million (Middle Class) or 100 to 999 million (High Class),
-  dearer with each plus within a grade (+7 cheapest, +10 dearest).
-  No line passes the coin limit.
+  start near 5 million and rise by 3 to 5 million per level. No line passes the coin limit.
+- Gear is priced by worth. An item's value (0 to 1) is 0.7 times its required
+  level scaled from 40 to 64 plus 0.3 times its NPC price scaled over the eligible items of
+  the same kind, so Full Plate < Chitin < Chitin Shell and pauldron > pads > helmet > gloves
+  and boots. Normal gear +1 to +6 costs `gear_base_price` (150,000 to 1,000,000 by value) times
+  `plus_multipliers` (1, 1.5, 2.2, 3.5, 6, 10), never under `min_gear_price` (100,000) nor an
+  NPC sell-back, rounded to 10,000. High-plus +7 to +10 costs a value position inside the
+  plus level's band (`high_plus_price`: +7 30 to 150 million, +8 80 to 350, +9 200 to 650,
+  +10 400 to 999) with a random 5 percent jitter, rounded to 1 million. The plus level is
+  drawn by weight first (`normal_plus_weights` 6,5,4,3,2,1; `high_plus_weights` 12,5,2,1),
+  then a random item of that level, so +10 is rare.
 - Spots are flat plateau positions at least 5.5 m from any NPC and spaced
   apart, checked against the terrain height maps. Wall collision is not
   available server-side, so buildings need an in-game check.
 - Configuration is data: `data/merchant-bots.json`, shipped by migrations
-  `045-merchant-bots`, `046-merchant-bot-stock` and `047-merchant-bot-tuning`
-  (the retunes replace only the settings and pool rows) as `world_reference_rules` rows `MERCHANT_BOT` (settings,
+  `045-merchant-bots`, `046-merchant-bot-stock`, `047-merchant-bot-tuning` and
+  `048-merchant-bot-value` (the retunes replace the settings, pool and, for 048, advert rows;
+  048 adds the new spots without touching existing ones) as `world_reference_rules` rows `MERCHANT_BOT` (settings,
   spot, pool, look, names, adverts) and mirrored in the world template. Edit
   the rows in a save to tune counts, pools, prices or timing; with no rows,
   bots are off. Not verifiable without a client: the sitting pose, advert

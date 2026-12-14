@@ -889,6 +889,19 @@ def merchant_bot_tuning(db, template):
     merchant_bot_stock(db, template)
 
 
+# Owner retune after in-game testing: gear prices follow an item's worth (required level and
+# NPC price) and its plus level, rarer high plus levels, unique items (weighted pool and
+# advert messages), 42 spots (new spots are added after the shipped ones, so existing rows
+# keep their ids and edited spots stay). Replaces the settings, pool and advert rows.
+def merchant_bot_value(db, template):
+    rows = merchant_bot_rows()
+    replaced = [(rule_id, data) for rule_id, data in rows
+                if json.loads(data)["kind"] in ("settings", "pool", "adverts")]
+    db.executemany("INSERT OR REPLACE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", replaced)
+    spots = [(rule_id, data) for rule_id, data in rows if json.loads(data)["kind"] == "spot"]
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", spots)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -924,7 +937,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('044-harpy-dagger-drop', harpy_dagger_drop),
               ('045-merchant-bots', merchant_bots),
               ('046-merchant-bot-stock', merchant_bot_stock),
-              ('047-merchant-bot-tuning', merchant_bot_tuning))
+              ('047-merchant-bot-tuning', merchant_bot_tuning),
+              ('048-merchant-bot-value', merchant_bot_value))
 
 
 def migrate_content(db, template=None):
