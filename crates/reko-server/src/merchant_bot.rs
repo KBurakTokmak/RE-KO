@@ -11,7 +11,7 @@
 //!
 //! The data (stall spots, counts, product pools, prices, gear looks, names and
 //! messages) lives in `world_reference_rules` rows of table `MERCHANT_BOT`,
-//! shipped by migration 045 from `data/merchant-bots.json`. Equipment is not
+//! shipped by migrations 045 and 046 from `data/merchant-bots.json`. Equipment is not
 //! listed: it is drawn from the item catalog by the filters in the settings row.
 //! Stock is runtime state, generated at server start and again every few hours
 //! (a random interval per bot), or soon after a stall sells out.
@@ -119,6 +119,25 @@ pub(crate) struct Settings {
     high_plus_bands: BTreeMap<String, [u64; 2]>,
     high_plus_round: u64,
     level: [u8; 2],
+    /// Ordinary items (not quest materials) whose NPC price is lower are not stocked.
+    #[serde(default)]
+    min_price: u64,
+    /// Gear below this required level (item table column 26) is not stocked.
+    #[serde(default)]
+    min_equipment_level: i32,
+    /// Chests ignore the NPC price: a fixed random band, rounded to `chest_round`.
+    #[serde(default = "default_chest_price")]
+    chest_price: [u64; 2],
+    #[serde(default = "default_chest_round")]
+    chest_round: u64,
+}
+
+fn default_chest_price() -> [u64; 2] {
+    [4_000_000, 5_000_000]
+}
+
+fn default_chest_round() -> u64 {
+    100_000
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -250,6 +269,9 @@ impl Config {
                 && ordered(s.fragment_step)
                 && s.fragment_round > 0
                 && s.high_plus_round > 0
+                && ordered(s.chest_price)
+                && s.chest_round > 0
+                && s.chest_price[1] < u64::from(trade::COIN_MAX)
                 && s.normal_plus[0] <= s.normal_plus[1]
                 && s.high_plus[0] <= s.high_plus[1]
                 && s.high_plus[0] > s.normal_plus[1]
@@ -495,13 +517,14 @@ impl Market {
     }
 
     pub(crate) fn build(config: Config, catalog: &Catalog, shop: &ShopRules) -> Self {
-        let pool = |name: &str| -> Vec<Product> {
+        let pool = |name: &str, min_price: u64| -> Vec<Product> {
             let mut items: Vec<_> = config
                 .pools
                 .get(name)
                 .into_iter()
                 .flatten()
                 .filter_map(|item| product(catalog, item.id, item.min, item.max))
+                .filter(|p| p.unit >= min_price)
                 .collect();
             items.sort_by_key(|p| p.id);
             items.dedup_by_key(|p| p.id);
@@ -521,6 +544,7 @@ impl Market {
                 || !s.equipment_grades.contains(&grade)
                 || group == 0
                 || combat::integer(row, 13) != 0
+                || combat::integer(row, 26) < s.min_equipment_level
             {
                 continue;
             }
@@ -538,6 +562,9 @@ impl Market {
                 let Some(product) = product(catalog, id, 1, 1) else {
                     continue;
                 };
+                if product.unit < s.min_price {
+                    continue;
+                }
                 if plus <= s.normal_plus[1]
                     && (!s.respect_shop_rules || shop.allows(id, group, grade))
                 {
@@ -553,10 +580,11 @@ impl Market {
             }
         }
         Self {
-            scrolls: pool("scrolls"),
-            materials: pool("materials"),
-            chests: pool("chests"),
-            fragments: pool("fragments"),
+            // Quest materials are exempt from the minimum price.
+            scrolls: pool("scrolls", s.min_price),
+            materials: pool("materials", 0),
+            chests: pool("chests", s.min_price),
+            fragments: pool("fragments", s.min_price),
             equipment,
             high_plus,
             config,
@@ -688,7 +716,17 @@ impl Market {
                 Category::Scrolls => rng.pick(&self.scrolls).map(|p| self.ordinary(p, rng)),
                 Category::Materials => rng.pick(&self.materials).map(|p| self.ordinary(p, rng)),
                 Category::Equipment => rng.pick(&self.equipment).map(|p| self.ordinary(p, rng)),
-                Category::Chests => rng.pick(&self.chests).map(|p| self.ordinary(p, rng)),
+                Category::Chests => rng.pick(&self.chests).map(|p| {
+                    let mut line = self.ordinary(p, rng);
+                    line.price = u32::try_from(round_within(
+                        rng,
+                        s.chest_price[0],
+                        s.chest_price[1],
+                        s.chest_round,
+                    ))
+                    .unwrap_or(u32::MAX);
+                    line
+                }),
                 Category::Fragments => rng.pick(&self.fragments).map(|p| {
                     let index = self
                         .fragments

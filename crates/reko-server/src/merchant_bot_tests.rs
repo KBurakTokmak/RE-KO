@@ -154,6 +154,33 @@ fn shipped_rules_load_with_the_owner_counts_and_every_pool_has_items() {
 }
 
 #[test]
+fn scroll_pool_is_the_useful_upgrade_scrolls_and_materials_are_quest_items() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let scrolls: BTreeSet<u32> = market.scrolls.iter().map(|p| p.id).collect();
+    assert_eq!(
+        scrolls,
+        BTreeSet::from([
+            379016000, 379021000, 379022000, 379024000, 379025000, 379030000, 379031000, 379032000,
+            379033000, 379205000, 379221000
+        ])
+    );
+    let settings = &market.config.settings;
+    assert!(settings.weights["materials"] > settings.weights["scrolls"]);
+    assert!(settings.weights["scrolls"] > settings.weights["equipment"]);
+    assert!(market.materials.len() >= 40);
+    // Every material is an origin item of a quest exchange: none is a scroll,
+    // chest or fragment, and quest materials may cost less than the minimum.
+    assert!(market.materials.iter().all(|p| {
+        let id = p.id;
+        !scrolls.contains(&id) && (379_000_000..390_000_000).contains(&id)
+    }));
+    assert!(market.materials.iter().any(|p| p.unit < settings.min_price));
+}
+
+#[test]
 fn spawned_bots_have_matching_looks_and_spaced_walkable_spots() {
     let Some((lobby, _)) = world() else {
         return;
@@ -222,6 +249,7 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
     let special: HashSet<u32> = market
         .fragments
         .iter()
+        .chain(market.chests.iter())
         .map(|p| p.id)
         .chain(market.high_plus.iter().map(|h| h.product.id))
         .collect();
@@ -249,10 +277,22 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
                 line.price
             );
             assert!(u64::from(line.price) * count > npc_sell_back(catalog, id, count).unwrap());
+            let unit = npc_unit_price(catalog, id).unwrap();
+            if !market.materials.iter().any(|p| p.id == id) {
+                assert!(unit >= 10_000, "{id} is cheaper than the minimum price");
+            }
+            if market.chests.iter().any(|p| p.id == id) {
+                assert!(
+                    (4_000_000..=5_000_000).contains(&u64::from(line.price))
+                        && line.price % 100_000 == 0,
+                    "chest {id} price {}",
+                    line.price
+                );
+                assert_eq!(line.item.count, 1);
+            }
             if special.contains(&id) {
                 continue;
             }
-            let unit = npc_unit_price(catalog, id).unwrap();
             let (low, high) = price_bounds(unit, [85, 99]);
             assert!(
                 (low..=high).contains(&u64::from(line.price)),
@@ -261,15 +301,15 @@ fn listings_are_modest_unique_and_priced_between_85_and_99_percent_above_npc_sel
             );
             let (stack_low, stack_high) = if market.materials.iter().any(|p| p.id == id) {
                 (1, 10)
-            } else if market.scrolls.iter().any(|p| p.id == id) {
-                (1, 5)
+            } else if let Some(p) = market.scrolls.iter().find(|p| p.id == id) {
+                (1, p.max)
             } else {
                 (1, 3)
             };
             assert!((stack_low..=stack_high).contains(&line.item.count), "{id}");
         }
     }
-    assert!(seen.len() > 150, "stock varies widely: {}", seen.len());
+    assert!(seen.len() > 100, "stock varies widely: {}", seen.len());
 }
 
 #[test]
@@ -313,7 +353,9 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
     for product in &market.equipment {
         let (row, _) = catalog.item(product.id).unwrap();
         assert!(kinds.contains(&combat::integer(row, 10)));
-        assert!((1..=3).contains(&combat::integer(row, 36)));
+        assert_eq!(combat::integer(row, 36), 3, "High Class gear only");
+        assert!(combat::integer(row, 26) >= 40, "{}", product.id);
+        assert!(product.unit >= 10_000);
         assert_ne!(combat::integer(row, 35), 0, "shop-sold items only");
         assert_eq!(
             combat::integer(row, 13),
@@ -325,6 +367,11 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
     assert_eq!(plus, (0..=6).collect());
     let high: BTreeSet<_> = market.high_plus.iter().map(|h| h.plus).collect();
     assert_eq!(high, (7..=10).collect());
+    for h in &market.high_plus {
+        let (row, _) = catalog.item(h.product.id).unwrap();
+        assert_eq!((h.grade, combat::integer(row, 36)), (3, 3));
+        assert!(combat::integer(row, 26) >= 40 && kinds.contains(&combat::integer(row, 10)));
+    }
 }
 
 #[test]
@@ -382,7 +429,7 @@ fn fragments_cost_three_to_five_million_more_per_level() {
 }
 
 #[test]
-fn high_plus_gear_costs_100m_to_999m_and_rises_with_plus_and_grade() {
+fn high_plus_gear_is_high_class_costs_up_to_999m_and_rises_with_plus() {
     let Some((lobby, _)) = world() else {
         return;
     };
@@ -405,8 +452,8 @@ fn high_plus_gear_costs_100m_to_999m_and_rises_with_plus_and_grade() {
         // Higher plus (and, across grades, higher grade) never costs less.
         assert!(seen[&pair[0]].1 < seen[&pair[1]].0, "{pair:?} {seen:?}");
     }
-    assert!(seen.keys().any(|(grade, _)| *grade == 1) && seen.keys().any(|(grade, _)| *grade == 3));
-    // High-plus lines do appear in stalls, at most two per stall.
+    assert!(seen.keys().all(|(grade, _)| *grade == 3));
+    // High-plus lines do appear in stalls, at most three per stall.
     let mut appeared = 0;
     for stock in stocks(&lobby, 800) {
         let high: Vec<_> = stock
@@ -414,7 +461,7 @@ fn high_plus_gear_costs_100m_to_999m_and_rises_with_plus_and_grade() {
             .iter()
             .filter(|l| market.high_plus.iter().any(|h| h.product.id == l.item.id))
             .collect();
-        assert!(high.len() <= 2);
+        assert!(high.len() <= 3);
         assert!(
             high.iter()
                 .all(|l| l.item.count == 1 && l.price >= 100_000_000)

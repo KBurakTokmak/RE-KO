@@ -265,24 +265,33 @@ and character creation and renaming refuse it while the server runs.
 - Stock is runtime-only. It is generated at server start and re-rolled for each
   bot every 2 to 4 hours (random per bot, so they are staggered) with a new
   merchant message. A bot that sells out restocks 10 to 20 minutes later.
-- A stall holds 4 to 12 listings, one per item, stacks of 1 to 5 scrolls or
-  1 to 10 materials. Pools: upgrade and enchant scrolls, quest materials,
-  normal gear +0 to +6, high-plus gear +7 to +10, fragments 389160000 to
-  389166000 and treasure chests 379154000, 379155000, 379156000. Gear must be
-  tradable catalog gear of kinds, grades and plain special flags listed in the
-  settings row (no quest, unique, event, bound or cash items). Normal gear also
-  follows the NPC shop owner rules (`respect_shop_rules`, default on).
+- A stall holds 4 to 12 listings, one per item. Category weights are materials
+  5, scrolls 3, high-plus gear 3, normal gear 2, chests 1 and fragments 1, with
+  per-stall caps (6 materials, 3 high-plus, 3 fragments, 2 chests). Pools: eleven
+  upgrade scrolls (Low, Middle and High Class upgrade, Blessed Upgrade,
+  Elemental and Reduce, Blessed Enchant STR, HP, DEX, INT and MAGIC), quest
+  materials (monster parts and other origin items of quest exchanges, stacks of
+  1 to 10), normal gear +0 to +6, high-plus gear +7 to +10, fragments 389160000
+  to 389166000 and treasure chests 379154000, 379155000, 379156000. Gear is High
+  Class only (item table grade 3, the class the "(High Class Item)" scrolls
+  upgrade) with a required level of at least 40, tradable and without quest,
+  unique, event, bound or cash flags; the NPC shop caps do not apply
+  (`respect_shop_rules` is off). Items with an NPC price under `min_price`
+  (10,000) are not stocked, except quest materials.
 - Ordinary prices are a random 85 to 99 percent of the NPC buy price, rounded to
-  a tidy figure. Items whose NPC sell-back is the full price, and items under
-  100 Noah, are never stocked, so buying from a bot and selling to an NPC never
-  profits (covered by a test). Fragment prices start near 5 million and rise by
-  3 to 5 million per level. High-plus gear costs 100 to 999 million by item
-  grade, dearer with each plus. No line passes the coin limit.
+  a tidy figure. Chests ignore the NPC price: a random 4,000,000 to 5,000,000
+  rounded to 100,000 (`chest_price`, `chest_round`). Items whose NPC sell-back
+  is the full price, and items under 100 Noah, are never stocked, so buying from
+  a bot and selling to an NPC never profits (covered by a test). Fragment prices
+  start near 5 million and rise by 3 to 5 million per level. High-plus gear
+  costs 100 to 999 million, dearer with each plus (+7 cheapest, +10 dearest).
+  No line passes the coin limit.
 - Spots are flat plateau positions at least 5.5 m from any NPC and spaced
   apart, checked against the terrain height maps. Wall collision is not
   available server-side, so buildings need an in-game check.
-- Configuration is data: `data/merchant-bots.json`, shipped by migration
-  `045-merchant-bots` as `world_reference_rules` rows `MERCHANT_BOT` (settings,
+- Configuration is data: `data/merchant-bots.json`, shipped by migrations
+  `045-merchant-bots` and `046-merchant-bot-stock` (the retune replaces only the
+  settings and pool rows) as `world_reference_rules` rows `MERCHANT_BOT` (settings,
   spot, pool, look, names, adverts) and mirrored in the world template. Edit
   the rows in a save to tune counts, pools, prices or timing; with no rows,
   bots are off. Not verifiable without a client: the sitting pose, advert

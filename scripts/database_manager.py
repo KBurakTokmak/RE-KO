@@ -873,6 +873,15 @@ def merchant_bots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", merchant_bot_rows())
 
 
+# Owner rule: merchant bot stock retune (High Class gear only, useful scrolls, more quest
+# materials, fixed chest price band, minimum price). Replaces only the settings and pool rows
+# of the MERCHANT_BOT rules with the shipped data; spots, looks, names and messages stay.
+def merchant_bot_stock(db, template):
+    rows = [(rule_id, data) for rule_id, data in merchant_bot_rows()
+            if json.loads(data)["kind"] in ("settings", "pool")]
+    db.executemany("INSERT OR REPLACE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", rows)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -906,7 +915,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('042-item-requirements', item_requirements),
               ('043-scholar-cardinal-generated-drop', scholar_cardinal_generated_drop),
               ('044-harpy-dagger-drop', harpy_dagger_drop),
-              ('045-merchant-bots', merchant_bots))
+              ('045-merchant-bots', merchant_bots),
+              ('046-merchant-bot-stock', merchant_bot_stock))
 
 
 def migrate_content(db, template=None):
