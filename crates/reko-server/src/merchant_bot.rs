@@ -11,11 +11,12 @@
 //!
 //! The data (stall spots, counts, product pools, prices, gear looks, names and
 //! messages) lives in `world_reference_rules` rows of table `MERCHANT_BOT`,
-//! shipped by migrations 045 to 048 from `data/merchant-bots.json`. Equipment is not
+//! shipped by migrations 045 to 050 from `data/merchant-bots.json`. Equipment is not
 //! listed: it is drawn from the item catalog by the filters in the settings row.
 //! Stock is runtime state, generated at server start and again every few hours
 //! (a random interval per bot), or soon after a stall sells out.
 use crate::{
+    bots::{MERCHANT_FIRST, MERCHANT_MAX, Rng, name_reserved, reserve},
     characters::Character,
     combat::{self, Catalog},
     lobby::Lobby,
@@ -31,14 +32,10 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
-/// First player id reserved for bots; real players get lower ids.
-pub(crate) const FIRST_ID: u16 = 9900;
-/// Most bots the reserved id range can hold.
-pub(crate) const MAX_BOTS: usize = 10_000 - FIRST_ID as usize;
 /// Native stall size.
 const SLOTS: usize = 12;
 /// Items cheaper than this (NPC buy price) are not sold: a percentage of a tiny
@@ -47,72 +44,18 @@ const MIN_UNIT_PRICE: u64 = 100;
 /// How often the restock check runs.
 const TICK: Duration = Duration::from_secs(30);
 
-// ---- Names ---------------------------------------------------------------
-
-static RESERVED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
-/// Whether a bot uses this character name (any case). Character creation and
-/// renaming refuse these names for as long as the server runs.
-pub(crate) fn name_reserved(name: &str) -> bool {
-    RESERVED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|names| names.contains(&name.to_ascii_lowercase()))
-}
-
-fn reserve(name: &str) {
-    RESERVED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashSet::new)
-        .insert(name.to_ascii_lowercase());
-}
-
-// ---- Random numbers ------------------------------------------------------
-
-/// Small xorshift generator; stock and looks need variety, not security.
-#[derive(Clone)]
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn new(seed: u64) -> Self {
-        // splitmix64 finaliser: neighbouring seeds give unrelated streams.
-        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        Self((z ^ (z >> 31)) | 1)
+/// Picks a pool item by weight; uniform when every weight is 1.
+fn pick_weighted<'a>(rng: &mut Rng, items: &'a [Product]) -> Option<&'a Product> {
+    let total: u64 = items.iter().map(|p| p.weight).sum();
+    if total == 0 {
+        return None;
     }
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    /// Uniform in `lo..=hi`.
-    pub(crate) fn range(&mut self, lo: u64, hi: u64) -> u64 {
-        if hi <= lo {
-            lo
-        } else {
-            lo + self.next() % (hi - lo + 1)
-        }
-    }
-    /// Picks a pool item by weight; uniform when every weight is 1.
-    fn pick_weighted<'a>(&mut self, items: &'a [Product]) -> Option<&'a Product> {
-        let total: u64 = items.iter().map(|p| p.weight).sum();
-        if total == 0 {
-            return None;
-        }
-        let mut roll = self.range(0, total - 1);
-        items.iter().find(|p| {
-            let hit = roll < p.weight;
-            roll = roll.saturating_sub(p.weight);
-            hit
-        })
-    }
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
-        (!items.is_empty()).then(|| &items[self.range(0, items.len() as u64 - 1) as usize])
-    }
+    let mut roll = rng.range(0, total - 1);
+    items.iter().find(|p| {
+        let hit = roll < p.weight;
+        roll = roll.saturating_sub(p.weight);
+        hit
+    })
 }
 
 // ---- Configuration -------------------------------------------------------
@@ -372,7 +315,7 @@ impl Config {
             );
         }
         anyhow::ensure!(
-            self.spots.len() <= MAX_BOTS
+            self.spots.len() <= MERCHANT_MAX
                 && self.spots.iter().all(|spot| matches!(spot.nation, 1 | 2)),
             "invalid merchant bot spots"
         );
@@ -930,12 +873,12 @@ impl Market {
                 })
                 .map_or(choices[0].0, |&(c, _)| c);
             let line = match category {
-                Category::Scrolls => rng
-                    .pick_weighted(&self.scrolls)
-                    .map(|p| self.ordinary(p, rng)),
-                Category::Materials => rng
-                    .pick_weighted(&self.materials)
-                    .map(|p| self.ordinary(p, rng)),
+                Category::Scrolls => {
+                    pick_weighted(rng, &self.scrolls).map(|p| self.ordinary(p, rng))
+                }
+                Category::Materials => {
+                    pick_weighted(rng, &self.materials).map(|p| self.ordinary(p, rng))
+                }
                 Category::Equipment => pick_gear(
                     &self.equipment,
                     s.normal_plus[0],
@@ -947,13 +890,11 @@ impl Market {
                     line.price = u32::try_from(self.gear_price(g)).unwrap_or(u32::MAX);
                     line
                 }),
-                Category::Chests => rng
-                    .pick_weighted(&self.chests)
-                    .map(|p| self.ordinary(p, rng)),
-                Category::Uniques => rng
-                    .pick_weighted(&self.uniques)
-                    .map(|p| self.ordinary(p, rng)),
-                Category::Fragments => rng.pick_weighted(&self.fragments).map(|p| {
+                Category::Chests => pick_weighted(rng, &self.chests).map(|p| self.ordinary(p, rng)),
+                Category::Uniques => {
+                    pick_weighted(rng, &self.uniques).map(|p| self.ordinary(p, rng))
+                }
+                Category::Fragments => pick_weighted(rng, &self.fragments).map(|p| {
                     let index = self
                         .fragments
                         .iter()
@@ -1138,7 +1079,7 @@ pub(crate) fn spawn(
     let mut rng = Rng::new(seed);
     let s = &market.config.settings;
     for (index, spot) in market.config.spots.iter().enumerate() {
-        let id = FIRST_ID + index as u16;
+        let id = MERCHANT_FIRST + index as u16;
         let mut own = Rng::new(rng.next());
         let parts = if spot.nation == 1 {
             &market.config.names.karus
@@ -1214,13 +1155,26 @@ pub(crate) fn restock_due(hub: &mut Hub, market: &Market, now: u64) -> usize {
     due.len()
 }
 
-/// Most merchant messages sent in one tick, so they never arrive in a burst.
-const MAX_ADVERTS_PER_TICK: usize = 2;
+/// Most merchant messages sent in one tick: enough that the earliest allowed
+/// interval of every bot is served (`bots * tick / shortest interval`, rounded
+/// up), so the queue never grows, yet they never arrive in a big burst.
+fn adverts_per_tick(hub: &Hub) -> usize {
+    let shortest = hub
+        .bots
+        .values()
+        .map(|bot| bot.advert_minutes[0].max(1) * 60)
+        .min()
+        .unwrap_or(1);
+    (hub.bots.len() as u64 * TICK.as_secs())
+        .div_ceil(shortest)
+        .max(1) as usize
+}
 
 /// Broadcasts the stall message of bots whose time has come (at most
-/// `MAX_ADVERTS_PER_TICK`, earliest due first; the rest wait for the next tick)
+/// `adverts_per_tick`, earliest due first; the rest wait for the next tick)
 /// and schedules their next one. Returns how many were sent.
 pub(crate) fn advertise_due(hub: &mut Hub, now: u64) -> usize {
+    let cap = adverts_per_tick(hub);
     let mut due: Vec<(u64, u16)> = hub
         .bots
         .iter()
@@ -1230,7 +1184,7 @@ pub(crate) fn advertise_due(hub: &mut Hub, now: u64) -> usize {
     due.sort_unstable();
     let mut sent = 0;
     for (_, id) in due {
-        if sent >= MAX_ADVERTS_PER_TICK {
+        if sent >= cap {
             break;
         }
         if !merchant::advertise_bot(hub, id) {

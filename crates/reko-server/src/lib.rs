@@ -19,6 +19,7 @@ mod bans;
 mod bifrost;
 mod bind;
 mod bosses;
+mod bots;
 mod castle_tax;
 #[cfg(test)]
 mod castle_tax_tests;
@@ -500,8 +501,8 @@ async fn handle_game_payload_inner(
                 && payload.len() >= 3
             {
                 let count = usize::from(u16::from_le_bytes([payload[1], payload[2]]));
-                // Merchant bots share the region list with the players.
-                if count <= MAX_PLAYERS + merchant_bot::MAX_BOTS && payload.len() == 3 + 2 * count {
+                // Bots share the region list with the players.
+                if count <= MAX_PLAYERS + bots::MAX_BOTS && payload.len() == 3 + 2 * count {
                     let mut h = lobby.social.lock().unwrap();
                     let mut seen = std::collections::HashSet::new();
                     let mut records = Vec::new();

@@ -1,0 +1,118 @@
+use super::*;
+use crate::world_entry::allocate_id;
+
+const NAMES: &str = include_str!("../../../data/hunt-bots.json");
+
+fn styles() -> NameStyles {
+    let value: serde_json::Value = serde_json::from_str(NAMES).unwrap();
+    let rule = value["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "names")
+        .unwrap()
+        .clone();
+    serde_json::from_value(rule).unwrap()
+}
+
+fn generate(seed: u64, count: usize) -> Vec<String> {
+    let parts = styles();
+    let mut rng = Rng::new(seed);
+    let mut taken = HashSet::new();
+    (0..count)
+        .map(|_| {
+            let name = nickname(&mut rng, &parts, &taken).expect("a free name");
+            taken.insert(name.to_ascii_lowercase());
+            name
+        })
+        .collect()
+}
+
+#[test]
+fn id_ranges_fit_below_the_monster_ids_and_do_not_overlap() {
+    assert_eq!((FIRST_ID, MAX_BOTS), (9600, 400));
+    assert_eq!(MERCHANT_FIRST, 9600);
+    assert_eq!(HUNTER_FIRST, 9710);
+    assert!(HUNTER_FIRST as usize + HUNTER_MAX <= FIRST_ID as usize + MAX_BOTS);
+    assert!(is_bot_id(9600) && is_bot_id(9999));
+    assert!(!is_bot_id(9599) && !is_bot_id(10_000));
+}
+
+#[test]
+fn players_never_get_a_bot_id() {
+    use std::sync::atomic::AtomicU32;
+    let counter = AtomicU32::new(u32::from(FIRST_ID) - 2);
+    assert_eq!(allocate_id(&counter), Some(FIRST_ID - 2));
+    assert_eq!(allocate_id(&counter), Some(FIRST_ID - 1));
+    for _ in 0..3 {
+        assert_eq!(
+            allocate_id(&counter),
+            None,
+            "ids from FIRST_ID up stay refused"
+        );
+    }
+    let wrapped = AtomicU32::new(u32::from(u16::MAX) + 1);
+    assert_eq!(allocate_id(&wrapped), None);
+}
+
+#[test]
+fn nicknames_are_unique_ascii_valid_and_deterministic() {
+    let names = generate(7, 10_000);
+    let unique: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    assert_eq!(unique.len(), names.len());
+    for name in &names {
+        assert!(name.is_ascii() && (4..=20).contains(&name.len()), "{name}");
+        assert!(
+            crate::characters::valid_name_chars(name.as_bytes()),
+            "{name}"
+        );
+        assert!(name.as_bytes()[0].is_ascii_alphabetic(), "{name}");
+    }
+    assert_eq!(generate(7, 200), names[..200]);
+    assert_ne!(generate(8, 200), names[..200]);
+}
+
+#[test]
+fn nicknames_mix_turkish_flavour_and_several_shapes() {
+    let parts = styles();
+    let names = generate(11, 2_000);
+    let turkish = names
+        .iter()
+        .filter(|n| parts.turkish.iter().any(|w| n.contains(w.as_str())))
+        .count();
+    assert!(turkish > 300, "{turkish} names with a Turkish word");
+    assert!(names.iter().any(|n| n.starts_with("Kral")));
+    assert!(names.iter().any(|n| n.starts_with('x') && n.ends_with('x')));
+    assert!(names.iter().any(|n| n.contains('_')));
+    assert!(names.iter().any(|n| n.ends_with("1905")));
+    assert!(
+        names
+            .iter()
+            .any(|n| n.chars().any(|c| c.is_ascii_digit()) && n.len() > 8)
+    );
+}
+
+#[test]
+fn nicknames_avoid_taken_and_reserved_names() {
+    let parts = NameStyles {
+        turkish: vec![],
+        english: vec![],
+        first: vec!["Qxqa".into(), "Qxqb".into()],
+        tags: vec![],
+        suffixes: vec!["Zed".into()],
+        numbers: vec!["7".into()],
+    };
+    reserve("QxqaZed");
+    let taken: HashSet<String> = ["qxqb7".to_string()].into();
+    let mut rng = Rng::new(3);
+    for _ in 0..50 {
+        let name = nickname(&mut rng, &parts, &taken).unwrap();
+        let lower = name.to_ascii_lowercase();
+        assert!(lower != "qxqazed" && lower != "qxqb7", "{name}");
+    }
+}
+
+#[test]
+fn nothing_to_pick_from_gives_no_name() {
+    assert!(nickname(&mut Rng::new(1), &NameStyles::default(), &HashSet::new()).is_none());
+}

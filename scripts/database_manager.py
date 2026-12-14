@@ -846,7 +846,7 @@ def item_requirements(db, template):
 
 
 # Owner rule: server-only merchant bots stand in towns with an open native selling stall
-# (Moradon 20, Luferson 4, El Morad 4). The data file holds the settings, stall positions,
+# (now Moradon 70, Luferson 20, El Morad 20, see migration 050). The data file holds the settings, stall positions,
 # product pools, visible gear sets, name parts and merchant messages; rows are keyed by kind
 # (1 settings, 1000+ positions, 2000+ pools, 3000+ looks, 4000 names, 4001 messages).
 # Editing a row in the save re-tunes the bots at the next server start; deleting all rows
@@ -909,6 +909,24 @@ def merchant_bot_premium(db, template):
     merchant_bot_stock(db, template)
 
 
+# Owner request: 110 merchant bots (Moradon 70, Luferson 20, El Morad 20) and merchant
+# messages every 20 to 40 minutes. New spot and look rows are appended (new rule ids, existing
+# rows and edited rows stay); the advert interval changes only while it still has the old
+# shipped value, so an edited interval is kept. Bot ids and names are not stored.
+def merchant_bots_110(db, template):
+    rows = [(rule_id, data) for rule_id, data in merchant_bot_rows()
+            if json.loads(data)["kind"] in ("spot", "look")]
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", rows)
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=?",
+                     (MERCHANT_BOT_BASES["settings"],)).fetchone()
+    if row:
+        settings = json.loads(row[0])
+        if settings.get("kind") == "settings" and settings.get("advert_minutes") == [12, 20]:
+            settings["advert_minutes"] = [20, 40]
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MERCHANT_BOT' AND rule_id=?",
+                       (json.dumps(settings, sort_keys=True), MERCHANT_BOT_BASES["settings"]))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -946,7 +964,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('046-merchant-bot-stock', merchant_bot_stock),
               ('047-merchant-bot-tuning', merchant_bot_tuning),
               ('048-merchant-bot-value', merchant_bot_value),
-              ('049-merchant-bot-premium', merchant_bot_premium))
+              ('049-merchant-bot-premium', merchant_bot_premium),
+              ('050-merchant-bots-110', merchant_bots_110))
 
 
 def migrate_content(db, template=None):

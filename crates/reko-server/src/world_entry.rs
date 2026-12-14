@@ -96,14 +96,18 @@ pub(crate) struct Session {
     pub last_clan_mark_relay: Option<std::time::Instant>,
 }
 
+/// The next player id, or `None` once the ids reserved for server-only bots
+/// (`bots::FIRST_ID` and up) are reached.
+pub(crate) fn allocate_id(counter: &AtomicU32) -> Option<u16> {
+    let id = counter.fetch_add(1, Ordering::Relaxed);
+    u16::try_from(id)
+        .ok()
+        .filter(|&id| id < crate::bots::FIRST_ID)
+}
+
 impl Session {
     pub fn new(character: Character) -> Option<Self> {
-        let player_id = NEXT_PLAYER.fetch_add(1, Ordering::Relaxed);
-        // Ids from `merchant_bot::FIRST_ID` up are reserved for server-only bots.
-        if player_id >= u32::from(crate::merchant_bot::FIRST_ID) {
-            return None;
-        }
-        Some(Self::with_id(character, player_id as u16))
+        Some(Self::with_id(character, allocate_id(&NEXT_PLAYER)?))
     }
 
     /// A session with a fixed id (server-only merchant bots).

@@ -250,7 +250,7 @@ pub(crate) fn create(
         |row| row.get(0),
     )?;
     // A server-only merchant bot already uses the name.
-    if duplicate || crate::merchant_bot::name_reserved(&character.name) {
+    if duplicate || crate::bots::name_reserved(&character.name) {
         return Ok(3);
     }
     if nation(&transaction, account)? != character.nation() {

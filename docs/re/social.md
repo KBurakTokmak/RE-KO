@@ -255,8 +255,13 @@ Buying follows the player rules: the buyer pays, items arrive in the buyer's bag
 atomically after capacity and weight checks, and the line shrinks or disappears.
 The Noah paid to a bot leaves the economy.
 
-Bots live in `Hub.bots`, never in `Hub.players` (ids 9900 and up are reserved,
-`Session::new` refuses them). Online counts, `/online`, rankings, the party
+There are 110 merchant bots: Moradon 70 (35 per nation), Luferson Castle 20
+(Karus) and El Morad Castle 20. Bots live in `Hub.bots`, never in `Hub.players`.
+Ids 9600 to 9999 are reserved for server-only bots (`bots.rs`: merchants
+9600 to 9709, hunting bots later from 9710; `Session::new` refuses them). The
+reserved-name set and the random generator live in `bots.rs` too, with a
+nickname generator for the hunting bots (patterns and word lists in
+`data/hunt-bots.json`, ASCII, 4 to 20 characters). Online counts, `/online`, rankings, the party
 board, letters, whispers (not found), trades, parties and skill or attack
 targeting never see them. Players see them enter and leave through the regular
 region lists and user-in records. A bot name never matches a saved character
@@ -266,10 +271,11 @@ and character creation and renaming refuse it while the server runs.
   bot every 2 to 4 hours (random per bot, so they are staggered) with a new
   merchant message. A bot that sells out restocks 10 to 20 minutes later.
 - Merchant messages (chat channel 14) are not sent in a burst. Each bot has its
-  own timer: the first message comes 1 to 20 minutes after start, then one every
-  12 to 20 minutes (`advert_minutes`); a restock sends one and resets the timer.
-  At most 2 timed messages go out per 30-second tick, the rest wait for the
-  next tick (restock messages are extra but rare, as restock timers are random).
+  own timer: the first message comes 1 to 40 minutes after start, then one every
+  20 to 40 minutes (`advert_minutes`); a restock sends one and resets the timer.
+  At most `ceil(bots * 30 s / shortest interval)` timed messages go out per
+  30-second tick (3 for 110 bots), so the queue never grows; the rest wait for
+  the next tick (restock messages are extra but rare, as restock timers are random).
   Players entering a region get the stall icons only, no message replay.
 - A stall holds 4 to 12 listings, one per item. Category weights are materials
   5, scrolls 3, normal gear 3, uniques 2, high-plus gear 1, chests 1 and fragments 1, with
@@ -317,7 +323,9 @@ and character creation and renaming refuse it while the server runs.
 - Configuration is data: `data/merchant-bots.json`, shipped by migrations
   `045-merchant-bots`, `046-merchant-bot-stock`, `047-merchant-bot-tuning` and
   `048-merchant-bot-value` (the retunes replace the settings, pool and, for 048, advert rows;
-  048 adds the new spots without touching existing ones) as `world_reference_rules` rows `MERCHANT_BOT` (settings,
+  048 adds the new spots without touching existing ones) and
+  `050-merchant-bots-110` (appends the 68 added spots, keeps edited rows, moves
+  the advert interval only while it still has the old value) as `world_reference_rules` rows `MERCHANT_BOT` (settings,
   spot, pool, look, names, adverts) and mirrored in the world template. Edit
   the rows in a save to tune counts, pools, prices or timing; with no rows,
   bots are off. Not verifiable without a client: the sitting pose, advert

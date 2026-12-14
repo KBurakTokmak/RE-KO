@@ -145,7 +145,7 @@ fn change(
 ) -> rusqlite::Result<Vec<(usize, starter::Item)>> {
     let tx = db.unchecked_transaction()?;
     // Unique (case-insensitive) names are enforced by the table; a clash fails here.
-    if old.eq_ignore_ascii_case(new) || crate::merchant_bot::name_reserved(new) {
+    if old.eq_ignore_ascii_case(new) || crate::bots::name_reserved(new) {
         return Err(rusqlite::Error::StatementChangedRows(0));
     }
     let updated = tx.execute(
@@ -330,6 +330,23 @@ mod tests {
             .unwrap();
         }
         handle(&mut server, peer, &lobby, "test", &mut s, &request("tAKEN")).await;
+        assert_eq!(frames(&mut client, 1).await[0], [0x6e, 2]);
+        assert_eq!(
+            (s.inventory[0].count, stored_name(&lobby)),
+            (2, "ServiceTest".into())
+        );
+
+        // A name a server-only bot uses (any case) is refused without cost.
+        crate::bots::reserve("BotHeld");
+        handle(
+            &mut server,
+            peer,
+            &lobby,
+            "test",
+            &mut s,
+            &request("boTHELD"),
+        )
+        .await;
         assert_eq!(frames(&mut client, 1).await[0], [0x6e, 2]);
         assert_eq!(
             (s.inventory[0].count, stored_name(&lobby)),

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{characters, chat, starter, world_service_tests};
+use crate::{
+    bots::{FIRST_ID, MERCHANT_MAX},
+    characters, chat, starter, world_service_tests,
+};
 use std::collections::BTreeSet;
 
 const RULES: &str = include_str!("../../../data/merchant-bots.json");
@@ -143,7 +146,7 @@ fn shipped_rules_load_with_the_owner_counts_and_every_pool_has_items() {
     let market = market(&lobby);
     let spots = &market.config.spots;
     let per_zone = |zone| spots.iter().filter(|s| s.zone == zone).count();
-    assert_eq!((per_zone(21), per_zone(1), per_zone(2)), (30, 6, 6));
+    assert_eq!((per_zone(21), per_zone(1), per_zone(2)), (70, 20, 20));
     for (category, size) in market.sizes() {
         assert!(size > 0, "{category:?} has no products");
     }
@@ -287,12 +290,17 @@ fn spawned_bots_have_matching_looks_and_spaced_walkable_spots() {
     let Some((lobby, _)) = world() else {
         return;
     };
-    assert_eq!(spawn_bots(&lobby, 3), 42);
+    assert_eq!(spawn_bots(&lobby, 3), 110);
     let hub = lobby.social.lock().unwrap();
     let mut nations = HashMap::new();
     for (&id, bot) in &hub.bots {
         let s = &bot.session;
-        assert!(id >= FIRST_ID && s.entered && s.sitting && s.skills.hp > 0);
+        assert!(
+            (MERCHANT_FIRST..MERCHANT_FIRST + MERCHANT_MAX as u16).contains(&id)
+                && s.entered
+                && s.sitting
+                && s.skills.hp > 0
+        );
         assert!((20..=80).contains(&s.progress.level));
         if s.position.zone != 21 {
             assert_eq!(
@@ -322,18 +330,76 @@ fn spawned_bots_have_matching_looks_and_spaced_walkable_spots() {
     }
     assert_eq!(
         nations[&(21, 1)] + nations[&(21, 2)],
-        30,
+        70,
         "Moradon has both nations"
     );
-    assert!(nations[&(21, 1)] > 0 && nations[&(21, 2)] > 0);
-    assert_eq!(nations[&(1, 1)], 6);
-    assert_eq!(nations[&(2, 2)], 6);
+    assert_eq!((nations[&(21, 1)], nations[&(21, 2)]), (35, 35));
+    assert_eq!(nations[&(1, 1)], 20);
+    assert_eq!(nations[&(2, 2)], 20);
     let spots: Vec<_> = hub.bots.values().map(|b| b.session.position).collect();
     for (i, a) in spots.iter().enumerate() {
         for b in &spots[i + 1..] {
             assert!(
                 a.zone != b.zone || !social::near(*a, *b, 6),
                 "bots overlap at {a:?} {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spots_keep_their_distance_from_each_other_and_from_static_npcs() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let spots = &market(&lobby).config.spots;
+    assert_eq!(spots.len(), MERCHANT_MAX);
+    let metres = |ax: u16, az: u16, bx: u16, bz: u16| {
+        f64::from(ax.abs_diff(bx)).hypot(f64::from(az.abs_diff(bz))) / 10.0
+    };
+    for (i, a) in spots.iter().enumerate() {
+        for b in &spots[i + 1..] {
+            assert!(
+                a.zone != b.zone || metres(a.x, a.z, b.x, b.z) >= 7.0,
+                "spots {a:?} and {b:?} are closer than 7 m"
+            );
+        }
+    }
+    // Static NPCs, guards and merchants of the shipped world template.
+    let text = std::fs::read_to_string("../../data/world-template.json").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut points: Vec<(u64, u64, u64)> = Vec::new();
+    for (name, x, z) in [("world_spawns", "x0", "z0"), ("world_merchants", "x", "z")] {
+        let table = &v["payload"]["tables"][name];
+        let col = |c: &str| {
+            table["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|n| n == c)
+                .unwrap()
+        };
+        let (zone, x, z) = (col("zone"), col(x), col(z));
+        for row in table["rows"].as_array().unwrap() {
+            let get = |i: usize| row[i].as_f64().unwrap_or(0.0) as u64;
+            if matches!(get(zone), 1 | 2 | 21) {
+                points.push((get(zone), get(x), get(z)));
+            }
+        }
+    }
+    assert!(
+        points.len() > 100,
+        "template spawns and merchants were read"
+    );
+    for (index, spot) in spots.iter().enumerate() {
+        // The first 42 spots were checked in game (one stands 2 m from a
+        // Moradon merchant); the spots added later keep 5 m.
+        let minimum = if index < 42 { 1.5 } else { 5.0 };
+        for &(zone, x, z) in &points {
+            assert!(
+                zone != u64::from(spot.zone)
+                    || metres(spot.x, spot.z, x as u16, z as u16) >= minimum,
+                "spot {index} {spot:?} stands on the NPC at ({x},{z})"
             );
         }
     }
@@ -776,7 +842,7 @@ fn unique_items_are_stocked_with_fixed_bands_and_weighted_picks() {
     let mut picked: HashMap<u32, u32> = HashMap::new();
     for _ in 0..40_000 {
         *picked
-            .entry(rng.pick_weighted(&market.uniques).unwrap().id)
+            .entry(pick_weighted(&mut rng, &market.uniques).unwrap().id)
             .or_default() += 1;
     }
     let heavy = market.uniques.iter().max_by_key(|p| p.weight).unwrap();
@@ -795,7 +861,7 @@ fn unique_items_are_stocked_with_fixed_bands_and_weighted_picks() {
     let (mut a, mut b) = (Rng::new(9), Rng::new(9));
     for _ in 0..200 {
         assert_eq!(
-            a.pick_weighted(&market.scrolls).map(|p| p.id),
+            pick_weighted(&mut a, &market.scrolls).map(|p| p.id),
             b.pick(&market.scrolls).map(|p| p.id)
         );
     }
@@ -850,14 +916,14 @@ fn restock_changes_products_message_and_staggers_the_next_change() {
     }
     let now = *due.iter().max().unwrap();
     let restocked = restock_due(&mut lobby.social.lock().unwrap(), market, now);
-    assert_eq!(restocked, 42);
+    assert_eq!(restocked, 110);
     let hub = lobby.social.lock().unwrap();
     let changed = hub
         .bots
         .keys()
         .filter(|id| merchant::stall_lines(&hub, **id).unwrap() != before[id])
         .count();
-    assert!(changed >= 41, "{changed} stalls changed");
+    assert!(changed >= 109, "{changed} stalls changed");
     let later: BTreeSet<u64> = hub.bots.values().map(|b| b.next_restock).collect();
     assert!(later.len() > 10 && later.iter().all(|t| *t > now + 119 * 60_000));
     drop(hub);
@@ -877,7 +943,7 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
     spawn_bots(&lobby, 21);
     let packets = queue(&lobby, player);
     let user_in = packets.iter().filter(|p| p.starts_with(&[7, 1])).count();
-    assert_eq!(user_in, 30, "every Moradon bot appears");
+    assert_eq!(user_in, 70, "every Moradon bot appears");
     let icons: Vec<_> = packets
         .iter()
         .filter(|p| p.starts_with(&[0x69, 1]))
@@ -887,7 +953,7 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
             .iter()
             .map(|p| u16::from_le_bytes([p[2], p[3]]))
             .sum::<u16>(),
-        30
+        70
     );
     assert!(
         icons
@@ -912,9 +978,9 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
     let packets = queue(&lobby, player);
     assert_eq!(
         packets.iter().filter(|p| p.starts_with(&[7, 2])).count(),
-        30
+        70
     );
-    // Another zone: the six Luferson bots, whatever the player's nation.
+    // Another zone: the twenty Luferson bots, whatever the player's nation.
     away.position = Position {
         zone: 1,
         x: 4400,
@@ -923,7 +989,10 @@ fn players_see_bots_enter_and_leave_with_icons_and_message() {
     };
     lobby.social.lock().unwrap().synchronize("test", &away);
     let packets = queue(&lobby, player);
-    assert_eq!(packets.iter().filter(|p| p.starts_with(&[7, 1])).count(), 6);
+    assert_eq!(
+        packets.iter().filter(|p| p.starts_with(&[7, 1])).count(),
+        20
+    );
     // A restock re-announces: close, then the new stall and message.
     let (id, minutes) = {
         let hub = lobby.social.lock().unwrap();
@@ -990,12 +1059,14 @@ fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
         assert!(
             times
                 .iter()
-                .all(|t| (1_000 + 60_000..=1_000 + 20 * 60_000).contains(t))
+                .all(|t| (1_000 + 60_000..=1_000 + 40 * 60_000).contains(t))
         );
+        // 110 bots, at least 20 minutes apart, 30 s ticks: three per tick.
+        assert_eq!(adverts_per_tick(&hub), 3);
     }
     queue(&lobby, player);
-    let now = 1_000 + 21 * 60_000;
-    // Everyone is due: only the two earliest go out, the rest stay due. The
+    let now = 1_000 + 41 * 60_000;
+    // Everyone is due: only the three earliest go out, the rest stay due. The
     // player in Moradon hears the ones that stand in Moradon.
     let earliest_in_town = {
         let hub = lobby.social.lock().unwrap();
@@ -1006,33 +1077,34 @@ fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
             .collect();
         due.sort_unstable();
         due.iter()
-            .take(2)
+            .take(3)
             .filter(|(_, id)| hub.bots[id].session.position.zone == 21)
             .count()
     };
-    assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
+    assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 3);
     assert_eq!(adverts(&lobby), earliest_in_town);
     {
         let hub = lobby.social.lock().unwrap();
         let due = hub.bots.values().filter(|b| b.next_advert <= now).count();
-        assert_eq!(due, 40);
+        assert_eq!(due, 107);
         let later: Vec<u64> = hub
             .bots
             .values()
             .map(|b| b.next_advert)
             .filter(|&t| t > now)
             .collect();
-        assert_eq!(later.len(), 2);
+        assert_eq!(later.len(), 3);
         assert!(
             later
                 .iter()
-                .all(|t| (now + 12 * 60_000..=now + 20 * 60_000).contains(t))
+                .all(|t| (now + 20 * 60_000..=now + 40 * 60_000).contains(t))
         );
     }
-    // Repeated ticks drain the backlog two at a time.
-    for _ in 0..20 {
-        assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
+    // Repeated ticks drain the backlog three at a time.
+    for _ in 0..35 {
+        assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 3);
     }
+    assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 2);
     assert_eq!(advertise_due(&mut lobby.social.lock().unwrap(), now), 0);
     // A restock reschedules the bot's next message.
     let id = FIRST_ID;
@@ -1044,13 +1116,66 @@ fn adverts_are_scheduled_per_bot_and_capped_per_tick() {
     }
     restock_due(&mut lobby.social.lock().unwrap(), market(&lobby), now);
     let hub = lobby.social.lock().unwrap();
-    assert!(hub.bots[&id].next_advert >= now + 12 * 60_000);
+    assert!(hub.bots[&id].next_advert >= now + 20 * 60_000);
     drop(hub);
     // Unpublished or empty messages are skipped.
     let mut hub = lobby.social.lock().unwrap();
     hub.bots.get_mut(&id).unwrap().next_advert = now;
     merchant::restock_bot(&mut hub, id, &[], b"");
     assert_eq!(advertise_due(&mut hub, now), 0);
+}
+
+#[test]
+fn adverts_keep_up_with_every_bot_over_two_simulated_hours() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    spawn_bots(&lobby, 77);
+    let tick = TICK.as_millis() as u64;
+    let [min, max] = [20 * 60_000, 40 * 60_000];
+    let mut last: HashMap<u16, u64> = lobby
+        .social
+        .lock()
+        .unwrap()
+        .bots
+        .keys()
+        .map(|&id| (id, 1_000))
+        .collect();
+    let (mut worst_gap, mut worst_backlog, mut sent_total) = (0, 0, 0);
+    let mut now = 1_000;
+    while now < 1_000 + 120 * 60_000 {
+        now += tick;
+        let mut hub = lobby.social.lock().unwrap();
+        let mut due: Vec<(u64, u16)> = hub
+            .bots
+            .iter()
+            .filter(|(_, b)| b.next_advert <= now)
+            .map(|(&id, b)| (b.next_advert, id))
+            .collect();
+        due.sort_unstable();
+        let sent = advertise_due(&mut hub, now);
+        sent_total += sent;
+        for &(_, id) in due.iter().take(sent) {
+            worst_gap = worst_gap.max(now - last[&id]);
+            last.insert(id, now);
+        }
+        let backlog = hub.bots.values().filter(|b| b.next_advert <= now).count();
+        worst_backlog = worst_backlog.max(backlog);
+    }
+    // Every bot spoke within its longest interval (plus one tick of slack for
+    // the tick it was due in), and no queue formed.
+    assert!(worst_gap <= max + tick, "worst gap {worst_gap} ms");
+    assert!(
+        last.values().all(|&t| now - t <= max + tick),
+        "a bot went silent"
+    );
+    assert!(worst_backlog <= 3 * 3, "backlog {worst_backlog}");
+    // 110 bots, one message per 30 minutes on average, for two hours.
+    assert!(
+        (330..=620).contains(&sent_total),
+        "{sent_total} adverts sent"
+    );
+    assert!(min < max);
 }
 
 #[test]
@@ -1220,7 +1345,7 @@ fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
             );
         }
     }
-    assert_eq!(spawn_bots(&lobby, 41), 42);
+    assert_eq!(spawn_bots(&lobby, 41), 110);
     let hub = lobby.social.lock().unwrap();
     let names: Vec<String> = hub
         .bots
@@ -1228,7 +1353,7 @@ fn bot_names_avoid_existing_characters_and_cannot_be_created_or_renamed_to() {
         .map(|b| b.session.character.name.to_ascii_lowercase())
         .collect();
     let unique: HashSet<_> = names.iter().collect();
-    assert_eq!(unique.len(), 42, "bot names are unique");
+    assert_eq!(unique.len(), 110, "bot names are unique");
     for taken in ["qugan", "xodak", "yaewen"] {
         assert!(!names.iter().any(|n| n == taken), "{taken}");
     }
