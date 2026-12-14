@@ -588,6 +588,16 @@ impl Catalog {
         total
     }
 
+    /// Test hook: overwrite one column of every item row.
+    #[cfg(test)]
+    pub(crate) fn set_item_column(&mut self, column: usize, value: i32) {
+        for row in self.items.values_mut() {
+            if let Some(cell) = row.get_mut(column) {
+                *cell = CellValue::I32(value);
+            }
+        }
+    }
+
     pub fn load_item_economy(&mut self, db: &rusqlite::Connection) -> anyhow::Result<()> {
         #[derive(serde::Deserialize)]
         struct Economy {

@@ -565,10 +565,11 @@ impl Market {
             let Some((row, _)) = catalog.item(base) else {
                 continue;
             };
+            // The selling group (column 35) is not a filter: a client copy
+            // may zero it, and every eligible original item has one.
             let (grade, group) = (combat::integer(row, 36), combat::integer(row, 35));
             if !s.equipment_kinds.contains(&combat::integer(row, 10))
                 || !s.equipment_grades.contains(&grade)
-                || group == 0
                 || combat::integer(row, 13) != 0
                 || combat::integer(row, 26) < s.min_equipment_level
             {

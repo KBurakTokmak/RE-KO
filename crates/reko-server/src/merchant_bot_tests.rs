@@ -473,7 +473,6 @@ fn every_candidate_item_is_a_real_tradable_plain_upgrade_item() {
         );
         assert!(combat::integer(row, 26) >= 40, "{}", product.id);
         assert!(product.unit >= 10_000);
-        assert_ne!(combat::integer(row, 35), 0, "shop-sold items only");
         assert_eq!(
             combat::integer(row, 13),
             0,
@@ -1027,4 +1026,18 @@ fn bots_without_rules_stay_off() {
         .execute_batch("CREATE TABLE world_reference_rules (table_name TEXT NOT NULL, rule_id INTEGER NOT NULL, data TEXT NOT NULL); INSERT INTO world_reference_rules VALUES('MERCHANT_BOT',1,'{\"kind\":\"spot\",\"zone\":21,\"nation\":1,\"x\":1,\"z\":1}');")
         .unwrap();
     assert!(Market::load(&broken, lobby.combat.as_ref().unwrap()).is_err());
+}
+
+#[test]
+fn gear_is_stocked_when_the_client_table_has_no_selling_groups() {
+    let Some((mut lobby, _)) = world() else {
+        return;
+    };
+    // Some client copies zero column 35 (NPC selling group) for every item.
+    lobby.combat.as_mut().unwrap().set_item_column(35, 0);
+    let market = Market::load(&lobby.db.lock().unwrap(), lobby.combat.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!market.equipment.is_empty());
+    assert!(!market.high_plus.is_empty());
 }
