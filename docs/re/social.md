@@ -283,6 +283,10 @@ and character creation and renaming refuse it while the server runs.
   belts and other jewellery, extension attribute 4) with fixed price bands and weights
   taken from their stat bonuses and the level of the monster that drops them (rare
   ones sell for hundreds of millions at weight 1, common belts for a few million at weight 25).
+  Owner override: the most valued jewellery is the dearest and rarest (weight 1): Ring
+  of the Felankor 700 to 900 million; Rings of Life, Courage and Magic and the Iron
+  Necklace 300 to 450 million; Iron Belt 250 to 400 million; Warrior Earring and
+  Scorpion Shield 150 to 250 million; Lobo, Lupus and Lycaon pendants 120 to 200 million.
   Gear is Middle and High Class (item table grade 2 and 3) and always upgraded
   (+1 and up): the native tooltip prints "Item Grade" only for upgrade rows, so
   +0 gear would show no class. Gear has a required level of at least 40, tradable and

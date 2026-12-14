@@ -902,6 +902,13 @@ def merchant_bot_value(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", spots)
 
 
+# Owner retune: the most valued unique jewellery (Ring of the Felankor, Rings of Life, Courage
+# and Magic, Iron Necklace, Iron Belt, boss pendants and earrings, Scorpion Shield) costs
+# hundreds of millions and stays rarest. Replaces only the settings and pool rows.
+def merchant_bot_premium(db, template):
+    merchant_bot_stock(db, template)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -938,7 +945,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('045-merchant-bots', merchant_bots),
               ('046-merchant-bot-stock', merchant_bot_stock),
               ('047-merchant-bot-tuning', merchant_bot_tuning),
-              ('048-merchant-bot-value', merchant_bot_value))
+              ('048-merchant-bot-value', merchant_bot_value),
+              ('049-merchant-bot-premium', merchant_bot_premium))
 
 
 def migrate_content(db, template=None):

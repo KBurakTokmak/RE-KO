@@ -878,7 +878,8 @@ class DatabaseTests(unittest.TestCase):
 
     def test_harpy_dagger_migration_is_registered_last_and_in_the_template(self):
         names = [revision for revision, _ in self.shipped]
-        self.assertEqual(names[-6:-4], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop"])
+        i = names.index("044-harpy-dagger-drop")
+        self.assertEqual(names[i - 1:i + 2], ["043-scholar-cardinal-generated-drop", "044-harpy-dagger-drop", "045-merchant-bots"])
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         dagger = {r[0]: r[3] for r in data["tables"]["world_drop_rules"]["rows"] if r[2] == manager.HARPY_DAGGER}
         for drop_id, _ in manager.HARPY_DAGGER_DROPS:
@@ -933,7 +934,8 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_merchant_bots_are_registered_last_and_insert_once_keeping_edits(self):
-        self.assertEqual(self.shipped[-1][0], "048-merchant-bot-value")
+        self.assertEqual(self.shipped[-1][0], "049-merchant-bot-premium")
+        self.assertIn("048-merchant-bot-value", [r[0] for r in self.shipped])
         self.assertIn("047-merchant-bot-tuning", [r[0] for r in self.shipped])
         self.assertIn("046-merchant-bot-stock", [r[0] for r in self.shipped])
         self.assertIn("045-merchant-bots", [r[0] for r in self.shipped])
@@ -1096,6 +1098,24 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(json.loads(get(spots[0])), {"kind": "edited"}, "edited spots stay")
             count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='MERCHANT_BOT'").fetchone()[0]
             self.assertEqual(count, len(rows))
+
+    def test_merchant_bot_premium_jewellery_is_dearest_and_rarest(self):
+        rules = [json.loads(data) for _, data in manager.merchant_bot_rows()]
+        items = {i["id"]: i for r in rules if r["kind"] == "pool" and r["name"] == "uniques" for i in r["items"]}
+        premium = (330620270, 330150257, 330110255, 330150256, 320310126, 340610107)
+        others = [i for k, i in items.items() if k not in premium]
+        for item in premium:
+            self.assertEqual(items[item]["weight"], 1)
+            self.assertGreaterEqual(items[item]["price"][0], 250000000)
+            self.assertGreaterEqual(items[item]["price"][0], max(i["price"][1] for i in others))
+        self.assertEqual(items[330620270]["price"], [700000000, 900000000])
+        with manager.connect(self.save) as db:
+            manager.merchant_bots(db, None)
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"pool\",\"name\":\"uniques\",\"items\":[]}' WHERE table_name='MERCHANT_BOT' AND rule_id=2004")
+            for _ in range(2):
+                manager.merchant_bot_premium(db, None)
+            row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=2004").fetchone()[0]
+            self.assertEqual(len(json.loads(row)["items"]), 85)
 
     def test_committed_template_has_the_merchant_bot_rows(self):
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
