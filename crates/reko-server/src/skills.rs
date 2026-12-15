@@ -51,6 +51,9 @@ pub(crate) struct Spell {
     pub success_rate: u8,
     pub types: [u8; 2],
     pub range: u16,
+    /// Client skill table column 11: the flying effect (a projectile) that
+    /// travels from the caster to the target; 0 for none.
+    pub flying_effect: u32,
     pub required_quest: u16,
     pub passive_defence: u16,
     pub passive_resistance: u16,
@@ -218,6 +221,7 @@ impl Catalog {
                 success_rate: get(25).min(255) as u8,
                 types: [get(26) as u8, get(27) as u8],
                 range: get(28) as u16,
+                flying_effect: get(11),
                 required_quest: get(29) as u16,
                 passive_defence: passive_amount(&row, "defense"),
                 passive_resistance: passive_amount(&row, "resistance"),

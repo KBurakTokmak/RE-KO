@@ -1109,7 +1109,7 @@ class DatabaseTests(unittest.TestCase):
         for i, a in enumerate(spots):
             for b in spots[i + 1:]:
                 if a["zone"] == b["zone"]:
-                    self.assertGreaterEqual(((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5, 70)
+                    self.assertGreaterEqual(((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5, 28)  # compact market: the owner asked for 2.8 m spacing
         settings = next(r for r in rules if r["kind"] == "settings")
         self.assertEqual(settings["advert_minutes"], [20, 40])
         self.assertTrue(all(rule_id < 2000 for rule_id, data in manager.merchant_bot_rows() if json.loads(data)["kind"] == "spot"))
@@ -1174,7 +1174,8 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual(self.shipped[-1][0], "051-hunt-bots")
+        self.assertEqual([r for r, _ in self.shipped[-3:]],
+                         ["051-hunt-bots", "052-hunt-bots-looks", "053-merchant-bot-spots"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1189,7 +1190,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(json.loads(row[0]), {"kind": "edited"})
 
     def test_update_applies_the_hunt_bot_migration_once(self):
-        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos), self.shipped[-1])):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-3:]):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:
@@ -1204,12 +1205,42 @@ class DatabaseTests(unittest.TestCase):
             karus, elmorad = area["hunters"]
             totals[area["zone"]] = totals.get(area["zone"], (0, 0))
             totals[area["zone"]] = (totals[area["zone"]][0] + karus, totals[area["zone"]][1] + elmorad)
-        self.assertEqual(totals, {21: (45, 45), 1: (80, 0), 2: (0, 80)})
+        self.assertEqual(totals, {21: (20, 20), 1: (105, 0), 2: (0, 105)})
 
     def test_committed_template_has_the_hunt_bot_rows(self):
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         rows = {r[1]: r[2] for r in data["tables"]["world_reference_rules"]["rows"] if r[0] == "HUNT_BOT"}
         self.assertEqual({k: json.loads(v) for k, v in rows.items()}, {k: json.loads(v) for k, v in manager.hunt_bot_rows()})
+
+    def test_looks_migration_replaces_only_unedited_shipped_rows_and_is_repeatable(self):
+        legacy = json.loads(manager.HUNT_BOTS_051.read_text(encoding="utf-8"))["rules"]
+        old_settings, old_area = legacy[0], legacy[1]
+        with manager.connect(self.save) as db:
+            ids = {1: old_settings, 1000: old_area, 1001: {"kind": "area", "edited": True}}
+            for rule_id, rule in ids.items():
+                db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',?,?)", (rule_id, json.dumps(rule, sort_keys=True)))
+            for _ in range(2):
+                manager.hunt_bots_looks(db, None)
+            get = lambda i: json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?", (i,)).fetchone()[0])
+            shipped = {i: json.loads(d) for i, d in manager.hunt_bot_rows()}
+            self.assertEqual(get(1), shipped[1])
+            self.assertEqual(get(1000), shipped[1000])
+            self.assertEqual(get(1001), {"kind": "area", "edited": True})
+            count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='HUNT_BOT'").fetchone()[0]
+            self.assertEqual(count, len(shipped) + 0)
+
+    def test_merchant_spot_migration_moves_only_unedited_spots(self):
+        index, old_x, old_z, new_x, new_z = manager.MERCHANT_SPOT_MOVES[0]
+        other = manager.MERCHANT_SPOT_MOVES[1]
+        with manager.connect(self.save) as db:
+            for i, x, z in ((index, old_x, old_z), (other[0], 1, 2)):
+                spot = {"kind": "spot", "zone": 21, "nation": 1, "x": x, "z": z, "y": 0}
+                db.execute("INSERT INTO world_reference_rules VALUES('MERCHANT_BOT',?,?)", (1000 + i, json.dumps(spot)))
+            for _ in range(2):
+                manager.merchant_bot_spots(db, None)
+            read = lambda i: json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=?", (1000 + i,)).fetchone()[0])
+            self.assertEqual((read(index)["x"], read(index)["z"]), (new_x, new_z))
+            self.assertEqual((read(other[0])["x"], read(other[0])["z"]), (1, 2))
 
 
 if __name__ == "__main__":

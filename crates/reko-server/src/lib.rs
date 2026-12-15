@@ -116,6 +116,7 @@ mod stat_points;
 mod storage;
 mod suppression;
 mod target_hp;
+mod terrain;
 mod town;
 mod trade;
 mod transformation;

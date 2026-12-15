@@ -955,6 +955,89 @@ def hunt_bots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", hunt_bot_rows())
 
 
+# Owner request: hunters dress in real +n gear, use per-class attack skills on the monster, walk on
+# the client's terrain and hunt in more areas (Moradon 40, Luferson 105, El Morad 105). Rows that
+# still equal the previously shipped row (data/hunt-bots-051.json) are replaced by the new row of
+# the same id; edited rows stay. New areas, skills and archer gear rows are appended.
+HUNT_BOTS_051 = ROOT / "data/hunt-bots-051.json"
+
+
+def hunt_bots_looks(db, template):
+    legacy = {}
+    counts = {}
+    for rule in json.loads(HUNT_BOTS_051.read_text(encoding="utf-8"))["rules"]:
+        index = counts.get(rule["kind"], 0)
+        counts[rule["kind"]] = index + 1
+        legacy[HUNT_BOT_BASES[rule["kind"]] + index] = rule
+    rows = hunt_bot_rows()
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
+    for rule_id, data in rows:
+        old = legacy.get(rule_id)
+        if old is None:
+            continue
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        if row and json.loads(row[0]) == old:
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                       (data, rule_id))
+
+
+# Owner request: merchant bot spots that stood inside or against buildings (or on the far outer
+# rows of Moradon) move to open ground around the market square. Each move is (spot index, old x,
+# old z, new x, new z) in decimetres; only a row that still holds the old position is moved, so
+# edited spots stay.
+MERCHANT_SPOT_MOVES = (
+    (6, 3370, 3980, 3300, 4020),
+    (12, 3440, 4050, 3300, 4080),
+    (16, 3440, 3980, 3270, 4020),
+    (29, 3510, 3950, 3330, 4020),
+    (47, 3300, 4370, 3270, 4080),
+    (49, 3370, 4370, 3330, 4080),
+    (50, 3580, 4090, 3240, 4020),
+    (51, 3580, 4160, 3360, 4020),
+    (55, 3580, 4020, 3240, 4080),
+    (60, 3580, 4230, 3360, 4080),
+    (61, 3580, 3950, 3210, 4020),
+    (62, 3440, 3810, 3210, 4080),
+    (63, 3300, 4440, 3390, 4080),
+    (66, 3580, 4300, 3270, 4140),
+    (67, 3230, 4440, 3330, 4140),
+    (68, 3370, 4440, 3180, 4020),
+    (69, 3580, 3880, 3180, 4080),
+    (71, 3300, 3740, 3210, 4140),
+    (72, 3370, 3740, 3390, 4140),
+    (73, 3160, 4440, 3180, 4140),
+    (74, 3440, 4440, 3420, 4140),
+    (75, 3440, 3740, 3330, 3900),
+    (76, 3580, 4370, 3150, 4020),
+    (77, 3090, 4440, 3150, 4080),
+    (78, 3510, 4440, 3270, 4200),
+    (79, 3580, 3810, 3330, 4200),
+    (80, 3510, 3740, 3120, 4080),
+    (81, 3580, 4440, 3180, 4200),
+    (98, 16290, 4090, 16290, 4100),
+    (108, 16380, 4090, 16359, 4111),
+    (48, 3230, 4370, 3230, 4360),
+    (58, 3160, 4370, 3160, 4360),
+    (64, 3090, 4370, 3090, 4360),
+    (109, 16020, 3820, 16060, 3850),
+)
+
+
+def merchant_bot_spots(db, template):
+    for index, old_x, old_z, new_x, new_z in MERCHANT_SPOT_MOVES:
+        rule_id = MERCHANT_BOT_BASES["spot"] + index
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        if not row:
+            continue
+        spot = json.loads(row[0])
+        if spot.get("kind") == "spot" and spot.get("x") == old_x and spot.get("z") == old_z:
+            spot["x"], spot["z"] = new_x, new_z
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MERCHANT_BOT' AND rule_id=?",
+                       (json.dumps(spot, sort_keys=True), rule_id))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -994,7 +1077,9 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('048-merchant-bot-value', merchant_bot_value),
               ('049-merchant-bot-premium', merchant_bot_premium),
               ('050-merchant-bots-110', merchant_bots_110),
-              ('051-hunt-bots', hunt_bots))
+              ('051-hunt-bots', hunt_bots),
+              ('052-hunt-bots-looks', hunt_bots_looks),
+              ('053-merchant-bot-spots', merchant_bot_spots))
 
 
 def migrate_content(db, template=None):

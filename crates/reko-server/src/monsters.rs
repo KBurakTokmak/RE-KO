@@ -1232,16 +1232,41 @@ impl Mob {
         Some(p)
     }
     /// Damage that earns rewards: what real players did. Server-only hunting
-    /// bots (keys start with `#`, which no character name can) never earn loot,
-    /// coins, experience, NP, quest or event credit, but stay in `damage_by`
-    /// so the monster AI still fights them. Every reader of `damage_by` that
-    /// decides a reward must use this.
+    /// bots (keys start with `#`, which no character name can) are never
+    /// credited (no experience, NP, quest or event credit and nothing stored
+    /// for them), but stay in `damage_by` so the monster AI still fights them.
+    /// Every reader of `damage_by` that credits a player must use this. Hunters
+    /// only take part in the shares: see `total_damage_with_hunters` and
+    /// `hunter_damage`.
     fn reward_damage(&self) -> HashMap<String, u32> {
         self.damage_by
             .iter()
             .filter(|(owner, _)| !owner.starts_with('#'))
             .map(|(owner, damage)| (owner.clone(), *damage))
             .collect()
+    }
+    /// What the hunting bots did to this monster, counted for shares only.
+    fn hunter_damage(&self) -> u64 {
+        self.damage_by
+            .iter()
+            .filter(|(owner, _)| owner.starts_with('#'))
+            .map(|(_, damage)| u64::from(*damage))
+            .sum()
+    }
+    /// Everyone's damage including the hunters', the denominator of a player's
+    /// or party's experience share (a hunter's share is simply lost).
+    #[cfg(test)]
+    fn total_damage_with_hunters(&self) -> u64 {
+        self.damage_by.values().map(|v| u64::from(*v)).sum()
+    }
+    /// The most damage one hunter did.
+    fn top_hunter_damage(&self) -> u32 {
+        self.damage_by
+            .iter()
+            .filter(|(owner, _)| owner.starts_with('#'))
+            .map(|(_, damage)| *damage)
+            .max()
+            .unwrap_or(0)
     }
     fn maximum(&self) -> u32 {
         self.modifiers
@@ -1360,8 +1385,8 @@ pub(crate) struct MobView {
     pub max_hp: u32,
     pub level: u8,
     pub prototype: u16,
-    /// A real player damaged it or it is chasing one.
-    pub player_engaged: bool,
+    /// Model radius in metres (0 when unknown).
+    pub radius: f32,
     /// Seconds until it comes back after a kill.
     pub respawn_seconds: u64,
 }
@@ -1385,8 +1410,9 @@ pub(crate) struct BotOutcome {
     pub dead: bool,
     /// The strike was refused (not a huntable monster, dead or out of reach).
     pub refused: bool,
-    /// Health bar packet of the monster after the hit.
-    pub health: Vec<u8>,
+    /// The monster's maximum and current HP after the hit, for the players
+    /// who have it targeted (never a damage delta: native clients print one).
+    pub health: (u32, u32),
 }
 
 /// Most pending credits kept per character while saving keeps failing.
@@ -1587,7 +1613,11 @@ impl World {
                     && ai.huntable(m)
             })
             .map(|m| {
-                let target = ai.agent_target(m.id);
+                let prototype = m.definition.as_ref().map_or(0, |d| d.prototype);
+                let scale = m
+                    .definition
+                    .as_ref()
+                    .map_or(1.0, |s| f32::from(s.size) / 100.0);
                 MobView {
                     id: m.id,
                     zone: m.position.zone,
@@ -1596,13 +1626,13 @@ impl World {
                     hp: m.hp,
                     max_hp: m.max_hp,
                     level: m.level,
-                    prototype: m.definition.as_ref().map_or(0, |d| d.prototype),
+                    prototype,
+                    radius: self
+                        .radii
+                        .monsters
+                        .get(&m.resource)
+                        .map_or(0.0, |r| r * scale),
                     respawn_seconds: m.respawn_delay() / 1000,
-                    player_engaged: m
-                        .damage_by
-                        .iter()
-                        .any(|(owner, damage)| *damage > 0 && !owner.starts_with('#'))
-                        || target.is_some_and(|id| !crate::bots::is_bot_id(id)),
                 }
             })
             .collect()
@@ -1625,7 +1655,7 @@ impl World {
                     damage: 0,
                     dead: false,
                     refused: true,
-                    health: Vec::new(),
+                    health: (0, 0),
                 };
                 let Some(mob) = inner.mobs.get_mut(&strike.target) else {
                     outcomes.push(refused);
@@ -1657,7 +1687,7 @@ impl World {
                 mob.hp -= damage;
                 *mob.damage_by.entry(format!("#{}", strike.bot)).or_default() += damage;
                 let dead = mob.hp == 0;
-                let health = mob.health(-(damage.min(32767) as i16), false);
+                let health = (mob.maximum(), mob.hp);
                 if dead {
                     events.extend(self.finish_death(mob, now, natural_boss));
                 } else {
@@ -3022,8 +3052,13 @@ impl World {
         }
         if let (Some(hub), Some(definition)) = (&self.social, &mob.definition) {
             let hub = hub.lock().unwrap();
-            let (credits, kills) =
-                hub.death(definition.prototype, mob.level, mob.position, &rewarded);
+            let (credits, kills) = hub.death(
+                definition.prototype,
+                mob.level,
+                mob.position,
+                &rewarded,
+                mob.hunter_damage(),
+            );
             let mut pending = self.experience.lock().unwrap();
             for (owner, mut credit) in credits {
                 credit.npc = npc;
@@ -3039,7 +3074,8 @@ impl World {
             return;
         }
         if let Some(definition) = &mob.definition {
-            let total_damage = rewarded.values().map(|v| u64::from(*v)).sum();
+            let total_damage: u64 =
+                rewarded.values().map(|v| u64::from(*v)).sum::<u64>() + mob.hunter_damage();
             let mut credits = self.experience.lock().unwrap();
             for (owner, &damage) in &rewarded {
                 if damage > 0 {
@@ -3102,12 +3138,31 @@ impl World {
         names.dedup();
         names
     }
+    /// Whether one hunter did more damage than the best player, where a party
+    /// counts as one candidate (like the owner rule of the loot). A tie goes
+    /// to the player. Always false without hunter damage.
+    fn hunter_won_loot(&self, mob: &Mob, rewarded: &HashMap<String, u32>) -> bool {
+        let hunter = mob.top_hunter_damage();
+        if hunter == 0 {
+            return false;
+        }
+        let best = match &self.social {
+            Some(hub) => hub.lock().unwrap().top_candidate_damage(rewarded),
+            None => rewarded.values().copied().map(u64::from).max().unwrap_or(0),
+        };
+        u64::from(hunter) > best
+    }
     fn drop(&self, mob: &Mob) -> Option<Vec<u8>> {
         if mob.guarded {
             return None;
         }
         let rewarded = mob.reward_damage();
         let owner = rewarded.iter().max_by_key(|(_, damage)| **damage)?.0;
+        if self.hunter_won_loot(mob, &rewarded) {
+            // A hunter out-damaged every player (and party): it takes the
+            // loot, so no box and no coins enter the economy.
+            return None;
+        }
         self.loot.as_ref()?.create(
             mob.definition.as_ref()?.prototype,
             mob.id,

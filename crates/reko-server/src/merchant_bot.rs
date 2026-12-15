@@ -16,7 +16,7 @@
 //! Stock is runtime state, generated at server start and again every few hours
 //! (a random interval per bot), or soon after a stall sells out.
 use crate::{
-    bots::{MERCHANT_FIRST, MERCHANT_MAX, Rng, name_reserved, reserve},
+    bots::{self, MERCHANT_FIRST, MERCHANT_MAX, Rng, name_reserved, reserve},
     characters::Character,
     combat::{self, Catalog},
     lobby::Lobby,
@@ -1015,6 +1015,8 @@ fn bot_session(
     } else {
         rng.range(u64::from(look.level[0]), u64::from(look.level[1]))
     } as u8;
+    // A dressed character: stats high enough for any gear a look lists, so the
+    // worn variants pass the same equip check a player's gear does.
     let character = Character {
         slot: 0,
         name,
@@ -1022,7 +1024,7 @@ fn bot_session(
         class: look.class,
         face: rng.range(0, 2) as u8,
         hair: rng.range(0, 2) as u8,
-        stats: [60; 5],
+        stats: [150; 5],
     };
     let mut session = Session::with_id(character, id);
     session.entered = true;
@@ -1035,19 +1037,41 @@ fn bot_session(
         z: spot.z,
         y: spot.y,
     };
-    for (slot, &item) in &look.equipment {
-        let (row, ext) = catalog
-            .item(item)
-            .ok_or_else(|| anyhow::anyhow!("unknown look item {item}"))?;
-        session.equipment[slot.parse::<usize>()?] = Item {
-            id: item,
-            durability: u16::try_from(
-                combat::integer(row, 19) + ext.map_or(0, |e| combat::integer(e, 12)),
-            )
-            .unwrap_or(100),
-            count: 1,
-            flag: 0,
-        };
+    let wanted: BTreeMap<usize, u32> = look
+        .equipment
+        .iter()
+        .map(|(slot, &item)| Ok((slot.parse::<usize>()?, item)))
+        .collect::<anyhow::Result<_>>()?;
+    let mut spare: HashMap<usize, Vec<u32>> = HashMap::new();
+    for other in market
+        .config
+        .looks
+        .iter()
+        .filter(|l| l.class == look.class && l.nation == look.nation)
+    {
+        for (slot, &item) in &other.equipment {
+            spare.entry(slot.parse()?).or_default().push(item);
+        }
+    }
+    // Merchants wear +1 to +8 sets, a piece now and then one apart.
+    // (its own stream, so dressing never shifts the schedule drawn from `rng`)
+    let mut dressing = Rng::new(u64::from(id) ^ 0x0D2E_55ED);
+    let plus = dressing.range(1, 8) as u8;
+    let mut required = vec![4, 10, 1, 12, 13];
+    if wanted.contains_key(&6) {
+        required.push(6);
+    }
+    for (slot, item) in bots::dress(
+        catalog,
+        &session.character,
+        level,
+        &wanted,
+        &spare,
+        &required,
+        plus,
+        &mut dressing,
+    )? {
+        session.equipment[slot] = item;
     }
     Ok(session)
 }
@@ -1080,7 +1104,12 @@ pub(crate) fn spawn(
     let s = &market.config.settings;
     for (index, spot) in market.config.spots.iter().enumerate() {
         let id = MERCHANT_FIRST + index as u16;
-        let mut own = Rng::new(rng.next());
+        let seed = rng.next();
+        let mut own = Rng::new(seed);
+        // Timers come from their own stream: how many draws a name or a
+        // dress needed (it depends on names reserved elsewhere) must not shift
+        // the restock and advert schedule.
+        let mut timers = Rng::new(seed ^ 0x7131_4E55);
         let parts = if spot.nation == 1 {
             &market.config.names.karus
         } else {
@@ -1091,8 +1120,8 @@ pub(crate) fn spawn(
         taken.insert(name.to_ascii_lowercase());
         reserve(&name);
         let session = bot_session(market, catalog, spot, id, name, &mut own)?;
-        let first = own.range(s.restock_minutes[0], s.restock_minutes[1]) * 60_000;
-        let first_advert = own.range(60_000, s.advert_minutes[1].max(1) * 60_000);
+        let first = timers.range(s.restock_minutes[0], s.restock_minutes[1]) * 60_000;
+        let first_advert = timers.range(60_000, s.advert_minutes[1].max(1) * 60_000);
         hub.bots.insert(
             id,
             Bot {
@@ -1102,7 +1131,7 @@ pub(crate) fn spawn(
                 restock_minutes: s.restock_minutes,
                 sold_out_minutes: s.sold_out_restock_minutes,
                 advert_minutes: s.advert_minutes,
-                rng: own,
+                rng: timers,
             },
         );
         stock(hub, market, id);

@@ -317,9 +317,14 @@ and character creation and renaming refuse it while the server runs.
   +10 400 to 999) with a random 5 percent jitter, rounded to 1 million. The plus level is
   drawn by weight first (`normal_plus_weights` 6,5,4,3,2,1; `high_plus_weights` 12,5,2,1),
   then a random item of that level, so +10 is rare.
-- Spots are flat plateau positions at least 5.5 m from any NPC and spaced
-  apart, checked against the terrain height maps. Wall collision is not
-  available server-side, so buildings need an in-game check.
+- Spots stand on open ground: no collision face within body height, no roof
+  above, in the market's walkable region, at least 5.5 m from any NPC and 2.8 m
+  from each other (a compact market). Migration `053-merchant-bot-spots` moved
+  the 34 spots that stood inside or against buildings or on the far outer rows
+  (only rows that still hold the old position). Bots wear real `+1` to `+8`
+  variants (`bots::dress`): a set is one level, one piece may differ by one.
+  A test checks every spot against the client's terrain and collision files
+  (skipped without them).
 - Configuration is data: `data/merchant-bots.json`, shipped by migrations
   `045-merchant-bots`, `046-merchant-bot-stock`, `047-merchant-bot-tuning` and
   `048-merchant-bot-value` (the retunes replace the settings, pool and, for 048, advert rows;
@@ -335,48 +340,107 @@ and character creation and renaming refuse it while the server runs.
 
 Owner rule: 250 server-only hunters leave town, walk to a hunting area, fight
 ordinary monsters, get hit back, die and come back, so a small server looks
-populated. Moradon has 90 (45 per nation), Luferson 80 (Karus) and El Morad 80
+populated. Moradon has 40 (20 per nation), Luferson 105 (Karus) and El Morad 105
 (El Morad). Ids 9710 to 9959 (`bots.rs`). A hunter has a name, look, race-legal
 class, stats and gear (`Session` mirror in `Hub.hunters`, never in
 `Hub.players`) and no socket, account or database row. Counts, rankings,
 parties, trades, whispers and player attacks cannot reach it; its target bar
-works. `place_hunter` sends user-in `0x07 1`, user-out `0x07 2` and the region
-list `0x15` as players cross its region; movement (`0x06` with the point 1.5 s
-ahead), attacks `0x08`, skill effects and death `0x11` go through
-`broadcast_visual`, never `World.events`.
+works. `place_hunter` sends user-in `0x07 1` (with its height), user-out `0x07 2`
+and the region list `0x15` as players cross its region; movement, rotation,
+attacks, skill effects and death `0x11` go through `broadcast_visual`, never
+`World.events`.
 
-- Data (`hunt_bot.rs`): `world_reference_rules` rows `HUNT_BOT` from
-  `data/hunt-bots.json`, shipped by `051-hunt-bots` (insert-only; edited rows
-  stay) and mirrored in the template: settings, 24 areas (centre, radius, level
-  band, monster prototypes, head counts per nation), routes (town start and
-  waypoints), looks (race and job), gear tiers, skill rules and name parts. A bad
-  row only disables hunters with a warning. Areas hold ordinary monsters only
-  (kind 0, normal regeneration, respawn up to 120 s, level up to 75).
+- Dress: `bots::dress` gives hunters and merchant bots real `+n` variants
+  (`base + plus`: the ext row must be an "Upgrade" row and resolve in the
+  catalog). Hunters: +1 to +3 below level 20, +1 to +5 up to 40, +3 to +7 above,
+  rarely +8; an armour set is one level, a piece may differ by one. Merchants
+  +1 to +8. Chest, legs, head, gloves, boots and (hunters) a weapon are never
+  empty: a piece the stats cannot wear falls back to the best wearable tier.
+  Archers carry a bow of the level tier (`spec` gear rows).
+- Data (`hunt_bot.rs`, `terrain.rs`): `world_reference_rules` rows `HUNT_BOT`
+  from `data/hunt-bots.json`, shipped by `051-hunt-bots` and
+  `052-hunt-bots-looks` (new rows are inserted; a row that still equals the
+  051 row, kept in `data/hunt-bots-051.json`, is replaced; edited rows stay) and
+  mirrored in the template: settings, 34 areas (centre, radius, level band,
+  monster prototypes, head counts per nation, at most 10 each), routes (town
+  start and waypoints), looks, gear tiers (plain and `spec`), skill rules (job,
+  `spec`, skill number, level) and name parts. A bad row only disables hunters
+  with a warning; `Config::check` verifies each skill exists, is hostile to
+  monsters (single target), belongs to the hunter's class at every level, is
+  Type 1, 2 or 3 and is within the level's skill points. Zones 1 and 2 have no
+  monsters below level 22, so there is no area for levels 10 to 20 near the
+  castles; every area reaches level 62 at most.
+- Terrain (`terrain.rs`): the client's zone height maps (`.gtd`) and collision
+  meshes (`.opd`, via `Data/Zones.tbl`) from `REKO_GAME_DIR` become a 2 m
+  walkability grid: a cell is blocked by any face whose own height lies 0.45
+  to 2.1 m above the ground there (walls and towers of any size are sampled
+  every 0.7 m in 3D; faces taller than 60 m are full-height border curtains),
+  by a climb of more than 2 m per cell, and marked covered under roofs. Connected
+  regions, A* and string pulling sit on top. Without the files hunters warn and
+  use straight lines; with them, a hunter never falls back to a straight line:
+  when no way exists it idles. Load costs about 0.6 s (debug, zones built on
+  threads); routes from the town start are computed once (`warm_routes`, awaited
+  off the async workers before the first tick); a tick searches at most 20,000
+  path nodes in total and defers the rest to later ticks, and runs on a blocking
+  thread. A hunter whose target no search can reach drops it for 20 s and releases its claim, and the first searcher rotates every tick. Tick time over 1,200 ticks of 250 hunters (debug build, five squad seeds): p50 8 ms, p95 12 to 13 ms, p99 17 to 18 ms, max 62 to 86 ms, and at most one tick in a row used the whole path budget.
+- Leaving Moradon: the town is a closed region (walls, moat). The real exit is
+  the southwest gate and a flat bridge, which the grid cannot see, so both
+  Moradon routes carry trusted waypoints (`via`, `[x, z, y]` metres, taken from
+  captured player moves) that hunters walk literally from the start to
+  (265, 302), at the bridge height (8.7 m, interpolated, not the moat floor).
+  From the last waypoint a path search reaches the field. Respawn and every
+  town-to-area walk use these legs. A test checks that no other leg of any
+  area route crosses a collision face at body height. The market plaza is
+  its own region (its stairs are not modelled).
 - Behaviour: a 500 ms task. A hunter keeps the level drawn from its area band.
-  Idle, then rest below 40 % HP, else the nearest monster of the area within
-  5 levels below to 4 above that no real player is fighting and that carries at
-  most one other hunter; otherwise it wanders. A hunter leaves a mob as soon as a
-  player damages it or it targets a player (it releases it and picks another
-  target), so players are never handed a nearly dead mob; a mob chasing the
-  hunter itself is kept. Rare-boss pool members are never fought. Damage is the monster's maximum HP over 4 to 9
-  hits (+-15 %, misses, a skill now and then at 1.5 to 2 times). Hunter damage is
-  credited to the key `#<id>`, so a hunter-only kill gives no loot, coins,
-  experience, NP, quest or event credit and a mixed kill credits only the
-  players (`Mob::reward_damage`). Monsters see hunters as targets
-  (`World::observe_bots`): aggressive ones attack, passive ones fight back, and
-  their damage (times `damage_taken_percent`) can kill a hunter. A dead hunter
-  shows `0x11`, then respawns at the town start after `corpse_seconds` and walks
-  back. Monster swings at hunters are shown to viewers (`0x08`). Guards
-  ignore hunters.
+  Idle (0.5 to 4 s, mostly short after a kill), rest below 40 % HP, else the
+  nearest reachable monster of the area within 5 levels below to 4 above that
+  carries at most one other hunter; otherwise a short wander leg. Contested
+  monsters are fought too; hunters compete for rewards (see below). Melee
+  hunters stop at reach spread around the monster; archers (12 to 18 m) and
+  mages (15 to 20 m) stand off, priests and warriors melee. Moves: `0x06` with the
+  point 1.5 s ahead (never past the end of the leg), first packet flag 3, then
+  flag 1, a stop with speed 0 at the real position, speed 45 and height in the
+  packet; `0x09` rotation before a swing or cast and when the monster moves.
+- Skills: per job and specialisation (warrior; archer, assassin; fire, ice,
+  lightning mage; smite, wrath priest), 3 or 4 per hunter by level. A skill is
+  staged as captured from a real player and shown on the monster: melee `31 03`
+  only, archery `31 01`, `31 02`, `31 03`, spells `31 01`, `31 02` for
+  projectiles, `31 03`; the bot stands still while casting and the cast is
+  cancelled if the monster is gone (`31 04` with -101 and the serial after
+  launch, -100 before). A projectile skill (arrows, and spells whose client
+  skill row has a flying effect) ends its hit with `31 04` (-101, serial),
+  and a multi-arrow skill shows one effect per arrow. A skill hit, a kill
+  included, sends no `0x08`. Warriors, rogues and priests use a skill 60 % of the time, mages
+  always, each skill after its own recast.
+- Health bars: a monster hunters hit sends no `0x22` damage delta to anyone;
+  only a player who targets it gets bar updates (delta 0). Damage hunters take
+  sends none either. Hunter damage is stored under the key `#<id>`, which is
+  never credited: no character, DB write, message, event or achievement uses
+  it. Hunters do compete for rewards like players. A player's or party's
+  experience/NP share is its damage over the total damage including hunters
+  (`Mob::total_damage_with_hunters`), so a hunter's share is lost. For the loot
+  each hunter is its own solo candidate against the best player or party
+  (`Mob::hunter_won_loot`): a hunter with more damage than the best candidate
+  takes the loot (no drop box, no coins; ties go to the player); otherwise the
+  drop is made as before. Quest kills go, as before, to the player with the most
+  damage or that player's party members within 50 m, whatever the hunters'
+  share. A hunter-only kill credits and drops
+  nothing. `Mob::reward_damage()` still lists only the creditable players;
+  boss, event and guard monsters are not hunted, so their rewards are unchanged. Monsters see
+  hunters as targets (`World::observe_bots`): aggressive ones attack, passive
+  ones fight back, and their damage (times `damage_taken_percent`) can kill a
+  hunter. A dead hunter shows `0x11`, then respawns at the town start after
+  `corpse_seconds` and walks back. Rare-boss pool members are never fought.
+  Guards ignore hunters.
 - Abstract mode: in a zone without a real player, hunters make no `World` call
   and no broadcast; they only move timers and positions along, and the full
   simulation resumes on the next tick a player is in the zone.
 - Not yet (next tiers): leveling, parties, area changes, persistence, priest
-  healing and mana costs, hunter heading packets, sitting to rest. Hooks:
-  `Brain::next_area` and the unused rule fields.
-- Not verifiable without a client: walking along the real terrain (routes
-  have no waypoints yet), attack and skill animations, corpse display and the
-  respawn pop-in.
+  healing and mana costs, sitting to rest. Hook: `Brain::next_area`.
+- Not verifiable without a client: how the walks, rotations and staged skills
+  look, corpse display and the respawn pop-in, and Moradon's gates (hunters
+  cross them on the trusted waypoints).
 
 ## Parties
 

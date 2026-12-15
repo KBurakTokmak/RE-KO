@@ -84,7 +84,7 @@ fn cross_zone_travel_removes_members_and_promotes_departing_leaders_but_same_zon
         );
         let contributor = if leader_leaves { &b } else { &a };
         let damage = std::collections::HashMap::from([(contributor.character.name.clone(), 100)]);
-        let (credits, kills) = hub.death(100, 80, home, &damage);
+        let (credits, kills) = hub.death(100, 80, home, &damage, 0);
         assert!(
             !credits
                 .iter()
@@ -903,7 +903,12 @@ fn party_death_credits_group_contributions_once_and_share_nearby_kills() {
         ("DamageB".into(), 20),
         ("Solo".into(), 10),
     ]);
-    let (credits, kills) = h.death(100, 6, a.position, &damage);
+    let (credits, kills) = h.death(100, 6, a.position, &damage, 0);
+    // A party counts as one loot candidate; a hunter's damage only adds to the
+    // total of every share.
+    assert_eq!(h.top_candidate_damage(&damage), 90);
+    let (with_hunter, _) = h.death(100, 6, a.position, &damage, 100);
+    assert!(with_hunter.iter().all(|(_, c)| c.total_damage == 200));
     assert_eq!(credits.len(), 3);
     assert_eq!(kills.len(), 2);
     assert!(
@@ -924,7 +929,7 @@ fn party_death_credits_group_contributions_once_and_share_nearby_kills() {
     let mut far = b;
     far.position.x += 1000;
     h.synchronize("DamageB", &far);
-    let (credits, kills) = h.death(100, 6, a.position, &damage);
+    let (credits, kills) = h.death(100, 6, a.position, &damage, 0);
     assert_eq!(kills, ["DamageA"]);
     assert_eq!(credits.len(), 2);
     assert_eq!(h.group(c.player_id), [c.player_id]);

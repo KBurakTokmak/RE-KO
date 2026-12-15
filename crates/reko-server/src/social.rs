@@ -159,6 +159,24 @@ impl Hub {
         self.send_many(&viewers, &crate::target_hp::packet(target_id, max_hp, hp));
     }
 
+    /// Bar update (delta 0) of a monster for the players who have it targeted
+    /// and see it. Hunting bots' damage reaches nobody else: the native client
+    /// prints the delta of a health packet as damage, and no real player did it.
+    pub(crate) fn notify_mob_hp(&mut self, mob: u16, max_hp: u32, hp: u32) {
+        let viewers: Vec<_> = self
+            .targets
+            .iter()
+            .filter_map(|(&viewer, &target)| {
+                (target == mob
+                    && self.players.get(&viewer).is_some_and(|p| {
+                        p.s.entered && !p.s.zone_loading && p.s.visible_entities.contains(&mob)
+                    }))
+                .then_some(viewer)
+            })
+            .collect();
+        self.send_many(&viewers, &crate::target_hp::packet(mob, max_hp, hp));
+    }
+
     pub fn broadcast_visual(
         &mut self,
         actor: u16,
@@ -1203,17 +1221,37 @@ impl Drop for Guard {
 }
 
 impl Hub {
+    /// The best single candidate's damage: a player, or a party counted as one.
+    pub fn top_candidate_damage(&self, damage: &HashMap<String, u32>) -> u64 {
+        let mut groups: HashMap<u16, u64> = HashMap::new();
+        let mut best = 0u64;
+        for (owner, &amount) in damage {
+            match self
+                .named(owner)
+                .and_then(|id| self.party(id))
+                .filter(|key| self.parties[key].len() > 1)
+            {
+                Some(leader) => *groups.entry(leader).or_default() += u64::from(amount),
+                None => best = best.max(u64::from(amount)),
+            }
+        }
+        best.max(groups.values().copied().max().unwrap_or(0))
+    }
+
     pub fn death(
         &self,
         prototype: u16,
         level: u8,
         position: Position,
         damage: &HashMap<String, u32>,
+        hunter_damage: u64,
     ) -> (
         Vec<(String, crate::monsters::ExperienceCredit)>,
         Vec<String>,
     ) {
-        let total_damage = damage.values().map(|&n| u64::from(n)).sum();
+        // Hunting bots share the damage but are never credited: their part of
+        // the total is simply lost to everyone.
+        let total_damage = damage.values().map(|&n| u64::from(n)).sum::<u64>() + hunter_damage;
         let mut credits = Vec::new();
         let mut groups: HashMap<u16, u64> = HashMap::new();
         for (owner, &amount) in damage {

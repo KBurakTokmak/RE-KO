@@ -3,8 +3,16 @@
 //! names, a small random generator and the nickname generator.
 //!
 //! Bots are never in `Hub::players`; see `merchant_bot.rs` for what that means.
+use crate::{
+    characters::Character,
+    combat::{self, Catalog},
+    starter::Item,
+};
 use serde::Deserialize;
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Mutex,
+};
 
 /// First player id reserved for bots; real players get lower ids.
 pub(crate) const FIRST_ID: u16 = 9600;
@@ -24,6 +32,7 @@ const _: () = assert!(FIRST_ID as usize + MAX_BOTS <= 10_000);
 const _: () = assert!(MERCHANT_MAX + HUNTER_MAX <= MAX_BOTS);
 
 /// Whether `id` belongs to the bot range.
+#[cfg(test)]
 pub(crate) fn is_bot_id(id: u16) -> bool {
     (FIRST_ID..FIRST_ID + MAX_BOTS as u16).contains(&id)
 }
@@ -81,6 +90,135 @@ impl Rng {
     pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
         (!items.is_empty()).then(|| &items[self.range(0, items.len() as u64 - 1) as usize])
     }
+}
+
+// ---- Dressing ------------------------------------------------------------
+
+/// Highest upgrade level a worn variant can have.
+const MAX_PLUS: u8 = 10;
+
+/// The id of the `+plus` variant of an item, when the item tables list it as
+/// an upgrade row (`base + plus`, extension header "Upgrade").
+pub(crate) fn upgrade_variant(catalog: &Catalog, base: u32, plus: u8) -> Option<u32> {
+    if plus == 0 || plus > MAX_PLUS {
+        return None;
+    }
+    let id = base / 1000 * 1000 + u32::from(plus);
+    let (_, Some(ext)) = catalog.item(id)? else {
+        return None;
+    };
+    let header = match ext.get(1) {
+        Some(reko_assets::CellValue::String(text)) => text.trim(),
+        _ => "",
+    };
+    (header == "Upgrade" && combat::integer(ext, 0) == i32::from(plus)).then_some(id)
+}
+
+/// Upgrade level of a hunter by character level: mostly +1..+3 below 20,
+/// +1..+5 for 20 to 40, +3..+7 above, and a rare +8.
+pub(crate) fn plus_for_level(level: u8, rng: &mut Rng) -> u8 {
+    let (low, high) = match level {
+        0..=19 => (1, 3),
+        20..=40 => (1, 5),
+        _ => (3, 7),
+    };
+    if rng.range(1, 100) <= 4 {
+        (high + 1).min(8) as u8
+    } else {
+        rng.range(low, high) as u8
+    }
+}
+
+/// An armour set's piece differs from the set's level now and then by one.
+pub(crate) fn jitter_plus(set: u8, rng: &mut Rng) -> u8 {
+    match rng.range(0, 9) {
+        0 if set > 1 => set - 1,
+        1 if set < MAX_PLUS => set + 1,
+        _ => set,
+    }
+}
+
+fn worn(catalog: &Catalog, id: u32) -> Item {
+    let (row, ext) = catalog.item(id).unzip();
+    Item {
+        id,
+        durability: u16::try_from(
+            row.map_or(0, |r| combat::integer(r, 19))
+                + ext.flatten().map_or(0, |e| combat::integer(e, 12)),
+        )
+        .unwrap_or(100),
+        count: 1,
+        flag: 0,
+    }
+}
+
+/// A wearable `+plus` variant of `base` (a lower one when the stats or class
+/// cannot wear that upgrade level), never a +0 item.
+fn variant_for(
+    catalog: &Catalog,
+    character: &Character,
+    level: u8,
+    base: u32,
+    plus: u8,
+) -> Option<Item> {
+    (1..=plus.clamp(1, MAX_PLUS))
+        .rev()
+        .chain(plus.saturating_add(1)..=MAX_PLUS)
+        .filter_map(|p| upgrade_variant(catalog, base, p))
+        .find(|&id| catalog.eligible(id, character, level).is_ok())
+        .map(|id| worn(catalog, id))
+}
+
+/// Dresses a bot: for every `(slot, base item)` of `wanted` the variant
+/// `plus` (armour pieces jittered by one now and then) the character can wear;
+/// when a wanted item cannot be worn, or a `required` slot has none, the best
+/// wearable item of `spare[slot]` (highest item level first). Never leaves a
+/// required slot empty or wears an item the character may not.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dress(
+    catalog: &Catalog,
+    character: &Character,
+    level: u8,
+    wanted: &BTreeMap<usize, u32>,
+    spare: &HashMap<usize, Vec<u32>>,
+    required: &[usize],
+    plus: u8,
+    rng: &mut Rng,
+) -> anyhow::Result<Vec<(usize, Item)>> {
+    let mut slots: Vec<usize> = wanted.keys().copied().collect();
+    for &slot in required {
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+    let mut out = Vec::new();
+    for slot in slots {
+        let own = jitter_plus(plus, rng);
+        let mut item = wanted
+            .get(&slot)
+            .and_then(|&base| variant_for(catalog, character, level, base, own));
+        if item.is_none() {
+            let mut options: Vec<u32> = spare.get(&slot).cloned().unwrap_or_default();
+            options.sort_by_key(|&id| {
+                std::cmp::Reverse(
+                    catalog
+                        .item(id)
+                        .map_or(0, |(row, _)| combat::integer(row, 26)),
+                )
+            });
+            item = options
+                .into_iter()
+                .find_map(|base| variant_for(catalog, character, level, base, own));
+        }
+        match item {
+            Some(item) => out.push((slot, item)),
+            None if required.contains(&slot) => {
+                anyhow::bail!("nothing wearable for slot {slot} at level {level}")
+            }
+            None => {}
+        }
+    }
+    Ok(out)
 }
 
 // ---- Nicknames -----------------------------------------------------------

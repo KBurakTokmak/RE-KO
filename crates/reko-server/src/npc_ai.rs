@@ -1161,10 +1161,6 @@ impl Brain {
                     && self.rules.get(&s.prototype).is_some_and(|r| r.damage > 0)
             })
     }
-    /// Who a monster is chasing.
-    pub fn agent_target(&self, id: u16) -> Option<u16> {
-        self.agents.get(&id).and_then(|a| a.target)
-    }
     #[cfg(test)]
     pub fn observed_bots(&self) -> usize {
         self.players.values().filter(|p| p.bot).count()
