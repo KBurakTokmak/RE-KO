@@ -37,6 +37,60 @@ pub(crate) fn is_bot_id(id: u16) -> bool {
     (FIRST_ID..FIRST_ID + MAX_BOTS as u16).contains(&id)
 }
 
+// ---- Head counts ---------------------------------------------------------
+
+/// The two bot kinds an administrator sizes with `op bots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Merchant,
+    Hunter,
+}
+
+impl Kind {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Kind::Merchant => "merchant",
+            Kind::Hunter => "hunter",
+        }
+    }
+}
+
+/// Runtime table of the administrator's bot head counts. It is not part of
+/// the world template: a new save has no rows, so both kinds start at 0.
+pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_counts (
+        kind TEXT PRIMARY KEY CHECK(kind IN ('merchant','hunter')),
+        count INTEGER NOT NULL CHECK(count >= 0));",
+    )
+}
+
+/// The saved head count of a kind (0 when never set).
+pub(crate) fn load_count(db: &rusqlite::Connection, kind: Kind) -> rusqlite::Result<usize> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT count FROM bot_counts WHERE kind=?1",
+            [kind.key()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map_or(0, |n| n.max(0) as usize))
+}
+
+pub(crate) fn save_count(
+    db: &rusqlite::Connection,
+    kind: Kind,
+    count: usize,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO bot_counts(kind,count) VALUES(?1,?2)
+         ON CONFLICT(kind) DO UPDATE SET count=excluded.count",
+        rusqlite::params![kind.key(), count as i64],
+    )?;
+    Ok(())
+}
+
 // ---- Names ---------------------------------------------------------------
 
 static RESERVED: Mutex<Option<HashSet<String>>> = Mutex::new(None);

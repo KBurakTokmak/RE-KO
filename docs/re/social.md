@@ -255,8 +255,20 @@ Buying follows the player rules: the buyer pays, items arrive in the buyer's bag
 atomically after capacity and weight checks, and the line shrinks or disappears.
 The Noah paid to a bot leaves the economy.
 
-There are 110 merchant bots: Moradon 70 (35 per nation), Luferson Castle 20
-(Karus) and El Morad Castle 20. Bots live in `Hub.bots`, never in `Hub.players`.
+There are 110 merchant bot stall spots: Moradon 70 (35 per nation), Luferson Castle 20
+(Karus) and El Morad Castle 20.
+
+Owner rule: how many bots of each kind stand is an administrator setting, 0 on
+a new save: `op bots merchant <n>` and `op bots hunter <n>`. The counts are kept
+in the runtime table `bot_counts` (created by the server, never part of the
+world template) and survive restarts. Merchant bots appear or leave at once
+(`merchant_bot::resize`): spots fill one zone and nation after another in turn
+(Moradon Karus, Moradon El Morad, Luferson, El Morad Castle with the shipped
+spots), so 4 bots already cover Moradon and both homelands, and a removed bot's stall closes
+and its name is free again. Hunters scale every zone's head count down to the
+setting (`Config::targets`, largest remainders); extra hunters walk to town and
+log out without retiring (`parked`), stay on the bench and log in again first
+when the count rises; new ones log in at most three per 5 s manage tick. Bots live in `Hub.bots`, never in `Hub.players`.
 Ids 9600 to 9999 are reserved for server-only bots (`bots.rs`: merchants
 9600 to 9709, hunting bots later from 9710; `Session::new` refuses them). The
 reserved-name set and the random generator live in `bots.rs` too, with a

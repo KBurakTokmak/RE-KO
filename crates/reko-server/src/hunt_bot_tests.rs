@@ -2846,3 +2846,71 @@ fn hunter_tries_another_flank_and_times_out_only_the_same_live_target() {
     let mob = view.iter().find(|m| m.id == MONSTER).unwrap();
     squad.check_pursuit(&env.config, mob);
 }
+
+#[test]
+fn the_admin_head_count_scales_every_zone_and_defaults_to_the_full_roster() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    let total = |config: &Config| config.targets().values().sum::<usize>();
+    assert_eq!(env.config.full_count(), 250);
+    assert_eq!(
+        total(&env.config),
+        250,
+        "no count set keeps the roster whole"
+    );
+    env.config.set_wanted(0);
+    assert!(env.config.targets().is_empty());
+    env.config.set_wanted(10);
+    let scaled = env.config.targets();
+    assert_eq!(scaled.values().sum::<usize>(), 10);
+    assert!(scaled.contains_key(&(1, 1)) && scaled.contains_key(&(2, 2)));
+    env.config.set_wanted(1000);
+    assert_eq!(env.config.wanted(), 250);
+    assert_eq!(total(&env.config), 250);
+}
+
+#[test]
+fn lowering_the_head_count_parks_hunters_and_raising_it_brings_them_back() {
+    let Some(env) = small(1, |_| {}) else {
+        return;
+    };
+    env.config.set_wanted(1);
+    let mut squad = env.spawn();
+    squad.wake();
+    assert_eq!(squad.present(), 1, "the start fills only the head count");
+    let mut now = skills::now_ms();
+    env.config.set_wanted(3);
+    for _ in 0..200 {
+        run(&env, &mut squad, &mut now, 1);
+        if squad.present() == 3 {
+            break;
+        }
+    }
+    assert_eq!(squad.present(), 3);
+    let names: Vec<String> = squad.probe().iter().map(|p| p.name.clone()).collect();
+    env.config.set_wanted(0);
+    for _ in 0..2000 {
+        run(&env, &mut squad, &mut now, 1);
+        if squad.present() == 0 {
+            break;
+        }
+    }
+    assert_eq!(squad.present(), 0, "every hunter walked out");
+    assert!(env.lobby.social.lock().unwrap().hunters.is_empty());
+    assert_eq!(squad.bench_len(), 3, "parked hunters are kept, not retired");
+    env.config.set_wanted(3);
+    for _ in 0..200 {
+        run(&env, &mut squad, &mut now, 1);
+        if squad.present() == 3 {
+            break;
+        }
+    }
+    assert_eq!(squad.present(), 3);
+    let back: std::collections::HashSet<String> =
+        squad.probe().iter().map(|p| p.name.clone()).collect();
+    assert!(
+        names.iter().all(|name| back.contains(name)),
+        "the parked hunters returned at once instead of new ones"
+    );
+}

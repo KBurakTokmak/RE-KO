@@ -430,6 +430,9 @@ pub(crate) struct Config {
     /// Ticks to wait before another long (area-to-area) search may start, so
     /// a crowd changing areas does not starve the hunters that fight.
     long_quiet: AtomicUsize,
+    /// Administrator head count (`op bots hunter`); the area head counts are
+    /// scaled down to it. `usize::MAX` keeps them whole.
+    wanted: AtomicUsize,
     /// Tests: every 4,000-node search fails as if the target were too far.
     #[cfg(test)]
     pub(crate) too_far: std::sync::atomic::AtomicBool,
@@ -535,6 +538,7 @@ impl Config {
             routes_cache: Mutex::new(HashMap::new()),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
             long_quiet: AtomicUsize::new(0),
+            wanted: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             too_far: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -1204,6 +1208,9 @@ struct Brain {
     plan: Plan,
     /// Logs out for good (retired) instead of waiting on the bench.
     retire: bool,
+    /// Logs out because the administrator lowered the head count: it may log
+    /// in again as soon as the count allows.
+    parked: bool,
     done: Option<Done>,
     /// Time to look for another area (ms).
     area_until: u64,
@@ -1277,6 +1284,7 @@ impl Brain {
             xp_frac: 0.0,
             plan: Plan::Hunt,
             retire: false,
+            parked: false,
             done: None,
             area_until: 0,
             session_end: 0,
@@ -1976,6 +1984,7 @@ fn realize(
         xp_frac: 0.0,
         plan: Plan::Hunt,
         retire: false,
+        parked: false,
         done: None,
         area_until: now + rng.range(lo, hi) * 60_000,
         session_end: ident.session_end.max(now + 60_000),

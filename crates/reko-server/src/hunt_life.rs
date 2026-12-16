@@ -333,8 +333,36 @@ impl Config {
             * f64::from(self.settings.drift_kills_per_hour)
     }
 
-    /// Head count wanted per zone and nation (Karus, El Morad).
+    /// Head count of the areas' full roster.
+    pub(crate) fn full_count(&self) -> usize {
+        self.areas.iter().flat_map(|a| a.hunters).sum()
+    }
+
+    /// Sets the administrator head count (`op bots hunter`); the hunters log
+    /// in or out over the next manage ticks.
+    pub(crate) fn set_wanted(&self, count: usize) {
+        self.wanted
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The head count hunters are brought to: the administrator's, at most
+    /// the full roster.
+    pub(crate) fn wanted(&self) -> usize {
+        self.wanted
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(self.full_count())
+    }
+
+    /// Head count wanted per zone and nation (Karus, El Morad): the areas'
+    /// counts, scaled down to the administrator's head count (largest
+    /// remainders first, ties to the earlier zone).
     pub(crate) fn targets(&self) -> BTreeMap<(u8, u8), usize> {
+        self.targets_for(self.wanted())
+    }
+
+    /// `targets` for a head count read once by the caller.
+    fn targets_for(&self, wanted: usize) -> BTreeMap<(u8, u8), usize> {
+        let wanted = wanted.min(self.full_count());
         let mut out: BTreeMap<(u8, u8), usize> = BTreeMap::new();
         for area in &self.areas {
             for nation in [1u8, 2] {
@@ -343,7 +371,29 @@ impl Config {
             }
         }
         out.retain(|_, n| *n > 0);
-        out
+        let total = self.full_count();
+        if wanted >= total {
+            return out;
+        }
+        let mut shares: Vec<((u8, u8), usize, usize)> = out
+            .iter()
+            .map(|(&key, &n)| (key, n * wanted / total, n * wanted % total))
+            .collect();
+        let mut left = wanted - shares.iter().map(|s| s.1).sum::<usize>();
+        let mut by_remainder: Vec<usize> = (0..shares.len()).collect();
+        by_remainder.sort_by_key(|&i| std::cmp::Reverse(shares[i].2));
+        for i in by_remainder {
+            if left == 0 {
+                break;
+            }
+            shares[i].1 += 1;
+            left -= 1;
+        }
+        shares
+            .into_iter()
+            .filter(|s| s.1 > 0)
+            .map(|(key, n, _)| (key, n))
+            .collect()
     }
 
     /// Whether the area suits a hunter of this level.
@@ -1076,11 +1126,13 @@ impl Squad {
         let brain = &self.brains[slot];
         let mut ident = brain.identity(config);
         let retire = brain.retire;
+        let parked = brain.parked;
         self.leave_party(slot, now, false);
         self.forget.push(self.brains[slot].id);
         self.brains[slot].state = State::Away;
         self.brains[slot].plan = Plan::Hunt;
         self.brains[slot].retire = false;
+        self.brains[slot].parked = false;
         self.counters.logouts += 1;
         if retire {
             crate::bots::release(&ident.name);
@@ -1089,13 +1141,30 @@ impl Squad {
             return;
         }
         let [lo, hi] = s.relogin_minutes;
-        ident.next_login = now + self.rng.range(lo, hi) * 60_000;
+        ident.next_login = if parked {
+            now
+        } else {
+            now + self.rng.range(lo, hi) * 60_000
+        };
         ident.resume = false;
         ident.dirty = true;
         self.bench.push(ident);
-        if self.bench.len() > s.bench_max {
+        // Hunters parked by a lower administrator head count keep their place
+        // on the bench on top of its usual size.
+        let parked_room = config.full_count() - config.wanted();
+        if self.bench.len() > s.bench_max + parked_room {
             self.bench.sort_by_key(|b| b.next_login);
-            let old = self.bench.remove(0);
+            // While the count is lowered, hunters still waiting out a
+            // relogin delay go first so parked ones are kept when possible.
+            let index = if parked_room > 0 {
+                self.bench
+                    .iter()
+                    .position(|b| b.next_login > now)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let old = self.bench.remove(index);
             crate::bots::release(&old.name);
             self.deleted.push(old.name.clone());
             self.names.remove(&old.name.to_ascii_lowercase());
@@ -1271,7 +1340,11 @@ impl Squad {
     /// Keeps the head counts: logins where a zone is short, a retirement where
     /// it has too many.
     fn balance(&mut self, config: &Config, deps: &Deps, now: u64, added: &mut Vec<(u16, Session)>) {
-        let targets = config.targets();
+        // One read of the administrator's count: `op bots` may change it
+        // while this runs, and a mixed read could retire a hunter for good.
+        let wanted = config.wanted();
+        let capped = wanted < config.full_count();
+        let targets = config.targets_for(wanted);
         let mut counts: BTreeMap<(u8, u8), usize> = BTreeMap::new();
         for b in &self.brains {
             if matches!(b.state, State::Away) || b.plan == Plan::Logout {
@@ -1285,10 +1358,36 @@ impl Squad {
             };
             *counts.entry((zone, b.nation)).or_default() += 1;
         }
+        if capped {
+            // The administrator lowered the head count: every hunter over it
+            // walks to town and logs out, keeping its level for a later login.
+            // Zones without a target any more count as wanting none.
+            for (&(zone, nation), &have) in &counts {
+                let want = targets.get(&(zone, nation)).copied().unwrap_or(0);
+                if have <= want {
+                    continue;
+                }
+                let mut picks: Vec<usize> = (0..self.brains.len())
+                    .filter(|&i| {
+                        let b = &self.brains[i];
+                        !matches!(b.state, State::Away | State::Dead { .. })
+                            && b.plan != Plan::Logout
+                            && b.plan != Plan::Transfer
+                            && b.zone == zone
+                            && b.nation == nation
+                    })
+                    .collect();
+                picks.sort_by_key(|&i| (self.brains[i].level, self.brains[i].born));
+                for slot in picks.into_iter().rev().take(have - want) {
+                    self.start_logout(slot, false, now);
+                    self.brains[slot].parked = true;
+                }
+            }
+        }
         let mut retire: Option<usize> = None;
         for (&(zone, nation), &want) in &targets {
             let have = counts.get(&(zone, nation)).copied().unwrap_or(0);
-            if have > want {
+            if have > want && !capped {
                 // Too many: the highest level of the zone leaves for good.
                 let pick = (0..self.brains.len())
                     .filter(|&i| {

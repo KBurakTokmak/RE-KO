@@ -73,6 +73,9 @@ pub(crate) fn command(
     if command.eq_ignore_ascii_case(b"rate") {
         return Some(notice(&rate(lobby, actor, args)));
     }
+    if command.eq_ignore_ascii_case(b"bots") || command.eq_ignore_ascii_case(b"bot") {
+        return Some(notice(&bot_counts(lobby, actor, args)));
+    }
     if command.eq_ignore_ascii_case(b"invade") {
         return Some(notice(&invade(lobby, args)));
     }
@@ -266,8 +269,104 @@ fn rate(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
     format!("Rate {kind} set to {}.", crate::rates::describe(percent)).into_bytes()
 }
 
+const BOTS_USAGE: &[u8] =
+    b"Use op bots, op bots merchant <count>, or op bots hunter <count> (0 removes them).";
+
+/// `op bots [merchant|hunter <count>]`: show or persist the head count of the
+/// merchant bots (stalls appear or close at once) and of the hunting bots
+/// (they log in, or walk to town and log out, over the next minutes).
+pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
+    use crate::bots::Kind;
+    let Ok(text) = std::str::from_utf8(args) else {
+        return BOTS_USAGE.to_vec();
+    };
+    let mut words = text.split_ascii_whitespace();
+    let Some(kind) = words.next() else {
+        let merchants = lobby.social.lock().unwrap().bots.len();
+        let (merchant_max, merchant_set) = match lobby.merchant_bots.as_ref() {
+            Some(market) => (
+                crate::merchant_bot::capacity(market),
+                crate::bots::load_count(&lobby.db.lock().unwrap(), Kind::Merchant).unwrap_or(0),
+            ),
+            None => (0, 0),
+        };
+        let hunters = lobby.social.lock().unwrap().hunters.len();
+        let (hunter_max, hunter_set) = match lobby.hunt_bots.as_ref() {
+            Some(config) => (config.full_count(), config.wanted()),
+            None => (0, 0),
+        };
+        return format!(
+            "Bots: merchant {merchants} standing, set {merchant_set} of {merchant_max}; hunter {hunters} online, set {hunter_set} of {hunter_max}."
+        )
+        .into_bytes();
+    };
+    let kind = match kind.to_ascii_lowercase().as_str() {
+        "merchant" | "merchants" | "trader" | "traders" => Kind::Merchant,
+        "hunter" | "hunters" | "grinder" | "grinders" => Kind::Hunter,
+        _ => return BOTS_USAGE.to_vec(),
+    };
+    let (Some(Ok(count)), None) = (words.next().map(str::parse::<usize>), words.next()) else {
+        return BOTS_USAGE.to_vec();
+    };
+    let max = match kind {
+        Kind::Merchant => lobby
+            .merchant_bots
+            .as_ref()
+            .map(crate::merchant_bot::capacity),
+        Kind::Hunter => lobby.hunt_bots.as_ref().map(|config| config.full_count()),
+    };
+    let Some(max) = max else {
+        return format!("The {} bots are not available on this server.", kind.key()).into_bytes();
+    };
+    let count = count.min(max);
+    let db = lobby.db.lock().unwrap();
+    // Persist first so a failed write leaves the bots unchanged.
+    if let Err(error) = crate::bots::save_count(&db, kind, count) {
+        tracing::error!(%error, "bot count save failed");
+        return b"The bot count could not be saved.".to_vec();
+    }
+    let reply = match kind {
+        Kind::Merchant => {
+            let (Some(market), Some(catalog)) =
+                (lobby.merchant_bots.as_ref(), lobby.combat.as_ref())
+            else {
+                return b"The merchant bots are not available on this server.".to_vec();
+            };
+            let mut hub = lobby.social.lock().unwrap();
+            match crate::merchant_bot::resize(
+                &mut hub,
+                &db,
+                market,
+                catalog,
+                count,
+                crate::skills::now_ms(),
+                crate::merchant_bot::seed_now(),
+            ) {
+                Ok(standing) => {
+                    format!("Merchant bots set to {count} (max {max}); {standing} standing.")
+                }
+                Err(error) => {
+                    tracing::error!(%error, "merchant bots could not be resized");
+                    format!("Merchant bots set to {count}, but some could not appear: {error}.")
+                }
+            }
+        }
+        Kind::Hunter => {
+            drop(db);
+            if let Some(config) = lobby.hunt_bots.as_ref() {
+                config.set_wanted(count);
+            }
+            format!(
+                "Hunting bots set to {count} (max {max}); they log in, or walk to town and log out, over the next minutes."
+            )
+        }
+    };
+    tracing::info!(operator=%actor.character.name, kind=kind.key(), count, "operator bot count changed");
+    reply.into_bytes()
+}
+
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>],op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
+    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter <count>], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
 }
 
 const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";

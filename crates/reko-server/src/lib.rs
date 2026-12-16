@@ -2368,6 +2368,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     tracing::warn!(%error, "hunting bots disabled: invalid HUNT_BOT rules");
                     None
                 });
+        if let Some(config) = lobby.hunt_bots.as_ref() {
+            // The administrator's head count (`op bots hunter`); 0 on a new save.
+            let wanted = bots::load_count(&lobby.db.lock().unwrap(), bots::Kind::Hunter)
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, "hunting bot count could not be read");
+                    0
+                });
+            config.set_wanted(wanted);
+        }
     }
     let mut target_world = monsters::World::load(&cfg.game_dir)?;
     target_world.social = Some(lobby.social.clone());

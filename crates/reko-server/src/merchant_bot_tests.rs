@@ -1437,3 +1437,121 @@ fn gear_is_stocked_when_the_client_table_has_no_selling_groups() {
     assert!(!market.equipment.is_empty());
     assert!(!market.high_plus.is_empty());
 }
+
+#[test]
+fn resizing_spreads_bots_over_the_zones_closes_removed_stalls_and_frees_names() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let resize_to = |count: usize, seed: u64| {
+        resize(
+            &mut lobby.social.lock().unwrap(),
+            &lobby.db.lock().unwrap(),
+            market(&lobby),
+            lobby.combat.as_ref().unwrap(),
+            count,
+            1_000,
+            seed,
+        )
+        .unwrap()
+    };
+    let max = capacity(market(&lobby));
+    assert_eq!(resize_to(0, 1), 0);
+    assert_eq!(resize_to(4, 1), 4);
+    {
+        let hub = lobby.social.lock().unwrap();
+        let places: BTreeSet<(u8, u8)> = hub
+            .bots
+            .values()
+            .map(|b| (b.session.position.zone, b.session.character.nation()))
+            .collect();
+        assert_eq!(
+            places,
+            BTreeSet::from([(1, 1), (2, 2), (21, 1), (21, 2)]),
+            "four bots: Moradon for both nations and both homelands"
+        );
+        assert!(hub.bots.keys().all(|id| hub.stalls.contains_key(id)));
+    }
+    assert_eq!(resize_to(5, 2), 5);
+    let kept: Vec<(u16, String)> = {
+        let hub = lobby.social.lock().unwrap();
+        let mut ids: Vec<_> = hub
+            .bots
+            .iter()
+            .map(|(&id, b)| (id, b.session.character.name.clone()))
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(resize_to(2, 3), 2);
+    let hub = lobby.social.lock().unwrap();
+    for (id, name) in &kept {
+        if hub.bots.contains_key(id) {
+            assert_eq!(
+                &hub.bots[id].session.character.name, name,
+                "kept bots keep their stall"
+            );
+        } else {
+            assert!(!hub.stalls.contains_key(id), "a removed bot's stall closed");
+            assert!(!name_reserved(name), "a removed bot's name is free again");
+        }
+    }
+    drop(hub);
+    assert_eq!(resize_to(max + 10, 4), max);
+}
+
+#[test]
+fn op_bots_saves_counts_that_start_at_zero_and_caps_them() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let db = || lobby.db.lock().unwrap();
+    assert_eq!(bots::load_count(&db(), bots::Kind::Merchant).unwrap(), 0);
+    assert_eq!(bots::load_count(&db(), bots::Kind::Hunter).unwrap(), 0);
+    let admin = Session::with_id(
+        Character {
+            slot: 0,
+            name: "Admin".into(),
+            race: 1,
+            class: 101,
+            face: 0,
+            hair: 0,
+            stats: [60; 5],
+        },
+        1,
+    );
+    let reply = String::from_utf8(crate::operator_chat::bot_counts(
+        &lobby,
+        &admin,
+        b"merchant 4",
+    ))
+    .unwrap();
+    assert!(reply.starts_with("Merchant bots set to 4"), "{reply}");
+    assert_eq!(lobby.social.lock().unwrap().bots.len(), 4);
+    assert_eq!(bots::load_count(&db(), bots::Kind::Merchant).unwrap(), 4);
+    crate::operator_chat::bot_counts(&lobby, &admin, b"traders 100000");
+    let max = capacity(market(&lobby));
+    assert_eq!(bots::load_count(&db(), bots::Kind::Merchant).unwrap(), max);
+    crate::operator_chat::bot_counts(&lobby, &admin, b"merchant 0");
+    assert!(lobby.social.lock().unwrap().bots.is_empty());
+    let reply = String::from_utf8(crate::operator_chat::bot_counts(
+        &lobby,
+        &admin,
+        b"hunter 5",
+    ))
+    .unwrap();
+    assert!(reply.contains("not available"), "{reply}");
+    assert_eq!(bots::load_count(&db(), bots::Kind::Hunter).unwrap(), 0);
+    for bad in [
+        &b"merchant"[..],
+        b"merchant -1",
+        b"merchant 2 3",
+        b"dragons 2",
+    ] {
+        assert!(
+            String::from_utf8(crate::operator_chat::bot_counts(&lobby, &admin, bad))
+                .unwrap()
+                .starts_with("Use op bots")
+        );
+    }
+}

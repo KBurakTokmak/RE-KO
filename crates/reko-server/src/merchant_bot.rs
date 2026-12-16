@@ -1076,14 +1076,16 @@ fn bot_session(
     Ok(session)
 }
 
-fn seed_now() -> u64 {
+pub(crate) fn seed_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64)
 }
 
-/// Creates the bots with their first stock. Existing characters' names are
-/// avoided and reserved. Returns the number of bots.
+/// Creates a bot on every stall spot with its first stock (tests and full
+/// rosters). Existing characters' names are avoided and reserved. Returns the
+/// number of bots.
+#[cfg(test)]
 pub(crate) fn spawn(
     hub: &mut Hub,
     db: &Connection,
@@ -1093,6 +1095,76 @@ pub(crate) fn spawn(
     seed: u64,
 ) -> anyhow::Result<usize> {
     anyhow::ensure!(hub.bots.is_empty(), "merchant bots already spawned");
+    resize(
+        hub,
+        db,
+        market,
+        catalog,
+        market.config.spots.len(),
+        now,
+        seed,
+    )
+}
+
+/// Stall spots in the order bots take them: one spot of each zone and nation
+/// in turn, so a small head count still spreads over Moradon (both nations)
+/// and both homelands.
+fn spot_order(spots: &[Spot]) -> Vec<usize> {
+    let mut zones: Vec<((u8, u8), Vec<usize>)> = Vec::new();
+    for (index, spot) in spots.iter().enumerate() {
+        let key = (spot.zone, spot.nation);
+        match zones.iter_mut().find(|(zone, _)| *zone == key) {
+            Some((_, list)) => list.push(index),
+            None => zones.push((key, vec![index])),
+        }
+    }
+    let mut order = Vec::with_capacity(spots.len());
+    for round in 0.. {
+        let before = order.len();
+        order.extend(
+            zones
+                .iter()
+                .filter_map(|(_, list)| list.get(round).copied()),
+        );
+        if order.len() == before {
+            break;
+        }
+    }
+    order
+}
+
+/// Brings the merchant bots to `count` (at most one per stall spot): bots
+/// past the count close their stalls and leave at once, missing ones appear
+/// with fresh stock. A bot's id belongs to its spot. Existing characters'
+/// names are avoided; every bot name is reserved while the bot stands.
+/// Returns the number of bots standing.
+pub(crate) fn resize(
+    hub: &mut Hub,
+    db: &Connection,
+    market: &Market,
+    catalog: &Catalog,
+    count: usize,
+    now: u64,
+    seed: u64,
+) -> anyhow::Result<usize> {
+    let order = spot_order(&market.config.spots);
+    let count = count.min(order.len());
+    let keep: HashSet<u16> = order[..count]
+        .iter()
+        .map(|&index| MERCHANT_FIRST + index as u16)
+        .collect();
+    let gone: Vec<u16> = hub
+        .bots
+        .keys()
+        .copied()
+        .filter(|id| !keep.contains(id))
+        .collect();
+    for id in gone {
+        merchant::close(hub, id);
+        if let Some(bot) = hub.bots.remove(&id) {
+            bots::release(&bot.session.character.name);
+        }
+    }
     let mut taken: HashSet<String> = db
         .prepare("SELECT name FROM lobby_characters")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -1100,11 +1172,37 @@ pub(crate) fn spawn(
         .into_iter()
         .map(|name| name.to_ascii_lowercase())
         .collect();
+    taken.extend(
+        hub.bots
+            .values()
+            .map(|bot| bot.session.character.name.to_ascii_lowercase()),
+    );
+    let added = add_missing(hub, market, catalog, &keep, taken, now, seed);
+    // Viewers see removed and added bots even when an addition failed.
+    hub.refresh_views();
+    added.map(|()| hub.bots.len())
+}
+
+/// The part of `resize` that creates the bots of `keep` that are missing.
+fn add_missing(
+    hub: &mut Hub,
+    market: &Market,
+    catalog: &Catalog,
+    keep: &HashSet<u16>,
+    mut taken: HashSet<String>,
+    now: u64,
+    seed: u64,
+) -> anyhow::Result<()> {
     let mut rng = Rng::new(seed);
     let s = &market.config.settings;
     for (index, spot) in market.config.spots.iter().enumerate() {
         let id = MERCHANT_FIRST + index as u16;
+        // One draw per spot whether or not it is filled, so a spot's bot does
+        // not depend on which other spots are open.
         let seed = rng.next();
+        if !keep.contains(&id) || hub.bots.contains_key(&id) {
+            continue;
+        }
         let mut own = Rng::new(seed);
         // Timers come from their own stream: how many draws a name or a
         // dress needed (it depends on names reserved elsewhere) must not shift
@@ -1119,7 +1217,13 @@ pub(crate) fn spawn(
             .ok_or_else(|| anyhow::anyhow!("no free merchant bot name"))?;
         taken.insert(name.to_ascii_lowercase());
         reserve(&name);
-        let session = bot_session(market, catalog, spot, id, name, &mut own)?;
+        let session = match bot_session(market, catalog, spot, id, name.clone(), &mut own) {
+            Ok(session) => session,
+            Err(error) => {
+                bots::release(&name);
+                return Err(error);
+            }
+        };
         let first = timers.range(s.restock_minutes[0], s.restock_minutes[1]) * 60_000;
         let first_advert = timers.range(60_000, s.advert_minutes[1].max(1) * 60_000);
         hub.bots.insert(
@@ -1136,8 +1240,12 @@ pub(crate) fn spawn(
         );
         stock(hub, market, id);
     }
-    hub.refresh_views();
-    Ok(hub.bots.len())
+    Ok(())
+}
+
+/// Most merchant bots the stall spots allow.
+pub(crate) fn capacity(market: &Market) -> usize {
+    market.config.spots.len()
 }
 
 /// Replaces a bot's stall with a freshly generated one.
@@ -1235,12 +1343,20 @@ pub(crate) fn start(lobby: &Lobby) {
         return;
     };
     let db = lobby.db.lock().unwrap();
+    let wanted = match bots::load_count(&db, bots::Kind::Merchant) {
+        Ok(wanted) => wanted,
+        Err(error) => {
+            tracing::error!(%error, "merchant bot count could not be read");
+            return;
+        }
+    };
     let mut hub = lobby.social.lock().unwrap();
-    match spawn(
+    match resize(
         &mut hub,
         &db,
         market,
         catalog,
+        wanted,
         crate::skills::now_ms(),
         seed_now(),
     ) {
