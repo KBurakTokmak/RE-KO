@@ -962,10 +962,11 @@ def hunt_bots(db, template):
 HUNT_BOTS_051 = ROOT / "data/hunt-bots-051.json"
 
 
-def hunt_bots_looks(db, template):
+def hunt_bot_baseline(path, db):
+    """Adds the shipped rows, then replaces each row that still equals the one `path` shipped."""
     legacy = {}
     counts = {}
-    for rule in json.loads(HUNT_BOTS_051.read_text(encoding="utf-8"))["rules"]:
+    for rule in json.loads(path.read_text(encoding="utf-8"))["rules"]:
         index = counts.get(rule["kind"], 0)
         counts[rule["kind"]] = index + 1
         legacy[HUNT_BOT_BASES[rule["kind"]] + index] = rule
@@ -980,6 +981,10 @@ def hunt_bots_looks(db, template):
         if row and json.loads(row[0]) == old:
             db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
                        (data, rule_id))
+
+
+def hunt_bots_looks(db, template):
+    hunt_bot_baseline(HUNT_BOTS_051, db)
 
 
 # Owner request: merchant bot spots that stood inside or against buildings (or on the far outer
@@ -1038,6 +1043,20 @@ def merchant_bot_spots(db, template):
                        (json.dumps(spot, sort_keys=True), rule_id))
 
 
+# Owner request (tier 3): hunters form server-only parties, priests heal, hunters level slowly,
+# change areas, visit town, log in and out and survive restarts. Creates the runtime table of the
+# hunters (a roster, never part of the world template) and ships the new settings and the heal
+# skill rows: a row that still equals the previously shipped one (data/hunt-bots-053.json) is
+# replaced, edited rows stay. See docs/re/social.md, "Hunting bots".
+HUNT_BOTS_053 = ROOT / "data/hunt-bots-053.json"
+HUNT_ROSTER_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "hunt_bots.sql"
+
+
+def hunt_bots_tier3(db, template):
+    db.execute(HUNT_ROSTER_SQL.read_text(encoding="utf-8"))
+    hunt_bot_baseline(HUNT_BOTS_053, db)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1079,7 +1098,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('050-merchant-bots-110', merchant_bots_110),
               ('051-hunt-bots', hunt_bots),
               ('052-hunt-bots-looks', hunt_bots_looks),
-              ('053-merchant-bot-spots', merchant_bot_spots))
+              ('053-merchant-bot-spots', merchant_bot_spots),
+              ('054-hunt-bots-lives', hunt_bots_tier3))
 
 
 def migrate_content(db, template=None):

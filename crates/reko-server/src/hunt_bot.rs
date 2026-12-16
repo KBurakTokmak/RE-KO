@@ -25,9 +25,8 @@
 //!
 //! The data (areas, routes, looks, gear tiers, skills, settings and names)
 //! lives in `world_reference_rules` rows of table `HUNT_BOT`, shipped by
-//! migrations 051 and 052 from `data/hunt-bots.json`. Level, party, area
-//! change and persistence are not implemented yet: hunters keep the level they
-//! spawned with (hooks: `Brain::next_area`).
+//! migrations 051 to 054 from `data/hunt-bots.json`. Levelling, parties, area
+//! changes and persistence live in the child module `hunt_life.rs`.
 use crate::{
     bots::{self, HUNTER_FIRST, HUNTER_MAX, NameStyles, Rng, nickname, reserve},
     characters::{Character, CreationRules},
@@ -50,6 +49,10 @@ use std::{
     },
     time::Duration,
 };
+
+#[path = "hunt_life.rs"]
+mod life;
+pub(crate) use life::{Closed, Counters, Deps, initialize as initialize_roster};
 
 /// The mirror of a hunter in `Hub::hunters`.
 pub(crate) struct Hunter {
@@ -115,6 +118,163 @@ struct Settings {
     /// Stat points per job (1 warrior, 2 rogue, 3 mage, 4 priest) as percent
     /// of the level's points over strength, stamina, dexterity, intelligence, charisma.
     stat_weights: HashMap<String, [u32; 5]>,
+    /// Share of the hunters that hunt in a server-only party (percent).
+    #[serde(default = "default_party_percent")]
+    party_percent: u32,
+    /// Members of a party (at least two, most five).
+    #[serde(default = "default_party_size")]
+    party_size: [usize; 2],
+    /// How long a party stays together (minutes).
+    #[serde(default = "default_party_minutes")]
+    party_minutes: [u64; 2],
+    /// Largest level gap inside a party.
+    #[serde(default = "default_party_spread")]
+    party_level_spread: u8,
+    /// Distance range of a follower to the leader (metres).
+    #[serde(default = "default_follow")]
+    party_follow_m: [f32; 2],
+    /// A follower farther than this walks to the leader (metres).
+    #[serde(default = "default_leash")]
+    party_leash_m: f32,
+    /// The leader waits for a follower farther than this (metres).
+    #[serde(default = "default_wait")]
+    party_wait_m: f32,
+    /// Hunters of one party allowed on a monster.
+    #[serde(default = "default_party_mob")]
+    party_bots_per_mob: u8,
+    /// A priest heals a party member (or itself) below this health.
+    #[serde(default = "default_heal_below")]
+    heal_below_percent: u32,
+    /// Reach of a heal (metres).
+    #[serde(default = "default_heal_range")]
+    heal_range_m: f32,
+    /// Experience share per hunter level: `[from level, percent of the server's
+    /// reward]`, the last row at or below the level applies.
+    #[serde(default = "default_exp_percent")]
+    exp_percent: Vec<[f32; 2]>,
+    /// Kills an hour a hunter in a zone without players is credited with.
+    #[serde(default = "default_drift_kills")]
+    drift_kills_per_hour: f32,
+    /// Level hunters stop at (they log out and are replaced).
+    #[serde(default = "default_max_level")]
+    max_level: u8,
+    /// Most hunters in one area.
+    #[serde(default = "default_max_per_area")]
+    max_per_area: usize,
+    /// Minutes a hunter stays in an area before looking for another.
+    #[serde(default = "default_area_minutes")]
+    area_minutes: [u64; 2],
+    /// Share of the area changes that go through the town first (percent).
+    #[serde(default = "default_town_percent")]
+    town_visit_percent: u32,
+    /// Minutes of a town visit.
+    #[serde(default = "default_town_minutes")]
+    town_minutes: [u64; 2],
+    /// A hunter above an area's band by more than this has outgrown it.
+    #[serde(default = "default_outgrown")]
+    outgrown_above: u8,
+    /// Minutes of a login session.
+    #[serde(default = "default_session_minutes")]
+    session_minutes: [u64; 2],
+    /// Minutes before a logged-out hunter may log in again.
+    #[serde(default = "default_relogin_minutes")]
+    relogin_minutes: [u64; 2],
+    /// A hunter this high or higher logs out for good after `life_hours`.
+    #[serde(default = "default_retire_level")]
+    retire_level: u8,
+    /// A Moradon hunter of this level or more leaves for its homeland.
+    #[serde(default = "default_moradon_leave_level")]
+    moradon_leave_level: u8,
+    #[serde(default = "default_life_hours")]
+    life_hours: u64,
+    /// Seconds between two saves of the roster.
+    #[serde(default = "default_save_seconds")]
+    save_seconds: u64,
+    /// Longest bench of logged-out hunters kept.
+    #[serde(default = "default_bench")]
+    bench_max: usize,
+}
+
+fn default_party_percent() -> u32 {
+    40
+}
+fn default_party_size() -> [usize; 2] {
+    [2, 5]
+}
+fn default_party_minutes() -> [u64; 2] {
+    [30, 90]
+}
+fn default_party_spread() -> u8 {
+    5
+}
+fn default_follow() -> [f32; 2] {
+    [2.0, 4.0]
+}
+fn default_leash() -> f32 {
+    8.0
+}
+fn default_wait() -> f32 {
+    16.0
+}
+fn default_party_mob() -> u8 {
+    4
+}
+fn default_heal_below() -> u32 {
+    70
+}
+fn default_heal_range() -> f32 {
+    20.0
+}
+fn default_exp_percent() -> Vec<[f32; 2]> {
+    vec![
+        [1.0, 3.0],
+        [20.0, 1.2],
+        [30.0, 0.5],
+        [40.0, 0.25],
+        [50.0, 0.1],
+    ]
+}
+fn default_drift_kills() -> f32 {
+    60.0
+}
+fn default_max_level() -> u8 {
+    60
+}
+fn default_max_per_area() -> usize {
+    10
+}
+fn default_area_minutes() -> [u64; 2] {
+    [15, 60]
+}
+fn default_town_percent() -> u32 {
+    12
+}
+fn default_town_minutes() -> [u64; 2] {
+    [1, 5]
+}
+fn default_outgrown() -> u8 {
+    2
+}
+fn default_session_minutes() -> [u64; 2] {
+    [180, 480]
+}
+fn default_relogin_minutes() -> [u64; 2] {
+    [20, 120]
+}
+fn default_moradon_leave_level() -> u8 {
+    22
+}
+fn default_retire_level() -> u8 {
+    45
+}
+fn default_life_hours() -> u64 {
+    12
+}
+fn default_save_seconds() -> u64 {
+    180
+}
+fn default_bench() -> usize {
+    120
 }
 
 fn default_caster_reach() -> [f32; 2] {
@@ -167,6 +327,9 @@ struct Route {
 /// Path-search nodes all hunters together may expand in one tick; a search
 /// that finds the budget empty waits for a later tick.
 const SEARCH_BUDGET: usize = 20_000;
+/// A search allowed this many nodes is a long one (area changes, walks to town).
+const LONG_SEARCH: usize = 80_000;
+const LONG_QUIET_TICKS: usize = 4;
 
 /// How long a monster no search could reach is left alone (ms).
 const AVOID_MS: u64 = 20_000;
@@ -223,6 +386,9 @@ struct SkillRule {
     #[serde(default)]
     #[allow(dead_code)]
     ranged: bool,
+    /// A friendly heal (priests): used on party members and the priest itself.
+    #[serde(default)]
+    heal: bool,
 }
 
 #[derive(Deserialize)]
@@ -246,6 +412,10 @@ pub(crate) struct Config {
     gear: Vec<Gear>,
     skills: Vec<SkillRule>,
     names: NameStyles,
+    /// Experience to pass each level (index = level; empty without the table).
+    pub(crate) thresholds: Vec<u64>,
+    /// Experience reward of each monster prototype (`iExp`).
+    pub(crate) rewards: HashMap<u16, u32>,
     /// What the skill table says about every skill a rule can resolve to.
     info: HashMap<u32, SkillInfo>,
     /// Walkability of the hunting zones (empty without client files).
@@ -254,6 +424,9 @@ pub(crate) struct Config {
     routes_cache: Mutex<RouteCache>,
     /// Path-search nodes left in this tick (reset by `step`).
     search_budget: AtomicUsize,
+    /// Ticks to wait before another long (area-to-area) search may start, so
+    /// a crowd changing areas does not starve the hunters that fight.
+    long_quiet: AtomicUsize,
     /// Tests: every 4,000-node search fails as if the target were too far.
     #[cfg(test)]
     pub(crate) too_far: std::sync::atomic::AtomicBool,
@@ -271,6 +444,8 @@ struct SkillInfo {
     flies: bool,
     /// Arrows shot at once (the effect stage repeats for each).
     arrows: u8,
+    /// Health a friendly heal restores (0 for an attack).
+    heal: u32,
 }
 
 /// What a hunter does in a fight.
@@ -346,14 +521,18 @@ impl Config {
             gear,
             skills: skill_rules,
             names: names.ok_or_else(|| anyhow::anyhow!("missing names row"))?,
+            thresholds: Vec::new(),
+            rewards: HashMap::new(),
             info: HashMap::new(),
             terrain: Terrain::empty(),
             routes_cache: Mutex::new(HashMap::new()),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
+            long_quiet: AtomicUsize::new(0),
             #[cfg(test)]
             too_far: std::sync::atomic::AtomicBool::new(false),
         };
         config.info = config.check(catalog, creation, spells)?;
+        config.load_experience(db);
         let zones: Vec<u8> = {
             let mut zones: Vec<u8> = config.areas.iter().map(|a| a.zone).collect();
             zones.sort_unstable();
@@ -362,6 +541,52 @@ impl Config {
         };
         config.terrain = Terrain::load(&reko_common::game_dir(), &zones);
         Ok(Some(config))
+    }
+
+    /// Reads the level table and the monsters' experience rewards. A missing
+    /// table only freezes the levels (with a warning).
+    fn load_experience(&mut self, db: &Connection) {
+        let read = |table: &str| -> Vec<(i64, serde_json::Value)> {
+            let Ok(mut query) =
+                db.prepare("SELECT rule_id,data FROM world_reference_rules WHERE table_name=?1")
+            else {
+                return Vec::new();
+            };
+            query
+                .query_map([table], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .filter_map(|(id, data)| Some((id, serde_json::from_str(&data).ok()?)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let number = |value: &serde_json::Value, key: &str| -> Option<u64> {
+            value.get(key)?.as_str()?.trim().parse().ok()
+        };
+        for (level, data) in read("LEVEL_UP") {
+            if let (Ok(level), Some(exp)) = (usize::try_from(level), number(&data, "Exp"))
+                && level < 256
+            {
+                if self.thresholds.len() <= level {
+                    self.thresholds.resize(level + 1, 0);
+                }
+                self.thresholds[level] = exp;
+            }
+        }
+        for (prototype, data) in read("MONSTER_REWARD") {
+            if let (Ok(prototype), Some(exp)) = (u16::try_from(prototype), number(&data, "iExp")) {
+                self.rewards
+                    .insert(prototype, u32::try_from(exp).unwrap_or(u32::MAX));
+            }
+        }
+        let max = usize::from(self.settings.max_level);
+        if (1..max).any(|level| self.thresholds.get(level).copied().unwrap_or(0) == 0) {
+            tracing::warn!("hunters keep their level: the level table is incomplete");
+            self.thresholds.clear();
+        }
     }
 
     fn check(
@@ -416,6 +641,51 @@ impl Config {
                 && s.long_pause_percent <= 100
                 && s.skill_chance_job.values().all(|&v| v <= 100),
             "hunter settings out of range"
+        );
+        anyhow::ensure!(
+            s.party_percent <= 100
+                && s.party_size[0] >= 2
+                && s.party_size[0] <= s.party_size[1]
+                && s.party_size[1] <= 5
+                && s.party_minutes[0] >= 1
+                && s.party_minutes[0] <= s.party_minutes[1]
+                && s.party_level_spread <= 20
+                && s.party_follow_m[0] > 0.0
+                && s.party_follow_m[0] <= s.party_follow_m[1]
+                && s.party_leash_m > s.party_follow_m[1]
+                && s.party_wait_m > s.party_leash_m
+                && s.party_bots_per_mob >= 1,
+            "party settings out of range"
+        );
+        anyhow::ensure!(
+            s.heal_below_percent <= 100
+                && s.heal_range_m > 0.0
+                && s.heal_range_m <= 40.0
+                && s.drift_kills_per_hour >= 0.0
+                && (1..=75).contains(&s.max_level)
+                && s.max_per_area >= 1
+                && s.area_minutes[0] >= 1
+                && s.area_minutes[0] <= s.area_minutes[1]
+                && s.town_visit_percent <= 100
+                && s.town_minutes[0] >= 1
+                && s.town_minutes[0] <= s.town_minutes[1]
+                && s.outgrown_above <= 20
+                && s.session_minutes[0] >= 1
+                && s.session_minutes[0] <= s.session_minutes[1]
+                && s.relogin_minutes[0] <= s.relogin_minutes[1]
+                && s.retire_level <= s.max_level
+                && (2..=s.max_level).contains(&s.moradon_leave_level)
+                && s.life_hours >= 1
+                && s.save_seconds >= 5
+                && s.bench_max <= 1000,
+            "level, area and session settings out of range"
+        );
+        anyhow::ensure!(
+            !s.exp_percent.is_empty()
+                && s.exp_percent[0][0] <= 1.0
+                && s.exp_percent.windows(2).all(|w| w[0][0] < w[1][0])
+                && s.exp_percent.iter().all(|p| p[1] >= 0.0 && p[1] <= 1000.0),
+            "exp_percent must start at level 1, rise in level and stay within 0 to 1000"
         );
         for job in 1..=4 {
             let weights = s
@@ -514,6 +784,41 @@ impl Config {
                         .spells
                         .get(&id)
                         .ok_or_else(|| anyhow::anyhow!("unknown skill {id}"))?;
+                    if rule.heal {
+                        // A friendly, instant, single-target HP heal of a priest class.
+                        let row = spells
+                            .effects
+                            .get(&(3, id))
+                            .ok_or_else(|| anyhow::anyhow!("no effect row for heal {id}"))?;
+                        let amount = crate::combat::integer(row, 3);
+                        anyhow::ensure!(
+                            rule.job == 4
+                                && spell.moral == 2
+                                && spell.types == [3, 0]
+                                && id / 1000 == u32::from(class)
+                                && crate::combat::integer(row, 2) == 1
+                                && amount > 0
+                                && crate::combat::integer(row, 4) == 0
+                                && crate::combat::integer(row, 5) < 2
+                                && spell.use_item == 0
+                                && spell.required_quest == 0
+                                && spell.cooldown_ms <= 6000
+                                && spell.required_points <= rule.level.max(1),
+                            "skill {id} is not a plain single-target priest heal"
+                        );
+                        info.insert(
+                            id,
+                            SkillInfo {
+                                kind: 3,
+                                cast_ms: spell.cast_ms,
+                                cooldown_ms: spell.cooldown_ms,
+                                flies: false,
+                                arrows: 1,
+                                heal: amount as u32,
+                            },
+                        );
+                        continue;
+                    }
                     // Hostile to a single monster, of the class, a plain attack
                     // (arrows are the only item a hunter pretends to use).
                     anyhow::ensure!(
@@ -540,6 +845,7 @@ impl Config {
                             } else {
                                 1
                             },
+                            heal: 0,
                         },
                     );
                 }
@@ -603,11 +909,13 @@ impl Config {
     /// terrain data is answered with the straight leg.
     fn find_path(&self, zone: u8, a: (f32, f32), b: (f32, f32), max_nodes: usize) -> Found {
         let left = self.search_budget.load(Ordering::Relaxed);
-        if left == 0 {
+        if left == 0 || (max_nodes >= LONG_SEARCH && self.long_quiet.load(Ordering::Relaxed) > 0) {
             return Found::Later;
         }
-        // The first search of a tick may use its whole allowance.
-        let limit = if left >= SEARCH_BUDGET {
+        // The first search of a tick may use its whole allowance, and so may a
+        // long one (`long_quiet` spaces those out): cut short after an earlier
+        // search of the same decision, it would start over every tick forever.
+        let limit = if left >= SEARCH_BUDGET || max_nodes >= LONG_SEARCH {
             max_nodes
         } else {
             max_nodes.min(left)
@@ -618,8 +926,16 @@ impl Config {
                 .store(left.saturating_sub(limit), Ordering::Relaxed);
             return Found::Missing;
         }
+        // Two places no walkable way joins need no search (an exhaustive one
+        // would spend the whole allowance to find nothing).
+        if self.terrain.has_zone(zone) && !self.terrain.connected(zone, a, b) {
+            return Found::Missing;
+        }
         let mut spent = 0;
         let result = self.terrain.path_counted(zone, a, b, limit, &mut spent);
+        if max_nodes >= LONG_SEARCH && spent > SEARCH_BUDGET / 4 {
+            self.long_quiet.store(LONG_QUIET_TICKS, Ordering::Relaxed);
+        }
         self.search_budget
             .store(left.saturating_sub(spent), Ordering::Relaxed);
         match result {
@@ -634,6 +950,14 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn trusted_legs(&self, zone: u8, nation: u8) -> usize {
         self.route(zone, nation).map_or(0, |r| r.via.len())
+    }
+
+    /// Whether a long search is put off when earlier ones left one node (tests).
+    #[cfg(test)]
+    pub(crate) fn long_search_waits(&self, zone: u8, a: (f32, f32), b: (f32, f32)) -> bool {
+        self.search_budget.store(1, Ordering::Relaxed);
+        self.long_quiet.store(0, Ordering::Relaxed);
+        matches!(self.find_path(zone, a, b, LONG_SEARCH), Found::Later)
     }
 
     /// Search nodes left in the current tick (tests).
@@ -744,6 +1068,38 @@ enum State {
     Dead {
         until: u64,
     },
+    /// Logged out: no session in the hub, waiting for a new hunter to log in.
+    Away,
+}
+
+/// What a hunter does on the large scale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plan {
+    /// Hunting in its area.
+    Hunt,
+    /// In town: on the way (`None`) or standing there until the time.
+    Visit(Option<u64>),
+    /// The zone is closed (invasion, war): in town until it opens again.
+    Shelter,
+    /// Walking to town to log out.
+    Logout,
+    /// Walking out of Moradon to its homeland.
+    Transfer,
+}
+
+/// A hunter that reached the end of its way out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Done {
+    Logout,
+    Transfer,
+}
+
+/// A heal being cast on a party member (or the priest itself).
+struct HealCast {
+    skill: usize,
+    target: u16,
+    done_at: u64,
+    serial: u16,
 }
 
 /// A skill a hunter carries and when it can be used again.
@@ -818,6 +1174,108 @@ struct Brain {
     /// A monster no way leads to, skipped until the time (ms).
     avoid: Option<(u16, u64)>,
     rng: Rng,
+    name: String,
+    race: u8,
+    spec: String,
+    face: u8,
+    hair: u8,
+    seed: u64,
+    /// First login (ms).
+    born: u64,
+    /// Experience in the current level.
+    xp: u64,
+    /// Fraction of experience earned while nobody watched.
+    xp_frac: f64,
+    plan: Plan,
+    /// Logs out for good (retired) instead of waiting on the bench.
+    retire: bool,
+    done: Option<Done>,
+    /// Time to look for another area (ms).
+    area_until: u64,
+    /// End of the login session (ms).
+    session_end: u64,
+    party: Option<u32>,
+    /// Earliest time a new party may take this hunter (ms).
+    party_cd: u64,
+    /// Where the leader was when a follower planned its walk (decimetres).
+    follow_at: Option<(f32, f32)>,
+    /// Time a leader has waited for stragglers (ms).
+    waited: u64,
+    heals: Vec<Skill>,
+    heal: Option<HealCast>,
+    next_heal: u64,
+    /// Gear tier and plus bracket worn (`gear_key`).
+    gear: u64,
+    /// The roster row differs from the saved one.
+    row_dirty: bool,
+    /// Gained a level since the mirror was refreshed.
+    leveled: bool,
+}
+
+impl Brain {
+    /// An empty slot (no hunter logged in).
+    fn vacant(id: u16) -> Self {
+        Self {
+            id,
+            area: 0,
+            job: 1,
+            role: Role::Melee,
+            nation: 1,
+            level: 1,
+            stats: Stats::default(),
+            hp: 0,
+            max_hp: 0,
+            regen: 0.0,
+            zone: 0,
+            x: 0.0,
+            z: 0.0,
+            y: 0,
+            heading: 0,
+            state: State::Away,
+            path: Vec::new(),
+            seg_from: (0.0, 0.0, 0.0),
+            moving: false,
+            packet_due: false,
+            next_move_packet: 0,
+            next_swing: 0,
+            next_skill: 0,
+            skills: Vec::new(),
+            cast: None,
+            serial: 1,
+            angle: 0.0,
+            stand: 0.0,
+            chase_at: None,
+            dirty: false,
+            respawned: false,
+            was_active: false,
+            avoid: None,
+            rng: Rng::new(u64::from(id)),
+            name: String::new(),
+            race: 0,
+            spec: String::new(),
+            face: 0,
+            hair: 0,
+            seed: 0,
+            born: 0,
+            xp: 0,
+            xp_frac: 0.0,
+            plan: Plan::Hunt,
+            retire: false,
+            done: None,
+            area_until: 0,
+            session_end: 0,
+            party: None,
+            party_cd: 0,
+            follow_at: None,
+            waited: 0,
+            heals: Vec::new(),
+            heal: None,
+            next_heal: 0,
+            gear: 0,
+            row_dirty: false,
+            leveled: false,
+        }
+    }
 }
 
 /// A packet to show to players who see `actor`.
@@ -832,11 +1290,27 @@ pub(crate) struct Squad {
     last: u64,
     /// Ticks stepped: rotates which hunter searches first.
     turn: usize,
+    /// Logged-out hunters waiting to come back.
+    bench: Vec<Identity>,
+    parties: BTreeMap<u32, life::Party>,
+    next_party: u32,
+    next_manage: u64,
+    /// Next save of the roster (ms).
+    next_save: u64,
+    /// Names to remove from the roster table.
+    deleted: Vec<String>,
+    /// Hunters monsters must forget (left a zone or the world).
+    forget: Vec<u16>,
+    /// Lowercase names in use (present, benched or taken by characters).
+    names: HashSet<String>,
+    rng: Rng,
+    counters: life::Counters,
 }
 
 impl Squad {
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.brains.len()
+        self.present()
     }
     /// Ends every wait so the squad acts on the next step.
     #[cfg(test)]
@@ -1083,71 +1557,282 @@ fn dress(
     Ok(())
 }
 
-/// Builds one hunter: the mirror session and its behaviour state.
-#[allow(clippy::too_many_arguments)]
-fn build(
+/// Who a hunter is: everything that survives a restart (the roster row).
+#[derive(Clone, Debug)]
+pub(crate) struct Identity {
+    pub name: String,
+    pub nation: u8,
+    pub race: u8,
+    pub job: u8,
+    pub spec: String,
+    pub face: u8,
+    pub hair: u8,
+    pub level: u8,
+    pub xp: u64,
+    /// Seed of the gear: the same seed and gear tier always give the same look.
+    pub seed: u64,
+    pub zone: u8,
+    /// Name of the hunting area (empty when none).
+    pub area: String,
+    /// Last position in metres.
+    pub x: f32,
+    pub z: f32,
+    /// Earliest time this hunter logs in again (ms), when logged out.
+    pub next_login: u64,
+    /// End of the login session (ms), when logged in.
+    pub session_end: u64,
+    /// First login (ms) for the length of the hunter's life.
+    pub born: u64,
+    /// Saved as logged in (it resumes where it stood).
+    pub resume: bool,
+    /// Differs from the saved row.
+    pub dirty: bool,
+}
+
+/// A pick of the gear tier and plus bracket of a hunter: when it changes the
+/// hunter is dressed again.
+fn gear_key(config: &Config, job: u8, spec: &str, level: u8) -> u64 {
+    let find = |spec: &str| {
+        config
+            .gear
+            .iter()
+            .position(|g| {
+                g.job == job && g.spec == spec && g.level[0] <= level && level <= g.level[1]
+            })
+            .map_or(0xFFFFF, |i| i as u64)
+    };
+    let plain = find("");
+    let special = if spec.is_empty() { 0xFFFFF } else { find(spec) };
+    let bracket = match level {
+        0..=19 => 0,
+        20..=40 => 1,
+        _ => 2,
+    };
+    let stage = u64::from(class_for(1, job, level) % 100);
+    plain << 40 | special << 20 | bracket << 8 | stage
+}
+
+/// Dresses `session` for its level by the gear seed and tier. Returns the
+/// specialisation worn (an archer without a fitting bow becomes an assassin).
+fn dress_seeded(
     config: &Config,
     catalog: &Catalog,
+    session: &mut Session,
+    job: u8,
+    spec: &str,
+    seed: u64,
+) -> anyhow::Result<String> {
+    let level = session.progress.level;
+    let mut spec = spec.to_owned();
+    let mut rng =
+        Rng::new(seed ^ gear_key(config, job, &spec, level).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    if spec == "archer" {
+        let worn = dress(config, catalog, session, 2, "archer", level, &mut rng).is_ok()
+            && (is_bow(catalog, session.equipment[8].id)
+                || is_bow(catalog, session.equipment[6].id));
+        if worn {
+            return Ok(spec);
+        }
+        spec = "assassin".into();
+    }
+    dress(config, catalog, session, job, "", level, &mut rng)?;
+    Ok(spec)
+}
+
+/// Stat points a hunter of `level` has spent.
+fn points_for(level: u8) -> u32 {
+    10 + 3 * (u32::from(level) - 1) + 2 * u32::from(level.saturating_sub(59))
+}
+
+/// Skills a hunter of this job, specialisation and level carries: the
+/// highest attacks, then (priests) the best heals. The ids follow the class.
+fn carry_skills(
+    config: &Config,
+    job: u8,
+    spec: &str,
+    level: u8,
+    nation: u8,
+    rng: &mut Rng,
+) -> (Vec<Skill>, Vec<Skill>) {
+    let s = &config.settings;
+    let class = class_for(nation, job, level);
+    let pick = |heal: bool| -> Vec<&SkillRule> {
+        let mut rules: Vec<&SkillRule> = config
+            .skills
+            .iter()
+            .filter(|r| {
+                r.job == job
+                    && r.heal == heal
+                    && (r.spec.is_empty() || r.spec == spec)
+                    && u16::from(level) >= r.level
+            })
+            .collect();
+        rules.sort_by_key(|r| std::cmp::Reverse(r.level));
+        rules
+    };
+    let make = |rules: &[&SkillRule]| -> Vec<Skill> {
+        rules
+            .iter()
+            .filter_map(|r| {
+                let id = u32::from(class) * 1000 + r.n;
+                config.info.get(&id).map(|&info| Skill {
+                    id,
+                    info,
+                    ready_at: 0,
+                })
+            })
+            .collect()
+    };
+    let mut attacks = pick(false);
+    let [lo, hi] = s.skills_per_hunter;
+    attacks.truncate(rng.range(u64::from(lo), u64::from(hi)) as usize);
+    let mut heals = pick(true);
+    heals.truncate(2);
+    (make(&attacks), make(&heals))
+}
+
+/// Where a hunter stands when it appears.
+enum Place<'a> {
+    /// Near the town start of its route, away from the spots in `taken`.
+    Town(&'a mut Vec<(f32, f32)>),
+    /// At the saved position when it is walkable, else near the town start.
+    Saved,
+}
+
+/// Rolls a new hunter for an area: look, race, job, level and gear seed.
+#[allow(clippy::too_many_arguments)]
+fn create_identity(
+    config: &Config,
     creation: &CreationRules,
     area_index: usize,
     nation: u8,
-    id: u16,
     name: String,
+    level: Option<u8>,
     now: u64,
-    taken: &mut Vec<(f32, f32)>,
     rng: &mut Rng,
-) -> anyhow::Result<(Session, Brain)> {
+) -> anyhow::Result<Identity> {
     let s = &config.settings;
     let area = &config.areas[area_index];
     let looks: Vec<&Look> = config.looks.iter().filter(|l| l.nation == nation).collect();
     let look =
         weighted_look(&looks, rng).ok_or_else(|| anyhow::anyhow!("no look for nation {nation}"))?;
-    let level = rng.range(u64::from(area.level[0]), u64::from(area.level[1])) as u8;
-    let class = class_for(nation, look.job, level);
-    let base = creation
-        .base_stats(look.race, class)
-        .ok_or_else(|| anyhow::anyhow!("no creation stats for race {} class {class}", look.race))?;
-    let points = 10 + 3 * (u32::from(level) - 1) + 2 * u32::from(level.saturating_sub(59));
-    let weights = s.stat_weights[&look.job.to_string()];
-    let character = Character {
-        slot: 0,
-        name,
-        race: look.race,
-        class,
-        face: rng.range(0, 2) as u8,
-        hair: rng.range(0, 2) as u8,
-        stats: allocate(base, weights, points),
-    };
-    let mut session = Session::with_id(character, id);
-    session.entered = true;
-    session.progress.level = level;
-    // Specialisation: a rogue shoots when a bow fits its level and stats.
+    // A new hunter never starts at the cap (it would retire at once), and a
+    // Moradon one starts below the level at which Moradon is left.
+    let top = if area.zone == 21 {
+        s.moradon_leave_level
+    } else {
+        s.max_level
+    }
+    .saturating_sub(1)
+    .max(1);
+    let level = level.unwrap_or_else(|| {
+        let hi = area.level[1].min(top);
+        let lo = area.level[0].min(hi);
+        rng.range(u64::from(lo), u64::from(hi)) as u8
+    });
+    anyhow::ensure!(
+        creation
+            .base_stats(look.race, class_for(nation, look.job, level))
+            .is_some(),
+        "no creation stats for race {}",
+        look.race
+    );
     let specs: &[&str] = match look.job {
         1 => &[""],
         2 => &["archer", "assassin"],
         3 => &["fire", "ice", "lightning"],
         _ => &["smite", "wrath"],
     };
-    let mut spec = (*rng.pick(specs).unwrap_or(&"")).to_owned();
-    let mut dressed = false;
-    if spec == "archer" {
-        dressed = dress(config, catalog, &mut session, 2, "archer", level, rng).is_ok()
-            && (is_bow(catalog, session.equipment[8].id)
-                || is_bow(catalog, session.equipment[6].id));
-        if !dressed {
-            spec = "assassin".into();
-        }
-    }
-    if !dressed {
-        dress(config, catalog, &mut session, look.job, "", level, rng)?;
-    }
+    let spec = (*rng.pick(specs).unwrap_or(&"")).to_owned();
+    let threshold = config
+        .thresholds
+        .get(usize::from(level))
+        .copied()
+        .unwrap_or(0);
+    let [lo, hi] = s.session_minutes;
+    Ok(Identity {
+        name,
+        nation,
+        race: look.race,
+        job: look.job,
+        spec,
+        face: rng.range(0, 2) as u8,
+        hair: rng.range(0, 2) as u8,
+        level,
+        xp: if threshold > 0 {
+            rng.range(0, threshold * 6 / 10)
+        } else {
+            0
+        },
+        seed: rng.next(),
+        zone: area.zone,
+        area: area.name.clone(),
+        x: area.x,
+        z: area.z,
+        next_login: 0,
+        session_end: now + rng.range(lo, hi) * 60_000,
+        born: now,
+        resume: false,
+        dirty: true,
+    })
+}
+
+/// Builds the mirror session and behaviour state of a hunter from its identity.
+#[allow(clippy::too_many_arguments)]
+fn realize(
+    config: &Config,
+    catalog: &Catalog,
+    creation: &CreationRules,
+    ident: &Identity,
+    area_index: usize,
+    id: u16,
+    place: Place,
+    now: u64,
+    rng: &mut Rng,
+) -> anyhow::Result<(Session, Brain)> {
+    let s = &config.settings;
+    let area = &config.areas[area_index];
+    let (nation, level, job) = (ident.nation, ident.level, ident.job);
+    let class = class_for(nation, job, level);
+    let base = creation.base_stats(ident.race, class).ok_or_else(|| {
+        anyhow::anyhow!("no creation stats for race {} class {class}", ident.race)
+    })?;
+    let weights = s.stat_weights[&job.to_string()];
+    let character = Character {
+        slot: 0,
+        name: ident.name.clone(),
+        race: ident.race,
+        class,
+        face: ident.face,
+        hair: ident.hair,
+        stats: allocate(base, weights, points_for(level)),
+    };
+    let mut session = Session::with_id(character, id);
+    session.entered = true;
+    session.progress.level = level;
+    let spec = dress_seeded(config, catalog, &mut session, job, &ident.spec, ident.seed)?;
     let stats = catalog.calculate(&session.character, &session.progress, &session.equipment)?;
     session.skills.set_limits(stats.hp.max(50), stats.mp);
     session.skills.hp = session.skills.max_hp;
+    session.max_exp = config
+        .thresholds
+        .get(usize::from(level))
+        .map_or(0, |&t| t as u32);
+    session.rewards.experience = ident.xp.min(u64::from(u32::MAX)) as u32;
     let route = config
         .route(area.zone, nation)
         .ok_or_else(|| anyhow::anyhow!("no route for zone {} nation {nation}", area.zone))?;
-    let (mx, mz) = free_spot(config, route, taken, rng);
+    let (mx, mz) = match place {
+        Place::Town(taken) => free_spot(config, route, taken, rng),
+        Place::Saved => {
+            let saved = (ident.x, ident.z);
+            if ident.zone == area.zone && config.terrain.walkable(area.zone, saved.0, saved.1) {
+                saved
+            } else {
+                free_spot(config, route, &mut Vec::new(), rng)
+            }
+        }
+    };
     let (x, z) = (metres(mx), metres(mz));
     let y = config.height_dm(area.zone, x, z);
     session.position = Position {
@@ -1156,34 +1841,14 @@ fn build(
         z: z as u16,
         y,
     };
-    let role = role_of(look.job, &spec);
-    let mut carried: Vec<&SkillRule> = config
-        .skills
-        .iter()
-        .filter(|r| {
-            r.job == look.job
-                && (r.spec.is_empty() || r.spec == spec)
-                && u16::from(level) >= r.level
-        })
-        .collect();
-    carried.sort_by_key(|r| std::cmp::Reverse(r.level));
-    let [lo, hi] = s.skills_per_hunter;
-    carried.truncate(rng.range(u64::from(lo), u64::from(hi)) as usize);
-    let skills = carried
-        .iter()
-        .filter_map(|r| {
-            let id = u32::from(class) * 1000 + r.n;
-            config.info.get(&id).map(|&info| Skill {
-                id,
-                info,
-                ready_at: 0,
-            })
-        })
-        .collect();
+    let role = role_of(job, &spec);
+    let gear = gear_key(config, job, &spec, level);
+    let (skills, heals) = carry_skills(config, job, &spec, level, nation, rng);
+    let [lo, hi] = s.area_minutes;
     let brain = Brain {
         id,
         area: area_index,
-        job: look.job,
+        job,
         role,
         nation,
         level,
@@ -1218,6 +1883,30 @@ fn build(
         was_active: false,
         avoid: None,
         rng: Rng::new(rng.next()),
+        name: ident.name.clone(),
+        race: ident.race,
+        spec,
+        face: ident.face,
+        hair: ident.hair,
+        seed: ident.seed,
+        born: ident.born,
+        xp: ident.xp,
+        xp_frac: 0.0,
+        plan: Plan::Hunt,
+        retire: false,
+        done: None,
+        area_until: now + rng.range(lo, hi) * 60_000,
+        session_end: ident.session_end.max(now + 60_000),
+        party: None,
+        party_cd: 0,
+        follow_at: None,
+        waited: 0,
+        heals,
+        heal: None,
+        next_heal: 0,
+        gear,
+        row_dirty: true,
+        leveled: false,
     };
     Ok((session, brain))
 }
@@ -1252,8 +1941,9 @@ fn free_spot(
     pick
 }
 
-/// Creates the hunters and their mirrors. Existing characters' names are
-/// avoided and reserved.
+/// Creates the hunters and their mirrors: saved hunters first (they keep
+/// their names, levels and gear), new ones for what is missing. Names of
+/// characters are avoided; every hunter name is reserved.
 pub(crate) fn spawn(
     hub: &mut Hub,
     db: &Connection,
@@ -1264,40 +1954,48 @@ pub(crate) fn spawn(
     seed: u64,
 ) -> anyhow::Result<Squad> {
     anyhow::ensure!(hub.hunters.is_empty(), "hunters already spawned");
-    let mut taken: HashSet<String> = db
+    initialize_roster(db)?;
+    let mut names: HashSet<String> = db
         .prepare("SELECT name FROM lobby_characters")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .map(|name| name.to_ascii_lowercase())
         .collect();
-    let mut rng = Rng::new(seed);
-    let mut brains = Vec::new();
-    let mut spots: HashMap<(u8, u8), Vec<(f32, f32)>> = HashMap::new();
-    for (index, area) in config.areas.iter().enumerate() {
-        for nation in [1u8, 2] {
-            for _ in 0..area.hunters[usize::from(nation) - 1] {
-                let id = HUNTER_FIRST + brains.len() as u16;
-                let mut own = Rng::new(rng.next());
-                let name = nickname(&mut own, &config.names, &taken)
-                    .ok_or_else(|| anyhow::anyhow!("no free hunter name"))?;
-                taken.insert(name.to_ascii_lowercase());
-                reserve(&name);
-                let used = spots.entry((area.zone, nation)).or_default();
-                let (session, brain) = build(
-                    config, catalog, creation, index, nation, id, name, now, used, &mut own,
-                )?;
-                hub.hunters.insert(id, Hunter { session });
-                brains.push(brain);
-            }
-        }
+    let (rows, dropped) = life::load_roster(db, config, creation, &names);
+    for row in &rows {
+        names.insert(row.name.to_ascii_lowercase());
+        reserve(&row.name);
     }
-    hub.refresh_views();
-    Ok(Squad {
-        brains,
+    let mut squad = Squad {
+        brains: (0..HUNTER_MAX)
+            .map(|i| Brain::vacant(HUNTER_FIRST + i as u16))
+            .collect(),
         last: now,
         turn: 0,
-    })
+        bench: rows,
+        parties: BTreeMap::new(),
+        next_party: 1,
+        next_manage: now + 5_000,
+        next_save: now + config.settings.save_seconds * 1000,
+        deleted: dropped,
+        forget: Vec::new(),
+        names,
+        rng: Rng::new(seed),
+        counters: Counters::default(),
+    };
+    let deps = Deps {
+        catalog,
+        creation,
+        exp_percent: 100,
+    };
+    for (id, session) in squad.fill(config, &deps, now) {
+        hub.hunters.insert(id, Hunter { session });
+    }
+    squad.counters.logins = 0;
+    squad.form_parties(config, now);
+    hub.refresh_views();
+    Ok(squad)
 }
 
 /// Angle between two headings (radians x 100) in radians.
@@ -1321,6 +2019,8 @@ struct Acts<'a> {
     strikes: &'a mut Vec<BotStrike>,
     /// Hunters whose strike this tick belongs to a skill.
     skill_hits: &'a mut HashSet<u16>,
+    /// Heals that landed: (hunter healed, health restored).
+    heals: &'a mut Vec<(u16, u32)>,
 }
 
 impl Brain {
@@ -1370,9 +2070,27 @@ impl Brain {
         self.dirty = true;
     }
 
-    /// Hook for the next tier: moving to another hunting area as the level grows.
-    #[allow(dead_code)]
-    fn next_area(&mut self) {}
+    /// Turns to a monster: a side and distance of its own, then the swings.
+    fn engage(&mut self, s: &Settings, mob: u16, now: u64) {
+        self.angle = self.rng.range(0, 6283) as f32 / 1000.0;
+        self.stand = match self.role {
+            Role::Melee => 0.0,
+            Role::Archer => self.pick_range(s.archer_reach_m),
+            Role::Caster => self.pick_range(s.caster_reach_m),
+        };
+        self.state = State::Fight { mob };
+        self.next_swing = now + 300;
+        self.chase_at = None;
+        self.waited = 0;
+    }
+
+    /// A resting hunter that is hit stands up and fights. Otherwise the hits
+    /// cancel its recovery and it rests (and its party waits) without end.
+    fn fight_back(&mut self, s: &Settings, mob: u16, now: u64) {
+        if self.hp > 0 && matches!(self.state, State::Rest) {
+            self.engage(s, mob, now);
+        }
+    }
 
     /// A walkable point inside the area, connected to its anchor (metres).
     fn area_point(&mut self, config: &Config, anchor: (f32, f32)) -> (f32, f32) {
@@ -1391,7 +2109,30 @@ impl Brain {
     }
 
     /// Decimetre waypoints from metre waypoints, reversed into a stack.
+    /// A hunter on a blocked cell (or cut off from the good ground around it)
+    /// walks straight to the nearest good point; the plan resumes after.
+    fn rescue(&mut self, config: &Config) -> bool {
+        if !config.terrain.has_zone(self.zone) {
+            return false;
+        }
+        let here = self.at();
+        let Some(p) = config
+            .terrain
+            .nearest(self.zone, here.0, here.1, 20.0, 2000)
+        else {
+            return false;
+        };
+        if config.terrain.connected(self.zone, here, p) {
+            return false;
+        }
+        self.set_path(&[p]);
+        self.state = State::Walk;
+        self.packet_due = true;
+        true
+    }
+
     fn set_legs(&mut self, waypoints: &[Leg]) {
+        self.follow_at = None;
         self.seg_from = (self.x, self.z, f32::from(self.y));
         self.path = waypoints
             .iter()
@@ -1436,21 +2177,49 @@ impl Brain {
             }
             waypoints.extend(cached.iter().copied());
         } else {
-            match config.find_path(self.zone, here, anchor, 80_000) {
-                Found::Path(leg) => waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None))),
-                Found::Missing if config.terrain.has_zone(self.zone) => {
-                    self.pause(config, now, false);
-                    return;
+            // Away from the town: back along the way of the area the hunter
+            // stands in (cached), then out along the way of the new one. A
+            // long search over the whole zone stays the last resort.
+            let near = config.nearest_area(self.zone, self.nation, here);
+            let back = match near {
+                Some(i) if i != self.area => self.legs_back(config, i),
+                None => self.legs_back_near(config),
+                _ => life::Back::No,
+            };
+            match back {
+                life::Back::Legs(legs) => {
+                    waypoints.extend(legs);
+                    waypoints.extend(cached.iter().copied());
                 }
-                Found::Missing => waypoints.push((anchor.0, anchor.1, None)),
-                Found::Later => return later(self),
+                life::Back::Later => return later(self),
+                life::Back::No => {
+                    // Already around the target area, or no area is near.
+                    let limit = if near == Some(self.area) {
+                        12_000
+                    } else {
+                        80_000
+                    };
+                    match config.find_path(self.zone, here, anchor, limit) {
+                        Found::Path(leg) => {
+                            waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None)))
+                        }
+                        Found::Missing if config.terrain.has_zone(self.zone) => {
+                            // No way found: do not search again at once.
+                            self.pause_for(now, 10_000);
+                            return;
+                        }
+                        Found::Missing => waypoints.push((anchor.0, anchor.1, None)),
+                        Found::Later => return later(self),
+                    }
+                }
             }
         }
         let end = self.area_point(config, anchor);
         match config.find_path(self.zone, anchor, end, 20_000) {
             Found::Path(leg) => waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None))),
-            Found::Later => return later(self),
-            Found::Missing => {}
+            // Walking to the anchor is enough. Waiting for a fresh allowance
+            // would repeat the searches above, which may spend it again.
+            Found::Later | Found::Missing => {}
         }
         self.set_legs(&waypoints);
         self.state = State::Walk;
@@ -1603,7 +2372,9 @@ impl Brain {
         self.dirty = true;
         self.moving = false;
         self.cast = None;
+        self.heal = None;
         self.chase_at = None;
+        self.follow_at = None;
         self.path.clear();
         self.state = State::Dead {
             until: now + self.rng.range(lo, hi) * 1000,
@@ -1649,7 +2420,13 @@ impl Brain {
         true
     }
 
-    fn eligible(&self, config: &Config, mob: &MobView, claims: &HashMap<u16, u8>) -> bool {
+    fn eligible(
+        &self,
+        config: &Config,
+        mob: &MobView,
+        claims: &HashMap<u16, u8>,
+        limit: u8,
+    ) -> bool {
         let s = &config.settings;
         let area = &config.areas[self.area];
         mob.zone == self.zone
@@ -1658,7 +2435,7 @@ impl Brain {
             && area.protos.contains(&mob.prototype)
             && mob.level.saturating_add(s.level_below) >= self.level
             && mob.level <= self.level.saturating_add(s.level_above)
-            && claims.get(&mob.id).copied().unwrap_or(0) <= s.max_bots_per_mob
+            && claims.get(&mob.id).copied().unwrap_or(0) <= limit
             && (f32::from(mob.x) - metres(area.x)).hypot(f32::from(mob.z) - metres(area.z))
                 <= metres(area.radius)
             && config
@@ -1672,11 +2449,14 @@ impl Brain {
             State::Dead { until } if now >= until => {
                 self.respawn(config, now);
             }
-            State::Dead { .. } => {}
+            State::Dead { .. } | State::Away => {}
             State::Idle { until } if now >= until => {
                 self.hp = self.max_hp;
                 let area = &config.areas[self.area];
-                if (self.x - metres(area.x)).hypot(self.z - metres(area.z)) > metres(area.radius) {
+                if self.rescue(config) || self.plan_step(config, now) {
+                } else if (self.x - metres(area.x)).hypot(self.z - metres(area.z))
+                    > metres(area.radius)
+                {
                     self.route_path(config, now);
                 } else {
                     self.pause(config, now, false);
@@ -1688,7 +2468,7 @@ impl Brain {
                     f32::from(config.settings.walk_speed) * config.settings.tick_ms as f32 / 1000.0;
                 if self.walk(config, step) {
                     self.hp = self.max_hp;
-                    self.pause(config, now, false);
+                    self.arrive(config, now);
                 }
             }
             State::Fight { .. } | State::Rest => {
@@ -1698,11 +2478,83 @@ impl Brain {
             }
             State::Idle { .. } => {}
         }
+        self.heal = None;
         self.moving = false;
         self.packet_due = false;
     }
 
+    /// Shows a heal cast as it starts and lands. Returns whether the hunter
+    /// stands still for it this tick.
+    fn heal_step(
+        &mut self,
+        config: &Config,
+        info: Option<&life::PartyInfo>,
+        now: u64,
+        acts: &mut Acts,
+    ) -> bool {
+        if self.heal.is_none() {
+            if !self.start_heal(config, info, now) {
+                return false;
+            }
+            if let Some(cast) = &self.heal {
+                let skill = self.heals[cast.skill];
+                acts.out.push(Out {
+                    actor: self.id,
+                    target: Some(cast.target),
+                    packet: skill_packet(1, skill.id, self.id, cast.target, 3, cast.serial),
+                });
+                if let Some(ally) = info
+                    .and_then(|i| i.members.iter().find(|m| m.id == cast.target))
+                    .copied()
+                {
+                    self.face(ally.x, ally.z, acts.out);
+                }
+            }
+            return true;
+        }
+        let Some(cast) = self.heal.as_ref() else {
+            return false;
+        };
+        if now < cast.done_at {
+            return true;
+        }
+        let Some(cast) = self.heal.take() else {
+            return false;
+        };
+        let skill = self.heals[cast.skill];
+        let reach = config.settings.heal_range_m;
+        let alive = cast.target == self.id
+            || info.is_some_and(|i| {
+                i.members.iter().any(|m| {
+                    m.id == cast.target
+                        && m.alive
+                        && m.zone == self.zone
+                        && (m.x - self.x).hypot(m.z - self.z) / 10.0 <= reach
+                })
+            });
+        self.packet_due = true;
+        if !alive || (cast.target == self.id && self.hp == 0) {
+            acts.out.push(Out {
+                actor: self.id,
+                target: Some(cast.target),
+                packet: skill_end_packet(skill.id, self.id, cast.target, -100, cast.serial),
+            });
+            self.next_heal = now + 1_000;
+            return false;
+        }
+        acts.out.push(Out {
+            actor: self.id,
+            target: Some(cast.target),
+            packet: skill_packet(3, skill.id, self.id, cast.target, 3, cast.serial),
+        });
+        acts.heals.push((cast.target, skill.info.heal));
+        self.heals[cast.skill].ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
+        self.next_heal = now + 1_500;
+        true
+    }
+
     /// One tick of a hunter in a zone with a real player.
+    #[allow(clippy::too_many_arguments)]
     fn act(
         &mut self,
         config: &Config,
@@ -1711,11 +2563,15 @@ impl Brain {
         now: u64,
         acts: &mut Acts,
         forgotten: &mut Vec<u16>,
+        info: Option<&life::PartyInfo>,
     ) {
         let s = &config.settings;
         let tick = s.tick_ms as f32 / 1000.0;
         let was_moving = self.moving;
         self.moving = false;
+        if matches!(self.state, State::Away) {
+            return;
+        }
         if let State::Dead { until } = self.state {
             if now >= until {
                 self.respawn(config, now);
@@ -1727,11 +2583,15 @@ impl Brain {
             return;
         }
         let step = f32::from(s.walk_speed) * tick;
+        if self.heal_step(config, info, now, acts) {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
+        }
         match self.state {
             State::Idle { until } => {
                 self.regen_for(s, tick, 0.2);
                 if now >= until {
-                    self.choose(config, view, claims, now);
+                    self.choose(config, view, claims, now, info);
                 }
             }
             State::Rest => {
@@ -1742,14 +2602,62 @@ impl Brain {
             }
             State::Walk => {
                 self.regen_for(s, tick, 0.2);
-                if self.walk(config, step) {
-                    self.pause(config, now, false);
+                if !self.hold_for_party(config, info, now) && self.walk(config, step) {
+                    self.arrive(config, now);
                 }
             }
             State::Fight { mob } => self.fight(config, view, claims, mob, now, step, acts),
-            State::Dead { .. } => {}
+            State::Dead { .. } | State::Away => {}
         }
         self.flush_motion(s, was_moving, now, acts.out);
+    }
+
+    /// A walking party leader waits for members that fall behind; a walking
+    /// follower plans again when its leader moved on. True when it stands.
+    fn hold_for_party(
+        &mut self,
+        config: &Config,
+        info: Option<&life::PartyInfo>,
+        now: u64,
+    ) -> bool {
+        let s = &config.settings;
+        let Some(info) = info else {
+            return false;
+        };
+        if info.leader == self.id {
+            let behind = info.members.iter().any(|m| {
+                m.id != self.id
+                    && m.alive
+                    && m.hunting
+                    && m.zone == self.zone
+                    && !m.resting
+                    && m.fighting.is_none()
+                    && (m.x - self.x).hypot(m.z - self.z) / 10.0 > s.party_wait_m
+            });
+            if !behind {
+                self.waited = 0;
+                return false;
+            }
+            if self.waited < 30_000 {
+                self.waited += s.tick_ms;
+                return true;
+            }
+            return false;
+        }
+        if let (Some(at), Some(leader)) = (self.follow_at, info.leader())
+            && leader.alive
+            && leader.zone == self.zone
+            && (leader.x - at.0).hypot(leader.z - at.1) / 10.0 > s.party_leash_m
+        {
+            let slot = info
+                .members
+                .iter()
+                .position(|m| m.id == self.id)
+                .unwrap_or(0);
+            let leader = *leader;
+            self.follow(config, &leader, slot, info.members.len(), now);
+        }
+        false
     }
 
     /// Move packets: the first of a walk with flag 3, the rest every 1.5 s or at
@@ -2060,38 +2968,88 @@ impl Brain {
         }
     }
 
-    /// Picks the next thing to do after a pause: rest, fight, walk to the area or wander.
+    /// Picks the next thing to do after a pause: follow the plan, rest, fight
+    /// (a party fights what its leader fights), walk to the area or wander.
     fn choose(
         &mut self,
         config: &Config,
         view: &[&MobView],
         claims: &mut HashMap<u16, u8>,
         now: u64,
+        info: Option<&life::PartyInfo>,
     ) {
         let s = &config.settings;
+        if self.rescue(config) {
+            return;
+        }
+        if self.plan_step(config, now) {
+            return;
+        }
         let area = &config.areas[self.area];
         if u32::from(self.hp) * 100 < u32::from(self.max_hp) * s.rest_below_percent {
             self.state = State::Rest;
             return;
         }
-        let far = (self.x - metres(area.x)).hypot(self.z - metres(area.z)) > metres(area.radius);
-        if far {
+        // The party's own: the leader, and the members' slot among them.
+        let slot = info
+            .and_then(|i| i.members.iter().position(|m| m.id == self.id))
+            .unwrap_or(0);
+        let leader = info
+            .filter(|i| i.leader != self.id)
+            .and_then(|i| i.leader().copied())
+            .filter(|l| l.alive && l.zone == self.zone && l.hunting);
+        let mates = info.map_or(1, |i| i.members.len());
+        if let Some(info) = info
+            && info.leader == self.id
+            && self.waited < 25_000
+            && info.members.iter().any(|m| m.alive && m.resting)
+        {
+            // Rest together: the leader holds while a member recovers.
+            self.waited += 1_000;
+            self.pause_for(now, 1_000);
+            return;
+        }
+        let limit = if info.is_some() {
+            s.party_bots_per_mob
+        } else {
+            s.max_bots_per_mob
+        };
+        let here = self.at();
+        if let Some(l) = leader {
+            let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
+            if l.resting {
+                self.pause_for(now, 1_000);
+                return;
+            }
+            if apart > 60.0 {
+                // Far away (back from the town): the way to the area first.
+                self.route_path(config, now);
+                return;
+            }
+        } else if (self.x - metres(area.x)).hypot(self.z - metres(area.z)) > metres(area.radius) {
             self.route_path(config, now);
             return;
         }
-        let here = self.at();
         let avoided = self
             .avoid
             .filter(|(_, until)| now < *until)
             .map(|(id, _)| id);
+        // A follower looks for monsters around its leader, the leader's own first.
+        let anchor = leader.map_or((self.x, self.z), |l| (l.x, l.z));
+        let focus = leader.and_then(|l| l.fighting);
         let mut candidates: Vec<&&MobView> = view
             .iter()
-            .filter(|m| Some(m.id) != avoided && self.eligible(config, m, claims))
+            .filter(|m| Some(m.id) != avoided && self.eligible(config, m, claims, limit))
+            .filter(|m| {
+                leader.is_none()
+                    || (f32::from(m.x) - anchor.0).hypot(f32::from(m.z) - anchor.1) <= 250.0
+            })
             .collect();
         candidates.sort_by(|a, b| {
-            let da = (f32::from(a.x) - self.x).hypot(f32::from(a.z) - self.z);
-            let db = (f32::from(b.x) - self.x).hypot(f32::from(b.z) - self.z);
-            da.total_cmp(&db)
+            let first = |m: &MobView| Some(m.id) != focus;
+            let da = (f32::from(a.x) - anchor.0).hypot(f32::from(a.z) - anchor.1);
+            let db = (f32::from(b.x) - anchor.0).hypot(f32::from(b.z) - anchor.1);
+            first(a).cmp(&first(b)).then(da.total_cmp(&db))
         });
         let best = candidates.into_iter().take(6).find(|m| {
             config.terrain.connected(
@@ -2102,15 +3060,15 @@ impl Brain {
         });
         if let Some(mob) = best {
             *claims.entry(mob.id).or_default() += 1;
-            self.angle = self.rng.range(0, 6283) as f32 / 1000.0;
-            self.stand = match self.role {
-                Role::Melee => 0.0,
-                Role::Archer => self.pick_range(s.archer_reach_m),
-                Role::Caster => self.pick_range(s.caster_reach_m),
-            };
-            self.state = State::Fight { mob: mob.id };
-            self.next_swing = now + 300;
-            self.chase_at = None;
+            self.engage(s, mob.id, now);
+        } else if let Some(l) = leader {
+            let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
+            if apart > s.party_leash_m {
+                self.follow(config, &l, slot, mates, now);
+            } else {
+                // Close enough: stand loose and look again in a moment.
+                self.pause_for(now, 1_500);
+            }
         } else {
             self.wander(config, now);
         }
@@ -2138,17 +3096,23 @@ pub(crate) struct Stepped {
 }
 
 /// One tick. Lock order: `social` (read zones), then `World` calls with no
-/// other lock held, then `social` again to apply and broadcast.
+/// other lock held, then `social` again to apply and broadcast; the roster
+/// save (in `run`) takes `db` alone.
 pub(crate) fn step(
     world: &World,
     social: &Mutex<Hub>,
     config: &Config,
+    deps: &Deps,
     squad: &mut Squad,
     now: u64,
 ) -> Stepped {
     let mut stepped = Stepped::default();
     config.search_budget.store(SEARCH_BUDGET, Ordering::Relaxed);
-    let zones: Vec<u8> = {
+    let quiet = config.long_quiet.load(Ordering::Relaxed);
+    config
+        .long_quiet
+        .store(quiet.saturating_sub(1), Ordering::Relaxed);
+    let (zones, gates) = {
         let hub = social.lock().unwrap();
         let mut zones: Vec<u8> = hub
             .players
@@ -2158,13 +3122,41 @@ pub(crate) fn step(
             .collect();
         zones.sort_unstable();
         zones.dedup();
-        zones
+        (zones, hub.events.gates.clone())
     };
+    let closed = Closed {
+        gates,
+        invaded: [1u8, 2, 21]
+            .into_iter()
+            .filter(|&zone| world.guards_invaded(zone))
+            .collect(),
+    };
+    let seconds = now.saturating_sub(squad.last) as f64 / 1000.0;
     squad.last = now;
+    // Plans, parties, logins and logouts.
+    let (added, removed) = squad.decide(config, deps, &closed, now);
+    if !added.is_empty() || !removed.is_empty() {
+        let mut hub = social.lock().unwrap();
+        for id in removed {
+            hub.remove_hunter(id);
+        }
+        for (id, session) in added {
+            let position = session.position;
+            hub.hunters.insert(id, Hunter { session });
+            hub.place_hunter(id, position, true);
+        }
+    }
+    let forget = std::mem::take(&mut squad.forget);
+    if !forget.is_empty() {
+        world.forget_bots(&forget);
+    }
     let mut active = Vec::new();
     let mut idle = Vec::new();
     let mut left = Vec::new();
     for (index, brain) in squad.brains.iter_mut().enumerate() {
+        if matches!(brain.state, State::Away) {
+            continue;
+        }
         if zones.contains(&brain.zone) {
             // The hub mirror follows drifting hunters, so a zone that gains a
             // player already shows them in place: no re-announce needed.
@@ -2186,6 +3178,9 @@ pub(crate) fn step(
         // land later as a burst.
         world.forget_bots(&left);
     }
+    for &index in &idle {
+        squad.drift_xp(config, deps, index, seconds.min(5.0));
+    }
     if !idle.is_empty() {
         // Keep the mirror in step with the brain so players entering the zone
         // see each hunter where it really is.
@@ -2203,134 +3198,203 @@ pub(crate) fn step(
         }
     }
     stepped.active = active.len();
-    if active.is_empty() {
-        return stepped;
-    }
-    let view = world.hunt_view(&zones);
-    let observed: Vec<(u16, BotView)> = active
-        .iter()
-        .map(|&i| &squad.brains[i])
-        .filter(|b| b.hp > 0)
-        .map(|b| {
-            (
-                b.id,
-                BotView {
-                    nation: b.nation,
-                    position: b.pos(),
-                    hp: b.hp,
-                    stats: b.stats,
-                },
-            )
-        })
-        .collect();
-    let struck = world.observe_bots(&observed, now);
     let mut out = Vec::new();
     let mut forgotten = Vec::new();
-    let percent = u64::from(config.settings.damage_taken_percent);
-    for (id, hits) in struck {
-        let Some(brain) = squad.brains.get_mut(usize::from(id - HUNTER_FIRST)) else {
-            continue;
-        };
-        if brain.hp == 0 {
-            continue;
-        }
-        // Spells already show through their own effect packet.
-        for hit in hits.iter().filter(|hit| hit.spell.is_none()) {
-            out.push(Out {
-                actor: id,
-                target: Some(hit.npc),
-                packet: attack_packet(u8::from(hit.amount > 0), hit.npc, id),
-            });
-        }
-        let total: u64 = hits.iter().map(|h| u64::from(h.amount)).sum();
-        if total > 0 {
-            brain.hurt((total * percent / 100).max(1) as u32);
-        }
-    }
-    let mut claims: HashMap<u16, u8> = HashMap::new();
-    for brain in &squad.brains {
-        if let State::Fight { mob } = brain.state {
-            *claims.entry(mob).or_default() += 1;
-        }
-    }
-    let mut strikes = Vec::new();
-    let mut skill_hits = HashSet::new();
-    // The first searcher changes every tick, so one hunter cannot always use
-    // the whole path budget before the others.
-    squad.turn = squad.turn.wrapping_add(1);
-    if !active.is_empty() {
-        let shift = squad.turn % active.len();
-        active.rotate_left(shift);
-    }
-    for &index in &active {
-        let brain = &mut squad.brains[index];
-        let zone_view: Vec<&MobView> = view.iter().filter(|m| m.zone == brain.zone).collect();
-        let mut acts = Acts {
-            out: &mut out,
-            strikes: &mut strikes,
-            skill_hits: &mut skill_hits,
-        };
-        brain.act(
-            config,
-            &zone_view,
-            &mut claims,
-            now,
-            &mut acts,
-            &mut forgotten,
-        );
-    }
-    stepped.strikes = strikes.len();
+    let mut kills: Vec<(u16, MobView)> = Vec::new();
+    let mut heals: Vec<(u16, u32)> = Vec::new();
     let mut bars = Vec::new();
-    if !strikes.is_empty() {
-        for outcome in world.bot_strikes(&strikes, now) {
-            let Some(brain) = squad
-                .brains
-                .get_mut(usize::from(outcome.bot - HUNTER_FIRST))
-            else {
+    if !active.is_empty() {
+        let views = squad.party_views();
+        let view = world.hunt_view(&zones);
+        let observed: Vec<(u16, BotView)> = active
+            .iter()
+            .map(|&i| &squad.brains[i])
+            .filter(|b| b.hp > 0)
+            .map(|b| {
+                (
+                    b.id,
+                    BotView {
+                        nation: b.nation,
+                        position: b.pos(),
+                        hp: b.hp,
+                        stats: b.stats,
+                    },
+                )
+            })
+            .collect();
+        let struck = world.observe_bots(&observed, now);
+        let percent = u64::from(config.settings.damage_taken_percent);
+        for (id, hits) in struck {
+            let Some(brain) = squad.brains.get_mut(usize::from(id - HUNTER_FIRST)) else {
                 continue;
             };
-            brain.cast = None;
-            if outcome.refused {
-                if let State::Fight { mob } = brain.state {
-                    release(&mut claims, mob);
-                }
-                brain.pause(config, now, true);
+            if brain.hp == 0 {
                 continue;
             }
-            // A skill shows through its own effect (a killing skill sends no
-            // attack packet either); only a basic swing adds one.
-            if !skill_hits.contains(&outcome.bot) {
-                let result = if outcome.dead {
-                    2
-                } else {
-                    u8::from(outcome.damage > 0)
-                };
+            // Spells already show through their own effect packet.
+            for hit in hits.iter().filter(|hit| hit.spell.is_none()) {
                 out.push(Out {
-                    actor: outcome.bot,
-                    target: Some(outcome.target),
-                    packet: attack_packet(result, outcome.bot, outcome.target),
+                    actor: id,
+                    target: Some(hit.npc),
+                    packet: attack_packet(u8::from(hit.amount > 0), hit.npc, id),
                 });
             }
-            bars.push((outcome.target, outcome.health.0, outcome.health.1));
-            if outcome.dead {
-                if let State::Fight { mob } = brain.state {
-                    release(&mut claims, mob);
+            let total: u64 = hits.iter().map(|h| u64::from(h.amount)).sum();
+            if total > 0 {
+                brain.hurt((total * percent / 100).max(1) as u32);
+                if let Some(hit) = hits.iter().find(|hit| hit.amount > 0) {
+                    brain.fight_back(&config.settings, hit.npc, now);
                 }
-                brain.pause(config, now, true);
             }
         }
-    }
-    for &index in &active {
-        let brain = &mut squad.brains[index];
-        if brain.hp == 0 && !matches!(brain.state, State::Dead { .. }) {
-            brain.die(config, now, &mut out, &mut forgotten);
+        let mut claims: HashMap<u16, u8> = HashMap::new();
+        for brain in &squad.brains {
+            if let State::Fight { mob } = brain.state {
+                *claims.entry(mob).or_default() += 1;
+            }
+        }
+        let mut strikes = Vec::new();
+        let mut skill_hits = HashSet::new();
+        // The first searcher changes every tick, so one hunter cannot always use
+        // the whole path budget before the others.
+        squad.turn = squad.turn.wrapping_add(1);
+        let shift = squad.turn % active.len();
+        active.rotate_left(shift);
+        for &index in &active {
+            let info = squad.brains[index]
+                .party
+                .and_then(|p| views.get(&p))
+                .cloned();
+            let brain = &mut squad.brains[index];
+            let zone_view: Vec<&MobView> = view.iter().filter(|m| m.zone == brain.zone).collect();
+            let mut acts = Acts {
+                out: &mut out,
+                strikes: &mut strikes,
+                skill_hits: &mut skill_hits,
+                heals: &mut heals,
+            };
+            brain.act(
+                config,
+                &zone_view,
+                &mut claims,
+                now,
+                &mut acts,
+                &mut forgotten,
+                info.as_ref(),
+            );
+        }
+        stepped.strikes = strikes.len();
+        if !strikes.is_empty() {
+            for outcome in world.bot_strikes(&strikes, now) {
+                let Some(brain) = squad
+                    .brains
+                    .get_mut(usize::from(outcome.bot - HUNTER_FIRST))
+                else {
+                    continue;
+                };
+                brain.cast = None;
+                if outcome.refused {
+                    if let State::Fight { mob } = brain.state {
+                        release(&mut claims, mob);
+                    }
+                    brain.pause(config, now, true);
+                    continue;
+                }
+                // A skill shows through its own effect (a killing skill sends no
+                // attack packet either); only a basic swing adds one.
+                if !skill_hits.contains(&outcome.bot) {
+                    let result = if outcome.dead {
+                        2
+                    } else {
+                        u8::from(outcome.damage > 0)
+                    };
+                    out.push(Out {
+                        actor: outcome.bot,
+                        target: Some(outcome.target),
+                        packet: attack_packet(result, outcome.bot, outcome.target),
+                    });
+                }
+                bars.push((outcome.target, outcome.health.0, outcome.health.1));
+                if outcome.dead {
+                    if let Some(mob) = view.iter().find(|m| m.id == outcome.target) {
+                        kills.push((outcome.bot, mob.clone()));
+                    }
+                    if let State::Fight { mob } = brain.state {
+                        release(&mut claims, mob);
+                    }
+                    brain.pause(config, now, true);
+                }
+            }
+        }
+        for &index in &active {
+            let brain = &mut squad.brains[index];
+            if brain.hp == 0 && !matches!(brain.state, State::Dead { .. }) {
+                brain.die(config, now, &mut out, &mut forgotten);
+            }
+        }
+        stepped.deaths = forgotten.len();
+        if !forgotten.is_empty() {
+            world.forget_bots(&forgotten);
         }
     }
-    stepped.deaths = forgotten.len();
-    if !forgotten.is_empty() {
-        world.forget_bots(&forgotten);
+    // Heals restore hunters only (never a player); experience for the kills.
+    for (target, amount) in heals {
+        let brain = &mut squad.brains[usize::from(target - HUNTER_FIRST)];
+        if brain.hp > 0 && !matches!(brain.state, State::Dead { .. } | State::Away) {
+            brain.hp = u16::try_from(u32::from(brain.hp) + amount)
+                .unwrap_or(u16::MAX)
+                .min(brain.max_hp);
+            brain.dirty = true;
+            squad.counters.heals += 1;
+        }
+    }
+    for (killer, mob) in &kills {
+        squad.award(config, deps, *killer, mob);
+    }
+    // Levels gained: stats, skills and, with a new tier, gear (no lock held).
+    let leveled: Vec<usize> = (0..squad.brains.len())
+        .filter(|&i| squad.brains[i].leveled)
+        .collect();
+    let mut fresh: Vec<(usize, Session, bool)> = Vec::new();
+    if !leveled.is_empty() {
+        let sessions: Vec<(usize, Session)> = {
+            let hub = social.lock().unwrap();
+            leveled
+                .iter()
+                .filter_map(|&i| {
+                    hub.hunters
+                        .get(&squad.brains[i].id)
+                        .map(|h| (i, h.session.clone()))
+                })
+                .collect()
+        };
+        for (i, mut session) in sessions {
+            let brain = &mut squad.brains[i];
+            brain.leveled = false;
+            match life::relevel(config, deps, brain, &mut session) {
+                Ok(look) => {
+                    session.position = brain.pos();
+                    fresh.push((i, session, look));
+                }
+                Err(error) => tracing::warn!(%error, name = %brain.name, "level up failed"),
+            }
+        }
+        for &i in &leveled {
+            squad.brains[i].leveled = false;
+        }
     }
     let mut hub = social.lock().unwrap();
+    for (i, session, look) in fresh {
+        let id = squad.brains[i].id;
+        let packet = crate::quest_rewards::level_packet(&session);
+        if let Some(hunter) = hub.hunters.get_mut(&id) {
+            hunter.session = session;
+        }
+        if look {
+            hub.reintroduce(id);
+        }
+        hub.broadcast_visual(id, None, None, &packet);
+    }
     for &index in &active {
         let brain = &mut squad.brains[index];
         let position = brain.pos();
@@ -2359,38 +3423,37 @@ pub(crate) fn step(
     stepped
 }
 
+/// Writes the changed roster rows in one transaction (the `db` lock alone).
+fn save(lobby: &Lobby, squad: &mut Squad) {
+    let Some(config) = lobby.hunt_bots.as_ref() else {
+        return;
+    };
+    let (rows, deletes) = squad.take_dirty(config);
+    if rows.is_empty() && deletes.is_empty() {
+        return;
+    }
+    let result = {
+        let db = lobby.db.lock().unwrap();
+        life::save_roster(&db, &rows, &deletes)
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "hunter roster not saved; trying again later");
+        squad.requeue(&rows, deletes);
+    }
+}
+
 /// Spawns the hunters after startup and steps them until the server stops.
 /// Failure only logs: the server runs without hunters.
 pub(crate) async fn run(lobby: Arc<Lobby>) {
-    let (Some(config), Some(catalog), Some(_)) = (
+    let (Some(config), Some(_), Some(_)) = (
         lobby.hunt_bots.as_ref(),
         lobby.combat.as_ref(),
         lobby.monsters.as_ref(),
     ) else {
         return;
     };
-    let mut squad = {
-        let db = lobby.db.lock().unwrap();
-        let mut hub = lobby.social.lock().unwrap();
-        match spawn(
-            &mut hub,
-            &db,
-            config,
-            catalog,
-            &lobby.rules,
-            skills::now_ms(),
-            seed_now(),
-        ) {
-            Ok(squad) => squad,
-            Err(error) => {
-                tracing::error!(%error, "hunting bots could not start");
-                return;
-            }
-        }
-    };
-    tracing::info!(count = squad.len(), "hunting bots standing");
     // Town to area paths are computed once, off the async workers, before the
-    // first tick.
+    // roster starts (spawn plans routes with the db and social locks held).
     let warm = lobby.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(config) = warm.hunt_bots.as_ref() {
@@ -2398,16 +3461,59 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
         }
     })
     .await;
+    let starting = lobby.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        let (Some(config), Some(catalog)) = (starting.hunt_bots.as_ref(), starting.combat.as_ref())
+        else {
+            return None;
+        };
+        let db = starting.db.lock().unwrap();
+        let mut hub = starting.social.lock().unwrap();
+        match spawn(
+            &mut hub,
+            &db,
+            config,
+            catalog,
+            &starting.rules,
+            skills::now_ms(),
+            seed_now(),
+        ) {
+            Ok(squad) => Some(squad),
+            Err(error) => {
+                tracing::error!(%error, "hunting bots could not start");
+                None
+            }
+        }
+    })
+    .await;
+    let Ok(Some(mut squad)) = started else {
+        return;
+    };
+    tracing::info!(count = squad.present(), "hunting bots standing");
     let mut interval = tokio::time::interval(Duration::from_millis(config.settings.tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
         // A tick takes tens of milliseconds of locking and path work: keep it
-        // off the async workers.
+        // off the async workers. The roster save runs there too.
         let tick = lobby.clone();
         let stepping = tokio::task::spawn_blocking(move || {
-            if let (Some(config), Some(world)) = (tick.hunt_bots.as_ref(), tick.monsters.as_ref()) {
-                step(world, &tick.social, config, &mut squad, skills::now_ms());
+            if let (Some(config), Some(world), Some(catalog)) = (
+                tick.hunt_bots.as_ref(),
+                tick.monsters.as_ref(),
+                tick.combat.as_ref(),
+            ) {
+                let deps = Deps {
+                    catalog,
+                    creation: &tick.rules,
+                    exp_percent: tick.rates.lock().unwrap().exp,
+                };
+                let now = skills::now_ms();
+                step(world, &tick.social, config, &deps, &mut squad, now);
+                if now >= squad.next_save {
+                    squad.next_save = now + config.settings.save_seconds * 1000;
+                    save(&tick, &mut squad);
+                }
             }
             squad
         })

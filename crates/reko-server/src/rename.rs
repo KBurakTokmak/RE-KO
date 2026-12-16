@@ -176,6 +176,7 @@ fn change(
     }
     let changed = inventory::consume(&tx, account, slot, SCROLL_OF_IDENTITY, 1)?;
     tx.commit()?;
+    crate::bots::note_character_name(new);
     Ok(changed)
 }
 

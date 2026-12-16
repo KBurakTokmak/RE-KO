@@ -202,6 +202,9 @@ impl Hub {
                             || id == actor
                             || self.players.contains_key(&id) && self.can_see(viewer, id)
                             || id >= 10000 && p.s.visible_entities.contains(&id)
+                            // A hunter is a target of a heal for those who see it.
+                            || self.hunters.contains_key(&id)
+                                && self.visible.get(&viewer).is_some_and(|ids| ids.contains(&id))
                     }))
                 .then_some(viewer)
             })
@@ -713,6 +716,28 @@ impl Hub {
                 self.send(viewer, record);
             }
         }
+    }
+    /// Logs a hunter out: everyone who saw it gets the user-out, and it leaves the hub.
+    pub(crate) fn remove_hunter(&mut self, id: u16) {
+        if !self.hunters.contains_key(&id) {
+            return;
+        }
+        // Far outside every view: the usual diff sends the user-out records.
+        self.place_hunter(
+            id,
+            Position {
+                zone: 0,
+                x: u16::MAX,
+                z: u16::MAX,
+                y: 0,
+            },
+            false,
+        );
+        self.hunters.remove(&id);
+        for seen in self.visible.values_mut() {
+            seen.remove(&id);
+        }
+        self.targets.retain(|_, target| *target != id);
     }
     pub fn user_in(&self, id: u16) -> Vec<u8> {
         let s = self.appearance_of(id);

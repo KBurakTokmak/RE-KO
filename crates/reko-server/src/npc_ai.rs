@@ -750,6 +750,10 @@ impl Brain {
         }
         Ok(())
     }
+    /// Whether the zone is marked invaded.
+    pub fn is_invaded(&self, zone: u8) -> bool {
+        self.invaded.contains(&zone)
+    }
     /// Marks a zone as invaded (or clears it) so its guards and towers attack
     /// enemy-nation players.
     pub fn set_invaded(&mut self, zone: u8, invaded: bool) {

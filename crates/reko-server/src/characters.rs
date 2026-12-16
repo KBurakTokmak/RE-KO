@@ -258,6 +258,7 @@ pub(crate) fn create(
     }
     transaction.execute("INSERT INTO lobby_characters(account,slot,name,race,class,face,hair,stats) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![account, character.slot, character.name, character.race, character.class, character.face, character.hair, character.stats.as_slice()])?;
     transaction.commit()?;
+    crate::bots::note_character_name(&character.name);
     Ok(0)
 }
 

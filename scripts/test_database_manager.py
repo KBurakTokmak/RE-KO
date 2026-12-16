@@ -1174,8 +1174,8 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-3:]],
-                         ["051-hunt-bots", "052-hunt-bots-looks", "053-merchant-bot-spots"])
+        self.assertEqual([r for r, _ in self.shipped[-4:]],
+                         ["051-hunt-bots", "052-hunt-bots-looks", "053-merchant-bot-spots", "054-hunt-bots-lives"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1228,6 +1228,30 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(get(1001), {"kind": "area", "edited": True})
             count = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='HUNT_BOT'").fetchone()[0]
             self.assertEqual(count, len(shipped) + 0)
+
+    def test_lives_migration_creates_the_roster_table_and_keeps_edited_rows(self):
+        legacy = json.loads(manager.HUNT_BOTS_053.read_text(encoding="utf-8"))["rules"]
+        shipped = {i: json.loads(d) for i, d in manager.hunt_bot_rows()}
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT'")
+            db.execute("DROP TABLE IF EXISTS hunt_bots")
+            db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',1,?)", (json.dumps(legacy[0], sort_keys=True),))
+            edited = dict(legacy[1], edited=True)
+            db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',1000,?)", (json.dumps(edited, sort_keys=True),))
+            for _ in range(2):
+                manager.hunt_bots_tier3(db, None)
+            get = lambda i: json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?", (i,)).fetchone()[0])
+            self.assertEqual(get(1), shipped[1])
+            self.assertTrue(get(1)["party_percent"])
+            self.assertEqual(get(1000), edited)
+            self.assertEqual(db.execute("SELECT count(*) FROM hunt_bots").fetchone()[0], 0)
+            heals = [r for r in shipped.values() if r.get("heal")]
+            self.assertTrue(heals and all(r["job"] == 4 for r in heals))
+
+    def test_the_hunter_roster_is_a_runtime_table_outside_the_template(self):
+        self.assertNotIn("hunt_bots", manager.TABLES)
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        self.assertNotIn("hunt_bots", data["tables"])
 
     def test_merchant_spot_migration_moves_only_unedited_spots(self):
         index, old_x, old_z, new_x, new_z = manager.MERCHANT_SPOT_MOVES[0]

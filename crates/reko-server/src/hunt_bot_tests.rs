@@ -381,6 +381,8 @@ fn small(act: u8, tune: impl Fn(&mut Value)) -> Option<Env> {
                 rule["spread_m"] = serde_json::json!(3.0);
             }
             if rule["kind"] == "settings" {
+                // Parties are tested on purpose; the other tests hunt alone.
+                rule["party_percent"] = serde_json::json!(0);
                 tune(rule);
             }
         }
@@ -431,7 +433,19 @@ impl Env {
         .unwrap()
     }
     fn step(&self, squad: &mut Squad, now: u64) -> hunt_bot::Stepped {
-        hunt_bot::step(&self.world, &self.lobby.social, &self.config, squad, now)
+        let deps = hunt_bot::Deps {
+            catalog: self.lobby.combat.as_ref().unwrap(),
+            creation: &self.creation,
+            exp_percent: 100,
+        };
+        hunt_bot::step(
+            &self.world,
+            &self.lobby.social,
+            &self.config,
+            &deps,
+            squad,
+            now,
+        )
     }
     fn queue(&self) -> Vec<Vec<u8>> {
         self.lobby.social.lock().unwrap().take_queue(self.player)
@@ -1062,6 +1076,11 @@ fn timing_probe_250_hunters_for_1200_ticks_against_the_real_world() {
     )
     .unwrap();
     squad.wake();
+    let deps = hunt_bot::Deps {
+        catalog: lobby.combat.as_ref().unwrap(),
+        creation: &creation,
+        exp_percent: 100,
+    };
     let mut session = session;
     for (n, (zone, x, z)) in [(21u8, 3000u16, 2000u16), (1, 5000, 16000), (2, 15000, 4000)]
         .into_iter()
@@ -1085,7 +1104,7 @@ fn timing_probe_250_hunters_for_1200_ticks_against_the_real_world() {
         now += 500;
         world.tick(now);
         let started = std::time::Instant::now();
-        hunt_bot::step(&world, &lobby.social, &config, &mut squad, now);
+        hunt_bot::step(&world, &lobby.social, &config, &deps, &mut squad, now);
         took.push(started.elapsed());
         // A tick that used the whole path budget starves the later hunters.
         run = if config.budget_left() == 0 {
@@ -1120,6 +1139,8 @@ fn fight_packets(watch: bool) -> Option<Vec<Vec<u8>>> {
         rule["skill_chance_percent"] = serde_json::json!(100);
         rule["skill_cooldown_ms"] = serde_json::json!(0);
         rule["skill_chance_job"] = serde_json::json!({"1": 100, "2": 100, "3": 100, "4": 100});
+        // This fight is about attacks: nobody heals.
+        rule["heal_below_percent"] = serde_json::json!(1);
     })?;
     place(&env.world, MONSTER, 150, 20_000);
     let mut rx = env.world.events.subscribe();
@@ -1414,4 +1435,1232 @@ fn only_skills_with_a_flying_effect_or_archery_fly() {
         }
     }
     assert!(seen > 10);
+}
+
+/// Runs the hunters against the real world for SIM_HOURS simulated hours
+/// (500 ms ticks on an accelerated clock) and reports the population.
+#[test]
+#[ignore = "long simulation: run with --ignored --nocapture"]
+fn long_simulated_run_reports_the_population() {
+    let seed: u64 = std::env::var("PROBE_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let hours: f64 = std::env::var("SIM_HOURS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4.0);
+    let players = std::env::var("SIM_PLAYERS").map_or(true, |v| v != "0");
+    let game = reko_common::game_dir();
+    let Some((lobby, session)) = world_service_tests::setup() else {
+        return;
+    };
+    let Ok(save) =
+        Connection::open_with_flags("../../reko.db", rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return;
+    };
+    let world = World::load(&game).unwrap();
+    world.load_population(&save, &game).unwrap();
+    world.load_ai(&save, None).unwrap();
+    let creation = CreationRules::load(&game).unwrap();
+    {
+        let db = lobby.db.lock().unwrap();
+        install(&db, |_| {});
+        // The level table and the monster rewards come from the real save.
+        for table in ["LEVEL_UP", "MONSTER_REWARD"] {
+            let mut q = save
+                .prepare("SELECT rule_id,data FROM world_reference_rules WHERE table_name=?1")
+                .unwrap();
+            let rows: Vec<(i64, String)> = q
+                .query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for (id, data) in rows {
+                db.execute(
+                    "INSERT OR REPLACE INTO world_reference_rules VALUES(?1,?2,?3)",
+                    rusqlite::params![table, id, data],
+                )
+                .unwrap();
+            }
+        }
+    }
+    let config = load(&lobby, &creation).unwrap().unwrap();
+    let start = skills::now_ms();
+    let mut squad = hunt_bot::spawn(
+        &mut lobby.social.lock().unwrap(),
+        &lobby.db.lock().unwrap(),
+        &config,
+        lobby.combat.as_ref().unwrap(),
+        &creation,
+        start,
+        seed,
+    )
+    .unwrap();
+    squad.wake();
+    let deps = hunt_bot::Deps {
+        catalog: lobby.combat.as_ref().unwrap(),
+        creation: &creation,
+        exp_percent: 100,
+    };
+    let mut session = session;
+    if players {
+        for (n, (zone, x, z)) in [(21u8, 3000u16, 2000u16), (1, 5000, 16000), (2, 15000, 4000)]
+            .into_iter()
+            .enumerate()
+        {
+            session.player_id = 9000 + n as u16;
+            session.position = Position { zone, x, z, y: 0 };
+            lobby
+                .social
+                .lock()
+                .unwrap()
+                .synchronize(&format!("probe{n}"), &session);
+        }
+    }
+    config.warm_routes();
+    let ticks = (hours * 7200.0) as u64;
+    let mut now = start;
+    let (mut lowest, mut highest) = (usize::MAX, 0);
+    let mut took = Vec::new();
+    let mut last_seen: std::collections::HashMap<u16, ((f32, f32), u64, u8)> =
+        std::collections::HashMap::new();
+    let mut stuck: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
+    let mut blocked_runs: std::collections::HashMap<u16, u32> = std::collections::HashMap::new();
+    let progress = |level: u8, xp: u64| {
+        let need = config
+            .thresholds
+            .get(usize::from(level))
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        f64::from(level) + xp as f64 / need as f64
+    };
+    let first_progress: std::collections::HashMap<String, f64> = squad
+        .probe()
+        .into_iter()
+        .map(|p| (p.name, progress(p.level, p.xp)))
+        .collect();
+    let first_levels: std::collections::HashMap<String, u8> = squad
+        .probe()
+        .into_iter()
+        .map(|p| (p.name, p.level))
+        .collect();
+    let wall = std::time::Instant::now();
+    for tick in 0..ticks {
+        now += 500;
+        if players {
+            world.tick(now);
+        }
+        let began = std::time::Instant::now();
+        hunt_bot::step(&world, &lobby.social, &config, &deps, &mut squad, now);
+        took.push(began.elapsed());
+        if began.elapsed() > std::time::Duration::from_millis(300) {
+            println!(
+                "slow tick {tick}: {:?} counters {:?}",
+                began.elapsed(),
+                squad.counters()
+            );
+        }
+        if tick % 600 == 599 {
+            // Every five simulated minutes: head count and stuck check.
+            let seen = squad.probe();
+            lowest = lowest.min(seen.len());
+            highest = highest.max(seen.len());
+            for p in &seen {
+                // Without players nobody walks: the check is that no hunter
+                // stays on ground it cannot leave.
+                let blocked = !config.terrain.walkable(p.zone, p.x, p.z);
+                let run = blocked_runs.entry(p.id).or_default();
+                *run = if blocked { *run + 1 } else { 0 };
+                if *run >= 3 {
+                    *stuck.entry(p.id).or_default() += 1;
+                }
+                let entry = last_seen.entry(p.id).or_insert(((p.x, p.z), now, 0));
+                let moved = (entry.0.0 - p.x).hypot(entry.0.1 - p.z) > 1.0;
+                let busy = matches!(p.state, "fight" | "rest" | "dead");
+                if moved || busy || p.plan != "hunt" || entry.2 != p.level {
+                    *entry = ((p.x, p.z), now, p.level);
+                } else if players && now - entry.1 > 15 * 60_000 {
+                    println!("stuck: {p:?} since {} s", (now - entry.1) / 1000);
+                    *stuck.entry(p.id).or_default() += 1;
+                }
+            }
+        }
+        if tick % 3_600 == 3_599 {
+            let seen = squad.probe();
+            let mut zones = std::collections::BTreeMap::new();
+            for p in &seen {
+                *zones.entry((p.zone, p.nation)).or_insert(0) += 1;
+            }
+            println!(
+                "[{:?} wall] after {:.1} h: present {} zones {:?} parties {} partied {} counters {:?}",
+                wall.elapsed(),
+                (tick + 1) as f64 / 7200.0,
+                seen.len(),
+                zones,
+                squad.party_count(),
+                squad.partied(),
+                squad.counters()
+            );
+        }
+    }
+    took.sort();
+    let at = |p: usize| took[(took.len() * p / 100).min(took.len() - 1)];
+    let seen = squad.probe();
+    let mut histogram = std::collections::BTreeMap::new();
+    let mut zones = std::collections::BTreeMap::new();
+    for p in &seen {
+        *histogram.entry(p.level / 10 * 10).or_insert(0) += 1;
+        *zones.entry((p.zone, p.nation)).or_insert(0) += 1;
+    }
+    let gained: i64 = seen
+        .iter()
+        .filter_map(|p| {
+            first_levels
+                .get(&p.name)
+                .map(|&l| i64::from(p.level) - i64::from(l))
+        })
+        .sum();
+    let kept = seen
+        .iter()
+        .filter(|p| first_levels.contains_key(&p.name))
+        .count();
+    println!("seed {seed}, {hours} h, players {players}");
+    let mut by_decade: std::collections::BTreeMap<u8, (f64, usize)> = Default::default();
+    for p in &seen {
+        if let Some(first) = first_progress.get(&p.name) {
+            let start = first_levels[&p.name] / 10 * 10;
+            let entry = by_decade.entry(start).or_default();
+            entry.0 += progress(p.level, p.xp) - first;
+            entry.1 += 1;
+        }
+    }
+    for (decade, (sum, count)) in &by_decade {
+        println!(
+            "levels per hunter-hour for hunters that started at {decade}s: {:.3} ({count} hunters)",
+            sum / *count as f64 / hours
+        );
+    }
+    println!(
+        "present {} (lowest {lowest}, highest {highest}), zones {zones:?}",
+        seen.len()
+    );
+    println!("level histogram (decade: count) {histogram:?}");
+    println!(
+        "levels gained by the {kept} hunters present from the start: {gained} = {:.2} per hunter per hour",
+        gained as f64 / kept.max(1) as f64 / hours
+    );
+    println!(
+        "parties {} with {} hunters; counters {:?}; bench {}",
+        squad.party_count(),
+        squad.partied(),
+        squad.counters(),
+        squad.bench_len()
+    );
+    println!(
+        "ticks: p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",
+        at(50),
+        at(95),
+        at(99),
+        took[took.len() - 1]
+    );
+    println!("stuck hunters (no move for 15+ min while hunting): {stuck:?}");
+    assert!(stuck.is_empty(), "stuck hunters: {stuck:?}");
+    let by_state = seen
+        .iter()
+        .fold(std::collections::BTreeMap::new(), |mut m, p| {
+            *m.entry((p.plan, p.state)).or_insert(0) += 1;
+            m
+        });
+    println!("plan/state {by_state:?}");
+}
+
+// ---- Tier 3: parties, heals, levels, areas, closed zones, the roster -----
+
+fn run(env: &Env, squad: &mut Squad, now: &mut u64, ticks: u32) {
+    for _ in 0..ticks {
+        *now += 500;
+        env.world.tick(*now);
+        env.step(squad, *now);
+    }
+}
+
+fn hub_has_no_hunter_party(env: &Env) {
+    let hub = env.lobby.social.lock().unwrap();
+    for (leader, members) in &hub.parties {
+        assert!(*leader < HUNTER_FIRST || *leader >= HUNTER_FIRST + 250);
+        assert!(
+            members
+                .iter()
+                .all(|m| *m < HUNTER_FIRST || *m >= HUNTER_FIRST + 250)
+        );
+    }
+}
+
+#[test]
+fn hunters_party_up_focus_one_monster_and_dissolve_when_the_time_ends() {
+    let Some(env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(100);
+        r["party_size"] = serde_json::json!([4, 4]);
+        r["max_bots_per_mob"] = serde_json::json!(1);
+        r["party_bots_per_mob"] = serde_json::json!(4);
+        r["hits_to_kill"] = serde_json::json!([400, 400]);
+        r["miss_percent"] = serde_json::json!(0);
+    }) else {
+        return;
+    };
+    place(&env.world, MONSTER, 150, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let mut most = 0;
+    for _ in 0..240 {
+        run(&env, &mut squad, &mut now, 1);
+        most = most.max(squad.fighting_on(MONSTER));
+    }
+    assert_eq!(squad.party_ids().len(), 1, "four hunters make one party");
+    let id = squad.party_ids()[0];
+    let (leader, members) = squad.party_of(id).unwrap();
+    assert_eq!(members.len(), 4);
+    assert!(members.contains(&leader));
+    let probe = squad.probe();
+    assert!(probe.iter().all(|p| p.party == Some(id)));
+    assert!(
+        probe.iter().all(|p| p.zone == 21 && p.nation == 1),
+        "same zone and nation"
+    );
+    assert!(
+        most >= 2,
+        "a party puts more hunters on one monster than the solo limit of one ({most})"
+    );
+    hub_has_no_hunter_party(&env);
+    // The party's time ends: it dissolves and does not re-form at once.
+    squad.expire_party(id);
+    run(&env, &mut squad, &mut now, 30);
+    assert!(squad.party_ids().is_empty());
+    assert!(squad.probe().iter().all(|p| p.party.is_none()));
+}
+
+#[test]
+fn party_members_walk_with_the_leader_and_wait_for_stragglers() {
+    let Some(env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(100);
+        r["party_size"] = serde_json::json!([4, 4]);
+    }) else {
+        return;
+    };
+    // The only monster stands far outside the area: the party wanders.
+    place(&env.world, MONSTER, 5000, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 20);
+    let id = squad.party_ids()[0];
+    let (leader, members) = squad.party_of(id).unwrap();
+    let follower = *members.iter().find(|&&m| m != leader).unwrap();
+    let (_, lx, lz) = squad.position(usize::from(leader - HUNTER_FIRST));
+    // A follower 25 m behind catches up with the leader.
+    squad.teleport(usize::from(follower - HUNTER_FIRST), lx + 250.0, lz);
+    let mut closest = f32::MAX;
+    for _ in 0..160 {
+        run(&env, &mut squad, &mut now, 1);
+        let (_, lx, lz) = squad.position(usize::from(leader - HUNTER_FIRST));
+        let (_, fx, fz) = squad.position(usize::from(follower - HUNTER_FIRST));
+        closest = closest.min((lx - fx).hypot(lz - fz) / 10.0);
+    }
+    assert!(closest < 10.0, "the follower came within {closest} m");
+    // Followers never stack on one point.
+    let points: Vec<(i32, i32)> = squad
+        .probe()
+        .iter()
+        .map(|p| (p.x as i32, p.z as i32))
+        .collect();
+    let distinct: std::collections::HashSet<_> = points.iter().collect();
+    assert!(distinct.len() >= 3, "{points:?}");
+}
+
+#[test]
+fn a_priest_heals_a_party_mate_with_a_staged_cast_and_never_a_player() {
+    let Some(mut env) = shipped(1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let priest = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.job == 4 && p.zone == 21 && p.level >= 10);
+    let Some(priest) = priest else {
+        panic!("the seeded squad has no Moradon priest");
+    };
+    let mate = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.zone == 21 && p.nation == priest.nation && p.id != priest.id)
+        .unwrap();
+    squad.force_party(&[priest.id, mate.id]);
+    // Both stand next to the player; the player is hurt too.
+    let (px, pz) = (f32::from(POST.x), f32::from(POST.z));
+    squad.teleport(usize::from(priest.id - HUNTER_FIRST), px + 60.0, pz);
+    squad.teleport(usize::from(mate.id - HUNTER_FIRST), px + 80.0, pz);
+    let max = squad
+        .probe()
+        .iter()
+        .find(|p| p.id == mate.id)
+        .unwrap()
+        .max_hp;
+    squad.set_hp(mate.id, max / 4);
+    env.move_player(Position { x: POST.x, ..POST });
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.skills.hp = p.s.skills.max_hp / 3;
+    }
+    let player_hp = env
+        .lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get(&env.player)
+        .unwrap()
+        .s
+        .skills
+        .hp;
+    env.queue();
+    let mut now = skills::now_ms();
+    let (mut casts, mut effects, mut at_player) = (0, 0, 0);
+    for _ in 0..120 {
+        run(&env, &mut squad, &mut now, 1);
+        for p in env.queue() {
+            if p[0] == 0x31 && p.len() >= 10 {
+                let caster = u16::from_le_bytes([p[6], p[7]]);
+                let target = u16::from_le_bytes([p[8], p[9]]);
+                if caster == priest.id && target == mate.id {
+                    casts += usize::from(p[1] == 1);
+                    effects += usize::from(p[1] == 3);
+                }
+                at_player += usize::from(target == env.player);
+            }
+        }
+        squad.set_hp(mate.id, squad.hp_of(mate.id));
+    }
+    assert!(casts >= 1, "observers see the cast start");
+    assert!(effects >= 1, "observers see the effect");
+    assert_eq!(at_player, 0, "nothing is ever aimed at a player");
+    assert!(squad.hp_of(mate.id) > max / 4, "the mate recovered");
+    let hub = env.lobby.social.lock().unwrap();
+    assert_eq!(
+        hub.players.get(&env.player).unwrap().s.skills.hp,
+        player_hp,
+        "the player's health never changes"
+    );
+}
+
+#[test]
+fn a_solo_priest_heals_itself_only() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let priest = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.job == 4 && p.zone == 21 && p.level >= 10 && p.party.is_none())
+        .expect("a solo Moradon priest");
+    let (px, pz) = (f32::from(POST.x), f32::from(POST.z));
+    squad.teleport(usize::from(priest.id - HUNTER_FIRST), px + 60.0, pz);
+    squad.set_hp(priest.id, priest.max_hp / 4);
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 60);
+    assert!(squad.hp_of(priest.id) > priest.max_hp / 4);
+}
+
+fn give_levels(env: &mut Env, rows: usize) {
+    env.config.thresholds = vec![1_000; rows];
+}
+
+#[test]
+fn a_level_up_recomputes_the_hunter_and_shows_the_level_packet() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    give_levels(&mut env, 100);
+    let mut squad = env.spawn();
+    squad.wake();
+    let id = squad.probe()[0].id;
+    let before = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+    // Move into the middle of a gear tier first (21 and 22 share one).
+    squad.set_level(id, 21);
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 4);
+    env.queue();
+    let max_before = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap()
+        .max_hp;
+    squad.give_xp(&env.config, id, 1_000.0);
+    assert_eq!(squad.level_of(id), 22);
+    run(&env, &mut squad, &mut now, 2);
+    let packets = env.queue();
+    assert!(
+        packets
+            .iter()
+            .any(|p| p[0] == 0x1b && u16::from_le_bytes([p[1], p[2]]) == id && p[3] == 22),
+        "the level-up packet reaches the viewer"
+    );
+    assert!(
+        !packets.iter().any(|p| p[..2] == [7, 2]),
+        "the same gear tier does not re-announce the look"
+    );
+    let after = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+    assert!(after.max_hp >= max_before, "{before:?} {after:?}");
+    // A new tier (19 to 20) re-announces the hunter.
+    squad.set_level(id, 19);
+    run(&env, &mut squad, &mut now, 3);
+    env.queue();
+    squad.give_xp(&env.config, id, 1_000.0);
+    assert_eq!(squad.level_of(id), 20);
+    run(&env, &mut squad, &mut now, 2);
+    let packets = env.queue();
+    assert!(packets.iter().any(|p| p[..2] == [7, 2]), "out");
+    assert!(packets.iter().any(|p| p[..2] == [7, 1]), "in again");
+    // The cap holds.
+    squad.give_xp(&env.config, id, 1e12);
+    assert_eq!(squad.level_of(id), 60);
+    // Nothing of this touches a player's data.
+    assert!(
+        env.lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM lobby_characters WHERE name LIKE 'Hunter%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .map_or(true, |n| n == 0)
+    );
+}
+
+#[test]
+fn hunters_get_experience_from_kills_and_never_lose_it_on_death() {
+    let Some(mut env) = small(1, |r| {
+        r["hits_to_kill"] = serde_json::json!([2, 2]);
+        r["miss_percent"] = serde_json::json!(0);
+        r["party_percent"] = serde_json::json!(0);
+    }) else {
+        return;
+    };
+    give_levels(&mut env, 100);
+    let proto = env
+        .world
+        .hunt_view(&[21])
+        .iter()
+        .find(|m| m.id == MONSTER)
+        .unwrap()
+        .prototype;
+    env.config.rewards.insert(proto, 500);
+    place(&env.world, MONSTER, 150, 3_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..400 {
+        run(&env, &mut squad, &mut now, 1);
+        if squad
+            .probe()
+            .iter()
+            .any(|p| p.xp > 0 || p.level > squad.probe()[0].level)
+        {
+            break;
+        }
+    }
+    let gained: u64 = squad.probe().iter().map(|p| p.xp).sum();
+    assert!(gained > 0, "a kill pays experience");
+    assert!(
+        env.world.take_experience("#9710").is_empty(),
+        "no player credit"
+    );
+    let xp_before = squad.probe().iter().map(|p| p.xp).sum::<u64>();
+    let victim = squad.probe()[0].id;
+    squad.set_hp(victim, 0);
+    run(&env, &mut squad, &mut now, 4);
+    assert!(squad.probe().iter().map(|p| p.xp).sum::<u64>() >= xp_before);
+}
+
+fn duo(act: u8, tune: impl Fn(&mut Value) + 'static) -> Option<Env> {
+    let (level, prototype) = {
+        let (world, _db) = fixture_act(act)?;
+        let view = world.hunt_view(&[21]);
+        let m = view.iter().find(|m| m.id == MONSTER)?;
+        (m.level, m.prototype)
+    };
+    let mut env = env_with(act, move |rules| {
+        rules.retain(|r| r["kind"] != "area");
+        for (name, shift) in [("Alpha", 150.0), ("Beta", 400.0)] {
+            rules.push(serde_json::json!({
+                "kind": "area", "name": name, "zone": 21, "nation": 1,
+                "x": f32::from(POST.x) / 10.0 + shift / 10.0, "z": f32::from(POST.z) / 10.0,
+                "radius": 25.0, "level": [level, level], "hunters": [2, 0], "protos": [prototype]
+            }));
+        }
+        for rule in rules.iter_mut() {
+            if rule["kind"] == "route" && rule["zone"] == 21 && rule["nation"] == 1 {
+                rule["start"] =
+                    serde_json::json!([f32::from(POST.x + 150) / 10.0, f32::from(POST.z) / 10.0]);
+                rule["spread_m"] = serde_json::json!(3.0);
+            }
+            if rule["kind"] == "settings" {
+                tune(rule);
+            }
+        }
+    })?;
+    env.config.terrain = Terrain::empty();
+    Some(env)
+}
+
+#[test]
+fn a_hunter_changes_area_on_time_and_walks_there() {
+    let Some(env) = duo(1, |r| {
+        r["party_percent"] = serde_json::json!(0);
+        r["town_visit_percent"] = serde_json::json!(0);
+        r["max_per_area"] = serde_json::json!(4);
+    }) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let id = squad.probe()[0].id;
+    let was = squad.area_of(id);
+    squad.expire_area(id);
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 4);
+    assert_ne!(squad.area_of(id), was, "another area was picked");
+    assert!(squad.counters().area_changes >= 1);
+    assert_eq!(
+        squad.probe().into_iter().find(|p| p.id == id).unwrap().plan,
+        "hunt"
+    );
+    let goal = &env.config.areas[squad.area_of(id)];
+    let mut reached = false;
+    for _ in 0..600 {
+        run(&env, &mut squad, &mut now, 1);
+        let p = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+        reached |= (p.x - goal.x).hypot(p.z - goal.z) <= goal.radius + 5.0;
+    }
+    assert!(reached, "the hunter arrived in the new area");
+}
+
+#[test]
+fn a_party_changes_area_together() {
+    let Some(env) = duo(1, |r| {
+        r["party_percent"] = serde_json::json!(100);
+        r["party_size"] = serde_json::json!([2, 2]);
+        r["town_visit_percent"] = serde_json::json!(0);
+        r["max_per_area"] = serde_json::json!(4);
+    }) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 12);
+    let id = squad.party_ids()[0];
+    let (leader, members) = squad.party_of(id).unwrap();
+    let area = squad.area_of(leader);
+    assert!(members.iter().all(|&m| squad.area_of(m) == area));
+    squad.expire_area(leader);
+    run(&env, &mut squad, &mut now, 4);
+    let new = squad.area_of(leader);
+    assert_ne!(new, area);
+    assert!(members.iter().all(|&m| squad.area_of(m) == new));
+}
+
+#[test]
+fn a_session_ends_in_town_and_a_replacement_keeps_the_head_count() {
+    let Some(env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(0);
+    }) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let leaver = squad.probe()[0].id;
+    let name = squad.probe()[0].name.clone();
+    squad.expire_session(leaver);
+    let mut now = skills::now_ms();
+    let mut gone = false;
+    for _ in 0..800 {
+        run(&env, &mut squad, &mut now, 1);
+        gone |= !env
+            .lobby
+            .social
+            .lock()
+            .unwrap()
+            .hunters
+            .contains_key(&leaver)
+            || squad.counters().logouts > 0;
+        if gone && squad.present() == 4 {
+            break;
+        }
+    }
+    assert!(gone, "the hunter logged out");
+    assert_eq!(squad.counters().logouts, 1);
+    assert_eq!(squad.bench_len(), 1, "a returning hunter is kept");
+    assert!(squad.bench_names().contains(&name));
+    assert_eq!(squad.present(), 4, "another hunter took its place");
+    assert_eq!(
+        env.lobby.social.lock().unwrap().hunters.len(),
+        squad.present()
+    );
+    let names: std::collections::HashSet<String> = squad
+        .probe()
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+    assert_eq!(names.len(), squad.present(), "names stay unique");
+}
+
+#[test]
+fn an_out_levelled_moradon_hunter_goes_to_its_homeland_and_moradon_gets_a_new_low_level() {
+    let Some(env) = homeland(1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let moradon: Vec<_> = squad.probe().into_iter().filter(|p| p.zone == 21).collect();
+    let homeland_before = squad.probe().iter().filter(|p| p.zone == 1).count();
+    let id = moradon[0].id;
+    squad.set_level(id, 40);
+    let mut now = skills::now_ms();
+    let mut moved = false;
+    for _ in 0..4000 {
+        run(&env, &mut squad, &mut now, 1);
+        let p = squad.probe();
+        moved |= p.iter().any(|p| p.id == id && p.zone == 1);
+        if moved
+            && squad.counters().transfers >= 1
+            && p.iter().filter(|p| p.zone == 1).count() == homeland_before
+            && p.iter().filter(|p| p.zone == 21).count() == moradon.len()
+        {
+            break;
+        }
+    }
+    assert!(moved, "the hunter reached its homeland");
+    assert!(squad.counters().transfers >= 1);
+    let now_probe = squad.probe();
+    let in_moradon = now_probe.iter().filter(|p| p.zone == 21).count();
+    assert_eq!(in_moradon, moradon.len(), "Moradon got a replacement");
+    assert!(
+        now_probe
+            .iter()
+            .filter(|p| p.zone == 21)
+            .all(|p| p.level < 40)
+    );
+    let homeland = now_probe.iter().filter(|p| p.zone == 1).count();
+    assert_eq!(homeland, homeland_before, "the homeland head count is kept");
+}
+
+/// Moradon with a low band and a homeland area with a high one.
+fn homeland(act: u8) -> Option<Env> {
+    let (level, prototype) = {
+        let (world, _db) = fixture_act(act)?;
+        let view = world.hunt_view(&[21]);
+        let m = view.iter().find(|m| m.id == MONSTER)?;
+        (m.level, m.prototype)
+    };
+    let mut env = env_with(act, move |rules| {
+        rules.retain(|r| r["kind"] != "area");
+        rules.push(serde_json::json!({
+            "kind": "area", "name": "Low", "zone": 21, "nation": 1,
+            "x": f32::from(POST.x + 150) / 10.0, "z": f32::from(POST.z) / 10.0, "radius": 40.0,
+            "level": [level, level], "hunters": [3, 0], "protos": [prototype]
+        }));
+        rules.push(serde_json::json!({
+            "kind": "area", "name": "High", "zone": 1, "nation": 1,
+            "x": 150.0, "z": 150.0, "radius": 40.0,
+            "level": [30, 62], "hunters": [3, 0], "protos": [prototype]
+        }));
+        for rule in rules.iter_mut() {
+            if rule["kind"] == "route" && rule["zone"] == 21 && rule["nation"] == 1 {
+                rule["start"] =
+                    serde_json::json!([f32::from(POST.x + 150) / 10.0, f32::from(POST.z) / 10.0]);
+                rule["spread_m"] = serde_json::json!(3.0);
+                rule["via"] = serde_json::json!([]);
+            }
+            if rule["kind"] == "settings" {
+                rule["party_percent"] = serde_json::json!(0);
+            }
+        }
+    })?;
+    env.config.terrain = Terrain::empty();
+    Some(env)
+}
+
+#[test]
+fn an_invasion_sends_hunters_to_town_and_they_resume_afterwards() {
+    let Some(env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(0);
+    }) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 20);
+    env.world.set_guard_invaded(21, true);
+    run(&env, &mut squad, &mut now, 4);
+    assert!(squad.probe().iter().all(|p| p.plan == "shelter"));
+    run(&env, &mut squad, &mut now, 600);
+    // Arrived at the town start and stands there.
+    let start = (f32::from(POST.x + 150), f32::from(POST.z));
+    for p in squad.probe() {
+        assert!(
+            (p.x * 10.0 - start.0).hypot(p.z * 10.0 - start.1) < 200.0,
+            "{p:?} stands in town"
+        );
+        assert_ne!(p.state, "fight");
+    }
+    env.world.set_guard_invaded(21, false);
+    run(&env, &mut squad, &mut now, 60);
+    assert!(squad.probe().iter().all(|p| p.plan == "hunt"));
+}
+
+#[test]
+fn the_roster_survives_a_restart_and_skips_bad_and_taken_rows() {
+    let Some(mut env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(0);
+    }) else {
+        return;
+    };
+    give_levels(&mut env, 100);
+    let mut squad = env.spawn();
+    let saved = squad.probe();
+    let first = saved[0].clone();
+    squad.set_level(first.id, first.level + 1);
+    squad.give_xp(&env.config, first.id, 123.0);
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 4);
+    let xp_saved = squad.xp_of(first.id);
+    assert!(xp_saved >= 123);
+    let written = squad.persist(&env.lobby.db.lock().unwrap(), &env.config);
+    assert!(written, "the roster was written");
+    let count = |sql: &str| -> i64 {
+        env.lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count("SELECT count(*) FROM hunt_bots"), 4);
+    // A second save with nothing changed writes nothing.
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    // Restart: the same hunters come back with their level and experience.
+    let restart = |env: &Env| {
+        env.lobby.social.lock().unwrap().hunters.clear();
+        env.spawn()
+    };
+    let again = restart(&env);
+    let back = again.probe();
+    let me = back
+        .iter()
+        .find(|p| p.name == first.name)
+        .expect("it is back");
+    assert_eq!(me.level, first.level + 1);
+    assert_eq!(back.len(), 4);
+    assert_eq!(again.xp_of(me.id), xp_saved);
+    // A corrupt row and a name a character took since: both skipped, the
+    // squad is filled with new hunters, and the bad rows are removed.
+    let (bad, taken) = (saved[1].name.clone(), saved[2].name.clone());
+    {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute("UPDATE hunt_bots SET level=70 WHERE name=?1", [&bad])
+            .unwrap();
+        db.execute(
+            "INSERT INTO lobby_characters(account,slot,name,race,class,face,hair,stats)
+             VALUES('test',1,?1,1,101,1,1,x'0102030405')",
+            [&taken],
+        )
+        .unwrap();
+    }
+    let third = restart(&env);
+    let names: Vec<String> = third.probe().into_iter().map(|p| p.name).collect();
+    assert_eq!(names.len(), 4, "the head count is kept");
+    assert!(!names.contains(&bad) && !names.contains(&taken));
+    assert!(names.contains(&first.name));
+    let mut third = third;
+    assert!(third.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    assert_eq!(count("SELECT count(*) FROM hunt_bots WHERE level>60"), 0);
+    // Nothing in the player tables changed.
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM lobby_characters WHERE name=(SELECT name FROM hunt_bots LIMIT 1)"
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_war_lockout_sends_hunters_to_town_and_they_resume_when_it_opens() {
+    let Some(env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(0);
+    }) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 20);
+    let war = |lockout: Vec<u8>| crate::events::WarGate {
+        zone: 61,
+        entry_open: false,
+        loser: None,
+        level_min: 1,
+        level_max: 80,
+        nation_cap: 10,
+        np_kill: 0,
+        np_death: 0,
+        lockout,
+    };
+    env.lobby.social.lock().unwrap().events.gates.war = Some(war(vec![21]));
+    run(&env, &mut squad, &mut now, 4);
+    assert!(squad.probe().iter().all(|p| p.plan == "shelter"));
+    run(&env, &mut squad, &mut now, 300);
+    assert!(squad.probe().iter().all(|p| p.state != "fight"));
+    env.lobby.social.lock().unwrap().events.gates.war = None;
+    run(&env, &mut squad, &mut now, 40);
+    assert!(squad.probe().iter().all(|p| p.plan == "hunt"));
+}
+
+/// A flat Moradon test zone with one blocked square 6 m east of the post;
+/// returns its centre in decimetres.
+fn block_the_post(env: &mut Env) -> (f32, f32) {
+    let (bx, bz) = (f32::from(POST.x) / 10.0 + 60.0, f32::from(POST.z) / 10.0);
+    env.config.terrain = Terrain::flat(21, 257, &[(bx, bz, 6.0)]);
+    (bx * 10.0, bz * 10.0)
+}
+
+#[test]
+fn a_resting_hunter_that_is_hit_fights_back() {
+    let Some(env) = small(5, |rule| {
+        rule["hits_to_kill"] = serde_json::json!([9000, 9000]);
+        rule["damage_taken_percent"] = serde_json::json!(1);
+    }) else {
+        return;
+    };
+    place(&env.world, MONSTER, 150, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let mut resting = std::collections::BTreeSet::new();
+    let mut fought_back = false;
+    for _ in 0..400 {
+        // Held at low health, no hunter can end its rest by recovering.
+        for p in squad.probe() {
+            squad.set_hp(p.id, p.max_hp / 10);
+        }
+        now += 500;
+        env.world.tick(now);
+        env.step(&mut squad, now);
+        for p in squad.probe() {
+            if p.state == "rest" {
+                resting.insert(p.id);
+            } else if p.state == "fight" && resting.contains(&p.id) {
+                fought_back = true;
+            }
+        }
+    }
+    assert!(!resting.is_empty(), "weak hunters rest");
+    assert!(fought_back, "a hit ends the rest with a fight");
+}
+
+#[test]
+fn a_long_search_is_not_cut_short_by_the_searches_before_it() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    if !env.config.terrain.has_zone(1) {
+        return;
+    }
+    let from = env.config.search_origin(1, 1).unwrap();
+    let to = env
+        .config
+        .terrain
+        .nearest(1, from.0 + 60.0, from.1, 60.0, 2000)
+        .unwrap();
+    assert!(!env.config.long_search_waits(1, from, to));
+}
+
+#[test]
+fn a_hunter_on_a_blocked_cell_walks_out_while_players_watch() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    let (bx, bz) = block_the_post(&mut env);
+    place(&env.world, MONSTER, 5000, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    squad.teleport(0, bx, bz);
+    assert!(!env.config.terrain.walkable(21, bx / 10.0, bz / 10.0));
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 80);
+    let (_, x, z) = squad.position(0);
+    assert!(
+        env.config.terrain.walkable(21, x / 10.0, z / 10.0),
+        "still on a blocked cell at {x},{z}"
+    );
+}
+
+#[test]
+fn a_hunter_on_a_blocked_cell_walks_out_while_nobody_watches() {
+    let Some(mut env) = small(5, |_| {}) else {
+        return;
+    };
+    let (bx, bz) = block_the_post(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    squad.teleport(0, bx, bz);
+    env.move_player(Position {
+        zone: 1,
+        x: 4000,
+        z: 16000,
+        y: 0,
+    });
+    let mut now = skills::now_ms();
+    for _ in 0..120 {
+        now += 500;
+        env.world.tick(now);
+        assert_eq!(env.step(&mut squad, now).active, 0);
+    }
+    let (_, x, z) = squad.position(0);
+    assert!(
+        env.config.terrain.walkable(21, x / 10.0, z / 10.0),
+        "still on a blocked cell at {x},{z}"
+    );
+}
+
+#[test]
+fn a_follower_that_died_walks_back_to_its_leader() {
+    let Some(env) = small(1, |r| {
+        r["party_percent"] = serde_json::json!(100);
+        r["party_size"] = serde_json::json!([4, 4]);
+        r["corpse_seconds"] = serde_json::json!([1, 1]);
+    }) else {
+        return;
+    };
+    place(&env.world, MONSTER, 5000, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 20);
+    let id = squad.party_ids()[0];
+    let (leader, members) = squad.party_of(id).unwrap();
+    let follower = *members.iter().find(|&&m| m != leader).unwrap();
+    let slot = usize::from(follower - HUNTER_FIRST);
+    let (_, lx, lz) = squad.position(usize::from(leader - HUNTER_FIRST));
+    // Far behind and following, then killed on the way.
+    squad.teleport(slot, lx + 250.0, lz);
+    run(&env, &mut squad, &mut now, 6);
+    squad.set_hp(follower, 0);
+    run(&env, &mut squad, &mut now, 1);
+    assert!(squad.dead(slot));
+    for _ in 0..20 {
+        run(&env, &mut squad, &mut now, 1);
+        if !squad.dead(slot) {
+            break;
+        }
+    }
+    assert!(!squad.dead(slot), "the follower respawned");
+    let (_, lx, lz) = squad.position(usize::from(leader - HUNTER_FIRST));
+    squad.teleport(slot, lx + 250.0, lz);
+    let mut closest = f32::MAX;
+    for _ in 0..200 {
+        run(&env, &mut squad, &mut now, 1);
+        let (_, lx, lz) = squad.position(usize::from(leader - HUNTER_FIRST));
+        let (_, fx, fz) = squad.position(slot);
+        closest = closest.min((lx - fx).hypot(lz - fz) / 10.0);
+    }
+    assert!(closest < 10.0, "the follower came within {closest} m");
+}
+
+/// A shipped Moradon priest in a party with a hurt mate, both next to the
+/// player; runs until the priest's cast has started and returns the ids.
+fn priest_casting(env: &mut Env, squad: &mut Squad, now: &mut u64) -> (u16, u16) {
+    squad.wake();
+    let priest = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.job == 4 && p.zone == 21 && p.level >= 10)
+        .expect("the seeded squad has a Moradon priest");
+    let mate = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.zone == 21 && p.nation == priest.nation && p.id != priest.id)
+        .unwrap();
+    squad.force_party(&[priest.id, mate.id]);
+    let (px, pz) = (f32::from(POST.x), f32::from(POST.z));
+    squad.teleport(usize::from(priest.id - HUNTER_FIRST), px + 60.0, pz);
+    squad.teleport(usize::from(mate.id - HUNTER_FIRST), px + 80.0, pz);
+    squad.set_hp(mate.id, mate.max_hp / 4);
+    env.move_player(Position { x: POST.x, ..POST });
+    env.queue();
+    for _ in 0..120 {
+        run(env, squad, now, 1);
+        let started = env.queue().iter().any(|p| {
+            p[0] == 0x31
+                && p.len() >= 10
+                && p[1] == 1
+                && u16::from_le_bytes([p[6], p[7]]) == priest.id
+                && u16::from_le_bytes([p[8], p[9]]) == mate.id
+        });
+        if started {
+            return (priest.id, mate.id);
+        }
+        squad.set_hp(mate.id, mate.max_hp / 4);
+    }
+    panic!("the priest never started a cast");
+}
+
+fn heal_effects_after(env: &Env, squad: &mut Squad, now: &mut u64, caster: u16) -> (usize, usize) {
+    let (mut effects, mut cancels) = (0, 0);
+    for _ in 0..40 {
+        run(env, squad, now, 1);
+        for p in env.queue() {
+            if p[0] == 0x31 && p.len() >= 10 && u16::from_le_bytes([p[6], p[7]]) == caster {
+                effects += usize::from(p[1] == 3);
+                cancels += usize::from(p[1] == 4);
+            }
+        }
+    }
+    (effects, cancels)
+}
+
+#[test]
+fn a_priest_that_dies_mid_cast_heals_nobody() {
+    let Some(mut env) = shipped(1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let mut now = skills::now_ms();
+    let (priest, _) = priest_casting(&mut env, &mut squad, &mut now);
+    squad.set_hp(priest, 0);
+    let (effects, _) = heal_effects_after(&env, &mut squad, &mut now, priest);
+    assert_eq!(effects, 0, "a dead priest's heal never lands");
+}
+
+#[test]
+fn a_heal_whose_mate_moved_out_of_range_is_cancelled() {
+    let Some(mut env) = shipped(1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let mut now = skills::now_ms();
+    let (priest, mate) = priest_casting(&mut env, &mut squad, &mut now);
+    let (_, x, z) = squad.position(usize::from(mate - HUNTER_FIRST));
+    squad.teleport(usize::from(mate - HUNTER_FIRST), x + 300.0, z);
+    let (effects, cancels) = heal_effects_after(&env, &mut squad, &mut now, priest);
+    assert_eq!(effects, 0, "no effect from 30 m away");
+    assert!(cancels >= 1, "observers see the cast cancelled");
+}
+
+#[test]
+fn a_failed_save_is_queued_again_and_the_next_one_writes_everything() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    give_levels(&mut env, 100);
+    let mut squad = env.spawn();
+    // The write fails (no table), the rows go back into the queue.
+    assert_eq!(squad.fail_a_save(&env.config), 4);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    let saved: i64 = env
+        .lobby
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM hunt_bots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(saved, 4, "nothing was lost");
+}
+
+#[test]
+fn a_saved_row_with_a_bad_face_or_hair_is_skipped() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    give_levels(&mut env, 100);
+    let mut squad = env.spawn();
+    let names: Vec<String> = squad.probe().into_iter().map(|p| p.name).collect();
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute("UPDATE hunt_bots SET face=9 WHERE name=?1", [&names[0]])
+            .unwrap();
+        db.execute("UPDATE hunt_bots SET hair=9 WHERE name=?1", [&names[1]])
+            .unwrap();
+    }
+    env.lobby.social.lock().unwrap().hunters.clear();
+    let again = env.spawn();
+    let back: Vec<String> = again.probe().into_iter().map(|p| p.name).collect();
+    assert!(!back.contains(&names[0]) && !back.contains(&names[1]));
+    assert!(back.contains(&names[2]) && back.contains(&names[3]));
+}
+
+#[test]
+fn new_hunters_never_start_at_the_level_cap_or_above_the_moradon_leave_level() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    // The shipped settings: level cap 60, Moradon is left at 22.
+    let (top, leave) = (60, 22);
+    for seed in 0..40 {
+        let mut squad = hunt_bot::spawn(
+            &mut env.lobby.social.lock().unwrap(),
+            &env.lobby.db.lock().unwrap(),
+            &env.config,
+            env.lobby.combat.as_ref().unwrap(),
+            &env.creation,
+            skills::now_ms(),
+            seed,
+        )
+        .unwrap();
+        env.lobby.social.lock().unwrap().hunters.clear();
+        squad.wake();
+        for p in squad.probe() {
+            assert!(p.level < top, "{} starts at {}", p.name, p.level);
+            if p.zone == 21 {
+                assert!(p.level < leave, "{} starts at {}", p.name, p.level);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_moradon_hunter_at_the_leave_level_transfers_to_its_homeland() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    give_levels(&mut env, 100);
+    let leave = 22;
+    let mut squad = env.spawn();
+    squad.wake();
+    let id = squad.probe()[0].id;
+    squad.set_level(id, leave);
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 8);
+    let plan = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.id == id)
+        .map_or("away", |p| p.plan);
+    assert!(
+        plan == "transfer" || plan == "away" || squad.counters().transfers > 0,
+        "plan {plan}"
+    );
 }

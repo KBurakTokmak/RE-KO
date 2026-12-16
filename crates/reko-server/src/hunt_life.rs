@@ -1,0 +1,1878 @@
+//! The long life of a hunter (part of `hunt_bot`): the roster table, parties,
+//! heals, experience and levels, area changes, town visits, closed zones,
+//! logins and logouts. Everything here is server-only: parties are never in
+//! `Hub::parties`, nobody is healed or buffed but hunters.
+use super::*;
+use std::collections::BTreeMap;
+
+// ---- Roster table --------------------------------------------------------
+
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(include_str!("hunt_bots.sql"))
+}
+
+fn valid_spec(job: u8, spec: &str) -> bool {
+    match job {
+        1 => spec.is_empty(),
+        2 => matches!(spec, "archer" | "assassin"),
+        3 => matches!(spec, "fire" | "ice" | "lightning"),
+        _ => matches!(spec, "smite" | "wrath"),
+    }
+}
+
+/// Reads the saved hunters. Rows that cannot be used (bad values, a name a
+/// character uses since, a repeated name) are skipped with a warning and
+/// returned as names to delete. A missing table is an empty roster.
+pub(super) fn load_roster(
+    db: &Connection,
+    config: &Config,
+    creation: &CreationRules,
+    taken: &HashSet<String>,
+) -> (Vec<Identity>, Vec<String>) {
+    let Ok(mut query) = db.prepare(
+        "SELECT name,nation,race,job,spec,face,hair,level,xp,seed,zone,area,x,z,online,
+                next_login,session_end,born FROM hunt_bots ORDER BY name",
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let rows = query.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            Identity {
+                name: r.get(0)?,
+                nation: r.get(1)?,
+                race: r.get(2)?,
+                job: r.get(3)?,
+                spec: r.get(4)?,
+                face: r.get(5)?,
+                hair: r.get(6)?,
+                level: r.get(7)?,
+                xp: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                seed: r.get::<_, i64>(9)? as u64,
+                zone: r.get(10)?,
+                area: r.get(11)?,
+                x: r.get(12)?,
+                z: r.get(13)?,
+                next_login: u64::try_from(r.get::<_, i64>(15)?).unwrap_or(0),
+                session_end: u64::try_from(r.get::<_, i64>(16)?).unwrap_or(0),
+                born: u64::try_from(r.get::<_, i64>(17)?).unwrap_or(0),
+                resume: r.get::<_, i64>(14)? != 0,
+                dirty: false,
+            },
+        ))
+    });
+    let (mut good, mut drop) = (Vec::new(), Vec::new());
+    let mut seen = HashSet::new();
+    let Ok(rows) = rows else {
+        return (good, drop);
+    };
+    for row in rows {
+        let Ok((name, ident)) = row else {
+            tracing::warn!("a hunt_bots row could not be read and is skipped");
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let fault = if taken.contains(&lower) {
+            Some("a character uses the name")
+        } else if !seen.insert(lower) {
+            Some("repeated name")
+        } else if !(4..=20).contains(&name.len())
+            || !crate::characters::valid_name_chars(name.as_bytes())
+        {
+            Some("invalid name")
+        } else if !matches!(ident.nation, 1 | 2)
+            || !(1..=4).contains(&ident.job)
+            || !valid_spec(ident.job, &ident.spec)
+            || ident.face > 2
+            || ident.hair > 2
+            || ident.level == 0
+            || ident.level > config.settings.max_level
+            || !ident.x.is_finite()
+            || !ident.z.is_finite()
+            || creation
+                .base_stats(ident.race, class_for(ident.nation, ident.job, ident.level))
+                .is_none()
+            || !config
+                .areas
+                .iter()
+                .any(|a| a.zone == ident.zone && a.hunters[usize::from(ident.nation) - 1] > 0)
+        {
+            Some("invalid values")
+        } else {
+            None
+        };
+        match fault {
+            Some(why) => {
+                tracing::warn!(name = %name, why, "hunt_bots row skipped");
+                drop.push(name);
+            }
+            None => good.push(ident),
+        }
+    }
+    (good, drop)
+}
+
+/// Writes the changed rows and removes the retired ones in one transaction.
+pub(super) fn save_roster(
+    db: &Connection,
+    rows: &[(Identity, bool)],
+    deletes: &[String],
+) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let stamp = i64::try_from(skills::now_ms() / 1000).unwrap_or(0);
+    {
+        let mut upsert = tx.prepare(
+            "INSERT INTO hunt_bots(name,nation,race,class,job,spec,face,hair,level,xp,seed,zone,
+                area,x,z,online,next_login,session_end,born,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+             ON CONFLICT(name) DO UPDATE SET nation=?2,race=?3,class=?4,job=?5,spec=?6,face=?7,
+                hair=?8,level=?9,xp=?10,seed=?11,zone=?12,area=?13,x=?14,z=?15,online=?16,
+                next_login=?17,session_end=?18,born=?19,updated_at=?20",
+        )?;
+        for (i, online) in rows {
+            upsert.execute(rusqlite::params![
+                i.name,
+                i.nation,
+                i.race,
+                class_for(i.nation, i.job, i.level),
+                i.job,
+                i.spec,
+                i.face,
+                i.hair,
+                i.level,
+                i64::try_from(i.xp).unwrap_or(i64::MAX),
+                i.seed as i64,
+                i.zone,
+                i.area,
+                f64::from(i.x),
+                f64::from(i.z),
+                i64::from(*online),
+                i64::try_from(i.next_login).unwrap_or(0),
+                i64::try_from(i.session_end).unwrap_or(0),
+                i64::try_from(i.born).unwrap_or(0),
+                stamp,
+            ])?;
+        }
+        let mut remove = tx.prepare("DELETE FROM hunt_bots WHERE name=?1")?;
+        for name in deletes {
+            remove.execute([name])?;
+        }
+    }
+    tx.commit()
+}
+
+// ---- Party views ---------------------------------------------------------
+
+/// The way back to town (see `Brain::legs_back`).
+pub(super) enum Back {
+    Legs(Vec<Leg>),
+    Later,
+    No,
+}
+
+/// What a hunter knows about a party member at the start of a tick.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ally {
+    pub id: u16,
+    pub zone: u8,
+    pub hp: u16,
+    pub max_hp: u16,
+    /// Position in decimetres.
+    pub x: f32,
+    pub z: f32,
+    pub alive: bool,
+    pub resting: bool,
+    pub fighting: Option<u16>,
+    /// Hunting (not travelling to town or out of the zone).
+    pub hunting: bool,
+}
+
+/// A hunter's party at the start of a tick.
+#[derive(Clone, Debug)]
+pub(super) struct PartyInfo {
+    pub leader: u16,
+    pub members: Vec<Ally>,
+}
+
+impl PartyInfo {
+    pub(super) fn leader(&self) -> Option<&Ally> {
+        self.members.iter().find(|m| m.id == self.leader)
+    }
+}
+
+/// A server-only party (never in `Hub::parties`).
+pub(super) struct Party {
+    pub leader: u16,
+    pub members: Vec<u16>,
+    pub until: u64,
+}
+
+/// What the stepping code needs besides the hunters and the world.
+pub(crate) struct Deps<'a> {
+    pub catalog: &'a Catalog,
+    pub creation: &'a CreationRules,
+    /// The server's experience rate in percent (100 is 1x).
+    pub exp_percent: u32,
+}
+
+/// Counters of what happened (reports and tests).
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Counters {
+    pub logins: usize,
+    pub logouts: usize,
+    pub transfers: usize,
+    pub level_ups: usize,
+    pub area_changes: usize,
+    pub town_visits: usize,
+    pub parties_formed: usize,
+    pub heals: usize,
+}
+
+/// Zones closed to ordinary play right now.
+#[derive(Default, Clone)]
+pub(crate) struct Closed {
+    pub gates: crate::events::Gates,
+    pub invaded: Vec<u8>,
+}
+
+impl Closed {
+    fn applies(&self, zone: u8, nation: u8) -> bool {
+        self.gates.invasion == Some(zone)
+            || self.invaded.contains(&zone)
+            || self.gates.exit(zone, nation, false).is_some()
+    }
+}
+
+// ---- Experience ----------------------------------------------------------
+
+/// The server's low-level penalty (known 1453 behaviour, as for players).
+fn penalty(mob_level: u8, level: u8) -> u64 {
+    match i16::from(mob_level) - i16::from(level) {
+        ..=-14 => 20,
+        -13..=-8 => 50,
+        -7..=-2 => 80,
+        _ => 100,
+    }
+}
+
+impl Config {
+    /// The cached route point nearest to `at` (within 150 m) over every area of
+    /// the zone and nation: (area, index of the leg, distance).
+    pub(super) fn nearest_route_point(
+        &self,
+        zone: u8,
+        nation: u8,
+        at: (f32, f32),
+    ) -> Option<(usize, usize, f32)> {
+        let mut best: Option<(usize, usize, f32)> = None;
+        for (i, area) in self.areas.iter().enumerate() {
+            if area.zone != zone || area.hunters[usize::from(nation) - 1] == 0 {
+                continue;
+            }
+            for (k, &(x, z, _)) in self.route_to_area(i, nation).iter().enumerate() {
+                let d = (x - at.0).hypot(z - at.1);
+                if d <= 150.0 && best.is_none_or(|b| d < b.2) {
+                    best = Some((i, k, d));
+                }
+            }
+        }
+        best
+    }
+
+    /// The area of the zone and nation that `at` lies in (or within 15 m of); the nearest centre wins.
+    pub(super) fn nearest_area(&self, zone: u8, nation: u8, at: (f32, f32)) -> Option<usize> {
+        self.areas
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.zone == zone && a.hunters[usize::from(nation) - 1] > 0)
+            .map(|(i, a)| (i, (a.x - at.0).hypot(a.z - at.1)))
+            .filter(|&(i, d)| d <= self.areas[i].radius + 15.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// Percent of the server's reward a hunter of `level` earns.
+    fn exp_share(&self, level: u8) -> f64 {
+        self.settings
+            .exp_percent
+            .iter()
+            .rev()
+            .find(|row| row[0] <= f32::from(level))
+            .map_or(0.0, |row| f64::from(row[1]) / 100.0)
+    }
+
+    /// Whether the level table is loaded (hunters level up).
+    fn levelling(&self) -> bool {
+        !self.thresholds.is_empty()
+    }
+
+    /// Experience a kill pays one hunter alone.
+    fn kill_xp(&self, deps: &Deps, level: u8, prototype: u16, mob_level: u8) -> f64 {
+        let reward = f64::from(self.rewards.get(&prototype).copied().unwrap_or(0));
+        reward * penalty(mob_level, level) as f64 / 100.0 * f64::from(deps.exp_percent) / 100.0
+            * self.exp_share(level)
+    }
+
+    /// Expected experience an hour for a hunter hunting in an area (drift).
+    fn drift_xp_per_hour(&self, deps: &Deps, area: &Area, level: u8) -> f64 {
+        let rewards: Vec<f64> = area
+            .protos
+            .iter()
+            .filter_map(|p| self.rewards.get(p))
+            .map(|&r| f64::from(r))
+            .collect();
+        if rewards.is_empty() {
+            return 0.0;
+        }
+        let average = rewards.iter().sum::<f64>() / rewards.len() as f64;
+        let mid = (area.level[0] + area.level[1]) / 2;
+        average * penalty(mid, level) as f64 / 100.0 * f64::from(deps.exp_percent) / 100.0
+            * self.exp_share(level)
+            * f64::from(self.settings.drift_kills_per_hour)
+    }
+
+    /// Head count wanted per zone and nation (Karus, El Morad).
+    pub(crate) fn targets(&self) -> BTreeMap<(u8, u8), usize> {
+        let mut out: BTreeMap<(u8, u8), usize> = BTreeMap::new();
+        for area in &self.areas {
+            for nation in [1u8, 2] {
+                *out.entry((area.zone, nation)).or_default() +=
+                    area.hunters[usize::from(nation) - 1];
+            }
+        }
+        out.retain(|_, n| *n > 0);
+        out
+    }
+
+    /// Whether the area suits a hunter of this level.
+    fn suits(&self, area: &Area, level: u8) -> bool {
+        level.saturating_add(2) >= area.level[0]
+            && level <= area.level[1].saturating_add(self.settings.outgrown_above)
+    }
+
+    /// The zone's areas have nothing left for a hunter of this level.
+    fn outgrown(&self, zone: u8, nation: u8, level: u8) -> bool {
+        (zone == 21 && level >= self.settings.moradon_leave_level)
+            || !self.areas.iter().any(|a| {
+                a.zone == zone && a.hunters[usize::from(nation) - 1] > 0 && self.suits(a, level)
+            })
+    }
+}
+
+impl Brain {
+    /// Adds experience; returns whether the level changed.
+    fn gain(&mut self, config: &Config, amount: f64) -> bool {
+        if !config.levelling() || amount <= 0.0 {
+            return false;
+        }
+        self.xp_frac += amount;
+        let whole = self.xp_frac.floor();
+        self.xp_frac -= whole;
+        self.xp = self.xp.saturating_add(whole as u64);
+        self.row_dirty = true;
+        let max = config.settings.max_level;
+        let mut changed = false;
+        loop {
+            let need = config
+                .thresholds
+                .get(usize::from(self.level))
+                .copied()
+                .unwrap_or(0);
+            if need == 0 {
+                break;
+            }
+            if self.level >= max {
+                self.xp = self.xp.min(need.saturating_sub(1));
+                break;
+            }
+            if self.xp < need {
+                break;
+            }
+            self.xp -= need;
+            self.level += 1;
+            changed = true;
+        }
+        if changed {
+            self.leveled = true;
+        }
+        changed
+    }
+}
+
+/// Recomputes a hunter that gained levels: class, stats, HP, skills and, when
+/// a new gear tier or plus bracket opened, its gear. Returns whether others
+/// must see the hunter anew (new class or look).
+pub(super) fn relevel(
+    config: &Config,
+    deps: &Deps,
+    brain: &mut Brain,
+    session: &mut Session,
+) -> anyhow::Result<bool> {
+    let level = brain.level;
+    let class = class_for(brain.nation, brain.job, level);
+    let changed_class = session.character.class != class;
+    let base = deps
+        .creation
+        .base_stats(brain.race, class)
+        .ok_or_else(|| anyhow::anyhow!("no creation stats for class {class}"))?;
+    session.character.class = class;
+    session.character.stats = allocate(
+        base,
+        config.settings.stat_weights[&brain.job.to_string()],
+        points_for(level),
+    );
+    session.progress.level = level;
+    let before: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
+    let key = gear_key(config, brain.job, &brain.spec, level);
+    if key != brain.gear {
+        let mut dressed = session.clone();
+        match dress_seeded(
+            config,
+            deps.catalog,
+            &mut dressed,
+            brain.job,
+            &brain.spec,
+            brain.seed,
+        ) {
+            Ok(spec) => {
+                session.equipment = dressed.equipment;
+                brain.spec = spec;
+                brain.gear = gear_key(config, brain.job, &brain.spec, level);
+            }
+            Err(error) => tracing::warn!(%error, name = %brain.name, "hunter keeps its gear"),
+        }
+    }
+    let after: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
+    let stats =
+        deps.catalog
+            .calculate(&session.character, &session.progress, &session.equipment)?;
+    session.skills.set_limits(stats.hp.max(50), stats.mp);
+    session.skills.hp = session.skills.max_hp;
+    session.max_exp = config
+        .thresholds
+        .get(usize::from(level))
+        .map_or(0, |&t| t as u32);
+    session.rewards.experience = brain.xp.min(u64::from(u32::MAX)) as u32;
+    brain.stats = stats;
+    brain.max_hp = session.skills.max_hp;
+    brain.hp = brain.max_hp;
+    brain.dirty = true;
+    brain.row_dirty = true;
+    let (skills, heals) = carry_skills(
+        config,
+        brain.job,
+        &brain.spec,
+        level,
+        brain.nation,
+        &mut brain.rng,
+    );
+    brain.skills = skills;
+    brain.heals = heals;
+    brain.cast = None;
+    brain.heal = None;
+    Ok(changed_class || before != after)
+}
+
+// ---- The lives of the brains --------------------------------------------
+
+impl Brain {
+    pub(super) fn ally(&self) -> Ally {
+        Ally {
+            id: self.id,
+            zone: self.zone,
+            hp: self.hp,
+            max_hp: self.max_hp,
+            x: self.x,
+            z: self.z,
+            alive: self.hp > 0 && !matches!(self.state, State::Dead { .. } | State::Away),
+            resting: matches!(self.state, State::Rest),
+            fighting: match self.state {
+                State::Fight { mob } => Some(mob),
+                _ => None,
+            },
+            hunting: self.plan == Plan::Hunt,
+        }
+    }
+
+    /// Stops what the hunter does so its plan can change now.
+    pub(super) fn interrupt(&mut self, now: u64) {
+        self.cast = None;
+        self.heal = None;
+        self.path.clear();
+        self.chase_at = None;
+        self.follow_at = None;
+        if !matches!(self.state, State::Dead { .. } | State::Away) {
+            self.state = State::Idle { until: now };
+        }
+    }
+
+    /// The identity to save.
+    pub(super) fn identity(&self, config: &Config) -> Identity {
+        Identity {
+            name: self.name.clone(),
+            nation: self.nation,
+            race: self.race,
+            job: self.job,
+            spec: self.spec.clone(),
+            face: self.face,
+            hair: self.hair,
+            level: self.level,
+            xp: self.xp,
+            seed: self.seed,
+            zone: self.zone,
+            area: config.areas[self.area].name.clone(),
+            x: self.x / 10.0,
+            z: self.z / 10.0,
+            next_login: 0,
+            session_end: self.session_end,
+            born: self.born,
+            resume: true,
+            dirty: false,
+        }
+    }
+
+    /// The way back to the town start along the cached route of `area`: a
+    /// short search inside the area, then the route reversed.
+    pub(super) fn legs_back(&mut self, config: &Config, area_index: usize) -> Back {
+        let area = &config.areas[area_index];
+        let Some(route) = config.route(area.zone, self.nation) else {
+            return Back::No;
+        };
+        let start = config.start_of(route);
+        let here = self.at();
+        let cached = config.route_to_area(area_index, self.nation);
+        if cached.is_empty() && config.terrain.has_zone(area.zone) {
+            return Back::No;
+        }
+        let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
+        let mut legs: Vec<Leg> = Vec::new();
+        // Inside the area first, then the cached way back to the start.
+        let near_anchor = (here.0 - anchor.0).hypot(here.1 - anchor.1) <= 6.0;
+        // Standing on the cached route: walk back from the nearest waypoint.
+        let dist = |&(x, z, _): &Leg| (here.0 - x).hypot(here.1 - z);
+        let on_route = cached
+            .iter()
+            .enumerate()
+            .filter(|&(_, l)| dist(l) <= 6.0)
+            .min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)))
+            .map(|(k, _)| k);
+        if !near_anchor && on_route.is_none() {
+            match config.find_path(self.zone, here, anchor, 6_000) {
+                Found::Path(leg) => legs.extend(leg.into_iter().map(|(x, z)| (x, z, None))),
+                Found::Missing if config.terrain.has_zone(self.zone) => return Back::No,
+                Found::Missing => legs.push((anchor.0, anchor.1, None)),
+                Found::Later => return Back::Later,
+            }
+        }
+        let keep = if near_anchor {
+            cached.len()
+        } else {
+            on_route.map_or(cached.len(), |k| k + 1)
+        };
+        legs.extend(cached[..keep].iter().rev().copied());
+        legs.push((start.0, start.1, None));
+        Back::Legs(legs)
+    }
+
+    /// The way back to the town start for a hunter that is on no area: to the
+    /// nearest point of a cached route, then that route reversed.
+    pub(super) fn legs_back_near(&mut self, config: &Config) -> Back {
+        let Some((area_index, k, _)) =
+            config.nearest_route_point(self.zone, self.nation, self.at())
+        else {
+            return Back::No;
+        };
+        let area = &config.areas[area_index];
+        let Some(route) = config.route(area.zone, self.nation) else {
+            return Back::No;
+        };
+        let start = config.start_of(route);
+        let cached = config.route_to_area(area_index, self.nation);
+        let here = self.at();
+        let mut legs: Vec<Leg> = Vec::new();
+        let (px, pz, _) = cached[k];
+        if (px - here.0).hypot(pz - here.1) > 6.0 {
+            match config.find_path(self.zone, here, (px, pz), 6_000) {
+                Found::Path(leg) => legs.extend(leg.into_iter().map(|(x, z)| (x, z, None))),
+                Found::Missing => return Back::No,
+                Found::Later => return Back::Later,
+            }
+        }
+        legs.extend(cached[..=k].iter().rev().copied());
+        legs.push((start.0, start.1, None));
+        Back::Legs(legs)
+    }
+
+    /// Walks to the town start of the route (through the area's route backwards).
+    /// Returns false when the walk could not be planned yet.
+    pub(super) fn go_town(&mut self, config: &Config, now: u64) -> bool {
+        let area = &config.areas[self.area];
+        let Some(route) = config.route(area.zone, self.nation) else {
+            return false;
+        };
+        let start = config.start_of(route);
+        let here = self.at();
+        if (here.0 - start.0).hypot(here.1 - start.1) <= 12.0 {
+            self.arrive(config, now);
+            return true;
+        }
+        // Back along the way of the area the hunter stands in (it may not have
+        // reached the area it was sent to); far from every area, a search.
+        let from = config
+            .nearest_area(self.zone, self.nation, here)
+            .unwrap_or(self.area);
+        match self.legs_back(config, from) {
+            Back::Legs(legs) => {
+                self.set_legs(&legs);
+                self.state = State::Walk;
+                self.packet_due = true;
+                true
+            }
+            Back::Later => {
+                self.pause_for(now, config.settings.tick_ms);
+                true
+            }
+            Back::No => match self.legs_back_near(config) {
+                Back::Legs(legs) => {
+                    self.set_legs(&legs);
+                    self.state = State::Walk;
+                    self.packet_due = true;
+                    true
+                }
+                Back::Later => {
+                    self.pause_for(now, config.settings.tick_ms);
+                    true
+                }
+                Back::No => match config.find_path(self.zone, here, start, 80_000) {
+                    Found::Path(leg) => {
+                        self.set_path(&leg);
+                        self.state = State::Walk;
+                        self.packet_due = true;
+                        true
+                    }
+                    Found::Later => {
+                        self.pause_for(now, config.settings.tick_ms);
+                        true
+                    }
+                    Found::Missing => {
+                        // No way found: do not search again at once.
+                        self.pause_for(now, 10_000);
+                        true
+                    }
+                },
+            },
+        }
+    }
+
+    /// Walks to the end of Moradon's way out (the last trusted waypoint).
+    pub(super) fn go_exit(&mut self, config: &Config, now: u64) -> bool {
+        let area = &config.areas[self.area];
+        let Some(route) = config.route(area.zone, self.nation) else {
+            return false;
+        };
+        let exit = config.reference_of(route);
+        let here = self.at();
+        if (here.0 - exit.0).hypot(here.1 - exit.1) <= 6.0 {
+            self.arrive(config, now);
+            return true;
+        }
+        match config.find_path(self.zone, here, exit, 80_000) {
+            Found::Path(leg) => {
+                self.set_path(&leg);
+                self.state = State::Walk;
+                self.packet_due = true;
+                true
+            }
+            Found::Missing if !config.terrain.has_zone(self.zone) => {
+                self.set_path(&[exit]);
+                self.state = State::Walk;
+                self.packet_due = true;
+                true
+            }
+            Found::Missing => false,
+            Found::Later => {
+                self.pause_for(now, config.settings.tick_ms);
+                true
+            }
+        }
+    }
+
+    /// A walk planned by a plan ended.
+    pub(super) fn arrive(&mut self, config: &Config, now: u64) {
+        match self.plan {
+            Plan::Hunt => {}
+            Plan::Visit(None) => {
+                let [lo, hi] = config.settings.town_minutes;
+                let until = now + self.rng.range(lo, hi) * 60_000;
+                self.plan = Plan::Visit(Some(until));
+            }
+            Plan::Visit(Some(_)) | Plan::Shelter => {}
+            Plan::Logout => self.done = Some(Done::Logout),
+            Plan::Transfer => self.done = Some(Done::Transfer),
+        }
+        self.pause(config, now, false);
+    }
+
+    /// A decision after a pause for a hunter whose plan is not plain hunting,
+    /// or that follows its leader. Returns true when it decided.
+    pub(super) fn plan_step(&mut self, config: &Config, now: u64) -> bool {
+        match self.plan {
+            Plan::Hunt => false,
+            Plan::Visit(Some(until)) => {
+                if now >= until {
+                    self.plan = Plan::Hunt;
+                    self.row_dirty = true;
+                    return false;
+                }
+                self.pause(config, now, false);
+                true
+            }
+            Plan::Shelter | Plan::Visit(None) | Plan::Logout => {
+                if self.done.is_some() || !self.go_town(config, now) {
+                    self.pause(config, now, false);
+                }
+                true
+            }
+            Plan::Transfer => {
+                if self.done.is_some() || !self.go_exit(config, now) {
+                    self.pause(config, now, false);
+                }
+                true
+            }
+        }
+    }
+
+    /// Walks to a loose spot around the leader.
+    pub(super) fn follow(
+        &mut self,
+        config: &Config,
+        leader: &Ally,
+        slot: usize,
+        count: usize,
+        now: u64,
+    ) {
+        let s = &config.settings;
+        let [lo, hi] = s.party_follow_m;
+        let here = self.at();
+        let leader_at = (leader.x / 10.0, leader.z / 10.0);
+        let radius = lo + (hi - lo) * self.rng.range(0, 1000) as f32 / 1000.0;
+        let base = std::f32::consts::TAU * (slot as f32 + 0.5) / count.max(1) as f32;
+        let mut goal = leader_at;
+        for turn in [0.0f32, 0.5, -0.5, 1.0, -1.0] {
+            let angle = base + turn;
+            let point = (
+                leader_at.0 + angle.cos() * radius,
+                leader_at.1 + angle.sin() * radius,
+            );
+            if config.terrain.walkable(self.zone, point.0, point.1)
+                && config.terrain.connected(self.zone, here, point)
+            {
+                goal = point;
+                break;
+            }
+        }
+        if goal == leader_at && !config.terrain.connected(self.zone, here, goal) {
+            // The leader stands where this hunter cannot walk to (another
+            // region): no search can help, look again later.
+            self.pause_for(now, 4_000);
+            return;
+        }
+        match config.find_path(self.zone, here, goal, 3_000) {
+            Found::Path(leg) => {
+                self.set_path(&leg);
+                self.state = State::Walk;
+                self.follow_at = Some((leader.x, leader.z));
+                self.packet_due = true;
+            }
+            Found::Later => self.pause_for(now, config.settings.tick_ms),
+            Found::Missing => {
+                // No way: stay and look again later.
+                self.pause_for(now, 4_000);
+            }
+        }
+    }
+
+    /// Starts a heal when a member below the threshold is within reach.
+    pub(super) fn start_heal(
+        &mut self,
+        config: &Config,
+        info: Option<&PartyInfo>,
+        now: u64,
+    ) -> bool {
+        let s = &config.settings;
+        if self.heals.is_empty()
+            || self.cast.is_some()
+            || self.heal.is_some()
+            || now < self.next_heal
+            || self.hp == 0
+        {
+            return false;
+        }
+        let me = self.ally();
+        let mut best: Option<(Ally, u32)> = None;
+        let own = [me];
+        let members: &[Ally] = info.map_or(&own[..], |i| &i.members[..]);
+        for m in members {
+            if !m.alive || m.zone != self.zone || m.max_hp == 0 {
+                continue;
+            }
+            let percent = u32::from(m.hp) * 100 / u32::from(m.max_hp);
+            let reach = (m.x - self.x).hypot(m.z - self.z) / 10.0;
+            if percent >= s.heal_below_percent || reach > s.heal_range_m {
+                continue;
+            }
+            if best.is_none_or(|(_, p)| percent < p) {
+                best = Some((*m, percent));
+            }
+        }
+        let Some((target, _)) = best else {
+            return false;
+        };
+        // The heal that restores what is missing without wasting the best one.
+        let missing = u32::from(target.max_hp.saturating_sub(target.hp));
+        let index = self
+            .heals
+            .iter()
+            .position(|h| h.info.heal >= missing && h.ready_at <= now)
+            .or_else(|| (0..self.heals.len()).find(|&i| self.heals[i].ready_at <= now));
+        let Some(index) = index else {
+            return false;
+        };
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.heal = Some(HealCast {
+            skill: index,
+            target: target.id,
+            done_at: now + self.heals[index].info.cast_ms,
+            serial: self.serial,
+        });
+        true
+    }
+}
+
+// ---- Squad: parties, plans, population -----------------------------------
+
+impl Squad {
+    /// Hunters present (logged in).
+    pub(crate) fn present(&self) -> usize {
+        self.brains
+            .iter()
+            .filter(|b| !matches!(b.state, State::Away))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Hunters in a party.
+    #[cfg(test)]
+    pub(crate) fn partied(&self) -> usize {
+        self.brains.iter().filter(|b| b.party.is_some()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn party_count(&self) -> usize {
+        self.parties.len()
+    }
+
+    fn occupancy(&self, config: &Config) -> Vec<usize> {
+        let mut occ = vec![0; config.areas.len()];
+        for b in &self.brains {
+            if !matches!(b.state, State::Away)
+                && matches!(b.plan, Plan::Hunt | Plan::Visit(_) | Plan::Shelter)
+            {
+                occ[b.area] += 1;
+            }
+        }
+        occ
+    }
+
+    /// A different area of the zone that suits every level, has room and a way.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_area(
+        &mut self,
+        config: &Config,
+        zone: u8,
+        nation: u8,
+        levels: (u8, u8),
+        size: usize,
+        exclude: Option<usize>,
+        occ: &[usize],
+    ) -> Option<usize> {
+        let mut options: Vec<(usize, u64)> = Vec::new();
+        for (i, area) in config.areas.iter().enumerate() {
+            if area.zone != zone
+                || Some(i) == exclude
+                || area.hunters[usize::from(nation) - 1] == 0
+                || !config.suits(area, levels.0)
+                || !config.suits(area, levels.1)
+                || occ[i] + size > config.settings.max_per_area
+            {
+                continue;
+            }
+            if config.terrain.has_zone(zone) && config.route_to_area(i, nation).is_empty() {
+                continue;
+            }
+            let mid = i16::from(area.level[0] / 2 + area.level[1] / 2);
+            let gap = (mid - i16::from(levels.0 / 2 + levels.1 / 2)).unsigned_abs();
+            options.push((i, 1 + u64::from(8u16.saturating_sub(gap))));
+        }
+        let total: u64 = options.iter().map(|o| o.1).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut roll = self.rng.range(0, total - 1);
+        options.iter().find_map(|&(i, w)| {
+            let hit = roll < w;
+            roll = roll.saturating_sub(w);
+            hit.then_some(i)
+        })
+    }
+
+    fn leave_party(&mut self, slot: usize, now: u64, cooldown: bool) {
+        let Some(id) = self.brains[slot].party.take() else {
+            return;
+        };
+        let hunter = self.brains[slot].id;
+        if cooldown {
+            self.brains[slot].party_cd = now + 5 * 60_000;
+        }
+        if let Some(party) = self.parties.get_mut(&id) {
+            party.members.retain(|&m| m != hunter);
+            if party.leader == hunter {
+                party.leader = party.members.first().copied().unwrap_or(0);
+            }
+        }
+    }
+
+    fn set_plan(&mut self, slot: usize, plan: Plan, now: u64) {
+        let brain = &mut self.brains[slot];
+        brain.plan = plan;
+        brain.done = None;
+        brain.interrupt(now);
+        brain.row_dirty = true;
+    }
+
+    fn slot(id: u16) -> usize {
+        usize::from(id - HUNTER_FIRST)
+    }
+
+    /// Starts a logout: walk to town, vanish there.
+    fn start_logout(&mut self, slot: usize, retire: bool, now: u64) {
+        self.leave_party(slot, now, false);
+        self.brains[slot].retire = retire;
+        self.set_plan(slot, Plan::Logout, now);
+    }
+
+    /// The tick's decisions about plans, parties and the head counts. Returns
+    /// the sessions of hunters that logged in (to put in the hub) and the ids
+    /// that vanished from the hub.
+    pub(crate) fn decide(
+        &mut self,
+        config: &Config,
+        deps: &Deps,
+        closed: &Closed,
+        now: u64,
+    ) -> (Vec<(u16, Session)>, Vec<u16>) {
+        let s = &config.settings;
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for slot in 0..self.brains.len() {
+            if matches!(self.brains[slot].state, State::Away) {
+                continue;
+            }
+            // Results of walks that ended.
+            match self.brains[slot].done.take() {
+                Some(Done::Logout) => {
+                    self.finish_logout(config, slot, now);
+                    removed.push(self.brains[slot].id);
+                    continue;
+                }
+                Some(Done::Transfer) => {
+                    self.finish_transfer(config, slot, now);
+                    continue;
+                }
+                None => {}
+            }
+            let (nation, zone, plan) = {
+                let b = &self.brains[slot];
+                (b.nation, b.zone, b.plan)
+            };
+            let shut = closed.applies(zone, nation);
+            match plan {
+                Plan::Hunt | Plan::Visit(_) if shut => {
+                    self.leave_party(slot, now, false);
+                    self.set_plan(slot, Plan::Shelter, now);
+                    continue;
+                }
+                Plan::Shelter if !shut => {
+                    self.set_plan(slot, Plan::Hunt, now);
+                    let wait = self.rng.range(1_000, 15_000);
+                    self.brains[slot].state = State::Idle { until: now + wait };
+                    let [lo, hi] = s.area_minutes;
+                    self.brains[slot].area_until = now + self.rng.range(lo, hi) * 60_000;
+                    continue;
+                }
+                _ => {}
+            }
+            if plan != Plan::Hunt {
+                continue;
+            }
+            let b = &self.brains[slot];
+            let (level, born, session_end) = (b.level, b.born, b.session_end);
+            if level >= s.max_level
+                || (level >= s.retire_level && now.saturating_sub(born) >= s.life_hours * 3_600_000)
+            {
+                self.start_logout(slot, true, now);
+            } else if config.outgrown(zone, nation, level) {
+                if zone == 21 {
+                    self.leave_party(slot, now, false);
+                    self.set_plan(slot, Plan::Transfer, now);
+                } else {
+                    self.start_logout(slot, true, now);
+                }
+            } else if now >= session_end {
+                self.start_logout(slot, false, now);
+            }
+        }
+        self.keep_parties(now);
+        self.change_areas(config, now);
+        if now >= self.next_manage {
+            self.next_manage = now + 5_000;
+            self.balance(config, deps, now, &mut added);
+            self.form_parties(config, now);
+        }
+        (added, removed)
+    }
+
+    fn finish_logout(&mut self, config: &Config, slot: usize, now: u64) {
+        let s = &config.settings;
+        let brain = &self.brains[slot];
+        let mut ident = brain.identity(config);
+        let retire = brain.retire;
+        self.leave_party(slot, now, false);
+        self.forget.push(self.brains[slot].id);
+        self.brains[slot].state = State::Away;
+        self.brains[slot].plan = Plan::Hunt;
+        self.brains[slot].retire = false;
+        self.counters.logouts += 1;
+        if retire {
+            crate::bots::release(&ident.name);
+            self.deleted.push(ident.name.clone());
+            self.names.remove(&ident.name.to_ascii_lowercase());
+            return;
+        }
+        let [lo, hi] = s.relogin_minutes;
+        ident.next_login = now + self.rng.range(lo, hi) * 60_000;
+        ident.resume = false;
+        ident.dirty = true;
+        self.bench.push(ident);
+        if self.bench.len() > s.bench_max {
+            self.bench.sort_by_key(|b| b.next_login);
+            let old = self.bench.remove(0);
+            crate::bots::release(&old.name);
+            self.deleted.push(old.name.clone());
+            self.names.remove(&old.name.to_ascii_lowercase());
+        }
+    }
+
+    /// A Moradon hunter reached the end of the way out: it appears at the
+    /// start of its homeland.
+    fn finish_transfer(&mut self, config: &Config, slot: usize, now: u64) {
+        let (nation, level) = (self.brains[slot].nation, self.brains[slot].level);
+        let zone = nation;
+        let occ = self.occupancy(config);
+        let Some(area) = self.pick_area(config, zone, nation, (level, level), 1, None, &occ) else {
+            self.start_logout(slot, true, now);
+            return;
+        };
+        let route = config.route(zone, nation).expect("route of a checked area");
+        let mut rng = Rng::new(self.rng.next());
+        let (mx, mz) = free_spot(config, route, &mut Vec::new(), &mut rng);
+        let [lo, hi] = config.settings.area_minutes;
+        let until = now + rng.range(lo, hi) * 60_000;
+        let id = self.brains[slot].id;
+        let brain = &mut self.brains[slot];
+        brain.zone = zone;
+        brain.area = area;
+        brain.plan = Plan::Hunt;
+        brain.interrupt(now);
+        brain.put(config, metres(mx), metres(mz));
+        brain.seg_from = (brain.x, brain.z, f32::from(brain.y));
+        brain.hp = brain.max_hp;
+        brain.respawned = true;
+        brain.was_active = false;
+        brain.area_until = until;
+        brain.state = State::Idle {
+            until: now + rng.range(1_000, 6_000),
+        };
+        brain.row_dirty = true;
+        self.forget.push(id);
+        self.counters.transfers += 1;
+    }
+
+    /// Drops parties that ended, shrank or lost their members.
+    fn keep_parties(&mut self, now: u64) {
+        let ids: Vec<u32> = self.parties.keys().copied().collect();
+        for id in ids {
+            let (until, members) = {
+                let p = &self.parties[&id];
+                (p.until, p.members.clone())
+            };
+            let alive: Vec<u16> = members
+                .into_iter()
+                .filter(|&m| {
+                    let b = &self.brains[Self::slot(m)];
+                    !matches!(b.state, State::Away) && b.party == Some(id)
+                })
+                .collect();
+            if now >= until || alive.len() < 2 {
+                for m in alive {
+                    let slot = Self::slot(m);
+                    self.brains[slot].party = None;
+                    self.brains[slot].party_cd = now + 5 * 60_000;
+                }
+                self.parties.remove(&id);
+                continue;
+            }
+            let party = self.parties.get_mut(&id).expect("party exists");
+            party.members = alive;
+            if !party.members.contains(&party.leader) {
+                party.leader = party.members[0];
+            }
+        }
+    }
+
+    /// Every 15 to 60 minutes a hunter (or a whole party, by its leader) looks
+    /// for another area; some go through the town first.
+    fn change_areas(&mut self, config: &Config, now: u64) {
+        let s = &config.settings;
+        let mut occ = self.occupancy(config);
+        for slot in 0..self.brains.len() {
+            let b = &self.brains[slot];
+            if matches!(b.state, State::Away)
+                || b.plan != Plan::Hunt
+                || (now < b.area_until && config.suits(&config.areas[b.area], b.level))
+                || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
+            {
+                continue;
+            }
+            let members: Vec<usize> = match b.party {
+                Some(p) => self.parties[&p]
+                    .members
+                    .iter()
+                    .map(|&m| Self::slot(m))
+                    .collect(),
+                None => vec![slot],
+            };
+            let levels = members.iter().map(|&m| self.brains[m].level);
+            let (lo, hi) = (levels.clone().min().unwrap_or(1), levels.max().unwrap_or(1));
+            let (zone, nation, current) = (b.zone, b.nation, b.area);
+            let [a, z] = s.area_minutes;
+            let next_time = now + self.rng.range(a, z) * 60_000;
+            for &m in &members {
+                occ[self.brains[m].area] = occ[self.brains[m].area].saturating_sub(1);
+            }
+            let pick = self.pick_area(
+                config,
+                zone,
+                nation,
+                (lo, hi),
+                members.len(),
+                Some(current),
+                &occ,
+            );
+            let Some(area) = pick else {
+                for &m in &members {
+                    occ[self.brains[m].area] += 1;
+                    self.brains[m].area_until = now + 5 * 60_000;
+                }
+                continue;
+            };
+            occ[area] += members.len();
+            let visit = self.rng.range(1, 100) <= u64::from(s.town_visit_percent);
+            for &m in &members {
+                let brain = &mut self.brains[m];
+                brain.area = area;
+                brain.area_until = next_time;
+                brain.row_dirty = true;
+                if visit {
+                    brain.plan = Plan::Visit(None);
+                    brain.done = None;
+                }
+                brain.interrupt(now);
+            }
+            if visit {
+                // The whole party stands in town together: the leader's time rules.
+                self.counters.town_visits += 1;
+            }
+            self.counters.area_changes += 1;
+        }
+        // Followers of a leader that is back to hunting stop their visit.
+        for slot in 0..self.brains.len() {
+            let b = &self.brains[slot];
+            if let (Some(p), Plan::Visit(_)) = (b.party, b.plan)
+                && let Some(party) = self.parties.get(&p)
+                && party.leader != b.id
+                && self.brains[Self::slot(party.leader)].plan == Plan::Hunt
+            {
+                self.set_plan(slot, Plan::Hunt, now);
+            }
+        }
+    }
+
+    /// Keeps the head counts: logins where a zone is short, a retirement where
+    /// it has too many.
+    fn balance(&mut self, config: &Config, deps: &Deps, now: u64, added: &mut Vec<(u16, Session)>) {
+        let targets = config.targets();
+        let mut counts: BTreeMap<(u8, u8), usize> = BTreeMap::new();
+        for b in &self.brains {
+            if matches!(b.state, State::Away) || b.plan == Plan::Logout {
+                continue;
+            }
+            // A hunter on its way out of Moradon belongs to its homeland.
+            let zone = if b.plan == Plan::Transfer {
+                b.nation
+            } else {
+                b.zone
+            };
+            *counts.entry((zone, b.nation)).or_default() += 1;
+        }
+        let mut retire: Option<usize> = None;
+        for (&(zone, nation), &want) in &targets {
+            let have = counts.get(&(zone, nation)).copied().unwrap_or(0);
+            if have > want {
+                // Too many: the highest level of the zone leaves for good.
+                let pick = (0..self.brains.len())
+                    .filter(|&i| {
+                        let b = &self.brains[i];
+                        !matches!(b.state, State::Away | State::Dead { .. })
+                            && b.plan == Plan::Hunt
+                            && b.zone == zone
+                            && b.nation == nation
+                    })
+                    .max_by_key(|&i| {
+                        (self.brains[i].level, std::cmp::Reverse(self.brains[i].born))
+                    });
+                if retire.is_none() {
+                    retire = pick;
+                }
+            }
+        }
+        if let Some(slot) = retire {
+            self.start_logout(slot, true, now);
+        }
+        let mut budget = 3;
+        for (&(zone, nation), &want) in &targets {
+            let mut have = counts.get(&(zone, nation)).copied().unwrap_or(0);
+            while have < want && budget > 0 {
+                let Some(session) = self.login(config, deps, zone, nation, now, false) else {
+                    break;
+                };
+                added.push(session);
+                have += 1;
+                budget -= 1;
+            }
+        }
+    }
+
+    /// Fills every zone to its head count at once (the start of the server).
+    pub(super) fn fill(&mut self, config: &Config, deps: &Deps, now: u64) -> Vec<(u16, Session)> {
+        let mut added = Vec::new();
+        let mut spots: HashMap<(u8, u8), Vec<(f32, f32)>> = HashMap::new();
+        for (&(zone, nation), &want) in &config.targets() {
+            for _ in 0..want {
+                let taken = spots.entry((zone, nation)).or_default();
+                match self.login_at(config, deps, zone, nation, now, true, Some(taken)) {
+                    Some(session) => added.push(session),
+                    None => break,
+                }
+            }
+        }
+        added
+    }
+
+    fn login(
+        &mut self,
+        config: &Config,
+        deps: &Deps,
+        zone: u8,
+        nation: u8,
+        now: u64,
+        ignore_delay: bool,
+    ) -> Option<(u16, Session)> {
+        self.login_at(config, deps, zone, nation, now, ignore_delay, None)
+    }
+
+    /// Logs a hunter into a free slot: a returning one from the bench when its
+    /// time has come, else a new one. `taken` spaces a crowd of arrivals.
+    #[allow(clippy::too_many_arguments)]
+    fn login_at(
+        &mut self,
+        config: &Config,
+        deps: &Deps,
+        zone: u8,
+        nation: u8,
+        now: u64,
+        ignore_delay: bool,
+        taken: Option<&mut Vec<(f32, f32)>>,
+    ) -> Option<(u16, Session)> {
+        let slot = self
+            .brains
+            .iter()
+            .position(|b| matches!(b.state, State::Away))?;
+        let id = HUNTER_FIRST + slot as u16;
+        let occ = self.occupancy(config);
+        let mut own = Vec::new();
+        let taken = taken.unwrap_or(&mut own);
+        // A returning hunter: saved-online ones first, then the earliest due.
+        let mut order: Vec<usize> = (0..self.bench.len())
+            .filter(|&i| {
+                let b = &self.bench[i];
+                b.nation == nation
+                    && b.zone == zone
+                    && (ignore_delay || b.next_login <= now)
+                    && !config.outgrown(zone, nation, b.level)
+            })
+            .collect();
+        order.sort_by_key(|&i| (!self.bench[i].resume, self.bench[i].next_login));
+        for index in order {
+            let ident = self.bench[index].clone();
+            let area = config
+                .areas
+                .iter()
+                .position(|a| a.name == ident.area)
+                .filter(|&a| {
+                    config.areas[a].zone == zone
+                        && config.suits(&config.areas[a], ident.level)
+                        && occ[a] < config.settings.max_per_area
+                        && config.areas[a].hunters[usize::from(nation) - 1] > 0
+                })
+                .or_else(|| {
+                    self.pick_area(
+                        config,
+                        zone,
+                        nation,
+                        (ident.level, ident.level),
+                        1,
+                        None,
+                        &occ,
+                    )
+                });
+            let Some(area) = area else {
+                continue;
+            };
+            let place = if ident.resume && ident.zone == config.areas[area].zone {
+                Place::Saved
+            } else {
+                Place::Town(taken)
+            };
+            let mut rng = Rng::new(self.rng.next());
+            let mut ident = ident;
+            let [lo, hi] = config.settings.session_minutes;
+            ident.session_end = now + rng.range(lo, hi) * 60_000;
+            if ident.born == 0 {
+                ident.born = now;
+            }
+            match realize(
+                config,
+                deps.catalog,
+                deps.creation,
+                &ident,
+                area,
+                id,
+                place,
+                now,
+                &mut rng,
+            ) {
+                Ok((session, brain)) => {
+                    self.bench.remove(index);
+                    self.brains[slot] = brain;
+                    self.counters.logins += 1;
+                    return Some((id, session));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, name = %ident.name, "a returning hunter cannot log in");
+                    self.bench.remove(index);
+                    crate::bots::release(&ident.name);
+                    self.deleted.push(ident.name.clone());
+                }
+            }
+        }
+        // A new hunter in the area with the most room left (low levels first).
+        let mut options: Vec<(usize, u64)> = Vec::new();
+        for (i, area) in config.areas.iter().enumerate() {
+            let quota = area.hunters[usize::from(nation) - 1];
+            if area.zone != zone || quota == 0 || occ[i] >= config.settings.max_per_area {
+                continue;
+            }
+            let room = quota.saturating_sub(occ[i]);
+            let low = 70u64.saturating_sub(u64::from(area.level[0]));
+            let weight = if room > 0 {
+                room as u64 * low.max(1)
+            } else {
+                1
+            };
+            options.push((i, weight));
+        }
+        let total: u64 = options.iter().map(|o| o.1).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut roll = self.rng.range(0, total - 1);
+        let area = options.iter().find_map(|&(i, w)| {
+            let hit = roll < w;
+            roll = roll.saturating_sub(w);
+            hit.then_some(i)
+        })?;
+        let mut rng = Rng::new(self.rng.next());
+        for _ in 0..8 {
+            let name = nickname(&mut rng, &config.names, &self.names)?;
+            let Ok(ident) = create_identity(
+                config,
+                deps.creation,
+                area,
+                nation,
+                name,
+                None,
+                now,
+                &mut rng,
+            ) else {
+                continue;
+            };
+            let place = Place::Town(&mut *taken);
+            match realize(
+                config,
+                deps.catalog,
+                deps.creation,
+                &ident,
+                area,
+                id,
+                place,
+                now,
+                &mut rng,
+            ) {
+                Ok((session, brain)) => {
+                    reserve(&ident.name);
+                    self.names.insert(ident.name.to_ascii_lowercase());
+                    self.brains[slot] = brain;
+                    self.counters.logins += 1;
+                    return Some((id, session));
+                }
+                Err(error) => tracing::warn!(%error, "a new hunter could not be built"),
+            }
+        }
+        None
+    }
+
+    /// Forms parties from hunters hunting alone in the same area until about
+    /// `party_percent` of them are in one.
+    pub(super) fn form_parties(&mut self, config: &Config, now: u64) {
+        let s = &config.settings;
+        let hunting: Vec<usize> = (0..self.brains.len())
+            .filter(|&i| {
+                let b = &self.brains[i];
+                !matches!(b.state, State::Away | State::Dead { .. }) && b.plan == Plan::Hunt
+            })
+            .collect();
+        let want = (hunting.len() * s.party_percent as usize + 50) / 100;
+        let mut partied = hunting
+            .iter()
+            .filter(|&&i| self.brains[i].party.is_some())
+            .count();
+        if partied + 2 > want {
+            return;
+        }
+        let mut groups: BTreeMap<(u8, u8, usize), Vec<usize>> = BTreeMap::new();
+        for &i in &hunting {
+            let b = &self.brains[i];
+            if b.party.is_none() && b.party_cd <= now {
+                groups
+                    .entry((b.zone, b.nation, b.area))
+                    .or_default()
+                    .push(i);
+            }
+        }
+        for (_, mut group) in groups {
+            group.sort_by_key(|&i| (self.brains[i].level, self.brains[i].id));
+            while group.len() >= 2 && partied + 2 <= want {
+                // Pick an anchor, then fellows within the level spread, a
+                // priest and other jobs first.
+                let at = self.rng.range(0, group.len() as u64 - 1) as usize;
+                let anchor = group[at];
+                let level = self.brains[anchor].level;
+                let spread = s.party_level_spread;
+                let mut near: Vec<usize> = group
+                    .iter()
+                    .copied()
+                    .filter(|&i| i != anchor && self.brains[i].level.abs_diff(level) <= spread)
+                    .collect();
+                if near.is_empty() {
+                    group.retain(|&i| i != anchor);
+                    continue;
+                }
+                let [lo, hi] = s.party_size;
+                let size = self.rng.range(lo as u64, hi as u64) as usize;
+                let mut members = vec![anchor];
+                near.sort_by_key(|&i| {
+                    let job = self.brains[i].job;
+                    let priest_missing =
+                        job == 4 && !members.iter().any(|&m| self.brains[m].job == 4);
+                    (!priest_missing, self.rng.range(0, 1000))
+                });
+                // Different jobs before repeats.
+                let mut rest = Vec::new();
+                for i in near {
+                    if members.len() >= size {
+                        break;
+                    }
+                    if members
+                        .iter()
+                        .any(|&m| self.brains[m].job == self.brains[i].job)
+                    {
+                        rest.push(i);
+                    } else {
+                        members.push(i);
+                    }
+                }
+                for i in rest {
+                    if members.len() >= size {
+                        break;
+                    }
+                    members.push(i);
+                }
+                if members.len() < 2 {
+                    group.retain(|&i| i != anchor);
+                    continue;
+                }
+                let id = self.next_party;
+                self.next_party += 1;
+                let [pa, pz] = s.party_minutes;
+                // The leader is a fighter by preference: warrior, rogue, mage, priest.
+                let leader = *members
+                    .iter()
+                    .min_by_key(|&&i| (self.brains[i].job, self.brains[i].id))
+                    .expect("a member");
+                for &m in &members {
+                    self.brains[m].party = Some(id);
+                    self.brains[m].row_dirty = true;
+                }
+                group.retain(|i| !members.contains(i));
+                partied += members.len();
+                self.parties.insert(
+                    id,
+                    Party {
+                        leader: self.brains[leader].id,
+                        members: members.iter().map(|&m| self.brains[m].id).collect(),
+                        until: now + self.rng.range(pa, pz) * 60_000,
+                    },
+                );
+                // The party hunts together in the leader's area.
+                let area = self.brains[leader].area;
+                let until = self.brains[leader].area_until;
+                for &m in &members {
+                    self.brains[m].area = area;
+                    self.brains[m].area_until = until;
+                }
+                self.counters.parties_formed += 1;
+            }
+        }
+    }
+
+    /// The party picture each member sees at the start of a tick.
+    pub(super) fn party_views(&self) -> HashMap<u32, PartyInfo> {
+        self.parties
+            .iter()
+            .map(|(&id, party)| {
+                (
+                    id,
+                    PartyInfo {
+                        leader: party.leader,
+                        members: party
+                            .members
+                            .iter()
+                            .map(|&m| self.brains[Self::slot(m)].ally())
+                            .collect(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Credits a kill to the killer and its party members near it.
+    pub(super) fn award(&mut self, config: &Config, deps: &Deps, killer: u16, mob: &MobView) {
+        let slot = Self::slot(killer);
+        let (party, level, at) = {
+            let b = &self.brains[slot];
+            (b.party, b.level, (b.x, b.z))
+        };
+        let near: Vec<usize> = match party.and_then(|p| self.parties.get(&p)) {
+            Some(p) => p
+                .members
+                .iter()
+                .map(|&m| Self::slot(m))
+                .filter(|&m| {
+                    let b = &self.brains[m];
+                    b.hp > 0
+                        && !matches!(b.state, State::Dead { .. } | State::Away)
+                        && b.zone == self.brains[slot].zone
+                        && (b.x - at.0).hypot(b.z - at.1) <= 500.0
+                })
+                .collect(),
+            None => vec![slot],
+        };
+        if near.len() <= 1 {
+            let gain = config.kill_xp(deps, level, mob.prototype, mob.level);
+            self.add_xp(config, slot, gain);
+            return;
+        }
+        // The server's party rule: 30 percent more per extra member, split by level.
+        let total: u64 = near.iter().map(|&m| u64::from(self.brains[m].level)).sum();
+        let average = (total / near.len() as u64) as i16;
+        let modifier = match i16::from(mob.level) - average {
+            8.. => 2.0,
+            5.. => 1.5,
+            2.. => 1.2,
+            _ => 1.0,
+        };
+        let reward = f64::from(config.rewards.get(&mob.prototype).copied().unwrap_or(0));
+        let bonus = 1.0 + 0.3 * (near.len() - 1) as f64;
+        for &m in &near {
+            let l = self.brains[m].level;
+            let gain = reward * modifier * bonus * f64::from(l) / total as f64
+                * f64::from(deps.exp_percent)
+                / 100.0
+                * config.exp_share(l);
+            self.add_xp(config, m, gain);
+        }
+    }
+
+    fn add_xp(&mut self, config: &Config, slot: usize, amount: f64) {
+        if self.brains[slot].gain(config, amount) {
+            self.counters.level_ups += 1;
+        }
+    }
+
+    /// Gives hunters that nobody watches the experience of an estimated rate.
+    pub(super) fn drift_xp(&mut self, config: &Config, deps: &Deps, slot: usize, seconds: f64) {
+        let b = &self.brains[slot];
+        if b.plan != Plan::Hunt
+            || !matches!(
+                b.state,
+                State::Idle { .. } | State::Rest | State::Fight { .. }
+            )
+        {
+            return;
+        }
+        let area = &config.areas[b.area];
+        let gain = config.drift_xp_per_hour(deps, area, b.level) * seconds / 3600.0;
+        self.add_xp(config, slot, gain);
+    }
+
+    /// Saves what changed: returns the rows and the names to delete.
+    pub(crate) fn take_dirty(&mut self, config: &Config) -> (Vec<(Identity, bool)>, Vec<String>) {
+        let mut rows = Vec::new();
+        for b in &mut self.brains {
+            if b.row_dirty && !matches!(b.state, State::Away) {
+                b.row_dirty = false;
+                rows.push((b.identity(config), true));
+            }
+        }
+        for ident in &mut self.bench {
+            if ident.dirty {
+                ident.dirty = false;
+                rows.push((ident.clone(), false));
+            }
+        }
+        let deletes = std::mem::take(&mut self.deleted);
+        // A name saved and deleted in one batch stays deleted only if it is gone.
+        rows.retain(|(i, _)| !deletes.contains(&i.name));
+        (rows, deletes)
+    }
+
+    /// A save failed: mark everything dirty again.
+    pub(crate) fn requeue(&mut self, rows: &[(Identity, bool)], deletes: Vec<String>) {
+        for (ident, online) in rows {
+            if *online {
+                if let Some(b) = self
+                    .brains
+                    .iter_mut()
+                    .find(|b| b.name == ident.name && !matches!(b.state, State::Away))
+                {
+                    b.row_dirty = true;
+                }
+            } else if let Some(b) = self.bench.iter_mut().find(|b| b.name == ident.name) {
+                b.dirty = true;
+            }
+        }
+        self.deleted.extend(deletes);
+    }
+}
+
+// ---- Test access ---------------------------------------------------------
+
+/// A hunter as tests and reports see it.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct Probe {
+    pub id: u16,
+    pub name: String,
+    pub zone: u8,
+    pub nation: u8,
+    pub job: u8,
+    pub level: u8,
+    pub xp: u64,
+    pub x: f32,
+    pub z: f32,
+    pub max_hp: u16,
+    pub state: &'static str,
+    pub plan: &'static str,
+    pub party: Option<u32>,
+}
+
+#[cfg(test)]
+impl Squad {
+    pub(crate) fn probe(&self) -> Vec<Probe> {
+        self.brains
+            .iter()
+            .filter(|b| !matches!(b.state, State::Away))
+            .map(|b| Probe {
+                id: b.id,
+                name: b.name.clone(),
+                zone: b.zone,
+                nation: b.nation,
+                job: b.job,
+                level: b.level,
+                xp: b.xp,
+                x: b.x / 10.0,
+                z: b.z / 10.0,
+                max_hp: b.max_hp,
+                state: match b.state {
+                    State::Idle { .. } => "idle",
+                    State::Walk => "walk",
+                    State::Fight { .. } => "fight",
+                    State::Rest => "rest",
+                    State::Dead { .. } => "dead",
+                    State::Away => "away",
+                },
+                plan: match b.plan {
+                    Plan::Hunt => "hunt",
+                    Plan::Visit(_) => "visit",
+                    Plan::Shelter => "shelter",
+                    Plan::Logout => "logout",
+                    Plan::Transfer => "transfer",
+                },
+                party: b.party,
+            })
+            .collect()
+    }
+
+    pub(crate) fn bench_len(&self) -> usize {
+        self.bench.len()
+    }
+
+    /// Party members of a party id, with the leader first.
+    pub(crate) fn party_of(&self, party: u32) -> Option<(u16, Vec<u16>)> {
+        self.parties
+            .get(&party)
+            .map(|p| (p.leader, p.members.clone()))
+    }
+
+    pub(crate) fn party_ids(&self) -> Vec<u32> {
+        self.parties.keys().copied().collect()
+    }
+
+    /// Sets a hunter's HP (tests).
+    pub(crate) fn set_hp(&mut self, id: u16, hp: u16) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.hp = hp.min(b.max_hp);
+        b.dirty = true;
+    }
+
+    pub(crate) fn hp_of(&self, id: u16) -> u16 {
+        self.brains[Self::slot(id)].hp
+    }
+
+    /// Gives experience as a kill would (tests).
+    pub(crate) fn give_xp(&mut self, config: &Config, id: u16, amount: f64) {
+        let slot = Self::slot(id);
+        self.add_xp(config, slot, amount);
+    }
+
+    pub(crate) fn level_of(&self, id: u16) -> u8 {
+        self.brains[Self::slot(id)].level
+    }
+
+    pub(crate) fn xp_of(&self, id: u16) -> u64 {
+        self.brains[Self::slot(id)].xp
+    }
+
+    /// Ends a hunter's login session now (tests).
+    pub(crate) fn expire_session(&mut self, id: u16) {
+        self.brains[Self::slot(id)].session_end = 0;
+    }
+
+    /// Forces the party's time to end (tests).
+    pub(crate) fn expire_party(&mut self, party: u32) {
+        if let Some(p) = self.parties.get_mut(&party) {
+            p.until = 0;
+        }
+    }
+
+    /// Makes the hunter's area timer run out (tests).
+    pub(crate) fn expire_area(&mut self, id: u16) {
+        self.brains[Self::slot(id)].area_until = 0;
+    }
+
+    /// Sets the level directly (tests).
+    pub(crate) fn set_level(&mut self, id: u16, level: u8) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.level = level;
+        b.leveled = true;
+    }
+
+    pub(crate) fn area_of(&self, id: u16) -> usize {
+        self.brains[Self::slot(id)].area
+    }
+
+    /// Writes the changed rows like the periodic save does (tests).
+    pub(crate) fn persist(&mut self, db: &Connection, config: &Config) -> bool {
+        let (rows, deletes) = self.take_dirty(config);
+        save_roster(db, &rows, &deletes).is_ok()
+    }
+
+    /// Takes the dirty rows, fails the write and queues them again (tests);
+    /// returns how many rows were queued.
+    pub(crate) fn fail_a_save(&mut self, config: &Config) -> usize {
+        let (rows, deletes) = self.take_dirty(config);
+        let broken = Connection::open_in_memory().unwrap();
+        assert!(save_roster(&broken, &rows, &deletes).is_err());
+        self.requeue(&rows, deletes);
+        rows.len()
+    }
+
+    /// Puts the given hunters into one party led by the first (tests).
+    pub(crate) fn force_party(&mut self, ids: &[u16]) {
+        for &id in ids {
+            self.leave_party(Self::slot(id), 0, false);
+        }
+        let party = self.next_party;
+        self.next_party += 1;
+        for &id in ids {
+            self.brains[Self::slot(id)].party = Some(party);
+        }
+        self.parties.insert(
+            party,
+            Party {
+                leader: ids[0],
+                members: ids.to_vec(),
+                until: u64::MAX,
+            },
+        );
+    }
+
+    pub(crate) fn bench_names(&self) -> Vec<String> {
+        self.bench.iter().map(|b| b.name.clone()).collect()
+    }
+}

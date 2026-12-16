@@ -219,3 +219,18 @@ pub(crate) fn body_hits(
     }
     hits
 }
+
+#[test]
+fn a_straight_walk_visits_every_cell_it_crosses() {
+    // One blocked cell: a diagonal that clips only its corner is refused,
+    // a line well clear of it passes.
+    let terrain = Terrain::flat(1, 65, &[(101.0, 101.0, 1.0)]);
+    assert!(terrain.clear(1, (90.0, 90.0), (90.0, 120.0)));
+    assert!(!terrain.clear(1, (100.0, 90.0), (100.0, 110.0)));
+    // Passes through the corner shared by four cells, one of them blocked.
+    assert!(!terrain.clear(1, (98.0, 104.0), (104.0, 98.0)));
+    // Both directions agree, also on slanted lines through the cell.
+    assert!(!terrain.clear(1, (96.0, 99.0), (106.0, 103.0)));
+    assert!(!terrain.clear(1, (106.0, 103.0), (96.0, 99.0)));
+    assert!(terrain.clear(1, (96.0, 90.0), (106.0, 95.0)));
+}

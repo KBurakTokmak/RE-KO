@@ -343,7 +343,7 @@ ordinary monsters, get hit back, die and come back, so a small server looks
 populated. Moradon has 40 (20 per nation), Luferson 105 (Karus) and El Morad 105
 (El Morad). Ids 9710 to 9959 (`bots.rs`). A hunter has a name, look, race-legal
 class, stats and gear (`Session` mirror in `Hub.hunters`, never in
-`Hub.players`) and no socket, account or database row. Counts, rankings,
+`Hub.players`) and no socket or account (its progress is saved in the runtime table `hunt_bots`, see Persistence). Counts, rankings,
 parties, trades, whispers and player attacks cannot reach it; its target bar
 works. `place_hunter` sends user-in `0x07 1` (with its height), user-out `0x07 2`
 and the region list `0x15` as players cross its region; movement, rotation,
@@ -358,13 +358,14 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   empty: a piece the stats cannot wear falls back to the best wearable tier.
   Archers carry a bow of the level tier (`spec` gear rows).
 - Data (`hunt_bot.rs`, `terrain.rs`): `world_reference_rules` rows `HUNT_BOT`
-  from `data/hunt-bots.json`, shipped by `051-hunt-bots` and
-  `052-hunt-bots-looks` (new rows are inserted; a row that still equals the
-  051 row, kept in `data/hunt-bots-051.json`, is replaced; edited rows stay) and
-  mirrored in the template: settings, 34 areas (centre, radius, level band,
+  from `data/hunt-bots.json`, shipped by `051-hunt-bots`, `052-hunt-bots-looks`
+  and `054-hunt-bots-lives` (new rows are inserted; a row that still equals the
+  row of the previous revision, kept in `data/hunt-bots-051.json` and
+  `data/hunt-bots-053.json`, is replaced; edited rows stay) and
+  mirrored in the template: settings (party, heal, experience, area, session and roster values), 34 areas (centre, radius, level band,
   monster prototypes, head counts per nation, at most 10 each), routes (town
   start and waypoints), looks, gear tiers (plain and `spec`), skill rules (job,
-  `spec`, skill number, level) and name parts. A bad row only disables hunters
+  `spec`, skill number, level, and `heal` for priest heals) and name parts. A bad row only disables hunters
   with a warning; `Config::check` verifies each skill exists, is hostile to
   monsters (single target), belongs to the hunter's class at every level, is
   Type 1, 2 or 3 and is within the level's skill points. Zones 1 and 2 have no
@@ -376,13 +377,17 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   to 2.1 m above the ground there (walls and towers of any size are sampled
   every 0.7 m in 3D; faces taller than 60 m are full-height border curtains),
   by a climb of more than 2 m per cell, and marked covered under roofs. Connected
-  regions, A* and string pulling sit on top. Without the files hunters warn and
+  regions, A* and string pulling sit on top. The straight-walk test visits
+  every cell the line crosses (corners included). A hunter that still ends on
+  a blocked cell or cut off from the good ground (`connected` false) walks
+  straight to the nearest good point (20 m, region of 2,000 cells or more)
+  at its next decision, active or drifting, before it plans. Without the files hunters warn and
   use straight lines; with them, a hunter never falls back to a straight line:
   when no way exists it idles. Load costs about 0.6 s (debug, zones built on
   threads); routes from the town start are computed once (`warm_routes`, awaited
   off the async workers before the first tick); a tick searches at most 20,000
   path nodes in total and defers the rest to later ticks, and runs on a blocking
-  thread. A hunter whose target no search can reach drops it for 20 s and releases its claim, and the first searcher rotates every tick. Tick time over 1,200 ticks of 250 hunters (debug build, five squad seeds): p50 8 ms, p95 12 to 13 ms, p99 17 to 18 ms, max 62 to 86 ms, and at most one tick in a row used the whole path budget.
+  thread. A long search always gets its full allowance, because one cut short would start over every tick. A resting hunter that is hit stands up and fights. A hunter whose target no search can reach drops it for 20 s and releases its claim, and the first searcher rotates every tick. Tick time over 1,200 ticks of 250 hunters (debug build, five squad seeds): p50 8 ms, p95 12 to 13 ms, p99 17 to 18 ms, max 62 to 86 ms, and at most one tick in a row used the whole path budget.
 - Leaving Moradon: the town is a closed region (walls, moat). The real exit is
   the southwest gate and a flat bridge, which the grid cannot see, so both
   Moradon routes carry trusted waypoints (`via`, `[x, z, y]` metres, taken from
@@ -436,8 +441,96 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
 - Abstract mode: in a zone without a real player, hunters make no `World` call
   and no broadcast; they only move timers and positions along, and the full
   simulation resumes on the next tick a player is in the zone.
-- Not yet (next tiers): leveling, parties, area changes, persistence, priest
-  healing and mana costs, sitting to rest. Hook: `Brain::next_area`.
+- Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; no client sees a
+  party window or leader flag): every 5 s, hunters hunting alone in one area
+  are grouped until about `party_percent` (40) of the hunters are in a party of
+  `party_size` (2 to 5): same zone, nation and area, levels within
+  `party_level_spread`, a priest first and distinct jobs before repeats. The
+  leader is the lowest job number (warrior first). A party lasts `party_minutes`
+  (30 to 90), then dissolves and its members rest from parties for 5 minutes;
+  a shrunken or dead-end party (under 2 members) dissolves at once. Members
+  follow the leader on loose spots 2 to 4 m around it (spread by slot, no
+  stacking), re-plan only when the leader moved more than `party_leash_m`
+  (8 m), wait up to 30 s for a straggler more than `party_wait_m` (16 m)
+  behind, rest together (the leader holds up to 25 s while a member rests),
+  focus the leader's monster or the nearest one around the leader (up to
+  `party_bots_per_mob` (4) hunters per monster instead of the solo
+  `max_bots_per_mob`), move to another area together (the leader's timer
+  rules) and regroup after a death (the dead member walks back and follows
+  again). Loot stays solo: each hunter competes alone for the loot as before.
+  XP of a kill goes to the killer's party members within 50 m by the server's
+  party rule (level modifier, +30 % per extra member, split by level).
+- Priest healing: priests carry up to two heal skills (rows with `"heal":true`,
+  appended at the end of the skill rows, Type 3 moral 2, `Config::check`
+  verifies them against the skill table). A priest whose party mate (or itself,
+  alone) is below `heal_below_percent` (70) within `heal_range_m` (20) casts the
+  best fitting heal as a staged cast aimed at the ally (`31 01` with the target,
+  facing it, the effect `31 03` after the cast time) and the HP is restored to
+  that hunter only; the heal is cancelled when the ally died. Mana is not
+  modelled (neither for attacks). A player is never a target and is never
+  healed or buffed.
+- Levelling: a kill pays the monster's server reward (`iExp` of
+  `MONSTER_REWARD`) with the level penalty of the real rule, the server's exp
+  rate and the table `exp_percent` (a share by level: 3 % up to level 19, 1.2 %
+  at 20, then rising so that higher levels, whose thresholds grow steeply, still
+  gain a level in a few hours); the thresholds are the `LEVEL_UP` rows. Hunters
+  in a zone without a player (drift) get an equivalent rate from
+  `drift_kills_per_hour`. No XP is lost on death. On a level-up the server
+  recomputes class stages, stats, HP and skills; the hunter is dressed anew only
+  when its gear tier or plus bracket changes (same seed, so the same set), then
+  `reintroduce` (user-out and user-in) shows the new look; every viewer gets the
+  level-up visual (`0x1b`, as for a player). The cap is `max_level` (60).
+  A level table that is missing or incomplete freezes the levels (logged).
+- Lives: a session lasts `session_minutes` (3 to 8 h); the hunter then walks to
+  town, vanishes and is kept on the bench; after `relogin_minutes` (20 to 120)
+  it (or a new hunter, if the bench is empty) logs in at the town start of
+  its zone. At `max_level`, or after `life_hours` (12) at level `retire_level`
+  (45) or above, a hunter retires for good (its row is deleted and its name
+  freed, unless a character took it meanwhile) and a new low-level hunter takes its place. A hunter whose level
+  outgrew every area of its zone (`outgrown_above` over the top band) leaves;
+  a Moradon hunter also leaves at `moradon_leave_level` (22), and new Moradon
+  hunters start below it, so Moradon keeps about 40 hunters while lower ones
+  replace those that left: from Moradon it walks out of the south-west gate, vanishes and appears at
+  the start of its homeland (Luferson or El Morad) as the same hunter; in a
+  homeland it retires and Moradon gets a new low-level hunter. Head counts per
+  zone and nation (40, 105, 105) are kept by logins (at most three per 5 s);
+  a homeland hunter that arrived from Moradon counts for the homeland from
+  the moment it starts walking, a surplus retires the highest level there. Count
+  dips of a few hunters are normal while a leaver walks.
+- Areas: every `area_minutes` (15 to 60, random) or when the hunter outgrows its
+  area, the hunter (or the whole party, by its leader) picks another area of its
+  zone and nation that suits all levels, has room (`max_per_area`, 10) and is
+  reachable, weighted to bands close to its level, and walks there: back along
+  the cached way of the area it stands in to the town start, then along the way
+  of the new area (cached routes keep searches short); `town_visit_percent`
+  (12) of the changes stop in town for `town_minutes` (1 to 5) first.
+- Closed zones: during an invasion (`op invade`, guard invasion), a war lockout
+  or any closed gate of the zone (`events::Gates`) the hunters of that zone and
+  nation leave their party, walk to the town start and stand there; they resume
+  hunting when it ends. Hunters are never placed in an event zone.
+- Persistence: the runtime table `hunt_bots` (created by the server like
+  `online_characters`, and by migration `054-hunt-bots-lives`; not part of the
+  world template; never read by the admin tool because nobody can log in as a
+  hunter) holds name, nation, race, class, look, level, XP, gear seed, zone,
+  area, last position and the next login. Dirty rows are written every
+  `save_seconds` (180) in one transaction on the blocking worker (the `db`
+  lock alone, briefly) and loaded at startup; an unusable row (bad values,
+  repeated name, a name a character took since) is skipped with a warning and
+  removed, and the squad is filled with new hunters. Hunter names are reserved
+  against character creation and renames (`bots::reserve`). The server has no
+  shutdown hook (`reko-serverd` only waits for ctrl-c), so the last saved state
+  can be up to 3 minutes old after a restart; the hunters then re-enter at their
+  saved level and position.
+- Performance: searches over the 2 m grid are expensive in a debug build. A
+  tick allows 20,000 search nodes in total; a long search (area to area, home
+  from far away, 80,000 nodes) may start only every few ticks, joins a place the
+  terrain regions say is unreachable cost nothing, and party followers search at
+  most 3,000 nodes. Release builds are several times faster. Two ignored tests
+  measure it against the real world: `timing_probe_250_hunters_for_1200_ticks_against_the_real_world`
+  (`PROBE_SEED`) and `long_simulated_run_reports_the_population` (`SIM_HOURS`,
+  `SIM_PLAYERS=0` for drifting hunters only, `PROBE_SEED`), which prints the
+  head counts, level histogram, levels gained per hour, parties, logins and
+  stuck hunters of a simulated run on an accelerated clock.
 - Not verifiable without a client: how the walks, rotations and staged skills
   look, corpse display and the respawn pop-in, and Moradon's gates (hunters
   cross them on the trusted waypoints).

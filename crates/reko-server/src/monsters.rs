@@ -1737,6 +1737,10 @@ impl World {
             .get(&id)
             .is_some_and(|m| self.affectable(m, Some(nation)))
     }
+    /// Whether the zone is marked invaded (hunters stay in town then).
+    pub(crate) fn guards_invaded(&self, zone: u8) -> bool {
+        self.ai.lock().unwrap().is_invaded(zone)
+    }
     pub(crate) fn set_guard_invaded(&self, zone: u8, invaded: bool) {
         self.ai.lock().unwrap().set_invaded(zone, invaded);
     }

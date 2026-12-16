@@ -116,3 +116,37 @@ fn nicknames_avoid_taken_and_reserved_names() {
 fn nothing_to_pick_from_gives_no_name() {
     assert!(nickname(&mut Rng::new(1), &NameStyles::default(), &HashSet::new()).is_none());
 }
+
+#[test]
+fn a_name_a_character_took_while_running_is_never_picked() {
+    let parts = NameStyles {
+        turkish: vec![],
+        english: vec![],
+        first: vec!["Qxqc".into(), "Qxqd".into()],
+        tags: vec![],
+        suffixes: vec!["Zed".into()],
+        numbers: vec!["9".into()],
+    };
+    // Created and renamed characters record their name the same way.
+    note_character_name("QXQCZED");
+    let taken: HashSet<String> = ["qxqd9".to_string()].into();
+    let mut rng = Rng::new(5);
+    for _ in 0..50 {
+        let lower = nickname(&mut rng, &parts, &taken)
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        assert!(lower != "qxqczed" && lower != "qxqd9", "{lower}");
+    }
+}
+
+#[test]
+fn releasing_a_retired_name_frees_it_unless_a_character_uses_it() {
+    reserve("Qxqrel1");
+    assert!(name_reserved("qxqrel1"));
+    release("QXQREL1");
+    assert!(!name_reserved("Qxqrel1"));
+    reserve("Qxqrel2");
+    note_character_name("Qxqrel2");
+    release("Qxqrel2");
+    assert!(name_reserved("Qxqrel2"), "a character's name stays blocked");
+}

@@ -51,6 +51,36 @@ pub(crate) fn name_reserved(name: &str) -> bool {
         .is_some_and(|names| names.contains(&name.to_ascii_lowercase()))
 }
 
+/// Names characters took while the server runs (creation and rename record
+/// them), so a bot never picks one. Each lock is held alone, briefly.
+static CHARACTER_NAMES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+pub(crate) fn note_character_name(name: &str) {
+    CHARACTER_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(name.to_ascii_lowercase());
+}
+
+fn character_name_used(name: &str) -> bool {
+    CHARACTER_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|names| names.contains(&name.to_ascii_lowercase()))
+}
+
+/// Frees a retired bot's name again (never one a character uses).
+pub(crate) fn release(name: &str) {
+    if character_name_used(name) {
+        return;
+    }
+    if let Some(names) = RESERVED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        names.remove(&name.to_ascii_lowercase());
+    }
+}
+
 pub(crate) fn reserve(name: &str) {
     RESERVED
         .lock()
@@ -378,6 +408,7 @@ pub(crate) fn nickname(
             && crate::characters::valid_name_chars(name.as_bytes())
             && !taken.contains(&name.to_ascii_lowercase())
             && !name_reserved(&name)
+            && !character_name_used(&name)
         {
             return Some(name);
         }

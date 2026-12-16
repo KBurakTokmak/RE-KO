@@ -428,6 +428,27 @@ impl Terrain {
         Some(ZoneMap::build(tiles, heights, &faces))
     }
 
+    /// A flat test zone of `tiles` height tiles per edge with the given
+    /// squares (x, z, half-width in metres) blocked.
+    #[cfg(test)]
+    pub(crate) fn flat(zone: u8, tiles: usize, blocked: &[(f32, f32, f32)]) -> Self {
+        let mut map = ZoneMap::build(tiles, vec![10.0; tiles * tiles], &[]);
+        for &(x, z, half) in blocked {
+            for cx in 0..map.cells {
+                for cz in 0..map.cells {
+                    let (px, pz) = ((cx as f32 + 0.5) * CELL, (cz as f32 + 0.5) * CELL);
+                    if (px - x).abs() <= half && (pz - z).abs() <= half {
+                        map.flags[cx * map.cells + cz] |= BLOCKED;
+                    }
+                }
+            }
+        }
+        map.label();
+        Self {
+            zones: HashMap::from([(zone, map)]),
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             zones: HashMap::new(),
@@ -476,13 +497,46 @@ impl Terrain {
         let Some(map) = self.zones.get(&zone) else {
             return true;
         };
-        let distance = (b.0 - a.0).hypot(b.1 - a.1);
-        let steps = (distance / (CELL * 0.5)).ceil().max(1.0) as usize;
+        // Supercover: every cell the segment touches, corners included, so a
+        // line cannot clip a blocked cell between two samples.
+        if a.0 < 0.0 || a.1 < 0.0 || b.0 < 0.0 || b.1 < 0.0 {
+            return false;
+        }
+        let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+        let (mut cx, mut cz) = ((a.0 / CELL) as i64, (a.1 / CELL) as i64);
+        let (ex, ez) = ((b.0 / CELL) as i64, (b.1 / CELL) as i64);
+        let (sx, sz) = (if dx > 0.0 { 1 } else { -1 }, if dz > 0.0 { 1 } else { -1 });
+        let next = |c: i64, s: i64| ((c + i64::from(s > 0)) as f32) * CELL;
+        let mut tx = if dx == 0.0 {
+            f32::INFINITY
+        } else {
+            (next(cx, sx) - a.0) / dx
+        };
+        let mut tz = if dz == 0.0 {
+            f32::INFINITY
+        } else {
+            (next(cz, sz) - a.1) / dz
+        };
+        let (ddx, ddz) = (
+            if dx == 0.0 {
+                f32::INFINITY
+            } else {
+                CELL / dx.abs()
+            },
+            if dz == 0.0 {
+                f32::INFINITY
+            } else {
+                CELL / dz.abs()
+            },
+        );
+        let cell_at = |x: i64, z: i64| -> Option<usize> {
+            (x >= 0 && z >= 0 && (x as usize) < map.cells && (z as usize) < map.cells)
+                .then(|| x as usize * map.cells + z as usize)
+        };
         let mut last: Option<usize> = None;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let (x, z) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-            let Some(cell) = map.index(x, z) else {
+        let mut guard = 0;
+        loop {
+            let Some(cell) = cell_at(cx, cz) else {
                 return false;
             };
             if !map.walkable_cell(cell) {
@@ -495,8 +549,38 @@ impl Terrain {
                 return false;
             }
             last = Some(cell);
+            if (cx, cz) == (ex, ez) {
+                return true;
+            }
+            guard += 1;
+            if guard > 100_000 {
+                return false;
+            }
+            let corner = (tx - tz).abs() < 1e-6;
+            if corner {
+                // The line passes through a corner: both side cells count.
+                for (x, z) in [(cx + sx, cz), (cx, cz + sz)] {
+                    if !cell_at(x, z).is_some_and(|c| map.walkable_cell(c)) {
+                        return false;
+                    }
+                }
+                cx += sx;
+                cz += sz;
+                tx += ddx;
+                tz += ddz;
+            } else if tx < tz {
+                cx += sx;
+                tx += ddx;
+            } else {
+                cz += sz;
+                tz += ddz;
+            }
+            if tx > 1.0 + 1e-4 && tz > 1.0 + 1e-4 && (cx, cz) != (ex, ez) {
+                // Rounding left the end cell: finish there.
+                cx = ex;
+                cz = ez;
+            }
         }
-        true
     }
 
     /// The closest walkable point to `(x, z)` within `radius` metres that is in a
