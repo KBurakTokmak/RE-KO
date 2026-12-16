@@ -164,7 +164,7 @@ fn a_hunter_that_wins_the_loot_leaves_no_drop_box() {
         mob.damage_by = damage.iter().map(|(n, d)| ((*n).to_owned(), *d)).collect();
         let mob = mob.clone();
         drop(inner);
-        world.drop(&mob)
+        world.drop(&mob, skills::now_ms())
     };
     assert!(drop_for(&[("Tagger", 30), ("#7", 70)]).is_none());
     assert!(drop_for(&[("#7", 70)]).is_none());
@@ -524,7 +524,8 @@ fn shipped_squad_has_250_unique_dressed_hunters_in_the_owner_split() {
     let squad = env.spawn();
     assert_eq!(squad.len(), 250);
     assert_eq!(squad.len(), HUNTER_MAX);
-    let hub = env.lobby.social.lock().unwrap();
+    let mut hub = env.lobby.social.lock().unwrap();
+    squad.sample_elemental_eight(&env.config, &mut hub, env.lobby.combat.as_ref().unwrap());
     assert_eq!(hub.hunters.len(), 250);
     assert!(!hub.players.contains_key(&HUNTER_FIRST));
     let catalog = env.lobby.combat.as_ref().unwrap();
@@ -1557,7 +1558,7 @@ fn long_simulated_run_reports_the_population() {
     let mut now = start;
     let (mut lowest, mut highest) = (usize::MAX, 0);
     let mut took = Vec::new();
-    let mut last_seen: std::collections::HashMap<u16, ((f32, f32), u64, u8)> =
+    let mut last_seen: std::collections::HashMap<u16, ((f32, f32), u64, u8, u64)> =
         std::collections::HashMap::new();
     let mut stuck: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
     let mut blocked_runs: std::collections::HashMap<u16, u32> = std::collections::HashMap::new();
@@ -1610,11 +1611,13 @@ fn long_simulated_run_reports_the_population() {
                 if *run >= 3 {
                     *stuck.entry(p.id).or_default() += 1;
                 }
-                let entry = last_seen.entry(p.id).or_insert(((p.x, p.z), now, 0));
+                let entry = last_seen
+                    .entry(p.id)
+                    .or_insert(((p.x, p.z), now, 0, p.progress));
                 let moved = (entry.0.0 - p.x).hypot(entry.0.1 - p.z) > 1.0;
-                let busy = matches!(p.state, "fight" | "rest" | "dead");
+                let busy = p.progress != entry.3;
                 if moved || busy || p.plan != "hunt" || entry.2 != p.level {
-                    *entry = ((p.x, p.z), now, p.level);
+                    *entry = ((p.x, p.z), now, p.level, p.progress);
                 } else if players && now - entry.1 > 15 * 60_000 {
                     println!("stuck: {p:?} since {} s", (now - entry.1) / 1000);
                     *stuck.entry(p.id).or_default() += 1;
@@ -2434,6 +2437,8 @@ fn a_resting_hunter_that_is_hit_fights_back() {
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
+    // This fixture deliberately prevents recovery to isolate retaliation.
+    squad.do_not_drink();
     let mut resting = std::collections::BTreeSet::new();
     let mut fought_back = false;
     for _ in 0..400 {
@@ -2739,4 +2744,105 @@ fn a_moradon_hunter_at_the_leave_level_transfers_to_its_homeland() {
         plan == "transfer" || plan == "away" || squad.counters().transfers > 0,
         "plan {plan}"
     );
+}
+
+#[test]
+fn hunting_party_buffs_stay_in_range_and_wolf_costs_once() {
+    let Some(mut env) = shipped(1) else { return };
+    let mut squad = env.spawn();
+    let all = squad.probe();
+    let find = |job| {
+        all.iter()
+            .find(|b| b.zone == 1 && b.job == job && b.level >= 30)
+            .unwrap()
+            .id
+    };
+    let (rogue, priest, mate, far) = (find(2), find(4), find(1), find(3));
+    let at = Position {
+        zone: 1,
+        x: 7000,
+        z: 12500,
+        y: 0,
+    };
+    env.move_player(at);
+    squad.wait_together(&[rogue, priest, mate, far], at);
+    squad.teleport(usize::from(far - HUNTER_FIRST), 7600.0, 12500.0);
+    let before = squad.support_state(mate, &env.config);
+    let distant = squad.support_state(far, &env.config);
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.support_state(rogue, &env.config).0, 2970);
+    run(&env, &mut squad, &mut now, 4);
+    assert_eq!(squad.support_state(mate, &env.config).4, 120);
+    assert_eq!(squad.support_state(far, &env.config), distant);
+    run(&env, &mut squad, &mut now, 55);
+    let after = squad.support_state(mate, &env.config);
+    assert!(
+        after.1 > before.1 && after.2 > before.2 && after.3 > before.3,
+        "{before:?} -> {after:?}"
+    );
+    assert_eq!(squad.support_state(far, &env.config), distant);
+    assert!(
+        env.lobby.social.lock().unwrap().players[&env.player]
+            .s
+            .skills
+            .buffs
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_the_top_hunter_walks_to_its_won_kill() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    env.world.social = Some(env.lobby.social.clone());
+    place(&env.world, MONSTER, 0, 1000);
+    let mut mob = env.world.inner.lock().unwrap().mobs[&MONSTER].clone();
+    let winner = HUNTER_FIRST;
+    let other = winner + 1;
+    let mut now = skills::now_ms();
+    mob.damage_by = HashMap::from([
+        (format!("#{winner}"), 100),
+        (format!("#{other}"), 20),
+        ("test".to_string(), 100),
+    ]);
+    env.world.drop(&mob, now);
+    assert!(env.lobby.social.lock().unwrap().hunter_pickups.is_empty());
+    mob.damage_by.remove("test");
+    mob.guarded = true;
+    env.world.drop(&mob, now);
+    assert!(env.lobby.social.lock().unwrap().hunter_pickups.is_empty());
+    mob.guarded = false;
+    env.world.drop(&mob, now);
+    assert_eq!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .hunter_pickups
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [winner]
+    );
+    let x = f32::from(mob.position.x);
+    let z = f32::from(mob.position.z);
+    squad.teleport(0, x + 100.0, z);
+    squad.wake();
+    run(&env, &mut squad, &mut now, 2);
+    let (_, after, _) = squad.position(0);
+    assert!(after < x + 100.0 && after > x);
+    assert!(env.lobby.social.lock().unwrap().hunter_pickups.is_empty());
+}
+
+#[test]
+fn hunter_tries_another_flank_and_times_out_only_the_same_live_target() {
+    let Some(env) = small(1, |_| {}) else { return };
+    place(&env.world, MONSTER, 150, 1000);
+    let mut squad = env.spawn();
+    let view = env.world.hunt_view(&[21]);
+    let mob = view.iter().find(|m| m.id == MONSTER).unwrap();
+    squad.check_pursuit(&env.config, mob);
 }

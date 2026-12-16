@@ -52,6 +52,8 @@ use std::{
 
 #[path = "hunt_life.rs"]
 mod life;
+#[path = "hunt_support.rs"]
+mod support;
 pub(crate) use life::{Closed, Counters, Deps, initialize as initialize_roster};
 
 /// The mirror of a hunter in `Hub::hunters`.
@@ -418,6 +420,7 @@ pub(crate) struct Config {
     pub(crate) rewards: HashMap<u16, u32>,
     /// What the skill table says about every skill a rule can resolve to.
     info: HashMap<u32, SkillInfo>,
+    support: support::Book,
     /// Walkability of the hunting zones (empty without client files).
     pub(crate) terrain: Terrain,
     /// Town to area paths, computed once per area and nation.
@@ -430,11 +433,14 @@ pub(crate) struct Config {
     /// Tests: every 4,000-node search fails as if the target were too far.
     #[cfg(test)]
     pub(crate) too_far: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    miss_first: std::sync::atomic::AtomicBool,
 }
 
 /// Facts of one attack skill from the skill table.
 #[derive(Clone, Copy, Debug)]
 struct SkillInfo {
+    mana: u16,
     /// 1 melee, 2 arrow, 3 spell.
     kind: u8,
     cast_ms: u64,
@@ -524,12 +530,15 @@ impl Config {
             thresholds: Vec::new(),
             rewards: HashMap::new(),
             info: HashMap::new(),
+            support: support::Book::load(spells),
             terrain: Terrain::empty(),
             routes_cache: Mutex::new(HashMap::new()),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
             long_quiet: AtomicUsize::new(0),
             #[cfg(test)]
             too_far: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            miss_first: std::sync::atomic::AtomicBool::new(false),
         };
         config.info = config.check(catalog, creation, spells)?;
         config.load_experience(db);
@@ -810,6 +819,7 @@ impl Config {
                             id,
                             SkillInfo {
                                 kind: 3,
+                                mana: spell.mana,
                                 cast_ms: spell.cast_ms,
                                 cooldown_ms: spell.cooldown_ms,
                                 flies: false,
@@ -834,6 +844,7 @@ impl Config {
                         id,
                         SkillInfo {
                             kind: spell.types[0],
+                            mana: spell.mana,
                             cast_ms: spell.cast_ms,
                             cooldown_ms: spell.cooldown_ms,
                             flies: spell.types[0] == 2
@@ -921,7 +932,10 @@ impl Config {
             max_nodes.min(left)
         };
         #[cfg(test)]
-        if max_nodes == 4_000 && self.too_far.load(Ordering::Relaxed) {
+        if max_nodes == 4_000
+            && (self.too_far.load(Ordering::Relaxed)
+                || self.miss_first.swap(false, Ordering::Relaxed))
+        {
             self.search_budget
                 .store(left.saturating_sub(limit), Ordering::Relaxed);
             return Found::Missing;
@@ -1125,6 +1139,7 @@ struct Cast {
 }
 
 struct Brain {
+    supplies: support::Supplies,
     id: u16,
     area: usize,
     job: u8,
@@ -1223,6 +1238,7 @@ impl Brain {
             nation: 1,
             level: 1,
             stats: Stats::default(),
+            supplies: Default::default(),
             hp: 0,
             max_hp: 0,
             regen: 0.0,
@@ -1313,6 +1329,56 @@ impl Squad {
         self.present()
     }
     /// Ends every wait so the squad acts on the next step.
+    #[cfg(test)]
+    pub(crate) fn do_not_drink(&mut self) {
+        for b in &mut self.brains {
+            b.supplies.drink_at = u64::MAX;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn check_pursuit(&mut self, config: &Config, mob: &MobView) {
+        let b = &mut self.brains[0];
+        b.engage(&config.settings, mob.id, 1);
+        config.miss_first.store(true, Ordering::Relaxed);
+        assert!(b.approach(config, mob, 1.8, 1));
+        assert!(!b.path.is_empty());
+        assert!(!config.miss_first.load(Ordering::Relaxed));
+        b.engage(&config.settings, mob.id, 29_999);
+        let mut claims = HashMap::from([(mob.id, 1)]);
+        let mut acts = Acts {
+            out: &mut Vec::new(),
+            strikes: &mut Vec::new(),
+            skill_hits: &mut HashSet::new(),
+            heals: &mut Vec::new(),
+            buffs: &mut Vec::new(),
+        };
+        b.fight(config, &[mob], &mut claims, mob.id, 30_001, 10.0, &mut acts);
+        assert_eq!(claims[&mob.id], 0);
+        assert_eq!(b.avoid, Some((mob.id, 30_001 + AVOID_MS)));
+        b.engage(&config.settings, mob.id, 60_000);
+        b.fight(config, &[], &mut claims, mob.id, 60_500, 10.0, &mut acts);
+        assert!(b.supplies.pursuit.is_none());
+    }
+    #[cfg(test)]
+    pub(crate) fn sample_elemental_eight(&self, config: &Config, hub: &mut Hub, catalog: &Catalog) {
+        // Name collisions in parallel tests change how far the roster RNG
+        // advances. Exercise real gear rolls over a fixed span of gear seeds.
+        for b in self.brains.iter().filter(|b| b.level > 40) {
+            let session = &mut hub.hunters.get_mut(&b.id).unwrap().session;
+            let original = session.clone();
+            for seed in 1..=128 {
+                dress_seeded(config, catalog, session, b.job, &b.spec, seed).unwrap();
+                if [6, 8]
+                    .iter()
+                    .any(|&slot| session.equipment[slot].id % 1000 == 48)
+                {
+                    return;
+                }
+            }
+            *session = original;
+        }
+        panic!("no hunter could equip an elemental +8");
+    }
     #[cfg(test)]
     pub(crate) fn wake(&mut self) {
         for brain in &mut self.brains {
@@ -1861,6 +1927,7 @@ fn realize(
     let (skills, heals) = carry_skills(config, job, &spec, level, nation, rng);
     let [lo, hi] = s.area_minutes;
     let brain = Brain {
+        supplies: support::Supplies::new(session.skills.max_mana),
         id,
         area: area_index,
         job,
@@ -2037,6 +2104,7 @@ struct Acts<'a> {
     skill_hits: &'a mut HashSet<u16>,
     /// Heals that landed: (hunter healed, health restored).
     heals: &'a mut Vec<(u16, u32)>,
+    buffs: &'a mut Vec<support::Grant>,
 }
 
 impl Brain {
@@ -2094,6 +2162,9 @@ impl Brain {
             Role::Archer => self.pick_range(s.archer_reach_m),
             Role::Caster => self.pick_range(s.caster_reach_m),
         };
+        if self.supplies.pursuit.is_none_or(|(id, _)| id != mob) {
+            self.supplies.pursuit = Some((mob, now));
+        }
         self.state = State::Fight { mob };
         self.next_swing = now + 300;
         self.chase_at = None;
@@ -2383,6 +2454,7 @@ impl Brain {
     }
 
     fn die(&mut self, config: &Config, now: u64, out: &mut Vec<Out>, forgotten: &mut Vec<u16>) {
+        self.reset_supplies(self.stats.mp);
         let [lo, hi] = config.settings.corpse_seconds;
         self.hp = 0;
         self.dirty = true;
@@ -2480,8 +2552,8 @@ impl Brain {
             }
             State::Walk => {
                 // Walk speed in decimetres per second is the native speed unit.
-                let step =
-                    f32::from(config.settings.walk_speed) * config.settings.tick_ms as f32 / 1000.0;
+                let step = f32::from(self.speed(&config.settings)) * config.settings.tick_ms as f32
+                    / 1000.0;
                 if self.walk(config, step) {
                     self.hp = self.max_hp;
                     self.arrive(config, now);
@@ -2563,6 +2635,7 @@ impl Brain {
             target: Some(cast.target),
             packet: skill_packet(3, skill.id, self.id, cast.target, 3, cast.serial),
         });
+        self.supplies.progress = now;
         acts.heals.push((cast.target, skill.info.heal));
         self.heals[cast.skill].ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
         self.next_heal = now + 1_500;
@@ -2598,7 +2671,11 @@ impl Brain {
             self.die(config, now, acts.out, forgotten);
             return;
         }
-        let step = f32::from(s.walk_speed) * tick;
+        let step = f32::from(self.speed(s)) * tick;
+        if self.support_step(config, now, info, acts) {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
+        }
         if self.heal_step(config, info, now, acts) {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
@@ -2606,7 +2683,7 @@ impl Brain {
         match self.state {
             State::Idle { until } => {
                 self.regen_for(s, tick, 0.2);
-                if now >= until {
+                if now >= until && !self.walk_to_pickup(config, now) {
                     self.choose(config, view, claims, now, info);
                 }
             }
@@ -2681,12 +2758,12 @@ impl Brain {
     fn flush_motion(&mut self, s: &Settings, was_moving: bool, now: u64, out: &mut Vec<Out>) {
         if self.moving {
             if !was_moving || self.packet_due || now >= self.next_move_packet {
-                let (ax, az, ay) = self.ahead(s.walk_speed);
+                let (ax, az, ay) = self.ahead(self.speed(s));
                 let flag = if was_moving { 1 } else { 3 };
                 out.push(Out {
                     actor: self.id,
                     target: None,
-                    packet: move_packet(self.id, ax, az, ay, s.walk_speed as i16, flag),
+                    packet: move_packet(self.id, ax, az, ay, self.speed(s) as i16, flag),
                 });
                 self.next_move_packet = now + 1500;
             }
@@ -2713,7 +2790,18 @@ impl Brain {
         acts: &mut Acts,
     ) {
         let s = &config.settings;
-        let Some(target) = view.iter().find(|m| m.id == mob && m.hp > 0) else {
+        // A target that stays alive but never takes a successful hit must
+        // eventually lose the claim, even after repeated selections.
+        let stalled = self
+            .supplies
+            .pursuit
+            .is_some_and(|(id, since)| id == mob && now.saturating_sub(since) >= 30_000);
+        if stalled {
+            self.avoid = Some((mob, now + AVOID_MS));
+            self.supplies.pursuit = None;
+        }
+        let Some(target) = view.iter().find(|m| !stalled && m.id == mob && m.hp > 0) else {
+            self.supplies.pursuit = None;
             // The monster is gone (dead, despawned): a spell or arrow in the
             // air is cancelled.
             if let Some(cast) = self.cast.take() {
@@ -2772,7 +2860,8 @@ impl Brain {
         let here = self.at();
         let centre = (mob.0 / 10.0, mob.1 / 10.0);
         // Spread around the monster: each hunter keeps its own side.
-        for turn in [0.0f32, 0.7, -0.7, 1.4, -1.4, 2.1, -2.1, 3.1] {
+        let mut tried = 0;
+        for turn in [0.0f32, 3.1, 0.7, -0.7, 1.4, -1.4, 2.1, -2.1] {
             let angle = self.angle + turn;
             let goal = (centre.0 + angle.cos() * want, centre.1 + angle.sin() * want);
             if !config.terrain.walkable(self.zone, goal.0, goal.1)
@@ -2789,9 +2878,13 @@ impl Brain {
                 }
                 // Out of search budget this tick: stand and look again next tick.
                 Found::Later => return true,
-                // Too far (or cut off) for one search: give the monster up for
-                // a while and let the claim go, instead of retrying every tick.
-                Found::Missing => break,
+                // Try the opposite flank once, without starving later hunters.
+                Found::Missing => {
+                    tried += 1;
+                    if tried >= 2 || config.search_budget.load(Ordering::Relaxed) < 4_000 {
+                        break;
+                    }
+                }
             }
         }
         self.avoid = Some((target.id, now + AVOID_MS));
@@ -2819,7 +2912,9 @@ impl Brain {
         };
         let pick = if now >= self.next_skill && self.rng.range(1, 100) <= u64::from(chance) {
             let ready: Vec<usize> = (0..self.skills.len())
-                .filter(|&i| self.skills[i].ready_at <= now)
+                .filter(|&i| {
+                    self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
+                })
                 .collect();
             self.rng.pick(&ready).copied()
         } else {
@@ -2832,6 +2927,7 @@ impl Brain {
         let jitter = u64::from(s.damage_jitter_percent);
         let percent = 100 - jitter + self.rng.range(0, jitter * 2);
         let base = u64::from((target.max_hp / hits.max(1)).max(1)) * percent / 100;
+        let base = base * self.power_percent() / 100;
         let reach = distance.max(s.melee_reach_m) + target.radius.min(3.0) + 3.0;
         let Some(index) = pick else {
             if self.role == Role::Caster && !self.skills.is_empty() {
@@ -2858,6 +2954,7 @@ impl Brain {
             return;
         };
         let skill = self.skills[index];
+        self.supplies.mana -= skill.info.mana;
         let [m0, m1] = s.skill_multiplier;
         let factor = m0 + (m1 - m0) * self.rng.range(0, 1000) as f32 / 1000.0;
         let amount = ((base as f32 * factor) as u64).clamp(1, u64::from(u32::MAX)) as u32;
@@ -3054,6 +3151,21 @@ impl Brain {
         // A follower looks for monsters around its leader, the leader's own first.
         let anchor = leader.map_or((self.x, self.z), |l| (l.x, l.z));
         let focus = leader.and_then(|l| l.fighting);
+        // Assist another nearby party member when the leader's target is
+        // unavailable. Still respect the ordinary area and claim checks.
+        let priority = |id| {
+            if Some(id) == focus {
+                0
+            } else if info.is_some_and(|g| {
+                g.members
+                    .iter()
+                    .any(|m| m.alive && m.hunting && m.fighting == Some(id))
+            }) {
+                1
+            } else {
+                2
+            }
+        };
         let mut candidates: Vec<&&MobView> = view
             .iter()
             .filter(|m| Some(m.id) != avoided && self.eligible(config, m, claims, limit))
@@ -3063,7 +3175,7 @@ impl Brain {
             })
             .collect();
         candidates.sort_by(|a, b| {
-            let first = |m: &MobView| Some(m.id) != focus;
+            let first = |m: &MobView| priority(m.id);
             let da = (f32::from(a.x) - anchor.0).hypot(f32::from(a.z) - anchor.1);
             let db = (f32::from(b.x) - anchor.0).hypot(f32::from(b.z) - anchor.1);
             first(a).cmp(&first(b)).then(da.total_cmp(&db))
@@ -3089,6 +3201,42 @@ impl Brain {
         } else {
             self.wander(config, now);
         }
+    }
+
+    fn walk_to_pickup(&mut self, config: &Config, now: u64) -> bool {
+        let Some((spot, until)) = self.supplies.pickup.take() else {
+            return false;
+        };
+        if self.plan != Plan::Hunt
+            || spot.zone != self.zone
+            || now >= until
+            || self.hp < self.max_hp / 2
+        {
+            return false;
+        }
+        let goal = (f32::from(spot.x) / 10.0, f32::from(spot.z) / 10.0);
+        let here = self.at();
+        let distance = (goal.0 - here.0).hypot(goal.1 - here.1);
+        if distance > 25.0 || distance < 1.5 {
+            return false;
+        }
+        if let Found::Path(leg) = config.find_path(self.zone, here, goal, 1500) {
+            let mut at = here;
+            let mut length = 0.0;
+            for &p in &leg {
+                length += (p.0 - at.0).hypot(p.1 - at.1);
+                at = p;
+            }
+            if length > 30.0 {
+                return false;
+            }
+            self.set_path(&leg);
+            self.state = State::Walk;
+            self.follow_at = None;
+            self.packet_due = true;
+            return true;
+        }
+        false
     }
 
     fn pick_range(&mut self, [lo, hi]: [f32; 2]) -> f32 {
@@ -3158,6 +3306,18 @@ pub(crate) fn step(
             hub.remove_hunter(id);
         }
         squad.sync_leaders(&mut hub);
+        for (id, hint) in hub.hunter_pickups.drain() {
+            if let Some(b) = id
+                .checked_sub(HUNTER_FIRST)
+                .and_then(|n| squad.brains.get_mut(usize::from(n)))
+                && b.zone == hint.0.zone
+                && b.hp > 0
+                && b.plan == Plan::Hunt
+                && hint.1 > now
+            {
+                b.supplies.pickup = Some(hint);
+            }
+        }
         for (id, session) in added {
             let position = session.position;
             hub.hunters.insert(id, Hunter { session });
@@ -3175,6 +3335,7 @@ pub(crate) fn step(
         if matches!(brain.state, State::Away) {
             continue;
         }
+        brain.expire_support(now);
         if zones.contains(&brain.zone) {
             // The hub mirror follows drifting hunters, so a zone that gains a
             // player already shows them in place: no re-announce needed.
@@ -3183,6 +3344,7 @@ pub(crate) fn step(
         } else {
             if brain.was_active {
                 brain.was_active = false;
+                brain.supplies.cancel();
                 brain.cast = None;
                 left.push(brain.id);
             }
@@ -3210,6 +3372,8 @@ pub(crate) fn step(
                 continue;
             };
             hunter.session.skills.hp = brain.hp;
+            hunter.session.skills.max_hp = brain.max_hp;
+            hunter.session.skills.mana = brain.supplies.mana;
             if hunter.session.position != position {
                 hub.place_hunter(brain.id, position, false);
             }
@@ -3220,9 +3384,9 @@ pub(crate) fn step(
     let mut forgotten = Vec::new();
     let mut kills: Vec<(u16, MobView)> = Vec::new();
     let mut heals: Vec<(u16, u32)> = Vec::new();
+    let mut buffs = Vec::new();
     let mut bars = Vec::new();
     if !active.is_empty() {
-        let views = squad.party_views();
         let view = world.hunt_view(&zones);
         let observed: Vec<(u16, BotView)> = active
             .iter()
@@ -3235,7 +3399,7 @@ pub(crate) fn step(
                         nation: b.nation,
                         position: b.pos(),
                         hp: b.hp,
-                        stats: b.stats,
+                        stats: b.defended(),
                     },
                 )
             })
@@ -3265,6 +3429,11 @@ pub(crate) fn step(
                 }
             }
         }
+        let views = squad.party_views();
+        let mut by_zone: HashMap<u8, Vec<&MobView>> = HashMap::new();
+        for m in &view {
+            by_zone.entry(m.zone).or_default().push(m);
+        }
         let mut claims: HashMap<u16, u8> = HashMap::new();
         for brain in &squad.brains {
             if let State::Fight { mob } = brain.state {
@@ -3284,16 +3453,17 @@ pub(crate) fn step(
                 .and_then(|p| views.get(&p))
                 .cloned();
             let brain = &mut squad.brains[index];
-            let zone_view: Vec<&MobView> = view.iter().filter(|m| m.zone == brain.zone).collect();
+            let zone_view = by_zone.get(&brain.zone).map_or(&[][..], Vec::as_slice);
             let mut acts = Acts {
                 out: &mut out,
                 strikes: &mut strikes,
                 skill_hits: &mut skill_hits,
                 heals: &mut heals,
+                buffs: &mut buffs,
             };
             brain.act(
                 config,
-                &zone_view,
+                zone_view,
                 &mut claims,
                 now,
                 &mut acts,
@@ -3318,6 +3488,10 @@ pub(crate) fn step(
                     brain.pause(config, now, true);
                     continue;
                 }
+                if outcome.damage > 0 {
+                    brain.supplies.progress = now;
+                    brain.supplies.pursuit = Some((outcome.target, now));
+                }
                 // A skill shows through its own effect (a killing skill sends no
                 // attack packet either); only a basic swing adds one.
                 if !skill_hits.contains(&outcome.bot) {
@@ -3334,6 +3508,7 @@ pub(crate) fn step(
                 }
                 bars.push((outcome.target, outcome.health.0, outcome.health.1));
                 if outcome.dead {
+                    brain.supplies.pursuit = None;
                     if let Some(mob) = view.iter().find(|m| m.id == outcome.target) {
                         kills.push((outcome.bot, mob.clone()));
                     }
@@ -3356,6 +3531,10 @@ pub(crate) fn step(
         }
     }
     // Heals restore hunters only (never a player); experience for the kills.
+    for grant in buffs {
+        let recipient = &mut squad.brains[usize::from(grant.target - HUNTER_FIRST)];
+        recipient.apply_buff(grant, now, &mut out);
+    }
     for (target, amount) in heals {
         let brain = &mut squad.brains[usize::from(target - HUNTER_FIRST)];
         if brain.hp > 0 && !matches!(brain.state, State::Dead { .. } | State::Away) {
@@ -3421,6 +3600,8 @@ pub(crate) fn step(
             continue;
         };
         hunter.session.skills.hp = brain.hp;
+        hunter.session.skills.max_hp = brain.max_hp;
+        hunter.session.skills.mana = brain.supplies.mana;
         hub.place_hunter(brain.id, position, respawned);
         if brain.dirty {
             brain.dirty = false;

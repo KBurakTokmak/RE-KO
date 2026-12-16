@@ -2971,7 +2971,7 @@ impl World {
             return events;
         }
         events.extend(mob.gate_out().map(event));
-        events.extend(self.drop(mob).map(event));
+        events.extend(self.drop(mob, now).map(event));
         events
     }
     /// Applies guard swings under the world lock. Each strike is re-validated
@@ -3156,17 +3156,32 @@ impl World {
         };
         u64::from(hunter) > best
     }
-    fn drop(&self, mob: &Mob) -> Option<Vec<u8>> {
+    fn drop(&self, mob: &Mob, now: u64) -> Option<Vec<u8>> {
         if mob.guarded {
             return None;
         }
         let rewarded = mob.reward_damage();
-        let owner = rewarded.iter().max_by_key(|(_, damage)| **damage)?.0;
         if self.hunter_won_loot(mob, &rewarded) {
             // A hunter out-damaged every player (and party): it takes the
-            // loot, so no box and no coins enter the economy.
+            // loot, so no box and no coins enter the economy. Resolve the
+            // visual at this same decision, even on a player's killing blow.
+            if let Some(hub) = &self.social
+                && let Some((_, id)) = mob
+                    .damage_by
+                    .iter()
+                    .filter_map(|(owner, &damage)| {
+                        Some((damage, owner.strip_prefix('#')?.parse::<u16>().ok()?))
+                    })
+                    .max()
+            {
+                let mut hub = hub.lock().unwrap();
+                if hub.hunters.contains_key(&id) {
+                    hub.hunter_pickups.insert(id, (mob.position, now + 8_000));
+                }
+            }
             return None;
         }
+        let owner = rewarded.iter().max_by_key(|(_, damage)| **damage)?.0;
         self.loot.as_ref()?.create(
             mob.definition.as_ref()?.prototype,
             mob.id,

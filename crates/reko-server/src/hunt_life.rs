@@ -173,6 +173,8 @@ pub(super) enum Back {
 /// What a hunter knows about a party member at the start of a tick.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Ally {
+    pub covered: u8,
+    pub heading: i16,
     pub id: u16,
     pub zone: u8,
     pub hp: u16,
@@ -454,6 +456,11 @@ pub(super) fn relevel(
         .map_or(0, |&t| t as u32);
     session.rewards.experience = brain.xp.min(u64::from(u32::MAX)) as u32;
     brain.stats = stats;
+    let pursuit = brain.supplies.pursuit;
+    let progress = brain.supplies.progress;
+    brain.supplies = support::Supplies::new(session.skills.max_mana);
+    brain.supplies.pursuit = pursuit;
+    brain.supplies.progress = progress;
     brain.max_hp = session.skills.max_hp;
     brain.hp = brain.max_hp;
     brain.dirty = true;
@@ -478,6 +485,8 @@ pub(super) fn relevel(
 impl Brain {
     pub(super) fn ally(&self) -> Ally {
         Ally {
+            covered: self.covered(),
+            heading: self.heading,
             id: self.id,
             zone: self.zone,
             hp: self.hp,
@@ -496,6 +505,7 @@ impl Brain {
 
     /// Stops what the hunter does so its plan can change now.
     pub(super) fn interrupt(&mut self, now: u64) {
+        self.supplies.cancel();
         self.cast = None;
         self.heal = None;
         self.path.clear();
@@ -755,8 +765,16 @@ impl Brain {
         let [lo, hi] = s.party_follow_m;
         let here = self.at();
         let leader_at = (leader.x / 10.0, leader.z / 10.0);
-        let radius = lo + (hi - lo) * self.rng.range(0, 1000) as f32 / 1000.0;
-        let base = std::f32::consts::TAU * (slot as f32 + 0.5) / count.max(1) as f32;
+        // Use the leader's facing, so ranged classes trail behind while melee
+        // members keep to the flanks. Slight jitter avoids a rigid parade.
+        let rear = self.role != Role::Melee || self.job == 4;
+        let radius = lo
+            + (hi - lo) * (if rear { 0.6 } else { 0.0 } + self.rng.range(0, 400) as f32 / 1000.0);
+        let side = if slot.is_multiple_of(2) { -1.0 } else { 1.0 };
+        let opening = if rear { 0.25 } else { 1.1 };
+        let offset = slot as f32 / count.max(1) as f32 * 0.7;
+        let base = -std::f32::consts::FRAC_PI_2 - f32::from(leader.heading) / 100.0
+            + side * (opening + offset);
         let mut goal = leader_at;
         for turn in [0.0f32, 0.5, -0.5, 1.0, -1.0] {
             let angle = base + turn;
@@ -833,12 +851,19 @@ impl Brain {
         let index = self
             .heals
             .iter()
-            .position(|h| h.info.heal >= missing && h.ready_at <= now)
-            .or_else(|| (0..self.heals.len()).find(|&i| self.heals[i].ready_at <= now));
+            .position(|h| {
+                h.info.heal >= missing && h.ready_at <= now && h.info.mana <= self.supplies.mana
+            })
+            .or_else(|| {
+                (0..self.heals.len()).find(|&i| {
+                    self.heals[i].ready_at <= now && self.heals[i].info.mana <= self.supplies.mana
+                })
+            });
         let Some(index) = index else {
             return false;
         };
         self.serial = self.serial.wrapping_add(1).max(1);
+        self.supplies.mana -= self.heals[index].info.mana;
         self.heal = Some(HealCast {
             skill: index,
             target: target.id,
@@ -1094,6 +1119,7 @@ impl Squad {
         let until = now + rng.range(lo, hi) * 60_000;
         let id = self.brains[slot].id;
         let brain = &mut self.brains[slot];
+        brain.reset_supplies(brain.stats.mp);
         brain.zone = zone;
         brain.area = area;
         brain.plan = Plan::Hunt;
@@ -1736,6 +1762,7 @@ impl Squad {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct Probe {
+    pub progress: u64,
     pub id: u16,
     pub name: String,
     pub zone: u8,
@@ -1758,6 +1785,7 @@ impl Squad {
             .iter()
             .filter(|b| !matches!(b.state, State::Away))
             .map(|b| Probe {
+                progress: b.supplies.progress,
                 id: b.id,
                 name: b.name.clone(),
                 zone: b.zone,

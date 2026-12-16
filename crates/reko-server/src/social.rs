@@ -26,6 +26,8 @@ pub(crate) struct Hub {
     pub hunters: HashMap<u16, crate::hunt_bot::Hunter>,
     /// Appearance only. Never grant a hunter membership in a player party.
     pub hunter_leaders: HashSet<u16>,
+    /// Only the latest won kill per hunter. No real box or item is allocated.
+    pub hunter_pickups: HashMap<u16, (Position, u64)>,
     pub parties: HashMap<u16, Vec<u16>>,
     pub party_invites: HashMap<u16, (u16, u64)>,
     pub party_board: crate::party_board::Board,
@@ -737,6 +739,7 @@ impl Hub {
         );
         self.hunters.remove(&id);
         self.hunter_leaders.remove(&id);
+        self.hunter_pickups.remove(&id);
         for seen in self.visible.values_mut() {
             seen.remove(&id);
         }

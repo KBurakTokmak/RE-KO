@@ -412,7 +412,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   hunters stop at reach spread around the monster; archers (12 to 18 m) and
   mages (15 to 20 m) stand off, priests and warriors melee. Moves: `0x06` with the
   point 1.5 s ahead (never past the end of the leg), first packet flag 3, then
-  flag 1, a stop with speed 0 at the real position, speed 45 and height in the
+  flag 1, a stop with speed 0 at the real position, base speed 45 and height in the
   packet; `0x09` rotation before a swing or cast and when the monster moves.
 - Skills: per job and specialisation (warrior; archer, assassin; fire, ice,
   lightning mage; smite, wrath priest), 3 or 4 per hunter by level. A skill is
@@ -458,11 +458,11 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   state 6 on formation, transfer and dissolution, as for player parties. A party lasts `party_minutes`
   (30 to 90), then dissolves and its members rest from parties for 5 minutes;
   a shrunken or dead-end party (under 2 members) dissolves at once. Members
-  follow the leader on loose spots 2 to 4 m around it (spread by slot, no
-  stacking), re-plan only when the leader moved more than `party_leash_m`
+  choose spots 2 to 4 m around the leader relative to its facing, with
+  ranged jobs and priests behind, melee at the flanks and slight random offsets, re-plan only when the leader moved more than `party_leash_m`
   (8 m), wait up to 30 s for a straggler more than `party_wait_m` (16 m)
   behind, rest together (the leader holds up to 25 s while a member rests),
-  focus the leader's monster or the nearest one around the leader (up to
+  prefer the leader's target, then a party mate's, then the closest eligible monster (up to
   `party_bots_per_mob` (4) hunters per monster instead of the solo
   `max_bots_per_mob` other hunters when choosing targets; self-defence can
   exceed these limits), move to another area together (the leader's timer
@@ -476,9 +476,33 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   alone) is below `heal_below_percent` (70) within `heal_range_m` (20) casts the
   best fitting heal as a staged cast aimed at the ally (`31 01` with the target,
   facing it, the effect `31 03` after the cast time) and the HP is restored to
-  that hunter only; the heal is cancelled when the ally died. Mana is not
-  modelled (neither for attacks). A player is never a target and is never
-  healed or buffed.
+  that hunter only. Death or leaving range cancels the heal. A player is
+  never a recipient of hunter healing or buffs.
+- Support (`hunt_support.rs`) runs only in watched zones. Idle party priests
+  give one ally at a time the best affordable flat HP or armour spell within
+  their level. Rogues cast Wolf once for uncovered members within 35 m and
+  Swift on one ally at a time. Original spell and effect rows supply class,
+  points, costs, cast times, range, strength and duration. Casts recheck
+  membership, range, life and coverage on impact. HP adds to current and
+  maximum HP, armour affects monster attacks, Wolf increases base strikes by
+  20% for 120 s and Swift raises walk and packet speed to 150% for 600 s
+  (rounded down and capped at 90). Effects expire without stacking, also
+  clearing on death, level rebuild, homeland transfer or logout.
+- Attack, heal and support spells spend virtual MP from the hunter's stat
+  pool. Every 2 s restore 2% plus one MP (10% plus one at rest). Below 35%
+  HP or MP use a virtual potion, HP first, choosing the smallest sufficient
+  dose or the largest available (skills 490011–490014 and 490017–490020).
+  A priest can heal first. Potions share a 2 s timer. These supplies, like
+  arrows and Wolf materials, are simulated, never inventory or DB items.
+- Pickup movement follows the actual loot decision, independent of who
+  dealt the final blow. Only a winning hunter gets a short-lived destination
+  (latest win only, 8 s). After combat a healthy hunter can walk up to 25 m
+  toward it on a path no longer than 30 m. There is no box, pickup packet,
+  coin or item grant. Guard kills, player wins and player ties give no hint.
+- Pursuit uses up to two bounded path searches, trying the opposite side
+  when the first fails and the tick has budget. After 30 s without landing
+  damage on the same target a hunter cancels, releases its claim and avoids
+  it for 20 s. A hit resets this timer, selecting the same target does not.
 - Levelling: a kill pays the monster's server reward (`iExp` of
   `MONSTER_REWARD`) with the level penalty of the real rule, the server's exp
   rate and the table `exp_percent` (a share by level: 3 % up to level 19, 1.2 %
@@ -541,7 +565,9 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   (`PROBE_SEED`) and `long_simulated_run_reports_the_population` (`SIM_HOURS`,
   `SIM_PLAYERS=0` for drifting hunters only, `PROBE_SEED`), which prints the
   head counts, level histogram, levels gained per hour, parties, logins and
-  stuck hunters of a simulated run on an accelerated clock.
+  stuck hunters of a simulated run on an accelerated clock. Standing in
+  combat, rest or death no longer counts as progress by itself. The probe
+  tracks movement, successful hits, completed heals and levels.
 - Not verifiable without a client: how the walks, rotations and staged skills
   look, corpse display and the respawn pop-in, and Moradon's gates (hunters
   cross them on the trusted waypoints).
