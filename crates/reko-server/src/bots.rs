@@ -182,6 +182,22 @@ fn worn(catalog: &Catalog, id: u32) -> Item {
     }
 }
 
+/// Weapons in the 1453 +41..+48 series carry the base family's element.
+/// Check the actual row: the same suffix on a shield can mean reflection.
+pub(crate) fn elemental_weapon(catalog: &Catalog, base: u32, plus: u8) -> Option<Item> {
+    if !(1..=8).contains(&plus) {
+        return None;
+    }
+    let id = base / 1000 * 1000 + 40 + u32::from(plus);
+    let (_, Some(ext)) = catalog.item(id)? else {
+        return None;
+    };
+    (combat::integer(ext, 0) == (id % 1000) as i32
+        && combat::integer(ext, 7) == 5
+        && (21..25).any(|column| combat::integer(ext, column) > 0))
+    .then(|| worn(catalog, id))
+}
+
 /// A wearable `+plus` variant of `base` (a lower one when the stats or class
 /// cannot wear that upgrade level), never a +0 item.
 fn variant_for(

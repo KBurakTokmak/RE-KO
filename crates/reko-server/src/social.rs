@@ -24,6 +24,8 @@ pub(crate) struct Hub {
     /// Server-only hunting bots: the visible part of each hunter (its session);
     /// the simulation itself runs in `hunt_bot`. Like `bots`, never in `players`.
     pub hunters: HashMap<u16, crate::hunt_bot::Hunter>,
+    /// Appearance only. Never grant a hunter membership in a player party.
+    pub hunter_leaders: HashSet<u16>,
     pub parties: HashMap<u16, Vec<u16>>,
     pub party_invites: HashMap<u16, (u16, u64)>,
     pub party_board: crate::party_board::Board,
@@ -734,6 +736,7 @@ impl Hub {
             false,
         );
         self.hunters.remove(&id);
+        self.hunter_leaders.remove(&id);
         for seen in self.visible.values_mut() {
             seen.remove(&id);
         }
@@ -771,7 +774,13 @@ impl Hub {
             },
         ]);
         p.extend(crate::transformation::appearance(s).to_le_bytes());
-        p.extend([1, 1, u8::from(self.party(id) == Some(id)), 0, 0]);
+        p.extend([
+            1,
+            1,
+            u8::from(self.hunter_leaders.contains(&id) || self.party(id) == Some(id)),
+            0,
+            0,
+        ]);
         p.extend(0u16.to_le_bytes());
         // Beginner flag, king flag, then the NP rank symbol bytes.
         let king = self.is_king(s);

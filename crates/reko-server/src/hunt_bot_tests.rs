@@ -502,7 +502,11 @@ fn assert_worn_variants(env: &Env, s: &crate::world_entry::Session) {
         }
         assert_ne!(id % 1000, 0, "{} wears base item {id}", s.character.name);
         assert!(
-            crate::bots::upgrade_variant(catalog, id, (id % 1000) as u8) == Some(id),
+            crate::bots::upgrade_variant(catalog, id, (id % 1000) as u8) == Some(id)
+                || (matches!(slot, 6 | 8)
+                    && (41..=48).contains(&(id % 1000))
+                    && crate::bots::elemental_weapon(catalog, id, (id % 1000 - 40) as u8)
+                        .is_some_and(|w| w.id == id)),
             "{id} is no upgrade variant"
         );
         catalog
@@ -523,6 +527,17 @@ fn shipped_squad_has_250_unique_dressed_hunters_in_the_owner_split() {
     let hub = env.lobby.social.lock().unwrap();
     assert_eq!(hub.hunters.len(), 250);
     assert!(!hub.players.contains_key(&HUNTER_FIRST));
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    for (base, column) in [(120910000, 21), (110610000, 24)] {
+        let item = crate::bots::elemental_weapon(catalog, base, 8).unwrap();
+        let (_, Some(ext)) = catalog.item(item.id).unwrap() else {
+            panic!("missing +8 extension")
+        };
+        assert_eq!(crate::combat::integer(ext, column), 80);
+    }
+    assert!(crate::bots::elemental_weapon(catalog, 170110000, 8).is_none());
+    let mut elements = [0; 4];
+    let mut glowing = 0;
     let mut names = std::collections::HashSet::new();
     let mut zones = std::collections::BTreeMap::new();
     for (id, hunter) in &hub.hunters {
@@ -534,8 +549,26 @@ fn shipped_squad_has_250_unique_dressed_hunters_in_the_owner_split() {
             .entry((s.position.zone, s.character.nation()))
             .or_insert(0) += 1;
         assert_worn_variants(&env, s);
+        for slot in [6, 8] {
+            let weapon = s.equipment[slot].id;
+            if (41..=48).contains(&(weapon % 1000)) {
+                let (_, ext) = env.lobby.combat.as_ref().unwrap().item(weapon).unwrap();
+                for (count, column) in elements.iter_mut().zip(21..25) {
+                    *count += usize::from(crate::combat::integer(ext.unwrap(), column) > 0);
+                }
+                glowing += usize::from(weapon % 1000 == 48);
+                let packet = hub.user_in(*id);
+                // Right hand, left hand, two costumes, then the zone byte.
+                let offset = packet.len() - if slot == 6 { 29 } else { 22 };
+                assert_eq!(&packet[offset..offset + 4], &weapon.to_le_bytes());
+            }
+        }
         assert!(s.skills.max_hp > 0 && s.skills.hp == s.skills.max_hp);
     }
+    assert!(
+        elements[0] > 0 && elements[3] > 0 && glowing > 0,
+        "elements {elements:?}, +8 {glowing}"
+    );
     assert_eq!(
         zones,
         std::collections::BTreeMap::from([
@@ -1705,7 +1738,7 @@ fn hunters_party_up_focus_one_monster_and_dissolve_when_the_time_ends() {
         r["party_percent"] = serde_json::json!(100);
         r["party_size"] = serde_json::json!([4, 4]);
         r["max_bots_per_mob"] = serde_json::json!(1);
-        r["party_bots_per_mob"] = serde_json::json!(4);
+        r["party_bots_per_mob"] = serde_json::json!(3);
         r["hits_to_kill"] = serde_json::json!([400, 400]);
         r["miss_percent"] = serde_json::json!(0);
     }) else {
@@ -1732,15 +1765,58 @@ fn hunters_party_up_focus_one_monster_and_dissolve_when_the_time_ends() {
         "same zone and nation"
     );
     assert!(
-        most >= 2,
+        (2..=3).contains(&most),
         "a party puts more hunters on one monster than the solo limit of one ({most})"
     );
     hub_has_no_hunter_party(&env);
+    {
+        let hub = env.lobby.social.lock().unwrap();
+        for &member in &members {
+            let packet = hub.user_in(member);
+            // Two state bytes, direction, beginner/king/ranks, ten items and zone follow.
+            assert_eq!(packet[packet.len() - 80], u8::from(member == leader));
+        }
+    }
+    env.queue();
     // The party's time ends: it dissolves and does not re-form at once.
     squad.expire_party(id);
     run(&env, &mut squad, &mut now, 30);
     assert!(squad.party_ids().is_empty());
+    assert!(env.lobby.social.lock().unwrap().hunter_leaders.is_empty());
+    assert_eq!(
+        env.queue()
+            .iter()
+            .filter(|p| **p == crate::party::leader_packet(leader, false))
+            .count(),
+        1
+    );
     assert!(squad.probe().iter().all(|p| p.party.is_none()));
+}
+
+#[test]
+fn hunter_party_symbol_moves_between_visible_leaders_only_once() {
+    let Some(env) = small(1, |_| {}) else { return };
+    let mut squad = env.spawn();
+    env.queue();
+    let mut now = skills::now_ms();
+    let a = HUNTER_FIRST;
+    let b = a + 1;
+    let symbols = || {
+        env.queue()
+            .into_iter()
+            .filter(|p| p.first() == Some(&0x29) && p.get(3) == Some(&6))
+            .collect::<Vec<_>>()
+    };
+    squad.force_party(&[a, b]);
+    run(&env, &mut squad, &mut now, 2);
+    assert_eq!(symbols(), vec![crate::party::leader_packet(a, true)]);
+    squad.force_party(&[b, a]);
+    run(&env, &mut squad, &mut now, 2);
+    let packets = symbols();
+    assert_eq!(packets.len(), 2);
+    assert!(packets.contains(&crate::party::leader_packet(a, false)));
+    assert!(packets.contains(&crate::party::leader_packet(b, true)));
+    hub_has_no_hunter_party(&env);
 }
 
 #[test]

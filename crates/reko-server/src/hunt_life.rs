@@ -1112,6 +1112,26 @@ impl Squad {
         self.counters.transfers += 1;
     }
 
+    /// The native P is part of user-in. Viewers already in range need a
+    /// state change when a party forms, dissolves or changes leader.
+    pub(super) fn sync_leaders(&self, hub: &mut Hub) {
+        let leaders = self
+            .parties
+            .values()
+            .filter(|p| p.members.len() >= 2)
+            .map(|p| p.leader)
+            .collect::<HashSet<_>>();
+        let previous = std::mem::replace(&mut hub.hunter_leaders, leaders);
+        for id in previous
+            .symmetric_difference(&hub.hunter_leaders)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            let packet = crate::party::leader_packet(id, hub.hunter_leaders.contains(&id));
+            hub.broadcast_visual(id, None, None, &packet);
+        }
+    }
+
     /// Drops parties that ended, shrank or lost their members.
     fn keep_parties(&mut self, now: u64) {
         let ids: Vec<u32> = self.parties.keys().copied().collect();

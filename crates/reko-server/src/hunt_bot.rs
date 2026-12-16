@@ -1551,7 +1551,22 @@ fn dress(
         rng,
     )?;
     session.equipment = Default::default();
-    for (slot, item) in items {
+    // Roll after dressing so the armour and the simulation RNG stay unchanged.
+    // Older hunters sometimes carry a glowing +8. Keep the plain weapon if
+    // its elemental counterpart is missing or beyond the character's stats.
+    let elemental = level >= 20 && rng.range(1, 3) <= if level > 40 { 2 } else { 1 };
+    let glowing = elemental && level > 40 && rng.range(1, 6) == 1;
+    for (slot, mut item) in items {
+        if elemental && matches!(slot, 6 | 8) {
+            let grade = (item.id % 1000).min(8) as u8;
+            if let Some(weapon) = [if glowing { 8 } else { grade }, grade]
+                .into_iter()
+                .filter_map(|p| bots::elemental_weapon(catalog, item.id, p))
+                .find(|w| catalog.eligible(w.id, &session.character, level).is_ok())
+            {
+                item = weapon;
+            }
+        }
         session.equipment[slot] = item;
     }
     Ok(())
@@ -1994,6 +2009,7 @@ pub(crate) fn spawn(
     }
     squad.counters.logins = 0;
     squad.form_parties(config, now);
+    squad.sync_leaders(hub);
     hub.refresh_views();
     Ok(squad)
 }
@@ -3010,7 +3026,8 @@ impl Brain {
             return;
         }
         let limit = if info.is_some() {
-            s.party_bots_per_mob
+            // eligible counts other claims, but the party setting includes us.
+            s.party_bots_per_mob - 1
         } else {
             s.max_bots_per_mob
         };
@@ -3135,11 +3152,12 @@ pub(crate) fn step(
     squad.last = now;
     // Plans, parties, logins and logouts.
     let (added, removed) = squad.decide(config, deps, &closed, now);
-    if !added.is_empty() || !removed.is_empty() {
+    {
         let mut hub = social.lock().unwrap();
         for id in removed {
             hub.remove_hunter(id);
         }
+        squad.sync_leaders(&mut hub);
         for (id, session) in added {
             let position = session.position;
             hub.hunters.insert(id, Hunter { session });

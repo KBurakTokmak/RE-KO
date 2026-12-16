@@ -357,6 +357,13 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   +1 to +8. Chest, legs, head, gloves, boots and (hunters) a weapon are never
   empty: a piece the stats cannot wear falls back to the best wearable tier.
   Archers carry a bow of the level tier (`spec` gear rows).
+  After the plain roll, one in three hunters at levels 20â€“40 and two in three
+  above 40 try the native elemental weapon of the same family and grade
+  (extensions 041â€“048, type 5, positive fire, ice, lightning or poison).
+  Above 40, one in six of those tries +8 first. The class, level and stats
+  must allow the item; otherwise the original weapon stays. These are local
+  appearance odds. The client draws the effects from the real item ID; the
+  hunter's hits-to-kill model and merchant stock are unchanged.
 - Data (`hunt_bot.rs`, `terrain.rs`): `world_reference_rules` rows `HUNT_BOT`
   from `data/hunt-bots.json`, shipped by `051-hunt-bots`, `052-hunt-bots-looks`
   and `054-hunt-bots-lives` (new rows are inserted; a row that still equals the
@@ -385,8 +392,8 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   use straight lines; with them, a hunter never falls back to a straight line:
   when no way exists it idles. Load costs about 0.6 s (debug, zones built on
   threads); routes from the town start are computed once (`warm_routes`, awaited
-  off the async workers before the first tick); a tick searches at most 20,000
-  path nodes in total and defers the rest to later ticks, and runs on a blocking
+  off the async workers before the first tick); the ordinary path budget is 20,000
+  nodes per tick, with the long-search exception below, and runs on a blocking
   thread. A long search always gets its full allowance, because one cut short would start over every tick. A resting hunter that is hit stands up and fights. A hunter whose target no search can reach drops it for 20 s and releases its claim, and the first searcher rotates every tick. Tick time over 1,200 ticks of 250 hunters (debug build, five squad seeds): p50 8 ms, p95 12 to 13 ms, p99 17 to 18 ms, max 62 to 86 ms, and at most one tick in a row used the whole path budget.
 - Leaving Moradon: the town is a closed region (walls, moat). The real exit is
   the southwest gate and a flat bridge, which the grid cannot see, so both
@@ -441,12 +448,14 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
 - Abstract mode: in a zone without a real player, hunters make no `World` call
   and no broadcast; they only move timers and positions along, and the full
   simulation resumes on the next tick a player is in the zone.
-- Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; no client sees a
-  party window or leader flag): every 5 s, hunters hunting alone in one area
+- Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; no player
+  joins or sees a party window): every 5 s, hunters hunting alone in one area
   are grouped until about `party_percent` (40) of the hunters are in a party of
   `party_size` (2 to 5): same zone, nation and area, levels within
   `party_level_spread`, a priest first and distinct jobs before repeats. The
-  leader is the lowest job number (warrior first). A party lasts `party_minutes`
+  leader is the lowest job number (warrior first). Only the leader shows the
+  native P symbol. User-in carries the flag, and existing viewers receive
+  state 6 on formation, transfer and dissolution, as for player parties. A party lasts `party_minutes`
   (30 to 90), then dissolves and its members rest from parties for 5 minutes;
   a shrunken or dead-end party (under 2 members) dissolves at once. Members
   follow the leader on loose spots 2 to 4 m around it (spread by slot, no
@@ -455,7 +464,8 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   behind, rest together (the leader holds up to 25 s while a member rests),
   focus the leader's monster or the nearest one around the leader (up to
   `party_bots_per_mob` (4) hunters per monster instead of the solo
-  `max_bots_per_mob`), move to another area together (the leader's timer
+  `max_bots_per_mob` other hunters when choosing targets; self-defence can
+  exceed these limits), move to another area together (the leader's timer
   rules) and regroup after a death (the dead member walks back and follows
   again). Loot stays solo: each hunter competes alone for the loot as before.
   XP of a kill goes to the killer's party members within 50 m by the server's
@@ -522,9 +532,10 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   can be up to 3 minutes old after a restart; the hunters then re-enter at their
   saved level and position.
 - Performance: searches over the 2 m grid are expensive in a debug build. A
-  tick allows 20,000 search nodes in total; a long search (area to area, home
-  from far away, 80,000 nodes) may start only every few ticks, joins a place the
-  terrain regions say is unreachable cost nothing, and party followers search at
+  tick normally allows 20,000 search nodes. A long search (area to area or
+  home from far away) may use up to 80,000 nodes even when only part of
+  the budget remains. Expensive long searches are spaced several ticks apart.
+  Disconnected terrain regions cost no search nodes. Party followers search at
   most 3,000 nodes. Release builds are several times faster. Two ignored tests
   measure it against the real world: `timing_probe_250_hunters_for_1200_ticks_against_the_real_world`
   (`PROBE_SEED`) and `long_simulated_run_reports_the_population` (`SIM_HOURS`,

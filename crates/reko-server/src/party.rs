@@ -43,11 +43,16 @@ pub(crate) fn fail(h: &mut Hub, id: u16, code: i16) {
     p.extend(code.to_le_bytes());
     h.send(id, p);
 }
-fn leader_state(h: &mut Hub, id: u16, on: bool) {
+pub(crate) fn leader_packet(id: u16, on: bool) -> Vec<u8> {
     let mut p = vec![0x29];
     p.extend(id.to_le_bytes());
     p.push(6);
     p.extend(u32::from(on).to_le_bytes());
+    p
+}
+
+fn leader_state(h: &mut Hub, id: u16, on: bool) {
+    let p = leader_packet(id, on);
     let ids = h
         .players
         .iter()
