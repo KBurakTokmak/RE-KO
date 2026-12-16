@@ -495,7 +495,14 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   their level. Rogues cast Wolf once for uncovered members within 35 m and
   Swift on one ally at a time. Original spell and effect rows supply class,
   points, costs, cast times, range, strength and duration. Casts recheck
-  membership, range, life and coverage on impact. HP adds to current and
+  membership, range, life and coverage on impact. Each tick rebuilds
+  reservations from valid casts, including all recipients of a pending Wolf,
+  then adds new casts as they start. A second caster can help another ally.
+  Priests include incoming heals in the recipient's projected HP and choose
+  the smallest ready, affordable heal that covers the deficit, otherwise
+  the largest available. Another priest can still help if the projected HP
+  stays below the healing threshold. Losing the target cancels the channel,
+  releases its reservation and refunds the surviving caster's MP. HP adds to current and
   maximum HP, armour affects monster attacks, Wolf increases base strikes by
   20% for 120 s and Swift raises walk and packet speed to 150% for 600 s
   (rounded down and capped at 90). Effects expire without stacking, also
@@ -579,7 +586,9 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   head counts, level histogram, levels gained per hour, parties, logins and
   stuck hunters of a simulated run on an accelerated clock. Standing in
   combat, rest or death no longer counts as progress by itself. The probe
-  tracks movement, successful hits, completed heals and levels.
+  tracks movement, successful hits, completed heals and levels. Counters
+  count buffs per recipient on impact (including Wolf), completed HP and
+  MP potions, starts of loot walks and timeouts of live pursuits.
 - Not verifiable without a client: how the walks, rotations and staged skills
   look, corpse display and the respawn pop-in, and Moradon's gates (hunters
   cross them on the trusted waypoints).

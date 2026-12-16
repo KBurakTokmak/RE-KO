@@ -228,6 +228,14 @@ pub(crate) struct Counters {
     pub town_visits: usize,
     pub parties_formed: usize,
     pub heals: usize,
+    pub hp_buffs: usize,
+    pub armour_buffs: usize,
+    pub wolf_recipients: usize,
+    pub swift_buffs: usize,
+    pub hp_potions: usize,
+    pub mp_potions: usize,
+    pub loot_walks: usize,
+    pub stall_recoveries: usize,
 }
 
 /// Zones closed to ordinary play right now.
@@ -866,6 +874,7 @@ impl Brain {
         config: &Config,
         info: Option<&PartyInfo>,
         now: u64,
+        reserved: &mut support::Reservations,
     ) -> bool {
         let s = &config.settings;
         if self.heals.is_empty()
@@ -884,7 +893,7 @@ impl Brain {
             if !m.alive || m.zone != self.zone || m.max_hp == 0 {
                 continue;
             }
-            let percent = u32::from(m.hp) * 100 / u32::from(m.max_hp);
+            let percent = reserved.projected(m) * 100 / u32::from(m.max_hp);
             let reach = (m.x - self.x).hypot(m.z - self.z) / 10.0;
             if percent >= s.heal_below_percent || reach > s.heal_range_m {
                 continue;
@@ -897,24 +906,28 @@ impl Brain {
             return false;
         };
         // The heal that restores what is missing without wasting the best one.
-        let missing = u32::from(target.max_hp.saturating_sub(target.hp));
+        let missing = u32::from(target.max_hp).saturating_sub(reserved.projected(&target));
         let index = self
             .heals
             .iter()
-            .position(|h| {
-                h.info.heal >= missing && h.ready_at <= now && h.info.mana <= self.supplies.mana
+            .enumerate()
+            .filter(|(_, h)| h.ready_at <= now && h.info.mana <= self.supplies.mana)
+            .min_by_key(|(_, h)| {
+                (
+                    h.info.heal < missing,
+                    h.info.heal.abs_diff(missing),
+                    h.info.mana,
+                )
             })
-            .or_else(|| {
-                (0..self.heals.len()).find(|&i| {
-                    self.heals[i].ready_at <= now && self.heals[i].info.mana <= self.supplies.mana
-                })
-            });
+            .map(|(index, _)| index);
         let Some(index) = index else {
             return false;
         };
         self.serial = self.serial.wrapping_add(1).max(1);
         self.supplies.mana -= self.heals[index].info.mana;
+        reserved.reserve_heal(target.id, self.heals[index].info.heal);
         self.heal = Some(HealCast {
+            party: self.party,
             skill: index,
             target: target.id,
             done_at: now + self.heals[index].info.cast_ms,

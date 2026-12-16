@@ -1093,7 +1093,9 @@ fn timing_probe_250_hunters_for_1200_ticks_against_the_real_world() {
     else {
         return;
     };
-    let world = World::load(&game).unwrap();
+    let mut world = World::load(&game).unwrap();
+    // Match live loot attribution and delivery of hunter pickup destinations.
+    world.social = Some(lobby.social.clone());
     world.load_population(&save, &game).unwrap();
     world.load_ai(&save, None).unwrap();
     let creation = CreationRules::load(&game).unwrap();
@@ -1494,7 +1496,9 @@ fn long_simulated_run_reports_the_population() {
     else {
         return;
     };
-    let world = World::load(&game).unwrap();
+    let mut world = World::load(&game).unwrap();
+    // Match live loot attribution and delivery of hunter pickup destinations.
+    world.social = Some(lobby.social.clone());
     world.load_population(&save, &game).unwrap();
     world.load_ai(&save, None).unwrap();
     let creation = CreationRules::load(&game).unwrap();
@@ -2913,4 +2917,18 @@ fn lowering_the_head_count_parks_hunters_and_raising_it_brings_them_back() {
         names.iter().all(|name| back.contains(name)),
         "the parked hunters returned at once instead of new ones"
     );
+}
+
+#[test]
+fn hunters_coordinate_pending_buffs_and_release_cancelled_casts() {
+    for job in [2, 4] {
+        let Some(env) = small(1, |_| {}) else { return };
+        env.spawn().check_shared_support(&env.config, job);
+    }
+}
+
+#[test]
+fn hunters_choose_the_smallest_sufficient_heal_and_share_large_deficits() {
+    let Some(env) = small(1, |_| {}) else { return };
+    env.spawn().check_shared_heals(&env.config);
 }

@@ -111,6 +111,44 @@ pub(super) struct Grant {
     serial: u16,
 }
 
+/// Rebuilt from live channels each tick and extended immediately on cast
+/// start. No reservation survives its actor, party or range.
+#[derive(Default)]
+pub(super) struct Reservations {
+    buffs: HashSet<(u16, usize)>,
+    healing: HashMap<u16, u32>,
+}
+impl Reservations {
+    pub(super) fn reserve_heal(&mut self, target: u16, amount: u32) {
+        *self.healing.entry(target).or_default() += amount;
+    }
+    pub(super) fn projected(&self, m: &life::Ally) -> u32 {
+        u32::from(m.hp) + self.healing.get(&m.id).copied().unwrap_or(0)
+    }
+    fn reserve_buff(&mut self, caster: &Brain, c: Channel, group: &life::PartyInfo) {
+        for m in &group.members {
+            if caster.reaches(c, m) {
+                self.buffs.insert((m.id, c.spell.slot));
+            }
+        }
+    }
+    pub(super) fn observe(&mut self, caster: &Brain, group: Option<&life::PartyInfo>, reach: f32) {
+        if caster.hp == 0 || matches!(caster.state, State::Away | State::Dead { .. }) {
+            return;
+        }
+        if let Some(c) = caster.supplies.channel
+            && let Some(group) = group.filter(|_| caster.party == Some(c.party))
+        {
+            self.reserve_buff(caster, c, group);
+        }
+        if let Some(h) = &caster.heal
+            && caster.heal_valid(h, group, reach)
+        {
+            self.reserve_heal(h.target, caster.heals[h.skill].info.heal);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Supplies {
     pub(super) mana: u16,
@@ -126,6 +164,9 @@ pub(super) struct Supplies {
     pub(super) pickup: Option<(Position, u64)>,
 }
 impl Supplies {
+    pub(super) fn refund(&mut self, cost: u16) {
+        self.mana = self.mana.saturating_add(cost).min(self.max_mana);
+    }
     pub(super) fn new(max_mana: u16) -> Self {
         Self {
             mana: max_mana,
@@ -142,6 +183,26 @@ impl Supplies {
 }
 
 impl Brain {
+    pub(super) fn heal_valid(
+        &self,
+        cast: &HealCast,
+        group: Option<&life::PartyInfo>,
+        reach: f32,
+    ) -> bool {
+        cast.target == self.id
+            || (cast.party == self.party
+                && group.is_some_and(|g| {
+                    g.members.iter().any(|m| {
+                        m.id == cast.target
+                            && m.alive
+                            && m.zone == self.zone
+                            && (m.x - self.x).hypot(m.z - self.z) <= metres(reach)
+                    })
+                }))
+    }
+    fn reaches(&self, c: Channel, m: &life::Ally) -> bool {
+        (c.spell.slot == WOLF || c.target == m.id) && self.can_buff(m, c.spell)
+    }
     pub(super) fn reset_supplies(&mut self, mp: u16) {
         self.max_hp = self.max_hp.saturating_sub(self.supplies.buffs[HP].0);
         self.supplies = Supplies::new(mp);
@@ -200,7 +261,13 @@ impl Brain {
     pub(super) fn power_percent(&self) -> u64 {
         u64::from(self.supplies.buffs[WOLF].0.max(100))
     }
-    pub(super) fn apply_buff(&mut self, grant: Grant, now: u64, out: &mut Vec<Out>) {
+    pub(super) fn apply_buff(
+        &mut self,
+        grant: Grant,
+        now: u64,
+        out: &mut Vec<Out>,
+        counters: &mut Counters,
+    ) {
         let b = grant.spell;
         if self.hp == 0 || self.supplies.buffs[b.slot].0 != 0 {
             return;
@@ -216,6 +283,13 @@ impl Brain {
             self.packet_due = true;
         }
         self.supplies.buffs[b.slot] = (value, now + b.duration);
+        match b.slot {
+            HP => counters.hp_buffs += 1,
+            AC => counters.armour_buffs += 1,
+            WOLF => counters.wolf_recipients += 1,
+            SWIFT => counters.swift_buffs += 1,
+            _ => unreachable!(),
+        }
         out.push(Out {
             actor: grant.caster,
             target: Some(self.id),
@@ -225,14 +299,16 @@ impl Brain {
     fn mana_starved(&self) -> bool {
         !self.heals.iter().any(|h| h.info.mana <= self.supplies.mana)
     }
-    fn drink(&mut self, book: &Book, now: u64, out: &mut Vec<Out>) {
+    fn drink(&mut self, book: &Book, now: u64, out: &mut Vec<Out>, counters: &mut Counters) {
         let s = &mut self.supplies;
         if let Some((p, until)) = s.drink {
             if now >= until {
                 s.drink = None;
                 if p.mp {
+                    counters.mp_potions += 1;
                     s.mana = s.mana.saturating_add(p.amount).min(s.max_mana);
                 } else {
+                    counters.hp_potions += 1;
                     self.hp = self.hp.saturating_add(p.amount).min(self.max_hp);
                     self.dirty = true;
                 }
@@ -286,22 +362,24 @@ impl Brain {
             || self.mana_starved()
             || now < self.next_heal
         {
-            self.drink(book, now, acts.out);
+            self.drink(book, now, acts.out, acts.counters);
             if self.supplies.drink.is_some() {
                 return true;
             }
         }
         if let Some(c) = self.supplies.channel {
-            if now < c.until {
+            let valid = info.filter(|_| self.party == Some(c.party));
+            if now < c.until
+                && valid.is_some_and(|group| group.members.iter().any(|m| self.reaches(c, m)))
+            {
                 return true;
             }
             self.supplies.channel = None;
             self.supplies.next_buff = now + 1500;
             let mut sent = false;
-            if let Some(group) = info.filter(|_| self.party == Some(c.party)) {
+            if let Some(group) = valid {
                 for ally in &group.members {
-                    if (c.spell.slot == WOLF || ally.id == c.target)
-                        && self.can_buff(ally, c.spell)
+                    if self.reaches(c, ally)
                         && !acts
                             .buffs
                             .iter()
@@ -318,11 +396,7 @@ impl Brain {
                 }
             }
             if !sent {
-                self.supplies.mana = self
-                    .supplies
-                    .mana
-                    .saturating_add(c.spell.mana)
-                    .min(self.supplies.max_mana);
+                self.supplies.refund(c.spell.mana);
                 acts.out.push(Out {
                     actor: self.id,
                     target: Some(c.target),
@@ -351,7 +425,7 @@ impl Brain {
         if self.job == 4
             && group.members.iter().any(|m| {
                 m.alive
-                    && u32::from(m.hp) * 100
+                    && acts.reserved.projected(m) * 100
                         < u32::from(m.max_hp) * config.settings.heal_below_percent
                     && (m.x - self.x).hypot(m.z - self.z) <= metres(config.settings.heal_range_m)
             })
@@ -362,17 +436,23 @@ impl Brain {
             if b.level > u16::from(self.level) || b.mana > self.supplies.mana {
                 continue;
             }
-            if let Some(ally) = group.members.iter().find(|m| self.can_buff(m, b)) {
+            if let Some(ally) = group
+                .members
+                .iter()
+                .find(|m| self.can_buff(m, b) && !acts.reserved.buffs.contains(&(m.id, b.slot)))
+            {
                 let target = if b.slot == WOLF { self.id } else { ally.id };
                 self.serial = self.serial.wrapping_add(1).max(1);
                 self.supplies.mana -= b.mana;
-                self.supplies.channel = Some(Channel {
+                let channel = Channel {
                     spell: b,
                     party,
                     target,
                     until: now + b.cast,
                     serial: self.serial,
-                });
+                };
+                acts.reserved.reserve_buff(self, channel, group);
+                self.supplies.channel = Some(channel);
                 self.face(ally.x, ally.z, acts.out);
                 acts.out.push(Out {
                     actor: self.id,
@@ -418,6 +498,161 @@ impl Squad {
 }
 
 #[cfg(test)]
+impl Squad {
+    pub(crate) fn check_shared_support(&mut self, config: &Config, job: u8) {
+        let ids = [
+            HUNTER_FIRST,
+            HUNTER_FIRST + 1,
+            HUNTER_FIRST + 2,
+            HUNTER_FIRST + 3,
+        ];
+        let at = self.brains[0].pos();
+        self.wait_together(&ids, at);
+        for b in &mut self.brains {
+            b.job = job;
+            b.level = 40;
+            b.hp = 1000;
+            b.max_hp = 1000;
+            b.heals.clear();
+        }
+        let group = self.party_views().into_values().next().unwrap();
+        let mut acts = Acts {
+            out: &mut Vec::new(),
+            strikes: &mut Vec::new(),
+            skill_hits: &mut HashSet::new(),
+            heals: &mut Vec::new(),
+            buffs: &mut Vec::new(),
+            reserved: &mut Default::default(),
+            counters: &mut Default::default(),
+        };
+        for b in &mut self.brains[..2] {
+            assert!(b.support_step(config, 500, Some(&group), &mut acts));
+        }
+        let first = self.brains[0].supplies.channel.unwrap();
+        let second = self.brains[1].supplies.channel.unwrap();
+        if job == 2 {
+            assert_eq!(first.spell.slot, WOLF);
+            assert_eq!(second.spell.slot, SWIFT);
+        } else {
+            assert_eq!(first.spell.slot, HP);
+            assert_eq!(second.spell.slot, HP);
+            assert_ne!(first.target, second.target);
+        }
+        // On the next tick a fresh observer still sees the pending cast.
+        let mut reserved = Reservations::default();
+        reserved.observe(&self.brains[0], Some(&group), 20.0);
+        assert!(reserved.buffs.contains(&(first.target, first.spell.slot)));
+        for b in &mut self.brains[..2] {
+            assert!(b.support_step(config, 2500, Some(&group), &mut acts));
+        }
+        assert_eq!(acts.buffs.len(), if job == 2 { 5 } else { 2 });
+        assert_eq!(
+            acts.buffs
+                .iter()
+                .map(|g| (g.target, g.spell.slot))
+                .collect::<HashSet<_>>()
+                .len(),
+            acts.buffs.len()
+        );
+        // Start a fresh cast. Invalidating party membership must release it
+        // immediately, before another caster decides what to cast.
+        let b = &mut self.brains[0];
+        b.supplies = Supplies::new(3000);
+        *acts.reserved = Reservations::default();
+        acts.buffs.clear();
+        assert!(b.support_step(config, 3000, Some(&group), &mut acts));
+        b.party = None;
+        let mut released = Reservations::default();
+        released.observe(b, None, 20.0);
+        assert!(released.buffs.is_empty());
+        assert!(b.support_step(config, 3500, None, &mut acts));
+        assert!(b.supplies.channel.is_none());
+        assert!(acts.buffs.is_empty());
+        assert_eq!(b.supplies.mana, 3000);
+        assert_eq!(acts.out.last().unwrap().packet[1], 4);
+    }
+
+    pub(crate) fn check_shared_heals(&mut self, config: &Config) {
+        let ids = [
+            HUNTER_FIRST,
+            HUNTER_FIRST + 1,
+            HUNTER_FIRST + 2,
+            HUNTER_FIRST + 3,
+        ];
+        let at = self.brains[0].pos();
+        self.wait_together(&ids, at);
+        for b in &mut self.brains {
+            b.job = 4;
+            b.level = 40;
+            b.hp = 1000;
+            b.max_hp = 1000;
+            b.heals = [111536, 111527]
+                .into_iter()
+                .map(|id| Skill {
+                    id,
+                    info: config.info[&id],
+                    ready_at: 0,
+                })
+                .collect();
+        }
+        let big = self.brains[0].heals[0].info.heal;
+        let small = self.brains[0].heals[1].info.heal;
+        assert!(big > small);
+        for b in &mut self.brains[2..4] {
+            b.max_hp = small as u16;
+            b.hp = 1;
+        }
+        let mut group = self.party_views().into_values().next().unwrap();
+        let mut reserved = Reservations::default();
+        for (i, b) in self.brains[..2].iter_mut().enumerate() {
+            assert!(b.start_heal(config, Some(&group), 0, &mut reserved));
+            let h = b.heal.as_ref().unwrap();
+            assert_eq!(h.target, ids[2 + i]);
+            assert_eq!(h.skill, 1, "use the smaller sufficient heal first");
+            b.heal = None;
+        }
+        // A much larger deficit needs two priests. Release the first claim
+        // if it is interrupted, the target moves away, or the priest dies.
+        group.members[2].max_hp = (big * 3) as u16;
+        group.members[3].hp = group.members[3].max_hp;
+        let mut pending = Reservations::default();
+        for b in &mut self.brains[..2] {
+            assert!(b.start_heal(config, Some(&group), 100, &mut pending));
+            assert_eq!(b.heal.as_ref().unwrap().target, ids[2]);
+            assert_eq!(b.heal.as_ref().unwrap().skill, 0);
+        }
+        let b = &mut self.brains[0];
+        let mut valid = Reservations::default();
+        valid.observe(b, Some(&group), 20.0);
+        assert_eq!(valid.healing[&ids[2]], big);
+        group.members[2].x += 500.0;
+        let mut released = Reservations::default();
+        released.observe(b, Some(&group), 20.0);
+        assert!(released.healing.is_empty());
+        let paid = b.supplies.mana;
+        let cost = b.heals[b.heal.as_ref().unwrap().skill].info.mana;
+        let mut acts = Acts {
+            out: &mut Vec::new(),
+            strikes: &mut Vec::new(),
+            skill_hits: &mut HashSet::new(),
+            heals: &mut Vec::new(),
+            buffs: &mut Vec::new(),
+            reserved: &mut released,
+            counters: &mut Default::default(),
+        };
+        assert!(!b.heal_step(config, Some(&group), 101, &mut acts));
+        assert_eq!(b.supplies.mana, paid + cost);
+        assert!(b.heal.is_none() && acts.heals.is_empty());
+        assert_eq!(acts.out.last().unwrap().packet[1], 4);
+        group.members[2].x -= 500.0;
+        let b = &mut self.brains[1];
+        b.hp = 0;
+        released.observe(b, Some(&group), 20.0);
+        assert!(released.healing.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -427,6 +662,7 @@ mod tests {
             return;
         };
         let book = Book::load(&catalog);
+        let mut counters = Counters::default();
         assert_eq!(book.drinks.len(), 8);
         let mut b = Brain::vacant(HUNTER_FIRST);
         b.max_hp = 500;
@@ -434,18 +670,19 @@ mod tests {
         b.supplies = Supplies::new(1000);
         b.supplies.mana = 10;
         let mut out = Vec::new();
-        b.drink(&book, 0, &mut out);
+        b.drink(&book, 0, &mut out, &mut counters);
         assert_eq!(b.hp, 100);
-        b.drink(&book, 500, &mut out);
+        b.drink(&book, 500, &mut out, &mut counters);
         assert_eq!(b.hp, 500);
-        b.drink(&book, 1999, &mut out);
+        b.drink(&book, 1999, &mut out, &mut counters);
         assert_eq!(out.len(), 2);
-        b.drink(&book, 2000, &mut out);
-        b.drink(&book, 2500, &mut out);
+        b.drink(&book, 2000, &mut out, &mut counters);
+        b.drink(&book, 2500, &mut out, &mut counters);
         assert_eq!(b.supplies.mana, 1000);
         assert_eq!(out.len(), 4);
+        assert_eq!((counters.hp_potions, counters.mp_potions), (1, 1));
         b.hp = 1;
-        b.drink(&book, 4000, &mut out);
+        b.drink(&book, 4000, &mut out, &mut counters);
         b.hp = 0;
         b.reset_supplies(1000);
         assert!(b.supplies.drink.is_none());
@@ -457,6 +694,7 @@ mod tests {
             return;
         };
         let book = Book::load(&catalog);
+        let mut counters = Counters::default();
         let mut b = Brain::vacant(HUNTER_FIRST);
         b.hp = 100;
         b.max_hp = 150;
@@ -472,6 +710,7 @@ mod tests {
                 },
                 10,
                 &mut out,
+                &mut counters,
             );
         }
         assert_eq!(

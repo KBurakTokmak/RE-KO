@@ -1114,6 +1114,7 @@ enum Done {
 
 /// A heal being cast on a party member (or the priest itself).
 struct HealCast {
+    party: Option<u32>,
     skill: usize,
     target: u16,
     done_at: u64,
@@ -1336,7 +1337,6 @@ impl Squad {
     pub(crate) fn len(&self) -> usize {
         self.present()
     }
-    /// Ends every wait so the squad acts on the next step.
     #[cfg(test)]
     pub(crate) fn do_not_drink(&mut self) {
         for b in &mut self.brains {
@@ -1359,12 +1359,15 @@ impl Squad {
             skill_hits: &mut HashSet::new(),
             heals: &mut Vec::new(),
             buffs: &mut Vec::new(),
+            reserved: &mut Default::default(),
+            counters: &mut Default::default(),
         };
         b.fight(config, &[mob], &mut claims, mob.id, 30_001, 10.0, &mut acts);
         assert_eq!(claims[&mob.id], 0);
         assert_eq!(b.avoid, Some((mob.id, 30_001 + AVOID_MS)));
         b.engage(&config.settings, mob.id, 60_000);
-        b.fight(config, &[], &mut claims, mob.id, 60_500, 10.0, &mut acts);
+        b.fight(config, &[], &mut claims, mob.id, 90_500, 10.0, &mut acts);
+        assert_eq!(acts.counters.stall_recoveries, 1);
         assert!(b.supplies.pursuit.is_none());
     }
     #[cfg(test)]
@@ -2107,6 +2110,8 @@ type RouteCache = HashMap<(usize, u8), Arc<Vec<Leg>>>;
 
 /// Output of one hunter's tick.
 struct Acts<'a> {
+    reserved: &'a mut support::Reservations,
+    counters: &'a mut Counters,
     out: &'a mut Vec<Out>,
     strikes: &'a mut Vec<BotStrike>,
     /// Hunters whose strike this tick belongs to a skill.
@@ -2590,7 +2595,7 @@ impl Brain {
         acts: &mut Acts,
     ) -> bool {
         if self.heal.is_none() {
-            if !self.start_heal(config, info, now) {
+            if !self.start_heal(config, info, now, acts.reserved) {
                 return false;
             }
             if let Some(cast) = &self.heal {
@@ -2612,25 +2617,17 @@ impl Brain {
         let Some(cast) = self.heal.as_ref() else {
             return false;
         };
-        if now < cast.done_at {
+        let alive = self.heal_valid(cast, info, config.settings.heal_range_m);
+        if alive && now < cast.done_at {
             return true;
         }
         let Some(cast) = self.heal.take() else {
             return false;
         };
         let skill = self.heals[cast.skill];
-        let reach = config.settings.heal_range_m;
-        let alive = cast.target == self.id
-            || info.is_some_and(|i| {
-                i.members.iter().any(|m| {
-                    m.id == cast.target
-                        && m.alive
-                        && m.zone == self.zone
-                        && (m.x - self.x).hypot(m.z - self.z) / 10.0 <= reach
-                })
-            });
         self.packet_due = true;
         if !alive || (cast.target == self.id && self.hp == 0) {
+            self.supplies.refund(skill.info.mana);
             acts.out.push(Out {
                 actor: self.id,
                 target: Some(cast.target),
@@ -2692,8 +2689,12 @@ impl Brain {
         match self.state {
             State::Idle { until } => {
                 self.regen_for(s, tick, 0.2);
-                if now >= until && !self.walk_to_pickup(config, now) {
-                    self.choose(config, view, claims, now, info);
+                if now >= until {
+                    if self.walk_to_pickup(config, now) {
+                        acts.counters.loot_walks += 1;
+                    } else {
+                        self.choose(config, view, claims, now, info);
+                    }
                 }
             }
             State::Rest => {
@@ -2801,15 +2802,18 @@ impl Brain {
         let s = &config.settings;
         // A target that stays alive but never takes a successful hit must
         // eventually lose the claim, even after repeated selections.
-        let stalled = self
-            .supplies
-            .pursuit
-            .is_some_and(|(id, since)| id == mob && now.saturating_sub(since) >= 30_000);
+        let live = view.iter().find(|m| m.id == mob && m.hp > 0);
+        let stalled = live.is_some()
+            && self
+                .supplies
+                .pursuit
+                .is_some_and(|(id, since)| id == mob && now.saturating_sub(since) >= 30_000);
         if stalled {
+            acts.counters.stall_recoveries += 1;
             self.avoid = Some((mob, now + AVOID_MS));
             self.supplies.pursuit = None;
         }
-        let Some(target) = view.iter().find(|m| !stalled && m.id == mob && m.hp > 0) else {
+        let Some(target) = live.filter(|_| !stalled) else {
             self.supplies.pursuit = None;
             // The monster is gone (dead, despawned): a spell or arrow in the
             // air is cancelled.
@@ -3456,6 +3460,15 @@ pub(crate) fn step(
         squad.turn = squad.turn.wrapping_add(1);
         let shift = squad.turn % active.len();
         active.rotate_left(shift);
+        let mut reserved = support::Reservations::default();
+        for &index in &active {
+            let b = &squad.brains[index];
+            reserved.observe(
+                b,
+                b.party.and_then(|p| views.get(&p)),
+                config.settings.heal_range_m,
+            );
+        }
         for &index in &active {
             let info = squad.brains[index]
                 .party
@@ -3469,6 +3482,8 @@ pub(crate) fn step(
                 skill_hits: &mut skill_hits,
                 heals: &mut heals,
                 buffs: &mut buffs,
+                reserved: &mut reserved,
+                counters: &mut squad.counters,
             };
             brain.act(
                 config,
@@ -3542,7 +3557,7 @@ pub(crate) fn step(
     // Heals restore hunters only (never a player); experience for the kills.
     for grant in buffs {
         let recipient = &mut squad.brains[usize::from(grant.target - HUNTER_FIRST)];
-        recipient.apply_buff(grant, now, &mut out);
+        recipient.apply_buff(grant, now, &mut out, &mut squad.counters);
     }
     for (target, amount) in heals {
         let brain = &mut squad.brains[usize::from(target - HUNTER_FIRST)];
