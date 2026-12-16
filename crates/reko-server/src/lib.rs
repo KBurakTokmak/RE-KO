@@ -362,7 +362,10 @@ async fn handle_payload(
             let response = if result == 1
                 && let Some(account) = account
             {
-                let mut p = vec![0xF3, 1, 0xAD, 5];
+                // Premium hours: -1 is the known 1453 login server's value
+                // for an account without premium (owner rule: no premium).
+                let mut p = vec![0xF3, 1];
+                p.extend((-1i16).to_le_bytes());
                 p.extend((account.len() as u16).to_le_bytes());
                 p.extend(account.as_bytes());
                 p
@@ -374,7 +377,7 @@ async fn handle_payload(
         // Opcode 0xF4: LS_MGAME_LOGIN
         0xF4 => {
             tracing::info!(%peer, "handling LS_MGAME_LOGIN (0xF4) request");
-            let response_payload = [0xF4, 0x01, 0xAD, 0x05, 0x01, 0x00];
+            let response_payload = [0xF4, 0x01, 0xFF, 0xFF, 0x01, 0x00];
             send_response(
                 sock,
                 peer,
@@ -2019,6 +2022,8 @@ async fn tick_character(
                     send_response(sock, peer, &None, &packet, "DEATH_EXPERIENCE").await;
                 }
                 session.pending_cast = None;
+                // A dead mage's paid projectiles no longer land.
+                session.magic_projectiles.clear();
                 session.merchant = None;
                 session.anvil = None;
                 session.npc_dialog = None;
@@ -2974,7 +2979,7 @@ mod tests {
         crypt.transform(&mut credentials);
         assert_eq!(
             exchange(&mut login, &credentials).await,
-            crypt.encrypt_server_packet(b"\xF3\x01\xAD\x05\x05\x00admin")
+            crypt.encrypt_server_packet(b"\xF3\x01\xFF\xFF\x05\x00admin")
         );
         let mut wrong = vec![1, 0, 0, 0, 0xf3, 5, 0];
         wrong.extend_from_slice(b"admin");
@@ -2993,7 +2998,7 @@ mod tests {
         );
         assert_eq!(
             exchange(&mut login, &credentials).await,
-            crypt.encrypt_server_packet(b"\xF3\x01\xAD\x05\x05\x00admin")
+            crypt.encrypt_server_packet(b"\xF3\x01\xFF\xFF\x05\x00admin")
         );
         drop(login);
         login_task.await.unwrap();

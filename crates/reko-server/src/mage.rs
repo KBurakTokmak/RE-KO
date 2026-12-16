@@ -15,6 +15,12 @@ pub(crate) struct Flight {
     pub center: Option<Position>,
 }
 
+/// Projectiles of one skill that may fly at once. The 1453 Burst spells
+/// (Fire/Ice/Thunder Burst, x533/x633/x733) have no recast time, so a mage can
+/// launch the next one before the first lands; each launch is paid and each
+/// landing consumes one flight, so a flight never hits twice.
+pub(crate) const MAX_FLIGHTS: usize = 4;
+
 pub(crate) fn is_mage(class: u16) -> bool {
     matches!(class % 100, 3 | 9 | 10)
 }
@@ -180,10 +186,18 @@ async fn execute(
     }
     let target = u16::from_le_bytes([payload[8], payload[9]]);
     if payload[1] == 4 {
-        if session
-            .pending_cast
-            .as_ref()
-            .is_some_and(|c| c.skill == spell.id)
+        // The end stage carries a code at offset 16: -100 cancels a cast,
+        // -101 removes a projectile after its impact. A -101 for a landed
+        // Burst arrives after the next cast of the same skill began and must
+        // not cancel it (rapid Burst chains).
+        let landed = payload
+            .get(16..18)
+            .is_some_and(|code| i16::from_le_bytes([code[0], code[1]]) == -101);
+        if !landed
+            && session
+                .pending_cast
+                .as_ref()
+                .is_some_and(|c| c.skill == spell.id)
         {
             session.pending_cast = None;
         }
@@ -193,9 +207,10 @@ async fn execute(
         return Err("Invalid spell target type.");
     }
     let now = skills::now_ms();
-    session
-        .magic_projectiles
-        .retain(|_, flight| now <= flight.expires);
+    session.magic_projectiles.retain(|_, flights| {
+        flights.retain(|flight| now <= flight.expires);
+        !flights.is_empty()
+    });
     if payload[1] == 1 {
         session.pending_cast = Some(magic::Cast {
             skill: spell.id,
@@ -205,17 +220,30 @@ async fn execute(
         super::send_response(sock, peer, &None, payload, "MAGE_CASTING").await;
         return Ok(());
     }
-    let flight = if payload[1] == 3 {
-        session.magic_projectiles.remove(&spell.id)
+    if payload[1] == 3 && session.skills.hp == 0 {
+        // A dead caster's paid projectiles no longer land.
+        session.magic_projectiles.clear();
+        return Err("You cannot use skills while dead.");
+    }
+    let flight = if payload[1] == 3
+        && let Some(flights) = session.magic_projectiles.get_mut(&spell.id)
+    {
+        // The oldest flight at this target lands; flights at other targets
+        // keep flying.
+        let Some(index) = flights.iter().position(|flight| flight.target == target) else {
+            return Err("No matching projectile is in flight.");
+        };
+        let flight = flights.remove(index);
+        if flights.is_empty() {
+            session.magic_projectiles.remove(&spell.id);
+        }
+        Some(flight)
     } else {
         None
     };
     let launched = flight.is_some();
-    if let Some(flight) = &flight {
-        if flight.target != target || now > flight.expires {
-            return Err("No matching projectile is in flight.");
-        }
-    } else if spell.cast_ms > 0
+    if !launched
+        && spell.cast_ms > 0
         && !session
             .skills
             .buffs
@@ -231,7 +259,13 @@ async fn execute(
     if !matches!(payload[1], 2 | 3) {
         return Err("Unsupported mage spell phase.");
     }
-    if payload[1] == 2 && (physical || session.magic_projectiles.contains_key(&spell.id)) {
+    if payload[1] == 2
+        && (physical
+            || session
+                .magic_projectiles
+                .get(&spell.id)
+                .is_some_and(|flights| flights.len() >= MAX_FLIGHTS))
+    {
         return Err("This projectile cannot be launched again.");
     }
     let world = lobby
@@ -312,15 +346,16 @@ async fn execute(
         {
             session.pending_cast = None;
         }
-        session.magic_projectiles.insert(
-            spell.id,
-            Flight {
+        session
+            .magic_projectiles
+            .entry(spell.id)
+            .or_default()
+            .push(Flight {
                 target,
                 expires: now + 5000,
                 origin,
                 center: area,
-            },
-        );
+            });
         resources::sync(sock, peer, lobby, account, session, paid).await;
         super::send_response(sock, peer, &None, payload, "MAGE_FLYING").await;
         return Ok(());

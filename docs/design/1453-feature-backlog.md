@@ -101,9 +101,6 @@ Existing handlers do not establish complete retail behavior. Preserve the workin
 Found in a 2026-12-06 source audit. Each needs an owner decision or a native
 client check before RE-KO changes:
 
-- **NPC sell-back price:** 1453 pays buy price / 6 per unit (full price for
-  full-price items); RE-KO pays a quarter (`shops.rs`). Check the sell price the
-  native shop window shows.
 - **Manual loot range:** 1453 allows pickup within 11 m; RE-KO allows about
   15.6 m (`loot.rs`).
 - **Letter postage:** 1453 charges 1000 Noah for a plain letter, 5000 for a

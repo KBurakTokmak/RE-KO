@@ -685,7 +685,7 @@ impl Market {
                     continue;
                 }
                 let gear = Gear {
-                    floor: crate::shops::sell_value(product.unit, combat::integer(row, 21)) + 1,
+                    floor: crate::shops::sell_value(product.unit, 1, combat::integer(row, 21)) + 1,
                     product,
                     plus,
                     value,
@@ -1390,7 +1390,8 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
 pub(crate) fn npc_sell_back(catalog: &Catalog, id: u32, count: u64) -> Option<u64> {
     let (row, _) = catalog.item(id)?;
     Some(crate::shops::sell_value(
-        npc_unit_price(catalog, id)? * count,
+        npc_unit_price(catalog, id)?,
+        count,
         combat::integer(row, 21),
     ))
 }

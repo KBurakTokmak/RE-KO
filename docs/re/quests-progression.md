@@ -214,8 +214,11 @@ server behavior (`rates.rs`):
   `server_rates` and loaded at startup; see [commands](admin-commands.md).
 - **Party bonus:** already implemented (30% XP, 20% NP per extra member).
 
-Not implemented: premium accounts (the premium table has no account source in
-RE-KO, the client only shows a premium value at login), king experience/Noah/NP
+Owner rule: no premium. No account has premium status: `LS_LOGIN` sends
+premium hours -1 (the 1453 login server's value for no premium), `WIZ_MYINFO`
+ends with account status, premium type and time 0, and NPC sell-back pays
+the non-premium sixth of the buy price per unit (`shops::sell_value`; a
+quarter was the premium rate). Not implemented: king experience/Noah/NP
 events (no king system), the PK-zone XP bonus (Ronark Land not simulated), the
 PvP-kill NP buff/event multipliers (PvP NP uses its own tuned values) and
 quest-reward scaling (fixed rewards are not multiplied in 1453).

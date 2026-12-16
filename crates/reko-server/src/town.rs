@@ -125,6 +125,7 @@ pub(crate) async fn relocate(
     session.position = position;
     session.movement = movement::Validator::default();
     session.pending_cast = None;
+    session.magic_projectiles.clear();
     session.merchant = None;
     session.anvil = None;
     session.npc_dialog = None;
@@ -198,6 +199,7 @@ pub(crate) async fn respawn(
     s.position = position;
     s.movement = movement::Validator::default();
     s.pending_cast = None;
+    s.magic_projectiles.clear();
     s.merchant = None;
     s.anvil = None;
     s.npc_dialog = None;

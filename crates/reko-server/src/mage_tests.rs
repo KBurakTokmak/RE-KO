@@ -505,3 +505,174 @@ async fn fire_spear_and_ignition_overlap_in_either_impact_order_without_shared_d
         );
     }
 }
+
+/// Fire Burst stage packet at the ground `at` (the caster stands next to the
+/// fixture monster 10000), with the native launch counter (offset 16, or 18
+/// after the `-101` code of the end stage).
+fn burst(player: u16, phase: u8, at: (u16, u16), counter: u16) -> Vec<u8> {
+    let mut p = skills::effect(110533, player);
+    p[1] = phase;
+    p[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+    p[10..12].copy_from_slice(&((at.0 / 10) as i16).to_le_bytes());
+    p[12..14].copy_from_slice(&0i16.to_le_bytes());
+    p[14..16].copy_from_slice(&((at.1 / 10) as i16).to_le_bytes());
+    if phase == 4 {
+        p[16..18].copy_from_slice(&(-101i16).to_le_bytes());
+        p[18..20].copy_from_slice(&counter.to_le_bytes());
+    } else if phase != 1 {
+        p[16..18].copy_from_slice(&counter.to_le_bytes());
+    }
+    p
+}
+
+async fn burst_world() -> Option<(Lobby, Session, (u16, u16))> {
+    let (mut lobby, mut s) = crate::world_service_tests::setup()?;
+    let game = reko_common::game_dir();
+    lobby.skills = Some(skills::Catalog::load(&game).ok()?);
+    lobby.monsters = Some(Arc::new(monsters::World::load(&game).ok()?));
+    let spell = &lobby.skills.as_ref()?.spells[&110533];
+    assert!(spell.name.eq_ignore_ascii_case("Fire Burst"));
+    assert_eq!(spell.cooldown_ms, 0, "1453 Burst has no recast time");
+    s.character.class = 110;
+    s.progress.points = [0, 0, 0, 0, 0, 80, 80, 80, 20];
+    s.skills.set_limits(5000, 10000);
+    skills::save(&lobby.db.lock().unwrap(), "test", 0, &s.skills).unwrap();
+    let at = (s.position.x, s.position.z);
+    Some((lobby, s, at))
+}
+
+#[tokio::test]
+async fn a_burst_chain_lands_every_cast_when_the_last_end_stage_arrives_after_the_next_cast() {
+    let Some((lobby, mut s, at)) = burst_world().await else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut socket, peer) = listener.accept().await.unwrap();
+    let player = s.player_id;
+    let hp = || {
+        let p = lobby.monsters.as_ref().unwrap().health(10000, 21).unwrap();
+        u32::from_le_bytes(p[8..12].try_into().unwrap())
+    };
+    let cost = lobby.skills.as_ref().unwrap().spells[&110533].mana;
+    let start_mana = s.skills.mana;
+    // The captured order: cast 1 launches, cast 2 starts, cast 1 lands and
+    // ends, then cast 2 launches and lands.
+    for (phase, counter) in [(1, 0), (2, 0), (1, 0), (3, 0), (4, 0), (2, 1)] {
+        let before = hp();
+        magic::handle(
+            &mut socket,
+            peer,
+            &burst(player, phase, at, counter),
+            &lobby,
+            Some("test"),
+            Some(&mut s),
+        )
+        .await;
+        if phase == 3 {
+            assert!(hp() < before, "the first Burst hits");
+        }
+    }
+    assert!(
+        s.magic_projectiles.contains_key(&110533),
+        "the second Burst launched although the first one's end stage came after its cast"
+    );
+    let before = hp();
+    magic::handle(
+        &mut socket,
+        peer,
+        &burst(player, 3, at, 1),
+        &lobby,
+        Some("test"),
+        Some(&mut s),
+    )
+    .await;
+    assert!(hp() < before, "the second Burst hits");
+    assert_eq!(
+        s.skills.mana,
+        start_mana - 2 * cost,
+        "each launch is paid once"
+    );
+    let before = hp();
+    magic::handle(
+        &mut socket,
+        peer,
+        &burst(player, 3, at, 1),
+        &lobby,
+        Some("test"),
+        Some(&mut s),
+    )
+    .await;
+    assert_eq!(hp(), before, "a replayed impact cannot hit again");
+}
+
+#[tokio::test]
+async fn two_bursts_can_fly_at_once_and_each_lands_once() {
+    let Some((lobby, mut s, at)) = burst_world().await else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut socket, peer) = listener.accept().await.unwrap();
+    let player = s.player_id;
+    let hp = || {
+        let p = lobby.monsters.as_ref().unwrap().health(10000, 21).unwrap();
+        u32::from_le_bytes(p[8..12].try_into().unwrap())
+    };
+    for (phase, counter) in [(1, 0), (2, 0), (1, 0), (2, 1)] {
+        magic::handle(
+            &mut socket,
+            peer,
+            &burst(player, phase, at, counter),
+            &lobby,
+            Some("test"),
+            Some(&mut s),
+        )
+        .await;
+    }
+    assert_eq!(
+        s.magic_projectiles[&110533].len(),
+        2,
+        "both Bursts are in flight"
+    );
+    let mut hits = 0;
+    for counter in [0, 1, 1] {
+        let before = hp();
+        magic::handle(
+            &mut socket,
+            peer,
+            &burst(player, 3, at, counter),
+            &lobby,
+            Some("test"),
+            Some(&mut s),
+        )
+        .await;
+        hits += usize::from(hp() < before);
+    }
+    assert_eq!(
+        hits, 2,
+        "two launches land twice, a third impact does nothing"
+    );
+    assert!(!s.magic_projectiles.contains_key(&110533));
+    // A late end stage of an older launch (-101) keeps the next cast; a
+    // cancellation (-100) ends it.
+    magic::handle(
+        &mut socket,
+        peer,
+        &burst(player, 1, at, 0),
+        &lobby,
+        Some("test"),
+        Some(&mut s),
+    )
+    .await;
+    for (code, pending) in [(-101i16, true), (-100, false)] {
+        let mut end = burst(player, 4, at, 0);
+        end[16..18].copy_from_slice(&code.to_le_bytes());
+        magic::handle(&mut socket, peer, &end, &lobby, Some("test"), Some(&mut s)).await;
+        assert_eq!(s.pending_cast.is_some(), pending, "end code {code}");
+    }
+}

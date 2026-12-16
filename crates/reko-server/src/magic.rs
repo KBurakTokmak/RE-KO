@@ -362,12 +362,12 @@ pub(crate) async fn handle(
             {
                 session.magic_projectiles.insert(
                     id,
-                    crate::mage::Flight {
+                    vec![crate::mage::Flight {
                         target,
                         expires: now + 5000,
                         origin: session.position,
                         center: Some(center),
-                    },
+                    }],
                 );
             }
             super::send_response(sock, peer, &None, payload, "CURSE_FLYING").await;
@@ -410,11 +410,15 @@ pub(crate) async fn handle(
         if spell.moral == 12 {
             // Smoke Screen applies only to hostile players in the selected ground area.
             let radius = combat::integer(row, 2).max(1) as f32;
-            let flight = session.magic_projectiles.remove(&id).filter(|flight| {
-                flight.target == target
-                    && now <= flight.expires
-                    && flight.origin.zone == session.position.zone
-            });
+            let flight = session
+                .magic_projectiles
+                .remove(&id)
+                .and_then(|flights| flights.into_iter().next())
+                .filter(|flight| {
+                    flight.target == target
+                        && now <= flight.expires
+                        && flight.origin.zone == session.position.zone
+                });
             let center = if payload[10..16].iter().all(|&value| value == 0) {
                 flight
                     .and_then(|flight| flight.center)

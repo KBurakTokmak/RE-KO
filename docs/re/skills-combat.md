@@ -20,8 +20,15 @@ A ticketed impact does not clear the current pending cast; a direct effect or
 launch consumes only its matching skill/target cast. Late cleanup for a different
 skill cannot cancel the newer cast. Fire Spear followed by Ignition is covered
 in both impact orders, including duplicate-impact refusal and one mana payment
-per spell. Original1453 packets demonstrate castB starting between flyA and hitA;
-primary1453 MagicInstance and Open-KO MagicProcess distinguish cast/fly/effect
+per spell. The same holds for one skill cast again before its
+projectile lands (Fire/Ice/Thunder Burst, x533/x633/x733: 1.5 s cast, no
+recast time): up to `mage::MAX_FLIGHTS` (4) paid flights per skill fly at
+once, each impact consumes the oldest at its target, and an end stage
+(`0x31 04`) with code -101 (projectile removed after impact) never cancels a
+pending cast; any other code (such as -100, cast cancelled) does. A dead
+caster's impacts are refused, and death and respawn clear the flights.
+Captured native 1453 packets show castB starting between flyA and hitA;
+known 1453 server behavior and Open-KO MagicProcess distinguish cast/fly/effect
 phases. The original per-skill recast/resource checks remain; no shared250ms
 impact delay or fixed animation-duration floor is introduced. Faster client
 animations/transformation timing do not need a server-side wait for older hits.

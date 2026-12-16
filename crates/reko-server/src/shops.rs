@@ -339,10 +339,16 @@ fn above_grade_cap(db: &Connection, group: i32, grade: i32) -> rusqlite::Result<
     Ok(cap.is_some_and(|cap| grade > cap))
 }
 
-/// Noah an NPC pays for items worth `price` at its buy price: the full price
-/// for sell flag 1, a quarter otherwise.
-pub(crate) fn sell_value(price: u64, flag: i32) -> u64 {
-    if flag == 1 { price } else { price / 4 }
+/// Noah an NPC pays for `count` items of buy price `unit`: the full price for
+/// sell flag 1, otherwise a sixth of the unit price (rounded down) per item.
+/// Known 1453 server behavior: a quarter was the premium rate, and RE-KO has
+/// no premium (owner rule).
+pub(crate) fn sell_value(unit: u64, count: u64, flag: i32) -> u64 {
+    if flag == 1 {
+        unit * count
+    } else {
+        unit / 6 * count
+    }
 }
 
 pub(crate) fn trade(
@@ -461,8 +467,8 @@ pub(crate) fn trade(
             );
             // Known 1453 behavior: sealed items cannot be sold to an NPC.
             anyhow::ensure!(!bag[pos].sealed(), "item is sealed");
-            // Full-price sale flag is 1; ordinary shop sales return a quarter.
-            let value = sell_value(price, combat::integer(row, 21));
+            // Full-price sale flag is 1; ordinary shop sales return a sixth.
+            let value = sell_value(unit, u64::from(quantity), combat::integer(row, 21));
             let total = u64::from(coins) + value;
             anyhow::ensure!(total <= i32::MAX as u64, "currency limit");
             coins = total as u32;
@@ -784,7 +790,8 @@ mod tests {
         over[1] = 2;
         over[12] = 10;
         let (_, coins, _, received) = trade(&db, &merchant, catalog, "test", &s, &over).unwrap();
-        assert_eq!((received, coins), (250, before + 250));
+        // 1453 non-premium rate: a sixth of the unit price, rounded down.
+        assert_eq!((received, coins), (166, before + 166));
     }
     #[tokio::test]
     async fn habice_opens_native_cape_service_only_when_nearby() {
@@ -992,15 +999,15 @@ mod tests {
         forged[6] ^= 1;
         assert!(trade(&db, &merchant, &catalog, "test", &s, &forged).is_err());
         let (bag, coins, _, received) = trade(&db, &merchant, &catalog, "test", &s, &sell).unwrap();
-        assert_eq!((bag[0].count, coins), (8, 933500));
-        assert_eq!(received, 3500);
+        assert_eq!((bag[0].count, coins), (8, 932332));
+        assert_eq!(received, 2332);
         // A sealed stack can neither be sold to the NPC nor merged into by a purchase.
         db.execute("UPDATE character_inventory SET flag=4", [])
             .unwrap();
         assert!(trade(&db, &merchant, &catalog, "test", &s, &sell).is_err());
         assert!(trade(&db, &merchant, &catalog, "test", &s, &buy(389014000, 1)).is_err());
         assert_eq!(starter::inventory(&db, "test", 0).unwrap()[0].count, 8);
-        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 933500);
+        assert_eq!(starter::coins(&db, "test", 0).unwrap(), 932332);
         db.execute("UPDATE character_inventory SET flag=0", [])
             .unwrap();
         let tinker = Merchant {

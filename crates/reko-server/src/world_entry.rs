@@ -86,7 +86,8 @@ pub(crate) struct Session {
     pub base_combat: crate::combat::Stats,
     pub next_attack: u64,
     pub pending_cast: Option<crate::magic::Cast>,
-    pub magic_projectiles: std::collections::HashMap<u32, crate::mage::Flight>,
+    /// Mage projectiles in flight per skill, oldest first (`mage::MAX_FLIGHTS`).
+    pub magic_projectiles: std::collections::HashMap<u32, Vec<crate::mage::Flight>>,
     pub arrows: std::collections::HashMap<u32, Vec<crate::archery::Volley>>,
     pub last_position_save: Option<std::time::Instant>,
     /// Last client yaw (radians x 100) from the native rotate packet.
