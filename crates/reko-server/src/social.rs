@@ -622,6 +622,11 @@ impl Hub {
     fn region(&mut self, viewer: u16) {
         let mut ids = self.visible.get(&viewer).cloned().unwrap_or_default();
         ids.insert(viewer);
+        // Large crowds still receive the individual user-in and user-out
+        // packets. The client rejects a region list of 1,000 IDs or more.
+        if ids.len() >= 1_000 {
+            return;
+        }
         let mut ids: Vec<_> = ids.into_iter().collect();
         ids.sort_unstable();
         let mut packet = vec![0x15];

@@ -199,6 +199,49 @@ pub fn frame_packet(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Keep user-info responses below the signed frame length used by older clients.
+fn send_region_details(records: Vec<Vec<u8>>, mut send: impl FnMut(Vec<u8>)) {
+    const MAX_LENGTH: usize = i16::MAX as usize;
+    let mut response = vec![0x16, 0, 0];
+    let mut count = 0u16;
+    for record in records {
+        if response.len() + record.len() > MAX_LENGTH {
+            response[1..3].copy_from_slice(&count.to_le_bytes());
+            send(response);
+            response = vec![0x16, 0, 0];
+            count = 0;
+        }
+        response.extend(record);
+        count += 1;
+    }
+    response[1..3].copy_from_slice(&count.to_le_bytes());
+    send(response);
+}
+
+#[cfg(test)]
+#[test]
+fn crowded_region_details_fit_in_signed_frames_without_dropping_records() {
+    let records = vec![vec![42; 140]; 1_000];
+    let mut responses = Vec::new();
+    send_region_details(records.clone(), |response| responses.push(response));
+    assert!(responses.len() > 1);
+    let mut decoded = Vec::new();
+    for packet in responses {
+        assert_eq!(packet[0], 0x16);
+        assert!(packet.len() <= i16::MAX as usize);
+        let count = usize::from(u16::from_le_bytes([packet[1], packet[2]]));
+        assert_eq!(packet.len(), 3 + 140 * count);
+        decoded.extend(
+            packet[3..]
+                .as_chunks::<140>()
+                .0
+                .iter()
+                .map(|row| row.to_vec()),
+        );
+    }
+    assert_eq!(decoded, records);
+}
+
 // Encodes a length-prefixed string (u16 little-endian length + bytes).
 fn put_short_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
@@ -531,12 +574,7 @@ async fn handle_game_payload_inner(
                             records.push(h.user_in(id)[2..].to_vec());
                         }
                     }
-                    let mut p = vec![0x16];
-                    p.extend((records.len() as u16).to_le_bytes());
-                    for record in records {
-                        p.extend(record);
-                    }
-                    h.send(s.player_id, p);
+                    send_region_details(records, |response| h.send(s.player_id, response));
                 }
             }
         }

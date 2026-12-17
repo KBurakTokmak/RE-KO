@@ -14,10 +14,12 @@ use std::{
     sync::Mutex,
 };
 
+/// Monsters and NPCs begin here. Player and bot IDs stay below this boundary.
+const NPC_FIRST: u16 = 10_000;
 /// First player id reserved for bots; real players get lower ids.
-pub(crate) const FIRST_ID: u16 = 9400;
-/// Most bots the reserved id range can hold.
-pub(crate) const MAX_BOTS: usize = 600;
+pub(crate) const FIRST_ID: u16 = NPC_FIRST - MAX_BOTS as u16;
+/// Combined limit of all three populations.
+pub(crate) const MAX_BOTS: usize = MERCHANT_MAX + HUNTER_MAX + NATURAL_MAX;
 /// Id of the first merchant bot (ids are `MERCHANT_FIRST + index`).
 pub(crate) const MERCHANT_FIRST: u16 = FIRST_ID;
 /// Most merchant bots.
@@ -29,11 +31,9 @@ pub(crate) const HUNTER_MAX: usize = 250;
 /// Id of the first natural bot (a real-progression player, see `hunt_natural.rs`).
 pub(crate) const NATURAL_FIRST: u16 = HUNTER_FIRST + HUNTER_MAX as u16;
 /// Most natural bots.
-pub(crate) const NATURAL_MAX: usize = 240;
+pub(crate) const NATURAL_MAX: usize = 1_000;
 
-// Monsters and NPCs start at 10000 (`pvp::is_player_id`): the range must end below.
-const _: () = assert!(FIRST_ID as usize + MAX_BOTS <= 10_000);
-const _: () = assert!(MERCHANT_MAX + HUNTER_MAX + NATURAL_MAX <= MAX_BOTS);
+const _: () = assert!(MAX_BOTS < NPC_FIRST as usize);
 
 /// Whether `id` belongs to the bot range.
 #[cfg(test)]

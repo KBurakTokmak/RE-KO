@@ -270,11 +270,15 @@ and its name is free again. Hunters scale every zone's head count down to the
 setting (`Config::targets`, largest remainders); extra hunters walk to town and
 log out without retiring (`parked`), stay on the bench and log in again first
 when the count rises; new ones log in at most three per 5 s manage tick. Bots live in `Hub.bots`, never in `Hub.players`.
-Ids 9400 to 9999 are reserved for server-only bots (`bots.rs`: merchants
-9400 to 9509, seeded hunters 9510 to 9759, natural bots 9760 to 9999;
+Ids 8640 to 9999 are reserved for server-only bots (`bots.rs`: merchants
+8640 to 8749, seeded hunters 8750 to 8999, natural bots 9000 to 9999;
 `Session::new` refuses them). Each population has its own range, count and
-names (a removed bot's name is released), so resizing one never moves another. Player ids are handed out below 9400 (200 fewer than before; at most 20 players are online and a restart resets the counter, so about 9,400 connections per run remain). The
-reserved-name set and the random generator live in `bots.rs` too, with a
+names (a removed bot's name is released), so resizing one never moves another.
+Player IDs are handed out below 8640. A restart resets the connection ID
+counter. If a crowd reaches 1,000 IDs in one view, the server uses individual
+user-in and user-out packets in place of the region list. Region detail replies
+are split before they exceed the client's signed frame length.
+The reserved-name set and the random generator live in `bots.rs` too, with a
 nickname generator for the hunting bots (patterns and word lists in
 `data/hunt-bots.json`, ASCII, 4 to 20 characters). Online counts, `/online`, rankings, the party
 board, letters, whispers (not found), trades, parties and skill or attack
@@ -353,7 +357,7 @@ and character creation and renaming refuse it while the server runs.
 
 ### Natural bots
 
-A third population, `op bots natural <n>` (0 on a new save, at most 240, ids 9760
+A third population, `op bots natural <n>` (0 on a new save, at most 1,000, ids 9000
 to 9999, runtime table `bot_counts` kind `natural`). A natural bot is a server-only
 character that lives like a new player instead of wearing invented gear: it
 starts at level 1 in Moradon with only the ordinary starter kit and Noah
@@ -733,7 +737,7 @@ It shares the movement, combat, party and support code of the seeded hunters
 Owner rule: 250 server-only hunters leave town, walk to a hunting area, fight
 ordinary monsters, get hit back, die and come back, so a small server looks
 populated. Moradon has 40 (20 per nation), Luferson 105 (Karus) and El Morad 105
-(El Morad). Ids 9510 to 9759 (`bots.rs`). A hunter has a name, look, race-legal
+(El Morad). Ids 8750 to 8999 (`bots.rs`). A hunter has a name, look, race-legal
 class, stats and gear (`Session` mirror in `Hub.hunters`, never in
 `Hub.players`) and no socket or account (its progress is saved in the runtime table `hunt_bots`, see Persistence). Counts, rankings,
 parties, trades, whispers and player attacks cannot reach it; its target bar

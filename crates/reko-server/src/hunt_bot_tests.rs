@@ -886,7 +886,11 @@ fn hunters_fight_a_monster_without_players_getting_credit_and_are_shown_attackin
     assert!(shown, "players see the hunters");
     assert!(attacks > 0, "attacks are broadcast");
     assert!(deaths > 0, "the monster died");
-    assert!(env.world.take_experience("#9510").is_empty());
+    assert!(
+        env.world
+            .take_experience(&format!("#{}", crate::bots::HUNTER_FIRST))
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1139,7 +1143,7 @@ fn timing_probe_250_hunters_for_1200_ticks_against_the_real_world() {
         .into_iter()
         .enumerate()
     {
-        session.player_id = 9000 + n as u16;
+        session.player_id = crate::bots::FIRST_ID - 3 + n as u16;
         session.position = Position { zone, x, z, y: 0 };
         lobby
             .social
@@ -1567,7 +1571,7 @@ fn long_simulated_run_reports_the_population() {
             .into_iter()
             .enumerate()
         {
-            session.player_id = 9000 + n as u16;
+            session.player_id = crate::bots::FIRST_ID - 3 + n as u16;
             session.position = Position { zone, x, z, y: 0 };
             lobby
                 .social
@@ -2085,7 +2089,9 @@ fn hunters_get_experience_from_kills_and_never_lose_it_on_death() {
     let gained: u64 = squad.probe().iter().map(|p| p.xp).sum();
     assert!(gained > 0, "a kill pays experience");
     assert!(
-        env.world.take_experience("#9510").is_empty(),
+        env.world
+            .take_experience(&format!("#{}", crate::bots::HUNTER_FIRST))
+            .is_empty(),
         "no player credit"
     );
     let xp_before = squad.probe().iter().map(|p| p.xp).sum::<u64>();
@@ -3512,7 +3518,7 @@ fn op_bots_sets_the_three_populations_apart_and_shows_all_of_them() {
     };
     let shown = ask(b"");
     assert!(
-        shown.contains("natural 0 online, set 0 of 240") && shown.contains("hunter 0 online, set"),
+        shown.contains("natural 0 online, set 0 of 1000") && shown.contains("hunter 0 online, set"),
         "{shown}"
     );
     let reply = ask(b"natural 7");
@@ -3526,15 +3532,15 @@ fn op_bots_sets_the_three_populations_apart_and_shows_all_of_them() {
     let config = lobby.hunt_bots.as_ref().unwrap();
     assert_eq!(config.natural_wanted(), 7);
     let seeded = config.wanted();
-    assert!(ask(b"players 100000").starts_with("Natural bots set to 240"));
-    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 240);
+    assert!(ask(b"players 100000").starts_with("Natural bots set to 1000"));
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 1_000);
     assert_eq!(
         lobby.hunt_bots.as_ref().unwrap().wanted(),
         seeded,
         "the seeded count is untouched"
     );
     assert!(ask(b"hunter 1").starts_with("Hunting bots set to 1"));
-    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 240);
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 1_000);
     assert!(ask(b"natural 0").starts_with("Natural bots set to 0"));
     assert_eq!(lobby.hunt_bots.as_ref().unwrap().wanted(), 1);
     assert!(
@@ -3705,7 +3711,8 @@ fn a_logged_out_natural_bot_leaves_no_damage_for_the_next_character_of_its_id() 
         let mut inner = env.world.inner.lock().unwrap();
         let mob = inner.mobs.get_mut(&MONSTER).unwrap();
         mob.damage_by.insert(format!("#{id}"), 100);
-        mob.damage_by.insert("#9510".into(), 50);
+        mob.damage_by
+            .insert(format!("#{}", crate::bots::HUNTER_FIRST), 50);
     }
     squad.natural_spend_budget(id);
     squad.clock(now, 1_000);
@@ -3714,7 +3721,10 @@ fn a_logged_out_natural_bot_leaves_no_damage_for_the_next_character_of_its_id() 
     let inner = env.world.inner.lock().unwrap();
     let damage = &inner.mobs[&MONSTER].damage_by;
     assert!(!damage.contains_key(&format!("#{id}")), "{damage:?}");
-    assert!(damage.contains_key("#9510"), "other hunters keep theirs");
+    assert!(
+        damage.contains_key(&format!("#{}", crate::bots::HUNTER_FIRST)),
+        "other hunters keep theirs"
+    );
     drop(inner);
     assert!(env.world.take_natural().0.is_empty());
 }
