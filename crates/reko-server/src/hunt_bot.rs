@@ -4199,11 +4199,14 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 tick.monsters.as_ref(),
                 tick.combat.as_ref(),
             ) {
+                // One read: two `rates.lock()` temporaries in one statement
+                // would both live to its end and deadlock this thread.
+                let rates = *tick.rates.lock().unwrap();
                 let deps = Deps {
                     catalog,
                     creation: &tick.rules,
-                    exp_percent: tick.rates.lock().unwrap().exp,
-                    coin_percent: tick.rates.lock().unwrap().coin,
+                    exp_percent: rates.exp,
+                    coin_percent: rates.coin,
                     starters: tick.starters.as_ref(),
                 };
                 let now = skills::now_ms();

@@ -248,7 +248,9 @@ fn spell_for(catalog: &skills::Catalog, b: &Brain, want: Want) -> Option<skills:
         .values()
         .filter(|s| {
             s.id / 1000 == class
-                && s.required_quest == 0
+                // Natural bots open the 70+ quest skills by level alone (an
+                // owner decision); skills fed by scroll items stay out.
+                && (s.required_quest == 0 || b.natural() && s.use_item == 0)
                 && s.required_points
                     <= if b.natural() && b.job == 4 {
                         // A natural priest has the buff skills its tree points opened.

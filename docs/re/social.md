@@ -685,7 +685,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     from 61 the master tree takes points first up to `level - 60`. Master skills that
     need no scroll item (for example the priest's Helis) join the kit when opened; the
     scroll-fed ones (the mage's second master skill, Absolute power, and the like) are
-    opened but not cast, since a bot carries no master scrolls. Trees: warrior attack/defence; rogue 70 %
+    opened but not cast, since a bot carries no master scrolls (owner decision: bots use
+    basic skills only). The 70-80 skills a player opens by quest (Howling Sword, Hell
+    Blade, incineration, Superioris and the like) are open to a natural bot by its tree
+    points alone, with no quest, unless they are scroll-fed (players in the party get
+    Superioris and the like; fellow bots still get the older buff list). Trees: warrior attack/defence; rogue 70 %
     assassin or 30 % archery, with explore second; mage 80 % fire / 15 % lightning /
     5 % glacier, glacier or lightning second (master 2 is open at 62; mages fill all
     20 master points); priest buff main, heal second, and only Malice (3 points) of

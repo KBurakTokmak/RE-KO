@@ -425,7 +425,9 @@ impl Real {
 }
 
 /// Every plain attack, single-target heal and Malice of the skill table by
-/// class, with the table's own mana, cast time, recast time and damage.
+/// class, with the table's own mana, cast time, recast time and damage. The
+/// 70 to 80 skills a player opens by quest are open to a natural bot by its
+/// tree points alone (owner decision); skills fed by scroll items stay out.
 pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
     let mut out: HashMap<u16, Vec<Real>> = HashMap::new();
     for spell in spells.spells.values() {
@@ -434,7 +436,6 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
         if spell.skill_group == 0
             || u32::from(spell.skill_group / 10) != u32::from(class)
             || !(branch == 0 || (5..=8).contains(&branch))
-            || spell.required_quest != 0
         {
             continue;
         }
@@ -1521,6 +1522,16 @@ mod tests {
         let kit = kit_of(&real[&112], 72, &points, false, 4);
         assert!(kit.attacks.iter().any(|s| s.id == 112815));
         assert!(!kit.attacks.iter().any(|s| s.id == 112802));
+        // The 70 to 80 quest skills come with the tree points, no quest:
+        // Howling Sword at 70 and Hell Blade at 80 attack points.
+        let mut points = [0u8; 9];
+        points[5] = 70;
+        let kit = kit_of(&real[&106], 70, &points, false, 1);
+        assert!(kit.attacks.iter().any(|s| s.id == 106570));
+        assert!(!kit.attacks.iter().any(|s| s.id == 106580));
+        points[5] = 80;
+        let kit = kit_of(&real[&106], 80, &points, false, 1);
+        assert!(kit.attacks.iter().any(|s| s.id == 106580));
         // The mage's second master skill is opened by 2 master points at 62.
         let opened = skill_points(3, "fire", 62, 9)[8];
         assert!(opened >= 2 && spells.spells[&110802].required_points <= u16::from(opened));
