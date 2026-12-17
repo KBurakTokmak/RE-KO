@@ -1174,8 +1174,9 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-4:]],
-                         ["051-hunt-bots", "052-hunt-bots-looks", "053-merchant-bot-spots", "054-hunt-bots-lives"])
+        self.assertEqual([r for r, _ in self.shipped[-5:]],
+                         ["051-hunt-bots", "052-hunt-bots-looks", "053-merchant-bot-spots", "054-hunt-bots-lives",
+                          "055-hunt-bots-natural"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1189,6 +1190,15 @@ class DatabaseTests(unittest.TestCase):
             row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=1").fetchone()
             self.assertEqual(json.loads(row[0]), {"kind": "edited"})
 
+    def test_natural_migration_adds_the_spots_column_to_an_older_table(self):
+        with manager.connect(self.save) as db:
+            db.execute("CREATE TABLE natural_bots (name TEXT PRIMARY KEY, level INTEGER)")
+            db.execute("INSERT INTO natural_bots VALUES ('Tester', 5)")
+            for _ in range(2):
+                manager.hunt_bots_natural(db, None)
+            row = db.execute("SELECT level, spots FROM natural_bots").fetchone()
+            self.assertEqual(tuple(row), (5, ""))
+
     def test_update_applies_the_hunt_bot_migration_once(self):
         with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-3:]):
             manager.prepare(self.save, self.template, Path("server"))
@@ -1199,7 +1209,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_hunt_bot_data_has_the_owner_head_counts(self):
         rules = [json.loads(data) for _, data in manager.hunt_bot_rows()]
-        areas = [r for r in rules if r["kind"] == "area"]
+        areas = [r for r in rules if r["kind"] == "area" and not r.get("natural")]
         totals = {}
         for area in areas:
             karus, elmorad = area["hunters"]
@@ -1247,6 +1257,30 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM hunt_bots").fetchone()[0], 0)
             heals = [r for r in shipped.values() if r.get("heal")]
             self.assertTrue(heals and all(r["job"] == 4 for r in heals))
+
+    def test_natural_migration_creates_runtime_tables_adds_areas_and_is_repeatable(self):
+        shipped = {i: json.loads(d) for i, d in manager.hunt_bot_rows()}
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT'")
+            for table in ("natural_bots", "natural_bot_items"):
+                db.execute(f"DROP TABLE IF EXISTS {table}")
+            # An older save: one edited area row stays, the rest is inserted.
+            edited = {"kind": "area", "edited": True}
+            db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',1034,?)", (json.dumps(edited),))
+            for _ in range(2):
+                manager.hunt_bots_natural(db, None)
+            get = lambda i: json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?", (i,)).fetchone()[0])
+            self.assertEqual(get(1034), edited)
+            self.assertEqual(get(1035), shipped[1035])
+            self.assertEqual(db.execute("SELECT count(*) FROM natural_bots").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM natural_bot_items").fetchone()[0], 0)
+        natural = [r for r in shipped.values() if r.get("natural")]
+        self.assertTrue(natural and all(r["hunters"] == [0, 0] for r in natural))
+        self.assertEqual({r["zone"] for r in natural}, {21, 11, 12, 1, 2})
+        routes = {(r["zone"], r["nation"]) for r in shipped.values() if r["kind"] == "route"}
+        self.assertTrue({(11, 1), (12, 2)} <= routes)
+        for name in ("natural_bots", "natural_bot_items"):
+            self.assertNotIn(name, manager.TABLES)
 
     def test_the_hunter_roster_is_a_runtime_table_outside_the_template(self):
         self.assertNotIn("hunt_bots", manager.TABLES)

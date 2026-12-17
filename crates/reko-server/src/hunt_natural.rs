@@ -1,0 +1,2459 @@
+//! Natural bots (part of `hunt_bot`): server-only characters that live like a
+//! new player. They start at level 1 with the ordinary starter kit and Noah,
+//! and have only what they earn: experience by the player rules (damage share,
+//! level penalty, party split, server rate), loot and Noah from the real drop
+//! tables, the player's death experience loss, and gear they loot and are
+//! allowed to wear. Level, experience, Noah, bag and worn items are kept in
+//! the runtime tables `natural_bots` and `natural_bot_items` (never part of
+//! the world template). They share the movement, combat, party and support
+//! code of the seeded hunters in `hunt_bot.rs`; the differences live here.
+//!
+//! Tier-2 to tier-4 hooks: `Brain::sell_requested` (a town arrival, where
+//! shopping, repairs and upgrades belong), `Squad::decide_natural` (the
+//! offline choice between logging out and standing as a merchant) and the
+//! `nat_bench` identities (clan membership and chat triggers read them).
+use super::*;
+use crate::combat::integer;
+use crate::loot::GOLD;
+use crate::monsters::{NaturalCredit, NaturalLoot};
+use crate::starter::Item;
+use rusqlite::params;
+
+pub(super) const SQL: &str = include_str!("hunt_natural.sql");
+/// Level cap of a natural bot (the level table has 80 rows).
+pub(super) const MAX_LEVEL: u8 = 80;
+const DAY_MS: u64 = 86_400_000;
+/// A natural bot plays this many hours a day at most (random per bot and day).
+const BUDGET_HOURS: [u64; 2] = [6, 8];
+/// Minutes of one login session (it ends earlier when the day's budget does).
+const SESSION_MINUTES: [u64; 2] = [60, 180];
+/// Minutes between two sessions of one day.
+const RELOGIN_MINUTES: [u64; 2] = [20, 60];
+/// A bot whose budget is spent comes back this long after the next midnight (UTC).
+const NEXT_DAY_DELAY_HOURS: u64 = 16;
+/// Share of the area changes of a homeland bot that go to Moradon through the gate first.
+const TRIP_PERCENT: u64 = 6;
+/// Minutes such a bot stays in Moradon.
+const TRIP_MINUTES: [u64; 2] = [3, 8];
+/// Level a bot may take a Moradon trip from (a homeland needs 25).
+const TRIP_FROM_LEVEL: u8 = 25;
+/// Used bag slots from which a bot walks to a town to sell.
+const CROWDED: usize = 24;
+/// Deaths an hour of unwatched hunting costs a bot, at the monsters' own
+/// level, per level the monsters stand above it, and at most.
+const DEATHS_PER_HOUR: f64 = 0.1;
+const DEATHS_PER_GAP_LEVEL: f64 = 0.12;
+const DEATHS_MAX_PER_HOUR: f64 = 0.7;
+/// With the monsters' profile: the base risk an hour and what each share of
+/// health a kill costs adds (a spot at the safety limit is about 0.3 an hour).
+const DEATHS_PER_HOUR_SAFE: f64 = 0.03;
+const DEATHS_PER_DANGER: f64 = 0.8;
+/// Minutes a bot stays where it arrived before it considers another zone.
+const ZONE_STAY_MINUTES: u64 = 45;
+/// Deaths in one spot after which a bot stays away until it has earned the
+/// experience those deaths cost back.
+const BAN_DEATHS: u8 = 2;
+/// A death that costs no experience (below level 6) still counts; its spot
+/// reopens after the bot earns a fifth of the level's experience (at least this
+/// much).
+const FREE_DEATH_RECOVERY: u64 = 5;
+const MIN_FREE_RECOVERY: u64 = 50;
+/// Most levels below its own a natural bot may hunt (weak gear goes low).
+pub(super) const NATURAL_LEVEL_BELOW: u8 = 40;
+/// Largest share of its health a bot may lose per kill (fighting alone, or
+/// per member of a party) for a monster to count as safe.
+const DANGER_MAX: f64 = 0.35;
+/// Seconds a kill takes besides the swings (walking to the next monster).
+const KILL_OVERHEAD_S: f64 = 6.0;
+/// Share by which a spot in another zone must beat the best one here.
+const ZONE_MARGIN: f64 = 1.25;
+/// Largest wallet (as for players).
+const MAX_COINS: u32 = 2_100_000_000;
+
+/// What a natural bot owns besides its level and experience.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NatData {
+    pub coins: u32,
+    pub bag: [Item; 28],
+    pub equip: [Item; 14],
+    /// UTC day number the budget below belongs to.
+    pub day: u64,
+    /// Time the bot may play on that day (ms).
+    pub budget_ms: u64,
+    pub played_ms: u64,
+    /// The bag or the worn items changed since the rows were last written.
+    pub items_dirty: bool,
+    /// Spots where it died (see `SpotRec`).
+    pub spots: Vec<SpotRec>,
+}
+
+/// Deaths of one bot in one hunting spot. After `BAN_DEATHS` the spot is
+/// closed to it until its total experience is back to `before`, what it had
+/// before the first of those deaths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpotRec {
+    pub area: String,
+    pub deaths: u8,
+    pub before: u64,
+}
+
+impl NatData {
+    /// `area|deaths|before` records joined by `;` (area names hold neither).
+    pub(super) fn spots_text(&self) -> String {
+        self.spots
+            .iter()
+            .map(|s| format!("{}|{}|{}", s.area, s.deaths, s.before))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    pub(super) fn spots_from(text: &str) -> Vec<SpotRec> {
+        text.split(';')
+            .filter_map(|part| {
+                let mut f = part.split('|');
+                Some(SpotRec {
+                    area: f.next().filter(|a| !a.is_empty())?.to_owned(),
+                    deaths: f.next()?.parse().ok()?,
+                    before: f.next()?.parse().ok()?,
+                })
+            })
+            .collect()
+    }
+}
+
+// ---- Tables --------------------------------------------------------------
+
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SQL)
+}
+
+/// Reads the saved natural bots. A row that cannot be used is skipped with a
+/// warning and stays in the table (a character is never deleted by a load).
+pub(super) fn load(
+    db: &Connection,
+    config: &Config,
+    creation: &CreationRules,
+    taken: &HashSet<String>,
+) -> Vec<Identity> {
+    let Ok(mut query) = db.prepare(
+        "SELECT name,nation,race,job,spec,face,hair,level,xp,coins,seed,zone,area,x,z,online,
+                next_login,session_end,born,play_day,play_budget_ms,played_ms,spots
+         FROM natural_bots ORDER BY name",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(items) = db.prepare(
+        "SELECT place,slot,item_id,durability,count,flag FROM natural_bot_items WHERE name=?1",
+    ) else {
+        return Vec::new();
+    };
+    let mut items = items;
+    let Ok(rows) = query.query_map([], |r| {
+        let ms = |i: usize| -> rusqlite::Result<u64> {
+            Ok(u64::try_from(r.get::<_, i64>(i)?).unwrap_or(0))
+        };
+        Ok(Identity {
+            name: r.get(0)?,
+            nation: r.get(1)?,
+            race: r.get(2)?,
+            job: r.get(3)?,
+            spec: r.get(4)?,
+            face: r.get(5)?,
+            hair: r.get(6)?,
+            level: r.get(7)?,
+            xp: ms(8)?,
+            seed: r.get::<_, i64>(10)? as u64,
+            zone: r.get(11)?,
+            area: r.get(12)?,
+            x: r.get(13)?,
+            z: r.get(14)?,
+            resume: r.get::<_, i64>(15)? != 0,
+            next_login: ms(16)?,
+            session_end: ms(17)?,
+            born: ms(18)?,
+            dirty: false,
+            nat: Some(Box::new(NatData {
+                coins: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                day: ms(19)?,
+                budget_ms: ms(20)?,
+                played_ms: ms(21)?,
+                spots: NatData::spots_from(&r.get::<_, String>(22)?),
+                ..NatData::default()
+            })),
+        })
+    }) else {
+        return Vec::new();
+    };
+    let mut good = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let Ok(mut ident) = row else {
+            tracing::warn!("a natural_bots row could not be read and is skipped");
+            continue;
+        };
+        let lower = ident.name.to_ascii_lowercase();
+        let fault = if taken.contains(&lower) {
+            Some("a character uses the name")
+        } else if !seen.insert(lower) {
+            Some("repeated name")
+        } else if !(4..=20).contains(&ident.name.len())
+            || !crate::characters::valid_name_chars(ident.name.as_bytes())
+        {
+            Some("invalid name")
+        } else if !matches!(ident.nation, 1 | 2)
+            || !(1..=4).contains(&ident.job)
+            || !life::valid_spec(ident.job, &ident.spec)
+            || ident.face > 2
+            || ident.hair > 2
+            || ident.level == 0
+            || ident.level > MAX_LEVEL
+            || !ident.x.is_finite()
+            || !ident.z.is_finite()
+            || creation
+                .base_stats(ident.race, class_for(ident.nation, ident.job, ident.level))
+                .is_none()
+            || !config.areas.iter().any(|a| a.zone == ident.zone)
+        {
+            Some("invalid values")
+        } else {
+            None
+        };
+        if let Some(why) = fault {
+            tracing::warn!(name = %ident.name, why, "natural_bots row skipped");
+            continue;
+        }
+        if let Some(nat) = ident.nat.as_mut() {
+            let Ok(found) = items.query_map([&ident.name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, usize>(1)?,
+                    Item {
+                        id: r.get(2)?,
+                        durability: r.get(3)?,
+                        count: r.get(4)?,
+                        flag: r.get(5)?,
+                    },
+                ))
+            }) else {
+                continue;
+            };
+            for (place, slot, item) in found.flatten() {
+                match (place.as_str(), slot) {
+                    ("bag", 0..28) => nat.bag[slot] = item,
+                    ("equip", 0..14) => nat.equip[slot] = Item { count: 1, ..item },
+                    _ => {}
+                }
+            }
+        }
+        good.push(ident);
+    }
+    good
+}
+
+/// Writes natural bots (one transaction owned by the caller).
+pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite::Result<()> {
+    let mut upsert = tx.prepare(
+        "INSERT INTO natural_bots(name,nation,race,class,job,spec,face,hair,level,xp,coins,seed,
+            zone,area,x,z,online,next_login,session_end,born,play_day,play_budget_ms,played_ms,
+            updated_at,spots)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,
+            ?23,?24,?25)
+         ON CONFLICT(name) DO UPDATE SET nation=?2,race=?3,class=?4,job=?5,spec=?6,face=?7,
+            hair=?8,level=?9,xp=?10,coins=?11,seed=?12,zone=?13,area=?14,x=?15,z=?16,online=?17,
+            next_login=?18,session_end=?19,born=?20,play_day=?21,play_budget_ms=?22,
+            played_ms=?23,updated_at=?24,spots=?25",
+    )?;
+    let mut clear = tx.prepare("DELETE FROM natural_bot_items WHERE name=?1")?;
+    let mut put = tx.prepare(
+        "INSERT INTO natural_bot_items(name,place,slot,item_id,durability,count,flag)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+    )?;
+    let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    for i in rows {
+        let Some(nat) = i.nat.as_deref() else {
+            continue;
+        };
+        upsert.execute(params![
+            i.name,
+            i.nation,
+            i.race,
+            class_for(i.nation, i.job, i.level),
+            i.job,
+            i.spec,
+            i.face,
+            i.hair,
+            i.level,
+            big(i.xp),
+            nat.coins,
+            i.seed as i64,
+            i.zone,
+            i.area,
+            f64::from(i.x),
+            f64::from(i.z),
+            i64::from(i.resume),
+            big(i.next_login),
+            big(i.session_end),
+            big(i.born),
+            big(nat.day),
+            big(nat.budget_ms),
+            big(nat.played_ms),
+            stamp,
+            nat.spots_text(),
+        ])?;
+        if !nat.items_dirty {
+            continue;
+        }
+        clear.execute([&i.name])?;
+        for (slot, item) in nat.bag.iter().enumerate().filter(|(_, it)| it.id != 0) {
+            put.execute(params![
+                i.name,
+                "bag",
+                slot,
+                item.id,
+                item.durability,
+                item.count,
+                item.flag
+            ])?;
+        }
+        for (slot, item) in nat.equip.iter().enumerate().filter(|(_, it)| it.id != 0) {
+            put.execute(params![
+                i.name,
+                "equip",
+                slot,
+                item.id,
+                item.durability,
+                1,
+                item.flag
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+// ---- Items ---------------------------------------------------------------
+
+/// Attack and defence an item adds (the same columns the stat calculation reads).
+/// The build a natural bot fights with: a rogue of the archer build shoots
+/// only with a bow worn, otherwise it fights as an assassin.
+pub(super) fn effective_spec(catalog: &Catalog, nat: &NatData, job: u8, spec: &str) -> String {
+    if job == 2 && spec == "archer" {
+        let bow = is_bow(catalog, nat.equip[6].id) || is_bow(catalog, nat.equip[8].id);
+        return if bow { "archer" } else { "assassin" }.into();
+    }
+    spec.to_owned()
+}
+
+fn power(catalog: &Catalog, id: u32) -> (i32, i32) {
+    let Some((base, ext)) = catalog.item(id) else {
+        return (0, 0);
+    };
+    let extra = |column| ext.map_or(0, |row| integer(row, column).max(0));
+    (
+        integer(base, 15).max(0) + extra(8),
+        integer(base, 22).max(0) + extra(14),
+    )
+}
+
+/// The weapon family of an item (its kind without the grade digit).
+fn family(catalog: &Catalog, id: u32) -> i32 {
+    catalog
+        .item(id)
+        .map_or(-1, |(base, _)| integer(base, 10) / 10)
+}
+
+impl NatData {
+    /// A new character: the starter kit and Noah, nothing else.
+    pub(super) fn starter(kit: Vec<(u8, Item)>, now: u64, rng: &mut Rng) -> Self {
+        let mut nat = Self {
+            coins: crate::starter::STARTER_COINS,
+            items_dirty: true,
+            ..Self::default()
+        };
+        for (slot, item) in kit {
+            if let Some(entry) = nat.equip.get_mut(usize::from(slot)) {
+                *entry = item;
+            }
+        }
+        nat.new_day(now, rng);
+        nat
+    }
+
+    /// Starts today's budget when the day changed (returns whether it did).
+    fn new_day(&mut self, now: u64, rng: &mut Rng) -> bool {
+        let today = now / DAY_MS;
+        if self.day == today && self.budget_ms > 0 {
+            return false;
+        }
+        self.day = today;
+        self.played_ms = 0;
+        let [lo, hi] = BUDGET_HOURS;
+        self.budget_ms = rng.range(lo * 3_600_000, hi * 3_600_000);
+        true
+    }
+
+    pub(super) fn left_ms(&self) -> u64 {
+        self.budget_ms.saturating_sub(self.played_ms)
+    }
+
+    /// Puts coins and items in the bag the way a pickup does (stacks, free
+    /// slot, weight limit). Returns whether an item entered the bag.
+    pub(super) fn receive(
+        &mut self,
+        catalog: &Catalog,
+        weight: (u32, u32),
+        items: &[(u32, u16)],
+        coin_percent: u32,
+    ) -> (bool, bool) {
+        let (mut bagged, mut full) = (false, false);
+        for &(id, count) in items {
+            if id == GOLD {
+                let add = crate::rates::gain(u32::from(count), 100, 0, coin_percent);
+                self.coins = self.coins.saturating_add(add).min(MAX_COINS);
+                continue;
+            }
+            let Some((base, Some(ext))) = catalog.item(id) else {
+                continue;
+            };
+            let stackable = integer(base, 23) != 0;
+            let slot = self
+                .bag
+                .iter()
+                .position(|i| {
+                    stackable
+                        && i.id == id
+                        && !i.sealed()
+                        && u32::from(i.count) + u32::from(count) <= 9999
+                })
+                .or_else(|| self.bag.iter().position(|i| i.id == 0));
+            let Some(slot) = slot else {
+                full = true;
+                continue;
+            };
+            let mut bag = self.bag;
+            if bag[slot].id == 0 {
+                bag[slot] = Item {
+                    flag: 0,
+                    id,
+                    count: 0,
+                    durability: (integer(base, 19) + integer(ext, 12)).clamp(0, 65535) as u16,
+                };
+            }
+            bag[slot].count += count;
+            if u32::from(catalog.bag_weight(&bag)) + weight.0 > weight.1 {
+                continue;
+            }
+            self.bag = bag;
+            self.items_dirty = true;
+            bagged = true;
+        }
+        (bagged, full)
+    }
+
+    /// Wears every item of the bag that the character may wear and that beats
+    /// what it wears: armour by defence, a weapon of the same family by
+    /// attack, an empty slot by anything fitting. Returns whether anything changed.
+    pub(super) fn equip_better(
+        &mut self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        archer: bool,
+    ) -> bool {
+        let mut changed = self.take_bow(catalog, character, level, archer);
+        for _ in 0..40 {
+            let mut swap: Option<(usize, usize)> = None;
+            'bag: for (index, item) in self.bag.iter().enumerate() {
+                if item.id == 0 || item.sealed() || item.count != 1 || catalog.two_handed(item.id) {
+                    continue;
+                }
+                if catalog.eligible(item.id, character, level).is_err() {
+                    continue;
+                }
+                let (attack, armour) = power(catalog, item.id);
+                for slot in (0..14).filter(|&s| catalog.equip_slot(item.id, s)) {
+                    let worn = self.equip[slot];
+                    let better = match slot {
+                        // Right hand: the same kind of weapon with more attack.
+                        6 => {
+                            worn.id != 0
+                                && attack > power(catalog, worn.id).0
+                                && family(catalog, item.id) == family(catalog, worn.id)
+                        }
+                        // Left hand: only a shield (defence, no attack).
+                        8 => {
+                            attack == 0
+                                && armour > 0
+                                && (worn.id == 0 || armour > power(catalog, worn.id).1)
+                        }
+                        _ => worn.id == 0 || armour > power(catalog, worn.id).1,
+                    };
+                    if better {
+                        swap = Some((index, slot));
+                        break 'bag;
+                    }
+                }
+            }
+            let Some((index, slot)) = swap else {
+                break;
+            };
+            let worn = self.equip[slot];
+            self.equip[slot] = Item {
+                count: 1,
+                ..self.bag[index]
+            };
+            self.bag[index] = if worn.id == 0 {
+                Item::default()
+            } else {
+                Item { count: 1, ..worn }
+            };
+            changed = true;
+        }
+        self.items_dirty |= changed;
+        changed
+    }
+
+    /// A rogue of the archer build wears a bow it carries (and may use) when
+    /// it has none on, the way a player switches to one.
+    fn take_bow(
+        &mut self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        archer: bool,
+    ) -> bool {
+        if !archer || is_bow(catalog, self.equip[6].id) || is_bow(catalog, self.equip[8].id) {
+            return false;
+        }
+        let Some((index, slot)) = self.bag.iter().enumerate().find_map(|(i, item)| {
+            if item.id == 0
+                || item.sealed()
+                || item.count != 1
+                || !is_bow(catalog, item.id)
+                || catalog.eligible(item.id, character, level).is_err()
+            {
+                return None;
+            }
+            [6usize, 8]
+                .into_iter()
+                .find(|&slot| catalog.equip_slot(item.id, slot))
+                .map(|slot| (i, slot))
+        }) else {
+            return false;
+        };
+        let worn = self.equip[slot];
+        self.equip[slot] = Item {
+            count: 1,
+            ..self.bag[index]
+        };
+        self.bag[index] = if worn.id == 0 {
+            Item::default()
+        } else {
+            Item { count: 1, ..worn }
+        };
+        self.items_dirty = true;
+        true
+    }
+
+    /// Sells to an NPC what the bot does not need, at the real NPC price (a
+    /// sixth of the unit price unless the item sells in full): anything but
+    /// an item it will be able to wear within five levels. Returns whether it sold.
+    pub(super) fn sell_surplus(
+        &mut self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+    ) -> bool {
+        let mut sold = false;
+        for index in 0..self.bag.len() {
+            let item = self.bag[index];
+            if item.id == 0 || item.sealed() {
+                continue;
+            }
+            let Some((base, Some(ext))) = catalog.item(item.id) else {
+                continue;
+            };
+            let soon = catalog.level_bound(item.id).is_some_and(|(low, _)| {
+                low > level
+                    && low <= level.saturating_add(5)
+                    && catalog.eligible(item.id, character, low).is_ok()
+                    && (0..14).any(|slot| catalog.equip_slot(item.id, slot))
+            });
+            if soon {
+                continue;
+            }
+            let unit = u64::try_from(integer(base, 20))
+                .unwrap_or(0)
+                .saturating_mul(u64::try_from(integer(ext, 13)).unwrap_or(0));
+            let value = crate::shops::sell_value(unit, u64::from(item.count), integer(base, 21));
+            self.coins = u32::try_from(u64::from(self.coins) + value)
+                .unwrap_or(MAX_COINS)
+                .min(MAX_COINS);
+            self.bag[index] = Item::default();
+            self.items_dirty = true;
+            sold = true;
+        }
+        sold
+    }
+
+    fn used_slots(&self) -> usize {
+        self.bag.iter().filter(|i| i.id != 0).count()
+    }
+}
+
+// ---- Brain ---------------------------------------------------------------
+
+impl Brain {
+    pub(super) fn natural(&self) -> bool {
+        self.nat.is_some()
+    }
+
+    /// The swing of a natural bot: its real attack and hit rate, rolled by the
+    /// world with the player rules (`percent` is the skill's share of a hit).
+    pub(super) fn strike_power(&self, percent: u64) -> Option<crate::monsters::Power> {
+        self.strike_power_spell(percent, None)
+    }
+
+    /// The same for a spell cast: with the spell's table damage its hit is
+    /// rolled by the player magic formula with the bot's charisma.
+    pub(super) fn strike_power_spell(
+        &self,
+        percent: u64,
+        spell: Option<crate::monsters::MagicDamage>,
+    ) -> Option<crate::monsters::Power> {
+        self.nat.as_ref()?;
+        Some(crate::monsters::Power {
+            attack: self.stats.attack.max(1),
+            accuracy: self.stats.hit_rate,
+            percent: (percent * self.power_percent() / 100).clamp(1, 1000) as u16,
+            magic: spell.map(|m| crate::monsters::MagicDamage {
+                charisma: self.charisma.saturating_add(self.stats.bonus_stats[4]),
+                ..m
+            }),
+        })
+    }
+
+    /// Notes a death in the spot it hunts: the second one closes the spot
+    /// until the experience is back (see `SpotRec`).
+    fn note_death(&mut self, config: &Config, total: u64, lost: u32) {
+        if self.plan != Plan::Hunt {
+            return;
+        }
+        let name = config.areas[self.area].name.clone();
+        let need = config
+            .thresholds
+            .get(usize::from(self.level))
+            .copied()
+            .unwrap_or(0);
+        // The experience to earn back: what the death costs (already gone from
+        // the total by then), or for a free death a fifth of the level.
+        let target = if lost == 0 {
+            total.saturating_add((need / FREE_DEATH_RECOVERY).max(MIN_FREE_RECOVERY))
+        } else {
+            total
+        };
+        let Some(nat) = self.nat.as_mut() else {
+            return;
+        };
+        match nat.spots.iter_mut().find(|s| s.area == name) {
+            // Recovered since the last death: a fresh count.
+            Some(rec) if total >= rec.before => {
+                *rec = SpotRec {
+                    area: name,
+                    deaths: 1,
+                    before: target,
+                };
+            }
+            Some(rec) => rec.deaths = rec.deaths.saturating_add(1),
+            None => nat.spots.push(SpotRec {
+                area: name,
+                deaths: 1,
+                before: target,
+            }),
+        }
+        self.row_dirty = true;
+    }
+
+    /// Whether the spot is closed to this bot: it died `BAN_DEATHS` times
+    /// there and has not earned back what the deaths cost.
+    pub(super) fn banned_from(&self, config: &Config, area: &str) -> bool {
+        self.nat.as_ref().is_some_and(|nat| {
+            nat.spots.iter().any(|s| {
+                s.area == area
+                    && s.deaths >= BAN_DEATHS
+                    && config.total_xp(self.level, self.xp) < s.before
+            })
+        })
+    }
+
+    /// Forgets the spots whose loss is earned back.
+    pub(super) fn clear_recovered_spots(&mut self, config: &Config) {
+        let total = config.total_xp(self.level, self.xp);
+        if let Some(nat) = self.nat.as_mut() {
+            let before = nat.spots.len();
+            nat.spots.retain(|s| total < s.before);
+            if nat.spots.len() != before {
+                self.row_dirty = true;
+            }
+        }
+    }
+
+    /// Takes experience away like a player's death does (a monster kill: 5 %
+    /// of the level's maximum, nothing below level 6 or in war and event
+    /// zones, 1 % in the enemy homeland); the level drops when it runs out.
+    pub(super) fn lose_on_death(&mut self, config: &Config) {
+        let total = config.total_xp(self.level, self.xp);
+        let max_exp = config
+            .thresholds
+            .get(usize::from(self.level))
+            .copied()
+            .unwrap_or(0);
+        let lost = crate::death::amount(
+            self.level,
+            u32::try_from(max_exp).unwrap_or(u32::MAX),
+            self.zone,
+            self.nation,
+            crate::death::Killer::Monster { patrol: false },
+        );
+        // A death that costs nothing still counts toward a ban: the spot
+        // reopens after a share of the level's experience is earned.
+        self.note_death(config, total, lost);
+        if lost == 0 {
+            return;
+        }
+        let mut xp = i64::try_from(self.xp).unwrap_or(i64::MAX) - i64::from(lost);
+        while xp < 0 && self.level > 1 {
+            self.level -= 1;
+            let need = config
+                .thresholds
+                .get(usize::from(self.level))
+                .copied()
+                .unwrap_or(0);
+            if need == 0 {
+                break;
+            }
+            xp += i64::try_from(need).unwrap_or(i64::MAX);
+            self.leveled = true;
+        }
+        self.xp = u64::try_from(xp.max(0)).unwrap_or(0);
+        self.xp_frac = 0.0;
+        self.row_dirty = true;
+    }
+}
+
+/// Wears and sells for a natural bot, then rebuilds the mirror session's
+/// gear, stats and limits (HP keeps its share). Returns whether the look
+/// (worn item ids) changed.
+pub(super) fn fit(
+    config: &Config,
+    catalog: &Catalog,
+    brain: &mut Brain,
+    session: &mut Session,
+) -> anyhow::Result<bool> {
+    let Some(nat) = brain.nat.as_mut() else {
+        return Ok(false);
+    };
+    let before: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
+    nat.equip_better(
+        catalog,
+        &session.character,
+        brain.level,
+        brain.job == 2 && brain.spec == "archer",
+    );
+    // An NPC sells only in a town: on arrival (or the walk to log out), never
+    // out in the field.
+    if std::mem::take(&mut brain.sell_requested) {
+        nat.sell_surplus(catalog, &session.character, brain.level);
+        // Selling can free a slot for an upgrade that waited for it.
+        nat.equip_better(
+            catalog,
+            &session.character,
+            brain.level,
+            brain.job == 2 && brain.spec == "archer",
+        );
+    }
+    session.equipment = nat.equip;
+    session.inventory = nat.bag;
+    session.coins = nat.coins;
+    let fighting = effective_spec(catalog, nat, brain.job, &brain.spec);
+    let role = role_of(brain.job, &fighting);
+    if role != brain.role {
+        // A bow was taken up (or lost): the carried skills follow.
+        brain.role = role;
+        brain.cast = None;
+        let (skills, heals) = carry_skills(
+            config,
+            brain.job,
+            &fighting,
+            brain.level,
+            brain.nation,
+            &mut brain.rng,
+        );
+        brain.skills = skills;
+        direct_damage_only(&mut brain.skills);
+        brain.heals = heals;
+    }
+    let after: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
+    let stats = catalog.calculate(&session.character, &session.progress, &session.equipment)?;
+    let share = f64::from(brain.hp) / f64::from(brain.max_hp.max(1));
+    session.skills.set_limits(stats.hp.max(50), stats.mp);
+    brain.stats = stats;
+    brain.max_hp = session.skills.max_hp;
+    if brain.hp > 0 {
+        brain.hp = ((f64::from(brain.max_hp) * share).round() as u16).clamp(1, brain.max_hp);
+    }
+    session.skills.hp = brain.hp;
+    brain.dirty = true;
+    brain.row_dirty = true;
+    Ok(before != after)
+}
+
+// ---- Config --------------------------------------------------------------
+
+impl Config {
+    /// Most bots of a population in one area (natural bots have their own, higher
+    /// limit and are counted apart from the seeded hunters).
+    pub(super) fn area_cap(&self, natural: bool) -> usize {
+        if natural {
+            self.settings.natural_per_area
+        } else {
+            self.settings.max_per_area
+        }
+    }
+
+    /// How far a level is from an area's band (0 inside it).
+    fn band_gap(area: &Area, level: u8) -> u8 {
+        area.level[0]
+            .saturating_sub(level)
+            .max(level.saturating_sub(area.level[1]))
+    }
+
+    /// The zone to log a natural bot of this level in when `best_zone` has no
+    /// suited area at all: the one (among those its level may enter) holding
+    /// the area closest to its level. No level is ever left without a place.
+    pub(super) fn login_zone(&self, nation: u8, level: u8, current: u8) -> Option<u8> {
+        if let Some(zone) = self.best_zone(nation, level, current) {
+            return Some(zone);
+        }
+        [10 + nation, nation, 21]
+            .into_iter()
+            .filter(|&zone| level >= crate::zone_rules::rule(zone).min_level)
+            .filter_map(|zone| {
+                self.areas
+                    .iter()
+                    .filter(|a| a.zone == zone && a.open(nation, true))
+                    .map(|a| Self::band_gap(a, level))
+                    .min()
+                    .map(|gap| (gap, zone))
+            })
+            .min()
+            .map(|(_, zone)| zone)
+    }
+
+    /// The closest area of a zone to a level (room first), for a bot that no
+    /// suited area has room for or none suits.
+    pub(super) fn closest_area(
+        &self,
+        zone: u8,
+        nation: u8,
+        level: u8,
+        occ: &[usize],
+    ) -> Option<usize> {
+        let mut options: Vec<(u8, bool, usize)> = self
+            .areas
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.zone == zone && a.open(nation, true))
+            .filter(|(i, _)| {
+                !self.terrain.has_zone(zone) || !self.route_to_area(*i, nation).is_empty()
+            })
+            .map(|(i, a)| (Self::band_gap(a, level), occ[i] >= self.area_cap(true), i))
+            .collect();
+        options.sort();
+        options.first().map(|&(_, _, i)| i)
+    }
+
+    /// Sets the administrator's natural bot count (`op bots natural`).
+    pub(crate) fn set_natural_wanted(&self, count: usize) {
+        self.natural_wanted
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The natural bot count asked for, at most the id range.
+    pub(crate) fn natural_wanted(&self) -> usize {
+        self.natural_wanted
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(bots::NATURAL_MAX)
+    }
+
+    /// The zone a natural bot of this nation and level belongs in: Eslant from
+    /// its entry level, the homeland from 25, Moradon below that, each only
+    /// when an area there suits the level. A bot already in a zone stays while
+    /// the area is within five levels of it (entering needs the area's own
+    /// level), so one death level-down never flips it back and forth.
+    pub(super) fn best_zone(&self, nation: u8, level: u8, current: u8) -> Option<u8> {
+        [10 + nation, nation, 21].into_iter().find(|&zone| {
+            let ahead = if zone == current { 5 } else { 0 };
+            level >= crate::zone_rules::rule(zone).min_level
+                && self.areas.iter().any(|a| {
+                    a.zone == zone
+                        && a.open(nation, true)
+                        && level.saturating_add(ahead) >= a.level[0]
+                        && level <= a.level[1].saturating_add(self.settings.outgrown_above)
+                })
+        })
+    }
+}
+
+// ---- Squad ---------------------------------------------------------------
+
+/// What a kill gave one group of natural bots.
+struct Group {
+    prototype: u16,
+    level: u8,
+    position: crate::movement::Position,
+    total: u64,
+    party: Option<u32>,
+    damage: u32,
+    bots: Vec<usize>,
+}
+
+impl Squad {
+    /// Turns the damage shares of dead monsters into experience with the
+    /// player rules: a solo bot gets its share, a party the group's share
+    /// split by level with the party bonus, for members within 50 m.
+    pub(super) fn credit_natural(
+        &mut self,
+        config: &Config,
+        deps: &Deps,
+        credits: Vec<NaturalCredit>,
+    ) {
+        let mut groups: Vec<Group> = Vec::new();
+        for c in credits {
+            let slot = Self::slot(c.bot);
+            let Some(b) = self.brains.get(slot) else {
+                continue;
+            };
+            if !b.natural() || matches!(b.state, State::Away) {
+                continue;
+            }
+            let party = b.party;
+            let found = groups.iter_mut().find(|g| {
+                party.is_some()
+                    && g.party == party
+                    && g.prototype == c.prototype
+                    && g.position == c.position
+                    && g.total == c.total_damage
+            });
+            match found {
+                Some(g) => {
+                    g.damage = g.damage.saturating_add(c.damage);
+                    g.bots.push(slot);
+                }
+                None => groups.push(Group {
+                    prototype: c.prototype,
+                    level: c.level,
+                    position: c.position,
+                    total: c.total_damage,
+                    party,
+                    damage: c.damage,
+                    bots: vec![slot],
+                }),
+            }
+        }
+        for g in groups {
+            let reward = config.rewards.get(&g.prototype).copied().unwrap_or(0);
+            let (receivers, shape) = match g.party.and_then(|p| self.parties.get(&p)) {
+                Some(party) if party.members.len() > 1 => {
+                    let total_level: u32 = party
+                        .members
+                        .iter()
+                        .map(|&m| u32::from(self.brains[Self::slot(m)].level))
+                        .sum();
+                    let near: Vec<usize> = party
+                        .members
+                        .iter()
+                        .map(|&m| Self::slot(m))
+                        .filter(|&m| {
+                            let b = &self.brains[m];
+                            b.hp > 0
+                                && !matches!(b.state, State::Dead { .. } | State::Away)
+                                && b.zone == g.position.zone
+                                && (b.x - f32::from(g.position.x))
+                                    .hypot(b.z - f32::from(g.position.z))
+                                    <= 500.0
+                        })
+                        .collect();
+                    (near, Some((party.members.len() as u32, total_level)))
+                }
+                _ => (g.bots.clone(), None),
+            };
+            for slot in receivers {
+                let credit = crate::monsters::ExperienceCredit {
+                    party: shape,
+                    prototype: g.prototype,
+                    level: g.level,
+                    position: g.position,
+                    damage: g.damage,
+                    total_damage: g.total,
+                    npc: false,
+                };
+                let (xp, _) =
+                    crate::quest_rewards::amounts(&credit, self.brains[slot].level, reward, 0);
+                let xp = crate::rates::gain(xp, 100, 0, deps.exp_percent);
+                self.add_xp(config, slot, f64::from(xp));
+            }
+        }
+    }
+
+    /// Gives natural bots the loot they won; a bot that got an item is refitted
+    /// (worn, sold, stats) with its session at the end of the tick.
+    pub(super) fn deliver_loot(&mut self, deps: &Deps, loots: Vec<NaturalLoot>) {
+        for loot in loots {
+            let slot = Self::slot(loot.bot);
+            if self
+                .brains
+                .get(slot)
+                .is_some_and(|b| b.natural() && !matches!(b.state, State::Away))
+            {
+                self.distribute(deps, slot, &loot.items);
+            }
+        }
+    }
+
+    /// The members of the party of a natural bot (just itself without one):
+    /// present, alive and in the same zone.
+    pub(super) fn party_slots(&self, slot: usize) -> Vec<usize> {
+        let b = &self.brains[slot];
+        let Some(party) = b.party.and_then(|p| self.parties.get(&p)) else {
+            return vec![slot];
+        };
+        let members: Vec<usize> = party
+            .members
+            .iter()
+            .map(|&m| Self::slot(m))
+            .filter(|&m| {
+                self.brains.get(m).is_some_and(|o| {
+                    o.natural()
+                        && o.hp > 0
+                        && !matches!(o.state, State::Dead { .. } | State::Away)
+                        && o.zone == b.zone
+                })
+            })
+            .collect();
+        if members.contains(&slot) {
+            members
+        } else {
+            vec![slot]
+        }
+    }
+
+    /// Hands out the loot of one kill the way players share it: the items go
+    /// to the winner, and the coins are split by level between the party
+    /// members of the zone (the whole amount to a bot alone).
+    fn distribute(&mut self, deps: &Deps, winner: usize, items: &[(u32, u16)]) {
+        let members = self.party_slots(winner);
+        let total_levels: u32 = members
+            .iter()
+            .map(|&m| u32::from(self.brains[m].level))
+            .sum::<u32>()
+            .max(1);
+        let coins: u32 = items
+            .iter()
+            .filter(|(id, _)| *id == GOLD)
+            .map(|&(_, n)| u32::from(n))
+            .sum();
+        for &m in &members {
+            let b = &mut self.brains[m];
+            let share = if members.len() > 1 {
+                coins * u32::from(b.level) / total_levels
+            } else {
+                coins
+            };
+            let mut mine: Vec<(u32, u16)> = Vec::new();
+            if share > 0 {
+                mine.push((GOLD, share.min(u32::from(u16::MAX)) as u16));
+            }
+            if m == winner {
+                mine.extend(items.iter().copied().filter(|(id, _)| *id != GOLD));
+            }
+            if mine.is_empty() {
+                continue;
+            }
+            let weight = (u32::from(b.stats.weight), u32::from(b.stats.max_weight));
+            let Some(nat) = b.nat.as_mut() else {
+                continue;
+            };
+            let (bagged, _full) = nat.receive(deps.catalog, weight, &mine, deps.coin_percent);
+            b.row_dirty = true;
+            b.refit |= bagged;
+        }
+    }
+
+    /// Counts today's play and starts a new day's budget at midnight (UTC).
+    pub(super) fn natural_clock(&mut self, now: u64, dt: u64) {
+        for b in self
+            .brains
+            .iter_mut()
+            .filter(|b| !matches!(b.state, State::Away))
+        {
+            let Some(nat) = b.nat.as_mut() else {
+                continue;
+            };
+            let minute = nat.played_ms / 60_000;
+            nat.played_ms = nat.played_ms.saturating_add(dt);
+            let mut rng = Rng::new(b.rng.next());
+            if nat.new_day(now, &mut rng) || nat.played_ms / 60_000 != minute {
+                b.row_dirty = true;
+            }
+        }
+    }
+
+    /// The monsters a natural bot's area really holds (alive in the world, its
+    /// prototypes, inside its radius), refreshed every few minutes.
+    fn drift_pool(
+        &mut self,
+        world: &World,
+        config: &Config,
+        area: usize,
+        now: u64,
+    ) -> Vec<(u16, u8)> {
+        if let Some((at, pool)) = self.drift_pools.get(&area)
+            && now < *at + 5 * 60_000
+        {
+            return pool.clone();
+        }
+        let a = &config.areas[area];
+        let pool: Vec<(u16, u8)> = world
+            .hunt_view(&[a.zone])
+            .into_iter()
+            .filter(|m| {
+                a.protos.contains(&m.prototype)
+                    && (f32::from(m.x) / 10.0 - a.x).hypot(f32::from(m.z) / 10.0 - a.z) <= a.radius
+            })
+            .map(|m| (m.prototype, m.level))
+            .collect();
+        self.drift_pools.insert(area, (now, pool.clone()));
+        pool
+    }
+
+    /// The simulated hunting of natural bots nobody watches, by the same rules
+    /// as watched play: kills of the monsters the area really holds that the
+    /// bot may attack (five levels below to four above), their real reward
+    /// and drop table, a party killing together (experience by the party
+    /// rule, one loot roll, coins split by level) and a death risk per hour.
+    pub(super) fn drift_natural(
+        &mut self,
+        world: &World,
+        config: &Config,
+        deps: &Deps,
+        slot: usize,
+        seconds: f64,
+        now: u64,
+    ) {
+        {
+            let b = &self.brains[slot];
+            if b.plan != Plan::Hunt
+                || !matches!(
+                    b.state,
+                    State::Idle { .. } | State::Rest | State::Fight { .. }
+                )
+            {
+                return;
+            }
+            // A party is simulated once, by its leader.
+            if let Some(p) = b.party
+                && self
+                    .parties
+                    .get(&p)
+                    .is_some_and(|party| party.leader != b.id)
+                && self.party_slots(slot).len() > 1
+            {
+                return;
+            }
+        }
+        let members: Vec<usize> = self
+            .party_slots(slot)
+            .into_iter()
+            .filter(|&m| {
+                let o = &self.brains[m];
+                o.plan == Plan::Hunt
+                    && matches!(
+                        o.state,
+                        State::Idle { .. } | State::Rest | State::Fight { .. }
+                    )
+            })
+            .collect();
+        if members.is_empty() {
+            return;
+        }
+        let (low, high) = members.iter().fold((u8::MAX, 0u8), |(lo, hi), &m| {
+            (lo.min(self.brains[m].level), hi.max(self.brains[m].level))
+        });
+        let area = self.brains[slot].area;
+        let s = &config.settings;
+        let safe = self.brains[slot].safe.clone();
+        let pool: Vec<(u16, u8)> = self
+            .drift_pool(world, config, area, now)
+            .into_iter()
+            .filter(|&(proto, level)| {
+                level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
+                    && if safe.is_empty() {
+                        level.saturating_add(s.level_below) >= high
+                    } else {
+                        safe.contains(&proto)
+                    }
+            })
+            .collect();
+        if pool.is_empty() {
+            return;
+        }
+        // Death: a risk per hour that grows with the share of its health a
+        // kill costs a member (the profile of the monsters), or with how far
+        // the monsters stand above it before the world has been read.
+        let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+        let danger = self.profiles.get(&area).map(|kinds| {
+            let rated: Vec<f64> = kinds
+                .iter()
+                .filter(|k| pool.iter().any(|&(p, _)| p == k.proto))
+                .map(|k| rate(&group, k, 0.0).danger)
+                .collect();
+            rated.iter().sum::<f64>() / rated.len().max(1) as f64
+        });
+        for &m in &members {
+            let level = self.brains[m].level;
+            let per_hour = match danger {
+                Some(d) => DEATHS_PER_HOUR_SAFE + DEATHS_PER_DANGER * d,
+                None => {
+                    let gap = pool
+                        .iter()
+                        .map(|&(_, l)| f64::from(l.saturating_sub(level)))
+                        .sum::<f64>()
+                        / pool.len() as f64;
+                    DEATHS_PER_HOUR + DEATHS_PER_GAP_LEVEL * gap
+                }
+            }
+            .min(DEATHS_MAX_PER_HOUR);
+            let chance = (per_hour * seconds / 3600.0 * 1_000_000.0) as u64;
+            let b = &mut self.brains[m];
+            if b.rng.range(0, 999_999) < chance {
+                b.lose_on_death(config);
+                self.counters.drift_deaths += 1;
+            }
+        }
+        self.brains[slot].drift_kills += seconds * f64::from(s.drift_kills_per_hour) / 3600.0;
+        while self.brains[slot].drift_kills >= 1.0 {
+            self.brains[slot].drift_kills -= 1.0;
+            let Some(&(prototype, mob_level)) = self.brains[slot].rng.pick(&pool) else {
+                return;
+            };
+            let party = (members.len() > 1).then(|| {
+                (
+                    members.len() as u32,
+                    members
+                        .iter()
+                        .map(|&m| u32::from(self.brains[m].level))
+                        .sum(),
+                )
+            });
+            let reward = config.rewards.get(&prototype).copied().unwrap_or(0);
+            for &m in &members {
+                let credit = crate::monsters::ExperienceCredit {
+                    party,
+                    prototype,
+                    level: mob_level,
+                    position: crate::movement::Position::default(),
+                    damage: 1,
+                    total_damage: 1,
+                    npc: false,
+                };
+                let (xp, _) =
+                    crate::quest_rewards::amounts(&credit, self.brains[m].level, reward, 0);
+                let xp = crate::rates::gain(xp, 100, 0, deps.exp_percent);
+                self.add_xp(config, m, f64::from(xp));
+                self.brains[m].row_dirty = true;
+            }
+            // One loot roll for the kill; the winner is any member.
+            let nation = self.brains[slot].nation;
+            let items = world.roll_bot_loot(prototype, nation);
+            let winner = members[self.brains[slot].rng.range(0, members.len() as u64 - 1) as usize];
+            self.distribute(deps, winner, &items);
+            if self.brains[slot].leveled {
+                return;
+            }
+        }
+    }
+
+    /// Plan changes of a natural bot hunting: the end of its day or session,
+    /// the administrator's lower head count, the zone its level belongs in
+    /// (through the gates) and now and then a trip to Moradon.
+    pub(super) fn decide_natural(&mut self, config: &Config, slot: usize, now: u64) {
+        let (stop, _nation, level, zone, wait, follower, area_over, alone, crowded) = {
+            let b = &self.brains[slot];
+            let Some(nat) = b.nat.as_ref() else {
+                return;
+            };
+            let allowed = self.nat_allowed.contains(&b.name.to_ascii_lowercase());
+            (
+                nat.played_ms >= nat.budget_ms || now >= b.session_end || !allowed,
+                b.nation,
+                b.level,
+                b.zone,
+                now < b.transfer_cd,
+                b.party.is_some_and(|p| self.parties[&p].leader != b.id),
+                now >= b.area_until,
+                b.party.is_none(),
+                nat.used_slots() >= CROWDED,
+            )
+        };
+        if stop {
+            // Hook (tier 2): a bot that stops may stand as a merchant instead.
+            self.start_logout(slot, false, now);
+            return;
+        }
+        if wait || follower {
+            return;
+        }
+        let best = if now < self.brains[slot].zone_check {
+            Some(zone)
+        } else {
+            self.brains[slot].zone_check = now + 60_000;
+            self.natural_zone(config, slot)
+        };
+        let go = match best {
+            Some(best) if best != zone => Some((best, None)),
+            _ if crowded && alone && !matches!(self.brains[slot].plan, Plan::Visit(_)) => {
+                // A full bag is emptied at an NPC in a town: the town of its
+                // zone, or Moradon for a bot in Eslant (which has none).
+                if zone == 11 || zone == 12 {
+                    Some((21, Some(zone)))
+                } else {
+                    self.set_plan(slot, Plan::Visit(None), now);
+                    return;
+                }
+            }
+            _ if area_over
+                && alone
+                && zone != 21
+                && level >= TRIP_FROM_LEVEL
+                && self.rng.range(1, 100) <= TRIP_PERCENT =>
+            {
+                Some((21, Some(zone)))
+            }
+            _ => None,
+        };
+        let Some((to, after)) = go else {
+            return;
+        };
+        self.leave_party(slot, now, false);
+        self.set_plan(slot, Plan::Transfer, now);
+        let b = &mut self.brains[slot];
+        b.transfer_to = to;
+        b.after = after;
+    }
+
+    /// A natural bot that finished its walk to the gate zone: it appears at the
+    /// start of the destination (or, with `after`, stays a while first).
+    pub(super) fn natural_arrival(
+        &mut self,
+        config: &Config,
+        slot: usize,
+        zone: u8,
+        now: u64,
+    ) -> bool {
+        let (nation, level, trip) = {
+            let b = &self.brains[slot];
+            (b.nation, b.level, b.after.is_some())
+        };
+        let occ = self.occupancy_of(config, true);
+        let spot = self.best_spot(config, nation, &[zone], &[slot], &occ);
+        if let Some(spot) = &spot {
+            self.settle(&[slot], &spot.safe);
+        }
+        let mut area = spot
+            .map(|c| c.area)
+            .or_else(|| self.pick_area(config, zone, nation, (level, level), 1, None, &occ, true));
+        if area.is_none() && trip {
+            // In Moradon above its areas: any area will do as a place to stand.
+            area = config
+                .areas
+                .iter()
+                .position(|a| a.zone == zone && a.open(nation, true));
+        }
+        let Some(area) = area else {
+            let b = &mut self.brains[slot];
+            b.transfer_cd = now + 10 * 60_000;
+            b.after = None;
+            b.plan = Plan::Hunt;
+            b.interrupt(now);
+            return false;
+        };
+        let route = config.route(zone, nation).expect("route of a checked area");
+        let mut rng = Rng::new(self.rng.next());
+        let (mx, mz) = free_spot(config, route, &mut Vec::new(), &mut rng);
+        let [lo, hi] = config.settings.area_minutes;
+        let until = now + rng.range(lo, hi) * 60_000;
+        let id = self.brains[slot].id;
+        let brain = &mut self.brains[slot];
+        brain.reset_supplies(brain.stats.mp);
+        brain.zone = zone;
+        brain.area = area;
+        brain.interrupt(now);
+        brain.put(config, metres(mx), metres(mz));
+        brain.seg_from = (brain.x, brain.z, f32::from(brain.y));
+        brain.hp = brain.max_hp;
+        brain.respawned = true;
+        brain.was_active = false;
+        brain.area_until = until;
+        // Stay a while before thinking of another zone.
+        brain.transfer_cd = now + ZONE_STAY_MINUTES * 60_000;
+        brain.state = State::Idle {
+            until: now + rng.range(1_000, 6_000),
+        };
+        brain.plan = if trip {
+            let [lo, hi] = TRIP_MINUTES;
+            Plan::Visit(Some(now + rng.range(lo, hi) * 60_000))
+        } else {
+            Plan::Hunt
+        };
+        // Arriving is a town: what the bot does not need is sold (tier 2: shops).
+        brain.sell_requested = true;
+        brain.refit = true;
+        brain.row_dirty = true;
+        self.forget.push(id);
+        self.counters.transfers += 1;
+        true
+    }
+
+    /// A natural bot's logout: it goes to the bench of natural bots, never away.
+    pub(super) fn finish_natural_logout(&mut self, config: &Config, slot: usize, now: u64) {
+        let brain = &self.brains[slot];
+        let mut ident = brain.identity(config);
+        let id = brain.id;
+        self.leave_party(slot, now, false);
+        self.forget.push(id);
+        self.purge.push(id);
+        self.urgent = true;
+        self.brains[slot].state = State::Away;
+        self.brains[slot].plan = Plan::Hunt;
+        self.brains[slot].retire = false;
+        self.brains[slot].parked = false;
+        self.brains[slot].nat = None;
+        self.brains[slot].sold_at_exit = false;
+        self.counters.logouts += 1;
+        let mut rng = Rng::new(self.rng.next());
+        if let Some(nat) = ident.nat.as_mut() {
+            nat.new_day(now, &mut rng);
+            ident.next_login = if nat.left_ms() < 60_000 {
+                let hours = rng.range(0, NEXT_DAY_DELAY_HOURS);
+                (now / DAY_MS + 1) * DAY_MS + hours * 3_600_000 + rng.range(0, 3_600_000)
+            } else {
+                let [lo, hi] = RELOGIN_MINUTES;
+                now + rng.range(lo, hi) * 60_000
+            };
+        }
+        ident.resume = false;
+        ident.dirty = true;
+        self.nat_bench.push(ident);
+    }
+
+    /// Keeps the natural population at the administrator's count: new level-1
+    /// characters when it is short, logins of those whose time and budget
+    /// allow. Characters over the count stay in the table and simply do not
+    /// log in (the oldest characters are the ones kept).
+    pub(super) fn balance_natural(
+        &mut self,
+        config: &Config,
+        deps: &Deps,
+        now: u64,
+        added: &mut Vec<(u16, Session)>,
+    ) {
+        let wanted = config.natural_wanted();
+        let mut known: Vec<(u64, String)> = self
+            .brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| (b.born, b.name.to_ascii_lowercase()))
+            .chain(
+                self.nat_bench
+                    .iter()
+                    .map(|i| (i.born, i.name.to_ascii_lowercase())),
+            )
+            .collect();
+        known.sort();
+        // New characters, at most two a tick.
+        let mut made = 0;
+        while known.len() < wanted && made < 2 {
+            let Some(ident) = self.new_natural(config, deps, now) else {
+                break;
+            };
+            known.push((ident.born, ident.name.to_ascii_lowercase()));
+            self.nat_bench.push(ident);
+            made += 1;
+        }
+        known.sort();
+        self.nat_allowed = known
+            .iter()
+            .take(wanted)
+            .map(|(_, name)| name.clone())
+            .collect();
+        let mut budget = 3;
+        let mut index = 0;
+        while index < self.nat_bench.len() && budget > 0 {
+            let ident = &mut self.nat_bench[index];
+            let mut rng = Rng::new(self.rng.next());
+            if let Some(nat) = ident.nat.as_mut()
+                && nat.new_day(now, &mut rng)
+            {
+                ident.dirty = true;
+            }
+            let due = ident.next_login <= now
+                && ident
+                    .nat
+                    .as_ref()
+                    .is_some_and(|n| n.left_ms() >= 10 * 60_000)
+                && self.nat_allowed.contains(&ident.name.to_ascii_lowercase());
+            if due && let Some(session) = self.login_natural(config, deps, index, now) {
+                added.push(session);
+                budget -= 1;
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    /// A new level-1 character of the nation that has fewer natural bots.
+    fn new_natural(&mut self, config: &Config, deps: &Deps, now: u64) -> Option<Identity> {
+        let starters = deps.starters?;
+        let mut count = [0usize; 2];
+        for (nation, _) in self
+            .brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| (b.nation, ()))
+            .chain(self.nat_bench.iter().map(|i| (i.nation, ())))
+        {
+            count[usize::from(nation) - 1] += 1;
+        }
+        let nation = match count[0].cmp(&count[1]) {
+            std::cmp::Ordering::Less => 1,
+            std::cmp::Ordering::Greater => 2,
+            std::cmp::Ordering::Equal => self.rng.range(1, 2) as u8,
+        };
+        let mut rng = Rng::new(self.rng.next());
+        let area = config
+            .areas
+            .iter()
+            .position(|a| a.zone == 21 && a.natural && a.open(nation, true))?;
+        for _ in 0..8 {
+            let name = nickname(&mut rng, &config.names, &self.names)?;
+            let looks: Vec<&Look> = config.looks.iter().filter(|l| l.nation == nation).collect();
+            let look = weighted_look(&looks, &mut rng)?;
+            let class = class_for(nation, look.job, 1);
+            if deps.creation.base_stats(look.race, class).is_none() {
+                continue;
+            }
+            let Ok(kit) = starters.kit(class) else {
+                continue;
+            };
+            let spec = match look.job {
+                1 => "",
+                2 => *rng.pick(&["archer", "assassin"]).unwrap_or(&"assassin"),
+                3 => *rng.pick(&["fire", "ice", "lightning"]).unwrap_or(&"fire"),
+                _ => *rng.pick(&["smite", "wrath"]).unwrap_or(&"smite"),
+            };
+            let a = &config.areas[area];
+            let ident = Identity {
+                name: name.clone(),
+                nation,
+                race: look.race,
+                job: look.job,
+                spec: spec.to_owned(),
+                face: rng.range(0, 2) as u8,
+                hair: rng.range(0, 2) as u8,
+                level: 1,
+                xp: 0,
+                seed: rng.next(),
+                zone: 21,
+                area: a.name.clone(),
+                x: a.x,
+                z: a.z,
+                next_login: now + rng.range(0, 10 * 60_000),
+                session_end: 0,
+                born: now,
+                resume: false,
+                dirty: true,
+                nat: Some(Box::new(NatData::starter(kit, now, &mut rng))),
+            };
+            reserve(&name);
+            self.names.insert(name.to_ascii_lowercase());
+            return Some(ident);
+        }
+        None
+    }
+
+    /// Logs the bench entry at `index` in: where it logged out, or in the zone
+    /// its level belongs in when that one has no room.
+    fn login_natural(
+        &mut self,
+        config: &Config,
+        deps: &Deps,
+        index: usize,
+        now: u64,
+    ) -> Option<(u16, Session)> {
+        let slot = (HUNTER_MAX..self.brains.len())
+            .find(|&i| matches!(self.brains[i].state, State::Away))?;
+        let id = HUNTER_FIRST + slot as u16;
+        let occ = self.occupancy_of(config, true);
+        let mut ident = self.nat_bench[index].clone();
+        let nation = ident.nation;
+        let level = ident.level;
+        let saved = config
+            .areas
+            .iter()
+            .position(|a| a.name == ident.area)
+            .filter(|&a| {
+                let area = &config.areas[a];
+                config.suits(area, level)
+                    && area.open(nation, true)
+                    && occ[a] < config.area_cap(true)
+            });
+        let zone = config
+            .login_zone(nation, level, ident.zone)
+            .unwrap_or(ident.zone);
+        let area = saved
+            .filter(|&a| config.areas[a].zone == zone)
+            .or_else(|| self.pick_area(config, zone, nation, (level, level), 1, None, &occ, true))
+            .or_else(|| config.closest_area(zone, nation, level, &occ));
+        let Some(area) = area else {
+            // No area anywhere for it (a data fault): try again much later
+            // instead of every manage tick.
+            tracing::warn!(name = %ident.name, level, "no hunting area for a natural bot");
+            self.nat_bench[index].next_login = now + 10 * 60_000;
+            return None;
+        };
+        let mut rng = Rng::new(self.rng.next());
+        let nat = ident.nat.as_mut()?;
+        let [lo, hi] = SESSION_MINUTES;
+        let length = rng.range(lo, hi) * 60_000;
+        ident.session_end = now + length.min(nat.left_ms()).max(60_000);
+        if ident.born == 0 {
+            ident.born = now;
+        }
+        let mut spots = Vec::new();
+        let place = if ident.resume && ident.zone == config.areas[area].zone {
+            Place::Saved
+        } else {
+            Place::Town(&mut spots)
+        };
+        match realize(
+            config,
+            deps.catalog,
+            deps.creation,
+            &ident,
+            area,
+            id,
+            place,
+            now,
+            &mut rng,
+        ) {
+            Ok((session, mut brain)) => {
+                self.nat_bench.remove(index);
+                if !self.profiles.is_empty() {
+                    // Weigh its spot with its real strength at once.
+                    brain.area_until = now;
+                }
+                self.brains[slot] = brain;
+                self.counters.logins += 1;
+                Some((id, session))
+            }
+            Err(error) => {
+                tracing::warn!(%error, name = %ident.name, "a natural bot cannot log in");
+                self.nat_bench[index].next_login = now + 10 * 60_000;
+                None
+            }
+        }
+    }
+}
+
+/// A natural bot's attack skills deal damage at once: a spell with only a
+/// damage-over-time part (no direct damage, whose first hit would roll a
+/// physical blow) is left out. Heals stay.
+pub(super) fn direct_damage_only(skills: &mut Vec<Skill>) {
+    skills.retain(|s| {
+        s.info.kind != 3 || s.info.heal > 0 || s.info.magic.is_some_and(|m| m.first > 0)
+    });
+}
+
+// ---- Choosing a spot -----------------------------------------------------
+
+/// One kind of monster an area holds, as the world shows it.
+#[derive(Clone, Debug)]
+pub(crate) struct PoolMob {
+    pub proto: u16,
+    pub level: u8,
+    pub hp: f64,
+    pub armor: f64,
+    /// Melee damage and delay (ms) of its attack.
+    pub damage: f64,
+    pub delay_ms: f64,
+    /// Spawns of it inside the area and seconds to respawn.
+    pub count: u32,
+    pub respawn_s: f64,
+}
+
+/// What a natural bot fights with, as numbers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fighter {
+    pub level: u8,
+    pub attack: f64,
+    /// A spell's damage per cast (0 for a non-caster).
+    pub spell: f64,
+    pub defence: f64,
+    pub max_hp: f64,
+    pub swing_s: f64,
+}
+
+/// A monster weighed against a group: the largest share of
+/// health a member loses per kill and the experience a member earns an hour.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rating {
+    pub danger: f64,
+    pub xp_hour: f64,
+}
+
+/// Skills add this much to a basic swing's damage in the estimate.
+const SKILL_FACTOR: f64 = 1.2;
+
+/// Weighs `mob` against a group fighting it together, from what the monster
+/// hits for, the group's damage rate and the experience of a kill (per member).
+pub(crate) fn rate(group: &[Fighter], mob: &PoolMob, xp_member: f64) -> Rating {
+    let dps: f64 = group
+        .iter()
+        .map(|f| {
+            let physical = (f.attack * 200.0 / (mob.armor + 240.0)) * SKILL_FACTOR;
+            physical.max(f.spell).max(1.0) * 0.9 / f.swing_s.max(0.3)
+        })
+        .sum::<f64>()
+        .max(0.01);
+    let kill_s = mob.hp / dps + 3.0;
+    let delay_s = (mob.delay_ms / 1000.0).clamp(0.5, 10.0);
+    let n = group.len().max(1) as f64;
+    let mut danger = 0.0f64;
+    let mut lost = 0.0f64;
+    for f in group {
+        let hit = (mob.damage * 200.0 / (f.defence + 240.0)).max(0.0) * 0.8;
+        let share = hit / delay_s * kill_s / n;
+        danger = danger.max(share / f.max_hp.max(1.0));
+        lost = lost.max(share);
+    }
+    let max_hp = group
+        .iter()
+        .map(|f| f.max_hp)
+        .fold(f64::MAX, f64::min)
+        .max(1.0);
+    // Resting after a fight: 3 % of the health a second, about half the time.
+    let rest_s = lost / (max_hp * 0.03) * 0.5;
+    let per_kill_s = kill_s + KILL_OVERHEAD_S + rest_s;
+    // The spawns of the monster limit how fast it can be killed at all.
+    let supply = f64::from(mob.count) * 3600.0 / (mob.respawn_s + per_kill_s).max(1.0);
+    let kills = (3600.0 / per_kill_s).min(supply);
+    Rating {
+        danger,
+        xp_hour: kills * xp_member,
+    }
+}
+
+impl Config {
+    /// Experience from level 1 up to this level and `xp` into it.
+    pub(crate) fn total_xp(&self, level: u8, xp: u64) -> u64 {
+        (1..level)
+            .map(|l| self.thresholds.get(usize::from(l)).copied().unwrap_or(0))
+            .fold(xp, u64::saturating_add)
+    }
+}
+
+impl Brain {
+    /// This bot's strength in the numbers `rate` weighs.
+    pub(super) fn fighter(&self) -> Fighter {
+        let power = self.power_percent() as f64 / 100.0;
+        let charisma = f64::from(self.charisma.saturating_add(self.stats.bonus_stats[4]));
+        let spell = self
+            .skills
+            .iter()
+            .filter_map(|s| s.info.magic)
+            .filter(|m| m.first > 0)
+            .map(|m| f64::from(m.first) * charisma / 186.0 * 230.0 / 250.0 * power)
+            .fold(0.0, f64::max);
+        let swing = if spell > 0.0 {
+            2.0
+        } else {
+            self.stats.delay_ms.clamp(500, 3000) as f64 / 1000.0 + 0.15
+        };
+        Fighter {
+            level: self.level,
+            attack: f64::from(self.stats.attack.max(1)) * power,
+            spell,
+            defence: f64::from(self.defended().defence),
+            max_hp: f64::from(self.max_hp.max(1)),
+            swing_s: swing,
+        }
+    }
+}
+
+/// A spot a group may hunt in: its area, what it is worth an hour and the
+/// monsters of it that are safe.
+#[derive(Clone, Debug)]
+pub(crate) struct Candidate {
+    pub area: usize,
+    pub score: f64,
+    pub safe: Vec<u16>,
+}
+
+impl Squad {
+    /// Reads the monsters of every natural area from the world (every five
+    /// minutes): what they hit for and how many there are.
+    pub(super) fn refresh_profiles(&mut self, world: &World, config: &Config, now: u64) {
+        if now < self.next_profiles {
+            return;
+        }
+        self.next_profiles = now + 5 * 60_000;
+        let mut zones: Vec<u8> = config.areas.iter().map(|a| a.zone).collect();
+        zones.sort_unstable();
+        zones.dedup();
+        let view = world.hunt_view(&zones);
+        self.profiles = Self::profile_areas(config, &view);
+    }
+
+    /// What every area (seeded ones too: a natural bot may hunt in them) holds
+    /// of each monster kind in a world view.
+    pub(crate) fn profile_areas(
+        config: &Config,
+        view: &[crate::monsters::MobView],
+    ) -> HashMap<usize, Vec<PoolMob>> {
+        let mut profiles = HashMap::new();
+        for (i, a) in config.areas.iter().enumerate() {
+            let mut kinds: Vec<PoolMob> = Vec::new();
+            for m in view.iter().filter(|m| {
+                m.zone == a.zone
+                    && a.protos.contains(&m.prototype)
+                    && (f32::from(m.x) / 10.0 - a.x).hypot(f32::from(m.z) / 10.0 - a.z) <= a.radius
+                    && m.respawn_seconds <= config.settings.max_respawn_seconds
+            }) {
+                if let Some(k) = kinds.iter_mut().find(|k| k.proto == m.prototype) {
+                    k.count += 1;
+                } else {
+                    kinds.push(PoolMob {
+                        proto: m.prototype,
+                        level: m.level,
+                        hp: f64::from(m.max_hp.max(1)),
+                        armor: f64::from(m.armor),
+                        damage: f64::from(m.damage),
+                        delay_ms: m.delay_ms as f64,
+                        count: 1,
+                        respawn_s: m.respawn_seconds as f64,
+                    });
+                }
+            }
+            if !kinds.is_empty() {
+                profiles.insert(i, kinds);
+            }
+        }
+        profiles
+    }
+
+    /// Experience of one kill of `mob` for a member of the group.
+    fn kill_xp(&self, config: &Config, group: &[Fighter], mob: &PoolMob) -> f64 {
+        let party = (group.len() > 1).then(|| {
+            (
+                group.len() as u32,
+                group.iter().map(|f| u32::from(f.level)).sum(),
+            )
+        });
+        let reward = config.rewards.get(&mob.proto).copied().unwrap_or(0);
+        let total: f64 = group
+            .iter()
+            .map(|f| {
+                let credit = crate::monsters::ExperienceCredit {
+                    party,
+                    prototype: mob.proto,
+                    level: mob.level,
+                    position: crate::movement::Position::default(),
+                    damage: 1,
+                    total_damage: 1,
+                    npc: false,
+                };
+                let (xp, _) = crate::quest_rewards::amounts(&credit, f.level, reward, 0);
+                f64::from(crate::rates::gain(xp, 100, 0, self.nat_exp))
+            })
+            .sum();
+        total / group.len().max(1) as f64
+    }
+
+    /// Every natural area (of `zones`) the group may hunt, with its worth: the
+    /// mean experience an hour of the monsters in it that are safe for the
+    /// group and within its level window. An area without a profile (no world
+    /// yet) counts by the plain level band instead.
+    pub(super) fn candidates(
+        &self,
+        config: &Config,
+        nation: u8,
+        zones: &[u8],
+        members: &[usize],
+        occ: &[usize],
+    ) -> Vec<Candidate> {
+        let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+        let (low, high) = group
+            .iter()
+            .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
+        let size = members.len();
+        let mut out = Vec::new();
+        for (i, a) in config.areas.iter().enumerate() {
+            if !zones.contains(&a.zone)
+                || !a.open(nation, true)
+                || occ
+                    .get(i)
+                    .is_some_and(|&o| o + size > config.area_cap(true))
+                || members
+                    .iter()
+                    .any(|&m| self.brains[m].banned_from(config, &a.name))
+                || (config.terrain.has_zone(a.zone) && config.route_to_area(i, nation).is_empty())
+            {
+                continue;
+            }
+            let Some(kinds) = self.profiles.get(&i) else {
+                // A band is only compared with other bands: once the world
+                // has been read an area it holds nothing of is no spot.
+                if self.profiles.is_empty() && config.suits(a, low) && config.suits(a, high) {
+                    out.push(Candidate {
+                        area: i,
+                        score: f64::from(a.level[0]),
+                        safe: Vec::new(),
+                    });
+                }
+                continue;
+            };
+            let mut safe = Vec::new();
+            let mut worth = 0.0;
+            for k in kinds {
+                if k.level > low.saturating_add(NATURAL_LEVEL_ABOVE)
+                    || k.level.saturating_add(NATURAL_LEVEL_BELOW) < high
+                {
+                    continue;
+                }
+                let r = rate(&group, k, self.kill_xp(config, &group, k));
+                if r.danger <= DANGER_MAX {
+                    safe.push(k.proto);
+                    worth += r.xp_hour;
+                }
+            }
+            if !safe.is_empty() {
+                out.push(Candidate {
+                    area: i,
+                    score: worth / safe.len() as f64,
+                    safe,
+                });
+            }
+        }
+        out
+    }
+
+    /// The least dangerous spot of the zones when no kind of monster is safe
+    /// for the group (a bot too weak for anywhere is better off there than
+    /// idle): the area holding the kind it loses the smallest share of its
+    /// health to, that kind only.
+    pub(super) fn easiest_spot(
+        &self,
+        config: &Config,
+        nation: u8,
+        zones: &[u8],
+        members: &[usize],
+        occ: &[usize],
+    ) -> Option<Candidate> {
+        let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+        let size = members.len();
+        let mut best: Option<(f64, Candidate)> = None;
+        for (i, a) in config.areas.iter().enumerate() {
+            if !zones.contains(&a.zone)
+                || !a.open(nation, true)
+                || occ
+                    .get(i)
+                    .is_some_and(|&o| o + size > config.area_cap(true))
+                || members
+                    .iter()
+                    .any(|&m| self.brains[m].banned_from(config, &a.name))
+            {
+                continue;
+            }
+            for k in self.profiles.get(&i).into_iter().flatten() {
+                let danger = rate(&group, k, 0.0).danger;
+                if best.as_ref().is_none_or(|(d, _)| danger < *d) {
+                    best = Some((
+                        danger,
+                        Candidate {
+                            area: i,
+                            score: 0.0,
+                            safe: vec![k.proto],
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+
+    /// The zones a bot of this nation and level may be in.
+    pub(super) fn natural_zones(nation: u8, level: u8) -> Vec<u8> {
+        [10 + nation, nation, 21]
+            .into_iter()
+            .filter(|&zone| level >= crate::zone_rules::rule(zone).min_level)
+            .collect()
+    }
+
+    /// The best spot of `zones` for the group, with some crowding allowance
+    /// (a full area is worth less than an empty one).
+    pub(super) fn best_spot(
+        &self,
+        config: &Config,
+        nation: u8,
+        zones: &[u8],
+        members: &[usize],
+        occ: &[usize],
+    ) -> Option<Candidate> {
+        let cap = config.area_cap(true) as f64;
+        self.candidates(config, nation, zones, members, occ)
+            .into_iter()
+            .max_by(|a, b| {
+                let w = |c: &Candidate| {
+                    c.score * (1.0 - 0.3 * occ.get(c.area).map_or(0.0, |&o| o as f64) / cap)
+                };
+                w(a).total_cmp(&w(b))
+            })
+    }
+
+    /// The zone a natural bot belongs in: the one holding the best spot for
+    /// its strength; it leaves its zone only for a spot worth `ZONE_MARGIN`
+    /// times its best one here. Before the world has been read, the level
+    /// rule of `Config::best_zone`.
+    pub(super) fn natural_zone(&self, config: &Config, slot: usize) -> Option<u8> {
+        let b = &self.brains[slot];
+        let (nation, level, zone) = (b.nation, b.level, b.zone);
+        if self.profiles.is_empty() {
+            return config.best_zone(nation, level, zone);
+        }
+        let mut occ = self.occupancy_of(config, true);
+        occ[b.area] = occ[b.area].saturating_sub(1);
+        let zones = Self::natural_zones(nation, level);
+        let here = zones
+            .contains(&zone)
+            .then(|| self.best_spot(config, nation, &[zone], &[slot], &occ))
+            .flatten();
+        let other: Vec<u8> = zones.iter().copied().filter(|&z| z != zone).collect();
+        let there = self.best_spot(config, nation, &other, &[slot], &occ);
+        match (here, there) {
+            (Some(h), Some(t)) if t.score > h.score * ZONE_MARGIN => {
+                Some(config.areas[t.area].zone)
+            }
+            (Some(_), _) => Some(zone),
+            (None, Some(t)) => Some(config.areas[t.area].zone),
+            (None, None) => config.best_zone(nation, level, zone),
+        }
+    }
+
+    /// Sets the safe monsters of the spot a group was sent to.
+    pub(super) fn settle(&mut self, members: &[usize], safe: &[u16]) {
+        for &m in members {
+            self.brains[m].safe = safe.to_vec();
+        }
+    }
+}
+
+// ---- Test access ---------------------------------------------------------
+
+/// Natural bots as the tests see them.
+#[cfg(test)]
+impl Squad {
+    /// Every natural character: those logged in and those on the bench.
+    pub(crate) fn natural_idents(&self, config: &Config) -> Vec<Identity> {
+        self.brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| b.identity(config))
+            .chain(self.nat_bench.iter().cloned())
+            .collect()
+    }
+
+    /// Ids of the natural bots logged in.
+    pub(crate) fn natural_ids(&self) -> Vec<u16> {
+        self.brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| b.id)
+            .collect()
+    }
+
+    /// What a logged-in natural bot owns.
+    pub(crate) fn natural_data(&self, id: u16) -> NatData {
+        *self.brains[Self::slot(id)]
+            .nat
+            .clone()
+            .expect("a natural bot")
+    }
+
+    /// The player's death experience loss for a logged-in bot.
+    pub(crate) fn natural_dies(&mut self, config: &Config, id: u16) {
+        self.brains[Self::slot(id)].lose_on_death(config);
+    }
+
+    /// Gives a bot a level and a share of the next one without any rule.
+    pub(crate) fn natural_set_progress(&mut self, id: u16, level: u8, xp: u64) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.level = level;
+        b.xp = xp;
+        b.leveled = true;
+        b.row_dirty = true;
+    }
+
+    /// Plays all of the day's budget but a little (the bot stops soon).
+    pub(crate) fn natural_spend_budget(&mut self, id: u16) {
+        let b = &mut self.brains[Self::slot(id)];
+        let nat = b.nat.as_mut().expect("a natural bot");
+        nat.played_ms = nat.budget_ms;
+        b.row_dirty = true;
+    }
+
+    /// Lets natural bots wear what they carry now (as the tick does).
+    pub(crate) fn natural_names(&self) -> Vec<String> {
+        self.natural_idents_names()
+    }
+
+    fn natural_idents_names(&self) -> Vec<String> {
+        self.brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| b.name.clone())
+            .chain(self.nat_bench.iter().map(|i| i.name.clone()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl Squad {
+    /// Hands the loot a kill queued to the bots (tests).
+    pub(crate) fn deliver(&mut self, deps: &Deps, loots: Vec<NaturalLoot>) {
+        self.deliver_loot(deps, loots);
+    }
+
+    /// Runs the budget clock (tests).
+    pub(crate) fn clock(&mut self, now: u64, dt: u64) {
+        self.natural_clock(now, dt);
+    }
+
+    /// Bots waiting for their next session (tests).
+    pub(crate) fn benched(&self) -> &[Identity] {
+        &self.nat_bench
+    }
+}
+
+#[cfg(test)]
+impl Squad {
+    /// The unwatched simulation of one bot or its party (tests).
+    pub(crate) fn drift(
+        &mut self,
+        world: &World,
+        config: &Config,
+        deps: &Deps,
+        id: u16,
+        seconds: f64,
+        now: u64,
+    ) {
+        self.drift_natural(world, config, deps, Self::slot(id), seconds, now);
+    }
+
+    pub(crate) fn drift_deaths(&self) -> u64 {
+        self.counters.drift_deaths as u64
+    }
+
+    /// Edits what a logged-in natural bot owns (tests).
+    pub(crate) fn natural_edit(&mut self, id: u16, edit: impl FnOnce(&mut NatData)) {
+        let b = &mut self.brains[Self::slot(id)];
+        edit(b.nat.as_mut().expect("a natural bot"));
+        b.nat.as_mut().unwrap().items_dirty = true;
+        b.refit = true;
+        b.row_dirty = true;
+    }
+
+    /// Sets what the world shows of each area (tests).
+    pub(crate) fn natural_profiles(&mut self, profiles: HashMap<usize, Vec<PoolMob>>) {
+        self.profiles = profiles;
+    }
+
+    /// Gives a bot the strength of a character with this gear (tests).
+    pub(crate) fn natural_strength(&mut self, id: u16, attack: u16, defence: u16, hp: u16) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.stats.attack = attack;
+        b.stats.defence = defence;
+        b.max_hp = hp;
+        b.hp = hp;
+    }
+
+    /// The best spot for a bot in a zone (tests): the area index and its safe monsters.
+    pub(crate) fn natural_spot(
+        &self,
+        config: &Config,
+        id: u16,
+        zone: u8,
+    ) -> Option<(usize, Vec<u16>)> {
+        let slot = Self::slot(id);
+        let occ = vec![0; config.areas.len()];
+        let b = &self.brains[slot];
+        self.best_spot(config, b.nation, &[zone], &[slot], &occ)
+            .map(|c| (c.area, c.safe))
+    }
+
+    /// Where a bot hunts (tests).
+    pub(crate) fn natural_set_area(&mut self, id: u16, area: usize) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.area = area;
+        b.plan = Plan::Hunt;
+    }
+
+    pub(crate) fn natural_banned(&self, config: &Config, id: u16, area: &str) -> bool {
+        self.brains[Self::slot(id)].banned_from(config, area)
+    }
+
+    pub(crate) fn natural_spots(&self, id: u16) -> Vec<SpotRec> {
+        self.natural_data(id).spots
+    }
+
+    pub(crate) fn natural_forget_recovered(&mut self, config: &Config, id: u16) {
+        self.brains[Self::slot(id)].clear_recovered_spots(config);
+    }
+
+    /// Whether a bot may stay in its spot (tests).
+    pub(crate) fn natural_may_stay(&self, config: &Config, id: u16) -> bool {
+        self.stay_ok(config, Self::slot(id))
+    }
+
+    /// The best spot of a party in a zone (tests).
+    pub(crate) fn natural_group_spot(
+        &self,
+        config: &Config,
+        ids: &[u16],
+        zone: u8,
+    ) -> Option<usize> {
+        let slots: Vec<usize> = ids.iter().map(|&i| Self::slot(i)).collect();
+        let occ = vec![0; config.areas.len()];
+        let nation = self.brains[slots[0]].nation;
+        self.best_spot(config, nation, &[zone], &slots, &occ)
+            .map(|c| c.area)
+    }
+
+    /// Adds experience as the level rules do (tests).
+    pub(crate) fn natural_gain(&mut self, config: &Config, id: u16, amount: f64) {
+        self.brains[Self::slot(id)].gain(config, amount);
+    }
+
+    /// The best spot for a bot of a given nation and level (tests): its
+    /// level and nation are set first.
+    pub(crate) fn natural_spot_as(
+        &mut self,
+        config: &Config,
+        id: u16,
+        nation: u8,
+        level: u8,
+        zones: &[u8],
+    ) -> Option<usize> {
+        let slot = Self::slot(id);
+        self.brains[slot].nation = nation;
+        self.brains[slot].level = level;
+        let occ = vec![0; config.areas.len()];
+        self.best_spot(config, nation, zones, &[slot], &occ)
+            .map(|c| c.area)
+    }
+
+    /// Runs the area choice of hunters whose time is up (tests).
+    pub(crate) fn natural_change_areas(&mut self, config: &Config, now: u64) {
+        self.change_areas(config, now);
+    }
+
+    pub(crate) fn natural_area_of(&self, id: u16) -> usize {
+        self.brains[Self::slot(id)].area
+    }
+
+    pub(crate) fn natural_in_party(&self, id: u16) -> bool {
+        self.brains[Self::slot(id)].party.is_some()
+    }
+
+    pub(crate) fn natural_area_expired(&mut self, id: u16) {
+        self.brains[Self::slot(id)].area_until = 0;
+    }
+
+    /// Puts natural bots in one party, the first as leader (tests).
+    pub(crate) fn natural_party(&mut self, ids: &[u16], until: u64) {
+        let key = 9_000_000 + u32::from(ids[0]);
+        self.parties.insert(
+            key,
+            life::Party {
+                leader: ids[0],
+                members: ids.to_vec(),
+                until,
+            },
+        );
+        for &id in ids {
+            self.brains[Self::slot(id)].party = Some(key);
+        }
+    }
+
+    /// Names of the rows the next save would write (tests).
+    pub(crate) fn dirty_names(&mut self, config: &Config, natural_only: bool) -> Vec<String> {
+        self.take_dirty(config, natural_only)
+            .0
+            .into_iter()
+            .map(|(i, _)| i.name)
+            .collect()
+    }
+
+    /// Coins of a logged-in natural bot.
+    pub(crate) fn coins_of(&self, id: u16) -> u32 {
+        self.brains[Self::slot(id)]
+            .nat
+            .as_ref()
+            .map_or(0, |n| n.coins)
+    }
+
+    /// Whether the bot was asked to visit a town to sell.
+    pub(crate) fn plan_of(&self, id: u16) -> &'static str {
+        match self.brains[Self::slot(id)].plan {
+            Plan::Hunt => "hunt",
+            Plan::Visit(_) => "visit",
+            Plan::Shelter => "shelter",
+            Plan::Logout => "logout",
+            Plan::Transfer => "transfer",
+        }
+    }
+}
+
+/// The build a bot with this gear fights with (tests).
+#[cfg(test)]
+pub(crate) fn fighting_build(catalog: &Catalog, nat: &NatData, job: u8, spec: &str) -> String {
+    effective_spec(catalog, nat, job, spec)
+}
+
+#[cfg(test)]
+impl NatData {
+    pub(crate) fn wear(&mut self, c: &Catalog, character: &Character, level: u8) -> bool {
+        self.equip_better(c, character, level, false)
+    }
+
+    pub(crate) fn sell(&mut self, c: &Catalog, character: &Character, level: u8) -> bool {
+        self.sell_surplus(c, character, level)
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        c: &Catalog,
+        weight: (u32, u32),
+        items: &[(u32, u16)],
+        percent: u32,
+    ) -> (bool, bool) {
+        self.receive(c, weight, items, percent)
+    }
+
+    pub(crate) fn start_day(&mut self, now: u64, seed: u64) -> bool {
+        self.new_day(now, &mut Rng::new(seed))
+    }
+
+    pub(crate) fn time_left(&self) -> u64 {
+        self.left_ms()
+    }
+}
+
+#[cfg(test)]
+impl Config {
+    pub(crate) fn login_zone_for(&self, nation: u8, level: u8, current: u8) -> Option<u8> {
+        self.login_zone(nation, level, current)
+    }
+
+    pub(crate) fn closest_area_for(
+        &self,
+        zone: u8,
+        nation: u8,
+        level: u8,
+        occ: &[usize],
+    ) -> Option<usize> {
+        self.closest_area(zone, nation, level, occ)
+    }
+
+    pub(crate) fn best_zone_for(&self, nation: u8, level: u8, current: u8) -> Option<u8> {
+        self.best_zone(nation, level, current)
+    }
+}
+
+/// Loads the natural bots of a save (tests).
+#[cfg(test)]
+pub(crate) fn load_for_test(
+    db: &Connection,
+    config: &Config,
+    creation: &CreationRules,
+) -> Vec<Identity> {
+    load(db, config, creation, &HashSet::new())
+}
+
+/// Saves natural identities in one transaction (tests).
+#[cfg(test)]
+pub(crate) fn save_for_test(db: &Connection, rows: &[Identity]) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    save(&tx, &rows.iter().collect::<Vec<_>>(), 0)?;
+    tx.commit()
+}
+
+/// Makes the day's budget (tests).
+#[cfg(test)]
+pub(crate) fn budget_for_day(now: u64, seed: u64) -> (u64, u64) {
+    let mut nat = NatData::default();
+    let mut rng = Rng::new(seed);
+    nat.new_day(now, &mut rng);
+    (nat.day, nat.budget_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_attack_skills_leave_out_damage_over_time_only_spells() {
+        let info = |kind, heal, first| SkillInfo {
+            mana: 10,
+            kind,
+            cast_ms: 0,
+            cooldown_ms: 0,
+            flies: false,
+            arrows: 1,
+            heal,
+            magic: (first != u16::MAX).then_some(crate::monsters::MagicDamage {
+                element: 1,
+                first,
+                over_time: 30,
+                duration: 10,
+                charisma: 0,
+                bonus: 0,
+                raw_over_time: false,
+                raw_first: false,
+            }),
+        };
+        let skill = |id, info| Skill {
+            id,
+            info,
+            ready_at: 0,
+        };
+        let mut skills = vec![
+            skill(1, info(3, 0, 120)),
+            skill(2, info(3, 0, 0)),
+            skill(3, info(3, 50, u16::MAX)),
+            skill(4, info(1, 0, u16::MAX)),
+        ];
+        direct_damage_only(&mut skills);
+        let kept: Vec<u32> = skills.iter().map(|s| s.id).collect();
+        assert_eq!(kept, vec![1, 3, 4], "the DoT-only spell 2 is dropped");
+    }
+}

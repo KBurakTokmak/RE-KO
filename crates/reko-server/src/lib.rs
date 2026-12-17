@@ -2381,6 +2381,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     0
                 });
             config.set_wanted(wanted);
+            let natural = bots::load_count(&lobby.db.lock().unwrap(), bots::Kind::Natural)
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, "natural bot count could not be read");
+                    0
+                });
+            config.set_natural_wanted(natural);
         }
     }
     let mut target_world = monsters::World::load(&cfg.game_dir)?;

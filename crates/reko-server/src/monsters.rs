@@ -36,6 +36,35 @@ pub(crate) struct ExperienceCredit {
     pub npc: bool,
 }
 
+/// One natural bot's part in a kill, like an `ExperienceCredit` of a player:
+/// the squad turns it into experience with the player rules.
+#[derive(Clone, Debug)]
+pub(crate) struct NaturalCredit {
+    pub bot: u16,
+    pub prototype: u16,
+    pub level: u8,
+    pub position: Position,
+    pub damage: u32,
+    /// Everyone's damage, players' and every hunter's.
+    pub total_damage: u64,
+}
+
+/// Loot a natural bot won: the items and coins (`loot::GOLD`) of one kill.
+#[derive(Clone, Debug)]
+pub(crate) struct NaturalLoot {
+    pub bot: u16,
+    pub items: Vec<(u32, u16)>,
+}
+
+#[derive(Default)]
+struct NaturalQueue {
+    credits: Vec<NaturalCredit>,
+    loot: Vec<NaturalLoot>,
+}
+
+/// Most queued natural credits or loot entries (a stalled squad loses the oldest).
+const MAX_NATURAL_QUEUE: usize = 4096;
+
 /// Owner of an event-managed world entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum EventTag {
@@ -795,6 +824,8 @@ mod tests {
             suppression: Mutex::new(crate::suppression::Rooms::default()),
             quest_kills: Mutex::new(HashMap::new()),
             experience: Mutex::new(HashMap::new()),
+            natural: Mutex::default(),
+            natural_swings: std::sync::atomic::AtomicU64::new(1),
             event_deaths: Mutex::new(Vec::new()),
             armed: Mutex::new(std::collections::HashSet::new()),
             restricted: std::sync::atomic::AtomicUsize::new(0),
@@ -1259,6 +1290,16 @@ impl Mob {
     fn total_damage_with_hunters(&self) -> u64 {
         self.damage_by.values().map(|v| u64::from(*v)).sum()
     }
+    /// Damage of each natural bot (ids from `bots::NATURAL_FIRST`) that hit this monster.
+    fn natural_damage(&self) -> Vec<(u16, u32)> {
+        self.damage_by
+            .iter()
+            .filter_map(|(owner, &damage)| {
+                let id = owner.strip_prefix('#')?.parse::<u16>().ok()?;
+                (id >= crate::bots::NATURAL_FIRST && damage > 0).then_some((id, damage))
+            })
+            .collect()
+    }
     /// The most damage one hunter did.
     fn top_hunter_damage(&self) -> u32 {
         self.damage_by
@@ -1389,6 +1430,26 @@ pub(crate) struct MobView {
     pub radius: f32,
     /// Seconds until it comes back after a kill.
     pub respawn_seconds: u64,
+    /// Armor, melee damage and delay (ms) of its attack: what a natural bot
+    /// weighs a spot by (strength of the monsters against its own).
+    pub armor: u16,
+    pub damage: u16,
+    pub delay_ms: u64,
+}
+
+/// What a natural bot swings with: its real attack and hit rate, so the
+/// world rolls the damage with the player rules instead of a fraction of the
+/// monster's health.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Power {
+    pub attack: u16,
+    pub accuracy: f32,
+    /// Percent of the basic hit (skills hit harder).
+    pub percent: u16,
+    /// A spell: its damage by the player magic formula (the spell's table
+    /// damage scaled by the caster's charisma and the monster's resistance),
+    /// not attack against defence.
+    pub magic: Option<MagicDamage>,
 }
 
 /// One hunting bot swing, validated and applied by `World::bot_strikes`.
@@ -1396,7 +1457,9 @@ pub(crate) struct MobView {
 pub(crate) struct BotStrike {
     pub bot: u16,
     pub target: u16,
+    /// Fixed damage of a seeded hunter (ignored when `power` is set).
     pub amount: u32,
+    pub power: Option<Power>,
     /// Reach in metres from `from`.
     pub reach: f32,
     pub from: Position,
@@ -1445,6 +1508,10 @@ pub(crate) struct World {
     suppression: Mutex<crate::suppression::Rooms>,
     quest_kills: Mutex<HashMap<String, Vec<u16>>>,
     experience: Mutex<HashMap<String, Vec<ExperienceCredit>>>,
+    /// Damage shares and loot of kills natural bots took part in, drained by
+    /// their squad (`hunt_natural.rs`); a leaf lock.
+    natural: Mutex<NaturalQueue>,
+    natural_swings: std::sync::atomic::AtomicU64,
     ai: Mutex<ai::Brain>,
     pub loot: Option<std::sync::Arc<crate::loot::Book>>,
     inner: Mutex<Inner>,
@@ -1507,7 +1574,7 @@ struct Dot {
     next: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct MagicDamage {
     pub element: u8,
     pub first: u16,
@@ -1633,6 +1700,9 @@ impl World {
                         .get(&m.resource)
                         .map_or(0.0, |r| r * scale),
                     respawn_seconds: m.respawn_delay() / 1000,
+                    armor: m.armor,
+                    damage: ai.attack_profile(prototype).map_or(0, |a| a.0),
+                    delay_ms: ai.attack_profile(prototype).map_or(2000, |a| a.1),
                 }
             })
             .collect()
@@ -1672,7 +1742,11 @@ impl World {
                     outcomes.push(refused);
                     continue;
                 }
-                let damage = strike.amount.min(mob.hp);
+                let amount = match strike.power {
+                    Some(power) => self.natural_damage_roll(mob, &power, strike.bot, now),
+                    None => strike.amount,
+                };
+                let damage = amount.min(mob.hp);
                 let natural_boss = if damage == mob.hp {
                     match self.boss_death(mob.id, now) {
                         Ok(boss) => boss,
@@ -2014,6 +2088,8 @@ impl World {
             suppression: Mutex::new(crate::suppression::Rooms::default()),
             quest_kills: Mutex::new(HashMap::new()),
             experience: Mutex::new(HashMap::new()),
+            natural: Mutex::default(),
+            natural_swings: std::sync::atomic::AtomicU64::new(1),
             inner: Mutex::new(Inner {
                 mobs,
                 rng: skills::now_ms().max(1),
@@ -3050,6 +3126,9 @@ impl World {
             || mob.definition.as_ref().is_some_and(|d| !d.monster)
             || (mob.event.tag.is_some() && !mob.event.summoned);
         let rewarded = mob.reward_damage();
+        if !npc {
+            self.queue_natural_credits(mob, &rewarded);
+        }
         if rewarded.is_empty() {
             // Only hunting bots (or nobody) damaged it: no credit for anyone.
             return;
@@ -3150,17 +3229,158 @@ impl World {
         if hunter == 0 {
             return false;
         }
-        let best = match &self.social {
+        u64::from(hunter) > self.best_candidate(rewarded)
+    }
+    /// The best player or party damage (a party counts as one candidate).
+    fn best_candidate(&self, rewarded: &HashMap<String, u32>) -> u64 {
+        match &self.social {
             Some(hub) => hub.lock().unwrap().top_candidate_damage(rewarded),
             None => rewarded.values().copied().map(u64::from).max().unwrap_or(0),
+        }
+    }
+    /// Queues every natural bot's damage share of a dead monster.
+    fn queue_natural_credits(&self, mob: &Mob, rewarded: &HashMap<String, u32>) {
+        let Some(definition) = &mob.definition else {
+            return;
         };
-        u64::from(hunter) > best
+        let bots = mob.natural_damage();
+        if bots.is_empty() {
+            return;
+        }
+        let total = rewarded.values().map(|&n| u64::from(n)).sum::<u64>() + mob.hunter_damage();
+        let mut queue = self.natural.lock().unwrap();
+        for (bot, damage) in bots {
+            queue.credits.push(NaturalCredit {
+                bot,
+                prototype: definition.prototype,
+                level: mob.level,
+                position: mob.position,
+                damage,
+                total_damage: total,
+            });
+        }
+        let extra = queue.credits.len().saturating_sub(MAX_NATURAL_QUEUE);
+        queue.credits.drain(..extra);
+    }
+    /// The damage of one natural bot swing by the player rules: a hit roll of
+    /// its hit rate against the monster's evasion, then
+    /// `attack * 200 / (defence + 240)` with the basic-hit spread.
+    fn natural_damage_roll(&self, mob: &Mob, power: &Power, bot: u16, now: u64) -> u32 {
+        let mut seed = now
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(u64::from(bot) << 20)
+            .wrapping_add(u64::from(mob.hp))
+            ^ self
+                .natural_swings
+                .fetch_add(0x2545_F491, std::sync::atomic::Ordering::Relaxed);
+        seed ^= seed >> 29;
+        seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        seed ^= seed >> 32;
+        if let Some(magic) = power.magic {
+            // A spell always lands (as a player's does); a raw table amount
+            // is not scaled.
+            let amount = if magic.raw_first {
+                magic.first
+            } else {
+                magic.sample(magic.first, seed >> 16, mob.resistance(magic.element))
+            };
+            return u32::from(amount).max(1);
+        }
+        if let Some(evade) = mob
+            .definition
+            .as_ref()
+            .and_then(|d| self.evade.lock().unwrap().get(&d.prototype).copied())
+        {
+            let mut roll = seed;
+            if !crate::pvp::hit_rate_tier(power.accuracy / evade.max(0.001), &mut roll) {
+                return 0;
+            }
+        }
+        let base = u32::from(power.attack) * 200 / (mob.defence() + 240);
+        let hit = base * u32::from(power.percent) / 100;
+        let roll = (seed % (u64::from(hit) + 1)) as f32;
+        ((0.85 * hit as f32 + 0.3 * roll) as u32).max(1)
+    }
+    /// Forgets what a natural bot logged out with: its pending credit and
+    /// loot, and its damage on living monsters, so a new character that gets
+    /// the same id never inherits them (the next kill then goes to whoever
+    /// is still there).
+    pub(crate) fn purge_natural(&self, ids: &[u16]) {
+        if ids.is_empty() {
+            return;
+        }
+        // Damage first: a kill landing between the two steps then finds no
+        // key of these bots, and what it queued before is removed after.
+        let keys: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for mob in inner.mobs.values_mut() {
+                if !mob.damage_by.is_empty() {
+                    mob.damage_by.retain(|k, _| !keys.contains(k));
+                }
+            }
+        }
+        let mut queue = self.natural.lock().unwrap();
+        queue.credits.retain(|c| !ids.contains(&c.bot));
+        queue.loot.retain(|l| !ids.contains(&l.bot));
+    }
+    /// Takes what natural bots earned since the last call.
+    pub(crate) fn take_natural(&self) -> (Vec<NaturalCredit>, Vec<NaturalLoot>) {
+        let mut queue = self.natural.lock().unwrap();
+        (
+            std::mem::take(&mut queue.credits),
+            std::mem::take(&mut queue.loot),
+        )
+    }
+    /// The loot of one kill for a natural bot that is simulated without the
+    /// world (its zone has no player).
+    pub(crate) fn roll_bot_loot(&self, prototype: u16, nation: u8) -> Vec<(u32, u16)> {
+        self.loot
+            .as_ref()
+            .map_or_else(Vec::new, |book| book.roll_for_bot(prototype, nation))
+    }
+    /// A natural bot that out-damaged every player (and party) takes the loot
+    /// like a player would: rolled here, delivered through the queue. Natural
+    /// bots count as players for this, ahead of the other hunters.
+    fn natural_loot(&self, mob: &Mob, rewarded: &HashMap<String, u32>, now: u64) -> bool {
+        let Some((bot, damage)) = mob.natural_damage().into_iter().max_by_key(|&(_, d)| d) else {
+            return false;
+        };
+        let Some(definition) = &mob.definition else {
+            return false;
+        };
+        if u64::from(damage) <= self.best_candidate(rewarded) {
+            return false;
+        }
+        let nation = match &self.social {
+            Some(hub) => {
+                let mut hub = hub.lock().unwrap();
+                let Some(nation) = hub.hunters.get(&bot).map(|h| h.session.character.nation())
+                else {
+                    return false;
+                };
+                hub.hunter_pickups.insert(bot, (mob.position, now + 8_000));
+                nation
+            }
+            None => 0,
+        };
+        let items = self.roll_bot_loot(definition.prototype, nation);
+        if !items.is_empty() {
+            let mut queue = self.natural.lock().unwrap();
+            queue.loot.push(NaturalLoot { bot, items });
+            let extra = queue.loot.len().saturating_sub(MAX_NATURAL_QUEUE);
+            queue.loot.drain(..extra);
+        }
+        true
     }
     fn drop(&self, mob: &Mob, now: u64) -> Option<Vec<u8>> {
         if mob.guarded {
             return None;
         }
         let rewarded = mob.reward_damage();
+        if self.natural_loot(mob, &rewarded, now) {
+            return None;
+        }
         if self.hunter_won_loot(mob, &rewarded) {
             // A hunter out-damaged every player (and party): it takes the
             // loot, so no box and no coins enter the economy. Resolve the

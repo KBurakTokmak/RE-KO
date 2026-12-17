@@ -30,12 +30,47 @@ fn generate(seed: u64, count: usize) -> Vec<String> {
 
 #[test]
 fn id_ranges_fit_below_the_monster_ids_and_do_not_overlap() {
-    assert_eq!((FIRST_ID, MAX_BOTS), (9600, 400));
-    assert_eq!(MERCHANT_FIRST, 9600);
-    assert_eq!(HUNTER_FIRST, 9710);
-    assert!(HUNTER_FIRST as usize + HUNTER_MAX <= FIRST_ID as usize + MAX_BOTS);
-    assert!(is_bot_id(9600) && is_bot_id(9999));
-    assert!(!is_bot_id(9599) && !is_bot_id(10_000));
+    assert_eq!((FIRST_ID, MAX_BOTS), (9400, 600));
+    assert_eq!(MERCHANT_FIRST, 9400);
+    assert_eq!(HUNTER_FIRST, 9510);
+    assert_eq!(NATURAL_FIRST, 9760);
+    // Three consecutive ranges: merchants, seeded hunters, natural bots.
+    assert_eq!(
+        MERCHANT_FIRST as usize + MERCHANT_MAX,
+        HUNTER_FIRST as usize
+    );
+    assert_eq!(HUNTER_FIRST as usize + HUNTER_MAX, NATURAL_FIRST as usize);
+    assert!(NATURAL_FIRST as usize + NATURAL_MAX <= FIRST_ID as usize + MAX_BOTS);
+    assert!(is_bot_id(9400) && is_bot_id(9999));
+    assert!(!is_bot_id(9399) && !is_bot_id(10_000));
+}
+
+#[test]
+fn the_count_table_gains_the_natural_kind_without_losing_rows() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    // A table made before the natural bots existed.
+    db.execute_batch(
+        "CREATE TABLE bot_counts (kind TEXT PRIMARY KEY CHECK(kind IN ('merchant','hunter')),
+         count INTEGER NOT NULL CHECK(count >= 0));
+         INSERT INTO bot_counts VALUES ('merchant',7),('hunter',40);",
+    )
+    .unwrap();
+    assert!(save_count(&db, Kind::Natural, 1).is_err());
+    for _ in 0..2 {
+        initialize(&db).unwrap();
+    }
+    assert_eq!(load_count(&db, Kind::Merchant).unwrap(), 7);
+    assert_eq!(load_count(&db, Kind::Hunter).unwrap(), 40);
+    assert_eq!(load_count(&db, Kind::Natural).unwrap(), 0);
+    save_count(&db, Kind::Natural, 25).unwrap();
+    assert_eq!(load_count(&db, Kind::Natural).unwrap(), 25);
+    assert_eq!(load_count(&db, Kind::Hunter).unwrap(), 40);
+    // A fresh save has the wide table at once and every count is 0.
+    let fresh = rusqlite::Connection::open_in_memory().unwrap();
+    initialize(&fresh).unwrap();
+    for kind in [Kind::Merchant, Kind::Hunter, Kind::Natural] {
+        assert_eq!(load_count(&fresh, kind).unwrap(), 0);
+    }
 }
 
 #[test]

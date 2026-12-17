@@ -15,9 +15,9 @@ use std::{
 };
 
 /// First player id reserved for bots; real players get lower ids.
-pub(crate) const FIRST_ID: u16 = 9600;
+pub(crate) const FIRST_ID: u16 = 9400;
 /// Most bots the reserved id range can hold.
-pub(crate) const MAX_BOTS: usize = 400;
+pub(crate) const MAX_BOTS: usize = 600;
 /// Id of the first merchant bot (ids are `MERCHANT_FIRST + index`).
 pub(crate) const MERCHANT_FIRST: u16 = FIRST_ID;
 /// Most merchant bots.
@@ -26,10 +26,14 @@ pub(crate) const MERCHANT_MAX: usize = 110;
 pub(crate) const HUNTER_FIRST: u16 = MERCHANT_FIRST + MERCHANT_MAX as u16;
 /// Most hunting bots.
 pub(crate) const HUNTER_MAX: usize = 250;
+/// Id of the first natural bot (a real-progression player, see `hunt_natural.rs`).
+pub(crate) const NATURAL_FIRST: u16 = HUNTER_FIRST + HUNTER_MAX as u16;
+/// Most natural bots.
+pub(crate) const NATURAL_MAX: usize = 240;
 
 // Monsters and NPCs start at 10000 (`pvp::is_player_id`): the range must end below.
 const _: () = assert!(FIRST_ID as usize + MAX_BOTS <= 10_000);
-const _: () = assert!(MERCHANT_MAX + HUNTER_MAX <= MAX_BOTS);
+const _: () = assert!(MERCHANT_MAX + HUNTER_MAX + NATURAL_MAX <= MAX_BOTS);
 
 /// Whether `id` belongs to the bot range.
 #[cfg(test)]
@@ -39,11 +43,14 @@ pub(crate) fn is_bot_id(id: u16) -> bool {
 
 // ---- Head counts ---------------------------------------------------------
 
-/// The two bot kinds an administrator sizes with `op bots`.
+/// The three bot populations an administrator sizes with `op bots`. They are
+/// independent: each has its own count, id range and roster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Merchant,
     Hunter,
+    /// Real-progression players (`hunt_natural.rs`).
+    Natural,
 }
 
 impl Kind {
@@ -51,18 +58,40 @@ impl Kind {
         match self {
             Kind::Merchant => "merchant",
             Kind::Hunter => "hunter",
+            Kind::Natural => "natural",
         }
     }
 }
 
 /// Runtime table of the administrator's bot head counts. It is not part of
-/// the world template: a new save has no rows, so both kinds start at 0.
+/// the world template: a new save has no rows, so every kind starts at 0. A
+/// table made before the natural bots existed is rebuilt with the wider kind
+/// list (rows kept).
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS bot_counts (
-        kind TEXT PRIMARY KEY CHECK(kind IN ('merchant','hunter')),
-        count INTEGER NOT NULL CHECK(count >= 0));",
-    )
+    const CREATE: &str = "CREATE TABLE bot_counts (
+        kind TEXT PRIMARY KEY CHECK(kind IN ('merchant','hunter','natural')),
+        count INTEGER NOT NULL CHECK(count >= 0))";
+    use rusqlite::OptionalExtension;
+    let sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='bot_counts'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match sql {
+        None => db.execute_batch(CREATE),
+        Some(sql) if sql.contains("'natural'") => Ok(()),
+        Some(_) => {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(&format!(
+                "ALTER TABLE bot_counts RENAME TO bot_counts_old; {CREATE};
+                 INSERT INTO bot_counts SELECT kind,count FROM bot_counts_old;
+                 DROP TABLE bot_counts_old;"
+            ))?;
+            tx.commit()
+        }
+    }
 }
 
 /// The saved head count of a kind (0 when never set).

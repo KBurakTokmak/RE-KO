@@ -270,11 +270,13 @@ fn rate(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
 }
 
 const BOTS_USAGE: &[u8] =
-    b"Use op bots, op bots merchant <count>, or op bots hunter <count> (0 removes them).";
+    b"Use op bots, op bots merchant <count>, op bots hunter <count> or op bots natural <count> (0 removes them).";
 
-/// `op bots [merchant|hunter <count>]`: show or persist the head count of the
-/// merchant bots (stalls appear or close at once) and of the hunting bots
-/// (they log in, or walk to town and log out, over the next minutes).
+/// `op bots [merchant|hunter|natural <count>]`: show or persist the head count
+/// of the three independent populations: merchant bots (stalls appear or close
+/// at once), seeded hunting bots (they log in, or walk to town and log out,
+/// over the next minutes) and natural bots (real-progression characters; a
+/// lower count only stops the newest from logging in).
 pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
     use crate::bots::Kind;
     let Ok(text) = std::str::from_utf8(args) else {
@@ -290,19 +292,33 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
             ),
             None => (0, 0),
         };
-        let hunters = lobby.social.lock().unwrap().hunters.len();
-        let (hunter_max, hunter_set) = match lobby.hunt_bots.as_ref() {
-            Some(config) => (config.full_count(), config.wanted()),
-            None => (0, 0),
+        let (hunters, naturals) = {
+            let hub = lobby.social.lock().unwrap();
+            let naturals = hub
+                .hunters
+                .keys()
+                .filter(|&&id| id >= crate::bots::NATURAL_FIRST)
+                .count();
+            (hub.hunters.len() - naturals, naturals)
+        };
+        let (hunter_max, hunter_set, natural_max, natural_set) = match lobby.hunt_bots.as_ref() {
+            Some(config) => (
+                config.full_count(),
+                config.wanted(),
+                crate::bots::NATURAL_MAX,
+                config.natural_wanted(),
+            ),
+            None => (0, 0, 0, 0),
         };
         return format!(
-            "Bots: merchant {merchants} standing, set {merchant_set} of {merchant_max}; hunter {hunters} online, set {hunter_set} of {hunter_max}."
+            "Bots: merchant {merchants} standing, set {merchant_set} of {merchant_max}; hunter {hunters} online, set {hunter_set} of {hunter_max}; natural {naturals} online, set {natural_set} of {natural_max}."
         )
         .into_bytes();
     };
     let kind = match kind.to_ascii_lowercase().as_str() {
         "merchant" | "merchants" | "trader" | "traders" => Kind::Merchant,
         "hunter" | "hunters" | "grinder" | "grinders" => Kind::Hunter,
+        "natural" | "naturals" | "player" | "players" | "real" => Kind::Natural,
         _ => return BOTS_USAGE.to_vec(),
     };
     let (Some(Ok(count)), None) = (words.next().map(str::parse::<usize>), words.next()) else {
@@ -314,10 +330,17 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
             .as_ref()
             .map(crate::merchant_bot::capacity),
         Kind::Hunter => lobby.hunt_bots.as_ref().map(|config| config.full_count()),
+        Kind::Natural => lobby.hunt_bots.as_ref().map(|_| crate::bots::NATURAL_MAX),
     };
     let Some(max) = max else {
         return format!("The {} bots are not available on this server.", kind.key()).into_bytes();
     };
+    if matches!(kind, Kind::Natural) && lobby.starters.is_none() {
+        // A natural bot starts with the starter kit: without the catalog no
+        // character can be made, so nothing is promised or saved.
+        return b"Natural bots cannot be made: the starter item catalog is missing on this server."
+            .to_vec();
+    }
     let count = count.min(max);
     let db = lobby.db.lock().unwrap();
     // Persist first so a failed write leaves the bots unchanged.
@@ -360,13 +383,22 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
                 "Hunting bots set to {count} (max {max}); they log in, or walk to town and log out, over the next minutes."
             )
         }
+        Kind::Natural => {
+            drop(db);
+            if let Some(config) = lobby.hunt_bots.as_ref() {
+                config.set_natural_wanted(count);
+            }
+            format!(
+                "Natural bots set to {count} (max {max}); new level-1 characters are made when the count rises, and they play at most 6 to 8 hours a day."
+            )
+        }
     };
     tracing::info!(operator=%actor.character.name, kind=kind.key(), count, "operator bot count changed");
     reply.into_bytes()
 }
 
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter <count>], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
+    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter|natural <count>], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
 }
 
 const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";

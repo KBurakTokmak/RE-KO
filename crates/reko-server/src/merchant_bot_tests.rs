@@ -1542,6 +1542,12 @@ fn op_bots_saves_counts_that_start_at_zero_and_caps_them() {
     .unwrap();
     assert!(reply.contains("not available"), "{reply}");
     assert_eq!(bots::load_count(&db(), bots::Kind::Hunter).unwrap(), 0);
+    for alias in [&b"natural 5"[..], b"players 5", b"real 5"] {
+        let reply =
+            String::from_utf8(crate::operator_chat::bot_counts(&lobby, &admin, alias)).unwrap();
+        assert!(reply.contains("not available"), "{reply}");
+    }
+    assert_eq!(bots::load_count(&db(), bots::Kind::Natural).unwrap(), 0);
     for bad in [
         &b"merchant"[..],
         b"merchant -1",

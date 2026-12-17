@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use std::{collections::HashMap, net::SocketAddr, sync::Mutex};
 use tokio::net::TcpStream;
 
-const GOLD: u32 = 900000000;
+pub(crate) const GOLD: u32 = 900000000;
 const NORMAL_REACH_SQUARED: u64 = 24_200;
 // Coordinates are in tenths of a meter.
 const AUTOLOOT_REACH_SQUARED: u64 = 600 * 600;
@@ -248,7 +248,7 @@ impl Book {
         position: Position,
         owner: &str,
     ) -> Option<Vec<u8>> {
-        let (money, drop) = *self.monsters.get(&prototype)?;
+        self.monsters.get(&prototype)?;
         let owners = self
             .social
             .as_ref()
@@ -272,6 +272,36 @@ impl Book {
             })
             .unwrap_or_else(|| vec![owner.to_ascii_lowercase()]);
         let mut inner = self.inner.lock().unwrap();
+        let nation = inner
+            .nations
+            .get(&owner.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0);
+        let items = self.roll_bundle(&mut inner, prototype, nation);
+        if items.is_empty() {
+            return None;
+        }
+        let id = inner.next;
+        inner.next = inner.next.checked_add(1)?;
+        inner.bundles.insert(
+            id,
+            Bundle {
+                owners,
+                position,
+                items,
+            },
+        );
+        let mut p = vec![0x23];
+        p.extend(npc.to_le_bytes());
+        p.extend(id.to_le_bytes());
+        Some(p)
+    }
+    /// Rolls the coins and items of one kill of `prototype` (a bundle's
+    /// content). `nation` only steers the generated items.
+    fn roll_bundle(&self, inner: &mut Inner, prototype: u16, nation: u8) -> Vec<(u32, u16)> {
+        let Some(&(money, drop)) = self.monsters.get(&prototype) else {
+            return Vec::new();
+        };
         // Known 1453 server behavior: a bundle has no expiry. The drop time is
         // stored but never read; a bundle leaves its region only when its last
         // item is taken (or the server restarts), so bundles live until emptied.
@@ -287,11 +317,6 @@ impl Book {
                 }
                 let id = if slot < 2 {
                     if item < 100 {
-                        let nation = inner
-                            .nations
-                            .get(&owner.to_ascii_lowercase())
-                            .copied()
-                            .unwrap_or(0);
                         self.generator.generate(
                             item,
                             self.levels.get(&prototype).copied().unwrap_or(0),
@@ -323,23 +348,13 @@ impl Book {
                 }
             }
         }
-        if items.is_empty() {
-            return None;
-        }
-        let id = inner.next;
-        inner.next = inner.next.checked_add(1)?;
-        inner.bundles.insert(
-            id,
-            Bundle {
-                owners,
-                position,
-                items,
-            },
-        );
-        let mut p = vec![0x23];
-        p.extend(npc.to_le_bytes());
-        p.extend(id.to_le_bytes());
-        Some(p)
+        items
+    }
+    /// The loot of one kill for a natural bot, which takes it at once instead
+    /// of a drop box: the same rolls as `create`. Coins come as `GOLD`.
+    pub(crate) fn roll_for_bot(&self, prototype: u16, nation: u8) -> Vec<(u32, u16)> {
+        let mut inner = self.inner.lock().unwrap();
+        self.roll_bundle(&mut inner, prototype, nation)
     }
     pub fn visible(&self, id: u32, name: &str) -> bool {
         self.inner

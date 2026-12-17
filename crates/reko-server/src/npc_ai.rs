@@ -1153,6 +1153,11 @@ impl Brain {
     }
     /// An ordinary monster hunting bots may fight (see `World::hunt_view`);
     /// rare-boss pool members are excluded by `exempt` and by the world.
+    /// What a monster prototype hits for and how often (damage, delay ms).
+    pub fn attack_profile(&self, prototype: u16) -> Option<(u16, u64)> {
+        self.rules.get(&prototype).map(|r| (r.damage, r.delay))
+    }
+
     pub fn huntable(&self, mob: &Mob) -> bool {
         mob.role == Role::Monster
             && mob.event.tag.is_none()

@@ -13,6 +13,9 @@ pub(crate) struct Item {
     pub flag: u8,
 }
 
+/// Noah a new character starts with.
+pub(crate) const STARTER_COINS: u32 = 20000;
+
 /// Native item flag of a sealed item (known 1453 `ITEM_FLAG_SEALED`).
 pub(crate) const FLAG_SEALED: u8 = 4;
 
@@ -84,7 +87,7 @@ impl Catalog {
         Ok(Self { items })
     }
 
-    fn kit(&self, class: u16) -> anyhow::Result<Vec<(u8, Item)>> {
+    pub(crate) fn kit(&self, class: u16) -> anyhow::Result<Vec<(u8, Item)>> {
         let weapon = match class % 100 {
             1 | 5 | 6 => 120150000,
             2 | 7 | 8 => 110110000,
@@ -106,7 +109,7 @@ impl Catalog {
     }
 
     #[cfg(test)]
-    fn fixture() -> Self {
+    pub(crate) fn fixture() -> Self {
         Self {
             items: [
                 (110110000, 4000),
@@ -221,8 +224,8 @@ pub(crate) fn grant_missing(db: &mut Connection, catalog: &Catalog) -> anyhow::R
             tx.execute("INSERT OR IGNORE INTO character_equipment(account,slot,equipment_slot,item_id,durability) VALUES (?1,?2,?3,?4,?5)", params![account,slot,equipment_slot,item.id,item.durability])?;
         }
         tx.execute(
-            "INSERT OR IGNORE INTO character_wallets(account,slot,coins) VALUES (?1,?2,20000)",
-            params![account, slot],
+            "INSERT OR IGNORE INTO character_wallets(account,slot,coins) VALUES (?1,?2,?3)",
+            params![account, slot, STARTER_COINS],
         )?;
         tx.execute(
             "INSERT INTO starter_grants(account,slot,version) VALUES (?1,?2,1)",

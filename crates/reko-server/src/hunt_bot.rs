@@ -52,9 +52,22 @@ use std::{
 
 #[path = "hunt_life.rs"]
 mod life;
+#[path = "hunt_natural.rs"]
+mod natural;
 #[path = "hunt_support.rs"]
 mod support;
-pub(crate) use life::{Closed, Counters, Deps, initialize as initialize_roster};
+pub(crate) use life::{Closed, Counters, Deps};
+pub(crate) use natural::NatData;
+#[cfg(test)]
+pub(crate) const MAX_NATURAL_LEVEL: u8 = natural::MAX_LEVEL;
+#[cfg(test)]
+pub(crate) use natural::{PoolMob, budget_for_day, fighting_build, load_for_test, save_for_test};
+
+/// Creates the runtime tables of both rosters.
+pub(crate) fn initialize_roster(db: &Connection) -> rusqlite::Result<()> {
+    life::initialize(db)?;
+    natural::initialize(db)
+}
 
 /// The mirror of a hunter in `Hub::hunters`.
 pub(crate) struct Hunter {
@@ -163,6 +176,10 @@ struct Settings {
     /// Most hunters in one area.
     #[serde(default = "default_max_per_area")]
     max_per_area: usize,
+    /// Most natural bots in one area (they are counted apart from the seeded
+    /// hunters; Moradon's low areas hold the starting characters).
+    #[serde(default = "default_natural_per_area")]
+    natural_per_area: usize,
     /// Minutes a hunter stays in an area before looking for another.
     #[serde(default = "default_area_minutes")]
     area_minutes: [u64; 2],
@@ -245,6 +262,9 @@ fn default_max_level() -> u8 {
 fn default_max_per_area() -> usize {
     10
 }
+fn default_natural_per_area() -> usize {
+    40
+}
 fn default_area_minutes() -> [u64; 2] {
     [15, 60]
 }
@@ -313,6 +333,19 @@ pub(crate) struct Area {
     pub hunters: [usize; 2],
     /// Monster prototypes fought here.
     pub protos: Vec<u16>,
+    /// Only natural bots hunt here (`hunters` is `[0, 0]`: no seeded hunter does).
+    #[serde(default)]
+    pub natural: bool,
+}
+
+impl Area {
+    /// Whether a hunter of `nation` may be sent here: a seeded hunter where
+    /// the area has a quota for its nation, a natural bot there too and in the
+    /// natural-only areas.
+    pub(crate) fn open(&self, nation: u8, natural: bool) -> bool {
+        let quota = self.hunters[usize::from(nation) - 1] > 0;
+        quota || (natural && self.natural && (self.nation == 0 || self.nation == nation))
+    }
 }
 
 #[derive(Deserialize)]
@@ -433,6 +466,8 @@ pub(crate) struct Config {
     /// Administrator head count (`op bots hunter`); the area head counts are
     /// scaled down to it. `usize::MAX` keeps them whole.
     wanted: AtomicUsize,
+    /// Administrator count of natural bots (`op bots natural`).
+    natural_wanted: AtomicUsize,
     /// Tests: every 4,000-node search fails as if the target were too far.
     #[cfg(test)]
     pub(crate) too_far: std::sync::atomic::AtomicBool,
@@ -455,7 +490,16 @@ struct SkillInfo {
     arrows: u8,
     /// Health a friendly heal restores (0 for an attack).
     heal: u32,
+    /// The table damage of a spell (type 3 attack): a natural bot's cast is
+    /// rolled with the player magic formula from this and its charisma.
+    magic: Option<crate::monsters::MagicDamage>,
 }
+
+/// Highest level the gear tiers are defined for.
+const GEAR_TOP: u8 = 75;
+
+/// Levels above itself a natural bot attacks (below it, the configured five).
+const NATURAL_LEVEL_ABOVE: u8 = 2;
 
 /// What a hunter does in a fight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -539,6 +583,7 @@ impl Config {
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
             long_quiet: AtomicUsize::new(0),
             wanted: AtomicUsize::new(usize::MAX),
+            natural_wanted: AtomicUsize::new(0),
             #[cfg(test)]
             too_far: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -677,6 +722,7 @@ impl Config {
                 && s.drift_kills_per_hour >= 0.0
                 && (1..=75).contains(&s.max_level)
                 && s.max_per_area >= 1
+                && s.natural_per_area >= 1
                 && s.area_minutes[0] >= 1
                 && s.area_minutes[0] <= s.area_minutes[1]
                 && s.town_visit_percent <= 100
@@ -709,11 +755,20 @@ impl Config {
         }
         let mut total = 0;
         for area in &self.areas {
-            anyhow::ensure!(matches!(area.zone, 1 | 2 | 21), "area {} zone", area.name);
+            anyhow::ensure!(
+                matches!(area.zone, 1 | 2 | 11 | 12 | 21),
+                "area {} zone",
+                area.name
+            );
+            anyhow::ensure!(
+                !area.natural || area.hunters == [0, 0],
+                "natural-only area {} has hunter quotas",
+                area.name
+            );
             anyhow::ensure!(area.nation <= 2, "area {} nation", area.name);
             anyhow::ensure!(area.radius > 0.0, "area {} radius", area.name);
             anyhow::ensure!(
-                area.level[0] >= 1 && area.level[0] <= area.level[1] && area.level[1] <= 75,
+                area.level[0] >= 1 && area.level[0] <= area.level[1] && area.level[1] <= 80,
                 "area {} level band",
                 area.name
             );
@@ -735,7 +790,7 @@ impl Config {
             );
             total += karus + elmorad;
             for nation in [1u8, 2] {
-                if area.hunters[usize::from(nation) - 1] > 0 {
+                if area.open(nation, true) {
                     anyhow::ensure!(
                         self.route(area.zone, nation).is_some(),
                         "area {} has no route for nation {nation}",
@@ -787,10 +842,10 @@ impl Config {
         let mut info = HashMap::new();
         for rule in &self.skills {
             anyhow::ensure!((1..=4).contains(&rule.job), "skill job");
-            anyhow::ensure!(rule.level <= 75, "skill level");
+            anyhow::ensure!(rule.level <= 80, "skill level");
             let from = u8::try_from(rule.level.max(1))?;
             for nation in [1u8, 2] {
-                for level in from..=75 {
+                for level in from..=80 {
                     let class = class_for(nation, rule.job, level);
                     let id = u32::from(class) * 1000 + rule.n;
                     let spell = spells
@@ -829,6 +884,7 @@ impl Config {
                                 flies: false,
                                 arrows: 1,
                                 heal: amount as u32,
+                                magic: None,
                             },
                         );
                         continue;
@@ -861,6 +917,26 @@ impl Config {
                                 1
                             },
                             heal: 0,
+                            magic: (spell.types[0] == 3)
+                                .then(|| spells.effects.get(&(3, id)))
+                                .flatten()
+                                .map(|row| {
+                                    let element = crate::combat::integer(row, 6).clamp(0, 6) as u8;
+                                    crate::monsters::MagicDamage {
+                                        element,
+                                        first: crate::combat::integer(row, 3)
+                                            .min(0)
+                                            .unsigned_abs()
+                                            .min(32767)
+                                            as u16,
+                                        over_time: 0,
+                                        duration: 0,
+                                        charisma: 0,
+                                        bonus: 0,
+                                        raw_over_time: false,
+                                        raw_first: crate::combat::integer(row, 2) == 2,
+                                    }
+                                }),
                         },
                     );
                 }
@@ -1050,7 +1126,7 @@ impl Config {
     pub(crate) fn warm_routes(&self) {
         for index in 0..self.areas.len() {
             for nation in [1u8, 2] {
-                if self.areas[index].hunters[usize::from(nation) - 1] > 0 {
+                if self.areas[index].open(nation, true) {
                     self.route_to_area(index, nation);
                 }
             }
@@ -1139,6 +1215,7 @@ struct Cast {
     /// Time the strike lands (`31 03`).
     impact_at: u64,
     amount: u32,
+    power: Option<crate::monsters::Power>,
     reach: f32,
     serial: u16,
 }
@@ -1212,6 +1289,9 @@ struct Brain {
     /// Logs out because the administrator lowered the head count: it may log
     /// in again as soon as the count allows.
     parked: bool,
+    /// A natural bot sent to an unprofiled area because nothing profiled was
+    /// open: it stays there until its area time ends instead of re-picking.
+    pub(super) fallback_area: bool,
     done: Option<Done>,
     /// Time to look for another area (ms).
     area_until: u64,
@@ -1233,6 +1313,29 @@ struct Brain {
     row_dirty: bool,
     /// Gained a level since the mirror was refreshed.
     leveled: bool,
+    /// Natural bots: Noah, bag, worn items and the day's play budget.
+    nat: Option<Box<NatData>>,
+    /// Natural bots: the zone a `Plan::Transfer` leads to (0: the homeland).
+    transfer_to: u8,
+    /// Natural bots: the zone to go on to after a stay in Moradon.
+    after: Option<u8>,
+    /// Natural bots: no new transfer before this time (ms).
+    transfer_cd: u64,
+    /// Natural bots: items changed, wear and rebuild the mirror this tick.
+    refit: bool,
+    /// Natural bots: sell what is not needed at the next refit (in town).
+    sell_requested: bool,
+    /// A natural bot on its way out has sold what it carried in town.
+    sold_at_exit: bool,
+    /// Base charisma of a natural bot (spell damage scales with it).
+    charisma: u16,
+    /// Monsters (prototypes) of its area a natural bot judged safe for its
+    /// strength when it chose the spot; empty means the plain level window.
+    safe: Vec<u16>,
+    /// Earliest time a natural bot weighs the zones again.
+    zone_check: u64,
+    /// Natural bots: fraction of a simulated kill (nobody watching).
+    drift_kills: f64,
 }
 
 impl Brain {
@@ -1286,6 +1389,7 @@ impl Brain {
             plan: Plan::Hunt,
             retire: false,
             parked: false,
+            fallback_area: false,
             done: None,
             area_until: 0,
             session_end: 0,
@@ -1299,6 +1403,17 @@ impl Brain {
             gear: 0,
             row_dirty: false,
             leveled: false,
+            nat: None,
+            transfer_to: 0,
+            after: None,
+            transfer_cd: 0,
+            refit: false,
+            sell_requested: false,
+            sold_at_exit: false,
+            charisma: 0,
+            safe: Vec::new(),
+            zone_check: 0,
+            drift_kills: 0.0,
         }
     }
 }
@@ -1322,14 +1437,34 @@ pub(crate) struct Squad {
     next_manage: u64,
     /// Next save of the roster (ms).
     next_save: u64,
+    /// Next periodic write of the natural bots' rows.
+    next_nat_save: u64,
     /// Names to remove from the roster table.
     deleted: Vec<String>,
     /// Hunters monsters must forget (left a zone or the world).
     forget: Vec<u16>,
+    /// Natural bots that logged out: their damage and pending credit go.
+    purge: Vec<u16>,
+    /// A natural bot's row should be written at once (logout, level).
+    urgent: bool,
     /// Lowercase names in use (present, benched or taken by characters).
     names: HashSet<String>,
     rng: Rng,
     counters: life::Counters,
+    /// Logged-out natural bots (their characters wait here between sessions).
+    nat_bench: Vec<Identity>,
+    /// Lowercase names of the natural bots within the administrator's count.
+    nat_allowed: HashSet<String>,
+    /// The monsters of an area (prototype, level) simulated kills draw from.
+    drift_pools: HashMap<usize, (u64, Vec<(u16, u8)>)>,
+    /// The monsters of each natural area as the world shows them (refreshed
+    /// every five minutes) and when to read them again.
+    profiles: HashMap<usize, Vec<natural::PoolMob>>,
+    next_profiles: u64,
+    /// Server experience percent natural bots weigh a spot by.
+    nat_exp: u32,
+    /// Time the last tick covered (ms).
+    dt_ms: u64,
 }
 
 impl Squad {
@@ -1542,6 +1677,8 @@ fn is_bow(catalog: &Catalog, id: u32) -> bool {
 impl Config {
     /// Gear tier of a job (and specialisation) at a level.
     fn gear_row(&self, job: u8, spec: &str, level: u8) -> Option<&Gear> {
+        // The gear tiers end at 75; the last holds for the levels above.
+        let level = level.min(GEAR_TOP);
         self.gear
             .iter()
             .find(|g| g.job == job && g.spec == spec && g.level[0] <= level && level <= g.level[1])
@@ -1679,11 +1816,14 @@ pub(crate) struct Identity {
     pub resume: bool,
     /// Differs from the saved row.
     pub dirty: bool,
+    /// Natural bots: Noah, bag, worn items and play budget.
+    pub nat: Option<Box<NatData>>,
 }
 
 /// A pick of the gear tier and plus bracket of a hunter: when it changes the
 /// hunter is dressed again.
 fn gear_key(config: &Config, job: u8, spec: &str, level: u8) -> u64 {
+    let level = level.min(GEAR_TOP);
     let find = |spec: &str| {
         config
             .gear
@@ -1866,6 +2006,7 @@ fn create_identity(
         born: now,
         resume: false,
         dirty: true,
+        nat: None,
     })
 }
 
@@ -1902,7 +2043,16 @@ fn realize(
     let mut session = Session::with_id(character, id);
     session.entered = true;
     session.progress.level = level;
-    let spec = dress_seeded(config, catalog, &mut session, job, &ident.spec, ident.seed)?;
+    let spec = match ident.nat.as_deref() {
+        // A natural bot wears and carries what it owns, nothing invented.
+        Some(nat) => {
+            session.equipment = nat.equip;
+            session.inventory = nat.bag;
+            session.coins = nat.coins;
+            ident.spec.clone()
+        }
+        None => dress_seeded(config, catalog, &mut session, job, &ident.spec, ident.seed)?,
+    };
     let stats = catalog.calculate(&session.character, &session.progress, &session.equipment)?;
     session.skills.set_limits(stats.hp.max(50), stats.mp);
     session.skills.hp = session.skills.max_hp;
@@ -1933,9 +2083,17 @@ fn realize(
         z: z as u16,
         y,
     };
-    let role = role_of(job, &spec);
+    // A natural rogue of the archer build shoots only with a bow worn.
+    let fighting = match ident.nat.as_deref() {
+        Some(nat) => natural::effective_spec(catalog, nat, job, &spec),
+        None => spec.clone(),
+    };
+    let role = role_of(job, &fighting);
     let gear = gear_key(config, job, &spec, level);
-    let (skills, heals) = carry_skills(config, job, &spec, level, nation, rng);
+    let (mut skills, heals) = carry_skills(config, job, &fighting, level, nation, rng);
+    if ident.nat.is_some() {
+        natural::direct_damage_only(&mut skills);
+    }
     let [lo, hi] = s.area_minutes;
     let brain = Brain {
         supplies: support::Supplies::new(session.skills.max_mana),
@@ -1988,6 +2146,7 @@ fn realize(
         plan: Plan::Hunt,
         retire: false,
         parked: false,
+        fallback_area: false,
         done: None,
         area_until: now + rng.range(lo, hi) * 60_000,
         session_end: ident.session_end.max(now + 60_000),
@@ -2001,6 +2160,17 @@ fn realize(
         gear,
         row_dirty: true,
         leveled: false,
+        nat: ident.nat.clone(),
+        transfer_to: 0,
+        after: None,
+        transfer_cd: 0,
+        refit: false,
+        sell_requested: false,
+        sold_at_exit: false,
+        charisma: u16::from(session.character.stats[4]),
+        safe: Vec::new(),
+        zone_check: 0,
+        drift_kills: 0.0,
     };
     Ok((session, brain))
 }
@@ -2061,8 +2231,13 @@ pub(crate) fn spawn(
         names.insert(row.name.to_ascii_lowercase());
         reserve(&row.name);
     }
+    let nat_bench = natural::load(db, config, creation, &names);
+    for row in &nat_bench {
+        names.insert(row.name.to_ascii_lowercase());
+        reserve(&row.name);
+    }
     let mut squad = Squad {
-        brains: (0..HUNTER_MAX)
+        brains: (0..HUNTER_MAX + bots::NATURAL_MAX)
             .map(|i| Brain::vacant(HUNTER_FIRST + i as u16))
             .collect(),
         last: now,
@@ -2072,16 +2247,28 @@ pub(crate) fn spawn(
         next_party: 1,
         next_manage: now + 5_000,
         next_save: now + config.settings.save_seconds * 1000,
+        next_nat_save: now + 15_000,
         deleted: dropped,
         forget: Vec::new(),
+        purge: Vec::new(),
+        urgent: false,
         names,
         rng: Rng::new(seed),
         counters: Counters::default(),
+        nat_bench,
+        nat_allowed: HashSet::new(),
+        drift_pools: HashMap::new(),
+        profiles: HashMap::new(),
+        next_profiles: 0,
+        nat_exp: 100,
+        dt_ms: 0,
     };
     let deps = Deps {
         catalog,
         creation,
         exp_percent: 100,
+        coin_percent: 100,
+        starters: None,
     };
     for (id, session) in squad.fill(config, &deps, now) {
         hub.hunters.insert(id, Hunter { session });
@@ -2487,6 +2674,10 @@ impl Brain {
             packet: crate::social::death_packet(self.id).to_vec(),
         });
         forgotten.push(self.id);
+        if self.nat.is_some() {
+            // The player's death experience loss (nothing is lost to a seeded hunter).
+            self.lose_on_death(config);
+        }
     }
 
     /// Back at the town start with full health, walking to the area.
@@ -2535,8 +2726,20 @@ impl Brain {
             && mob.hp > 0
             && mob.respawn_seconds <= s.max_respawn_seconds
             && area.protos.contains(&mob.prototype)
-            && mob.level.saturating_add(s.level_below) >= self.level
-            && mob.level <= self.level.saturating_add(s.level_above)
+            && if self.natural() {
+                // Up to two levels above it, and only the monsters its spot
+                // choice judged safe for its strength (the plain window of
+                // five below before the world has been read).
+                mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
+                    && if self.safe.is_empty() {
+                        mob.level.saturating_add(s.level_below) >= self.level
+                    } else {
+                        self.safe.contains(&mob.prototype)
+                    }
+            } else {
+                mob.level.saturating_add(s.level_below) >= self.level
+                    && mob.level <= self.level.saturating_add(s.level_above)
+            }
             && claims.get(&mob.id).copied().unwrap_or(0) <= limit
             && (f32::from(mob.x) - metres(area.x)).hypot(f32::from(mob.z) - metres(area.z))
                 <= metres(area.radius)
@@ -2913,7 +3116,14 @@ impl Brain {
         acts: &mut Acts,
     ) {
         let s = &config.settings;
-        let [lo, hi] = s.swing_ms;
+        // A natural bot swings at its weapon's delay; the seeded ones at the
+        // configured pace.
+        let [lo, hi] = if self.natural() {
+            let delay = self.stats.delay_ms.clamp(500, 3_000);
+            [delay, delay + 300]
+        } else {
+            s.swing_ms
+        };
         // An archer's basic shot is the Archery skill itself.
         let chance = if self.role == Role::Archer {
             100
@@ -2949,7 +3159,8 @@ impl Brain {
                 return;
             }
             self.next_swing = now + self.rng.range(lo, hi);
-            if self.rng.range(1, 100) <= u64::from(s.miss_percent) {
+            // (A natural bot's miss is the world's hit roll, not a second one.)
+            if !self.natural() && self.rng.range(1, 100) <= u64::from(s.miss_percent) {
                 acts.out.push(Out {
                     actor: self.id,
                     target: Some(target.id),
@@ -2961,6 +3172,7 @@ impl Brain {
                 bot: self.id,
                 target: target.id,
                 amount: base.clamp(1, u64::from(u32::MAX)) as u32,
+                power: self.strike_power(100),
                 reach,
                 from: self.pos(),
             });
@@ -2986,6 +3198,7 @@ impl Brain {
                 bot: self.id,
                 target: target.id,
                 amount,
+                power: self.strike_power((factor * 100.0) as u64),
                 reach,
                 from: self.pos(),
             });
@@ -3018,6 +3231,7 @@ impl Brain {
             flown: false,
             impact_at: now + skill.info.cast_ms + flight,
             amount,
+            power: self.strike_power_spell((factor * 100.0) as u64, skill.info.magic),
             reach,
             serial: self.serial,
         });
@@ -3068,6 +3282,7 @@ impl Brain {
                 bot: self.id,
                 target: target.id,
                 amount: cast.amount,
+                power: cast.power,
                 reach: cast.reach,
                 from: Position {
                     zone: self.zone,
@@ -3310,7 +3525,13 @@ pub(crate) fn step(
             .collect(),
     };
     let seconds = now.saturating_sub(squad.last) as f64 / 1000.0;
+    squad.dt_ms = now.saturating_sub(squad.last).min(5_000);
     squad.last = now;
+    // Pay what kills since the last tick earned before anybody logs out, so
+    // the credit and loot of a kill always reach the bot that earned them.
+    let (credits, loots) = world.take_natural();
+    squad.credit_natural(config, deps, credits);
+    squad.deliver_loot(deps, loots);
     // Plans, parties, logins and logouts.
     let (added, removed) = squad.decide(config, deps, &closed, now);
     {
@@ -3341,6 +3562,10 @@ pub(crate) fn step(
     if !forget.is_empty() {
         world.forget_bots(&forget);
     }
+    // A natural bot that logged out leaves no damage or credit behind for the
+    // next character that gets its id.
+    let purge = std::mem::take(&mut squad.purge);
+    world.purge_natural(&purge);
     let mut active = Vec::new();
     let mut idle = Vec::new();
     let mut left = Vec::new();
@@ -3373,6 +3598,9 @@ pub(crate) fn step(
     }
     for &index in &idle {
         squad.drift_xp(config, deps, index, seconds.min(5.0));
+        if squad.brains[index].natural() {
+            squad.drift_natural(world, config, deps, index, seconds.min(5.0), now);
+        }
     }
     if !idle.is_empty() {
         // Keep the mirror in step with the brain so players entering the zone
@@ -3418,7 +3646,6 @@ pub(crate) fn step(
             })
             .collect();
         let struck = world.observe_bots(&observed, now);
-        let percent = u64::from(config.settings.damage_taken_percent);
         for (id, hits) in struck {
             let Some(brain) = squad.brains.get_mut(usize::from(id - HUNTER_FIRST)) else {
                 continue;
@@ -3426,6 +3653,12 @@ pub(crate) fn step(
             if brain.hp == 0 {
                 continue;
             }
+            // A natural bot takes what a player would.
+            let percent = if brain.natural() {
+                100
+            } else {
+                u64::from(config.settings.damage_taken_percent)
+            };
             // Spells already show through their own effect packet.
             for hit in hits.iter().filter(|hit| hit.spell.is_none()) {
                 out.push(Out {
@@ -3570,13 +3803,20 @@ pub(crate) fn step(
         }
     }
     for (killer, mob) in &kills {
-        squad.award(config, deps, *killer, mob);
+        // Natural bots are paid by the player rules from the world's queue below.
+        if *killer < bots::NATURAL_FIRST {
+            squad.award(config, deps, *killer, mob);
+        }
     }
-    // Levels gained: stats, skills and, with a new tier, gear (no lock held).
+    let (credits, loots) = world.take_natural();
+    squad.credit_natural(config, deps, credits);
+    squad.deliver_loot(deps, loots);
+    // Levels gained or items changed: stats, skills and gear (no lock held).
     let leveled: Vec<usize> = (0..squad.brains.len())
-        .filter(|&i| squad.brains[i].leveled)
+        .filter(|&i| squad.brains[i].leveled || squad.brains[i].refit)
         .collect();
-    let mut fresh: Vec<(usize, Session, bool)> = Vec::new();
+    let mut fresh: Vec<(usize, Session, bool, bool)> = Vec::new();
+    let mut natural_level = false;
     if !leveled.is_empty() {
         let sessions: Vec<(usize, Session)> = {
             let hub = social.lock().unwrap();
@@ -3591,21 +3831,32 @@ pub(crate) fn step(
         };
         for (i, mut session) in sessions {
             let brain = &mut squad.brains[i];
-            brain.leveled = false;
-            match life::relevel(config, deps, brain, &mut session) {
+            let level_up = std::mem::take(&mut brain.leveled);
+            natural_level |= level_up && brain.nat.is_some();
+            brain.refit = false;
+            let result = if level_up {
+                life::relevel(config, deps, brain, &mut session).and_then(|look| {
+                    Ok(natural::fit(config, deps.catalog, brain, &mut session)? || look)
+                })
+            } else {
+                natural::fit(config, deps.catalog, brain, &mut session)
+            };
+            match result {
                 Ok(look) => {
                     session.position = brain.pos();
-                    fresh.push((i, session, look));
+                    fresh.push((i, session, look, level_up));
                 }
                 Err(error) => tracing::warn!(%error, name = %brain.name, "level up failed"),
             }
         }
         for &i in &leveled {
             squad.brains[i].leveled = false;
+            squad.brains[i].refit = false;
         }
     }
+    squad.urgent |= natural_level;
     let mut hub = social.lock().unwrap();
-    for (i, session, look) in fresh {
+    for (i, session, look, level_up) in fresh {
         let id = squad.brains[i].id;
         let packet = crate::quest_rewards::level_packet(&session);
         if let Some(hunter) = hub.hunters.get_mut(&id) {
@@ -3614,7 +3865,9 @@ pub(crate) fn step(
         if look {
             hub.reintroduce(id);
         }
-        hub.broadcast_visual(id, None, None, &packet);
+        if level_up {
+            hub.broadcast_visual(id, None, None, &packet);
+        }
     }
     for &index in &active {
         let brain = &mut squad.brains[index];
@@ -3647,11 +3900,11 @@ pub(crate) fn step(
 }
 
 /// Writes the changed roster rows in one transaction (the `db` lock alone).
-fn save(lobby: &Lobby, squad: &mut Squad) {
+fn save(lobby: &Lobby, squad: &mut Squad, natural_only: bool) {
     let Some(config) = lobby.hunt_bots.as_ref() else {
         return;
     };
-    let (rows, deletes) = squad.take_dirty(config);
+    let (rows, deletes) = squad.take_dirty(config, natural_only);
     if rows.is_empty() && deletes.is_empty() {
         return;
     }
@@ -3730,12 +3983,26 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                     catalog,
                     creation: &tick.rules,
                     exp_percent: tick.rates.lock().unwrap().exp,
+                    coin_percent: tick.rates.lock().unwrap().coin,
+                    starters: tick.starters.as_ref(),
                 };
                 let now = skills::now_ms();
+                squad.nat_exp = deps.exp_percent;
+                squad.refresh_profiles(world, config, now);
                 step(world, &tick.social, config, &deps, &mut squad, now);
+                // Natural bots' rows are written soon after a logout or level
+                // and every 15 s otherwise (the stopper ends the process
+                // without a chance to flush); the seeded rows are written on
+                // the slow `save_seconds` cadence, which writes every dirty row.
+                let natural_due = std::mem::take(&mut squad.urgent) || now >= squad.next_nat_save;
+                if natural_due {
+                    squad.next_nat_save = now + 15_000;
+                }
                 if now >= squad.next_save {
                     squad.next_save = now + config.settings.save_seconds * 1000;
-                    save(&tick, &mut squad);
+                    save(&tick, &mut squad, false);
+                } else if natural_due {
+                    save(&tick, &mut squad, true);
                 }
             }
             squad

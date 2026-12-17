@@ -66,7 +66,7 @@ pub(crate) fn verify_thresholds(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn amounts(
+pub(crate) fn amounts(
     credit: &crate::monsters::ExperienceCredit,
     player_level: u8,
     xp: u32,

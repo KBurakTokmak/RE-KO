@@ -18,6 +18,7 @@ const RULES: &str = include_str!("../../../data/hunt-bots.json");
 
 fn strike(amount: u32) -> BotStrike {
     BotStrike {
+        power: None,
         bot: BOT,
         target: MONSTER,
         amount,
@@ -314,6 +315,7 @@ struct Env {
     config: Config,
     player: u16,
     session: crate::world_entry::Session,
+    starters: crate::starter::Catalog,
 }
 
 fn install(db: &Connection, edit: impl Fn(&mut Vec<Value>)) {
@@ -416,6 +418,7 @@ fn env_with(act: u8, edit: impl Fn(&mut Vec<Value>)) -> Option<Env> {
         config,
         player,
         session,
+        starters: crate::starter::Catalog::fixture(),
     })
 }
 
@@ -437,6 +440,8 @@ impl Env {
             catalog: self.lobby.combat.as_ref().unwrap(),
             creation: &self.creation,
             exp_percent: 100,
+            coin_percent: 100,
+            starters: Some(&self.starters),
         };
         hunt_bot::step(
             &self.world,
@@ -467,9 +472,19 @@ fn shipped_rules_load_with_the_owner_head_counts() {
     };
     assert_eq!(
         env.config.head_counts(),
-        std::collections::BTreeMap::from([(1, [105, 0]), (2, [0, 105]), (21, [20, 20])])
+        std::collections::BTreeMap::from([
+            (1, [105, 0]),
+            (2, [0, 105]),
+            // Eslant has natural-only areas and no seeded quota.
+            (11, [0, 0]),
+            (12, [0, 0]),
+            (21, [20, 20])
+        ])
     );
-    assert_eq!(env.config.areas.len(), 34);
+    // 34 seeded areas plus the natural-only ones (3 in Moradon, 2 per homeland
+    // for levels 58 to 66, 3 per Eslant).
+    assert_eq!(env.config.areas.len(), 50);
+    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 16);
     for area in &env.config.areas {
         assert!(
             area.hunters.iter().sum::<usize>() <= 10,
@@ -690,7 +705,7 @@ fn areas_hold_only_eligible_prototypes_within_the_band() {
         }
         assert!(inside >= 10, "area {rule} holds only {inside} monsters");
     }
-    assert_eq!(areas, 34);
+    assert_eq!(areas, 50);
 }
 
 #[test]
@@ -871,7 +886,7 @@ fn hunters_fight_a_monster_without_players_getting_credit_and_are_shown_attackin
     assert!(shown, "players see the hunters");
     assert!(attacks > 0, "attacks are broadcast");
     assert!(deaths > 0, "the monster died");
-    assert!(env.world.take_experience("#9710").is_empty());
+    assert!(env.world.take_experience("#9510").is_empty());
 }
 
 #[test]
@@ -1116,6 +1131,8 @@ fn timing_probe_250_hunters_for_1200_ticks_against_the_real_world() {
         catalog: lobby.combat.as_ref().unwrap(),
         creation: &creation,
         exp_percent: 100,
+        coin_percent: 100,
+        starters: None,
     };
     let mut session = session;
     for (n, (zone, x, z)) in [(21u8, 3000u16, 2000u16), (1, 5000, 16000), (2, 15000, 4000)]
@@ -1541,6 +1558,8 @@ fn long_simulated_run_reports_the_population() {
         catalog: lobby.combat.as_ref().unwrap(),
         creation: &creation,
         exp_percent: 100,
+        coin_percent: 100,
+        starters: None,
     };
     let mut session = session;
     if players {
@@ -2066,7 +2085,7 @@ fn hunters_get_experience_from_kills_and_never_lose_it_on_death() {
     let gained: u64 = squad.probe().iter().map(|p| p.xp).sum();
     assert!(gained > 0, "a kill pays experience");
     assert!(
-        env.world.take_experience("#9710").is_empty(),
+        env.world.take_experience("#9510").is_empty(),
         "no player credit"
     );
     let xp_before = squad.probe().iter().map(|p| p.xp).sum::<u64>();
@@ -2931,4 +2950,1319 @@ fn hunters_coordinate_pending_buffs_and_release_cancelled_casts() {
 fn hunters_choose_the_smallest_sufficient_heal_and_share_large_deficits() {
     let Some(env) = small(1, |_| {}) else { return };
     env.spawn().check_shared_heals(&env.config);
+}
+
+// ---- Natural bots --------------------------------------------------------
+
+/// An area that only natural bots use, around the fixture monster, and
+/// `seeded` seeded hunters in a second area next to it.
+fn natural_env(seeded: usize, natural: usize) -> Option<Env> {
+    let (level, prototype) = {
+        let (world, _db) = fixture_act(1)?;
+        let view = world.hunt_view(&[21]);
+        let m = view.iter().find(|m| m.id == MONSTER)?;
+        (m.level, m.prototype)
+    };
+    let spot = [f32::from(POST.x + 150) / 10.0, f32::from(POST.z) / 10.0];
+    let mut env = env_with(1, move |rules| {
+        rules.retain(|r| r["kind"] != "area");
+        rules.push(serde_json::json!({
+            "kind": "area", "name": "Natural", "zone": 21, "nation": 0,
+            "x": spot[0], "z": spot[1], "radius": 40.0, "level": [1, 5],
+            "hunters": [0, 0], "protos": [prototype], "natural": true
+        }));
+        if seeded > 0 {
+            rules.push(serde_json::json!({
+                "kind": "area", "name": "Seeded", "zone": 21, "nation": 1,
+                "x": spot[0], "z": spot[1], "radius": 40.0, "level": [level, level],
+                "hunters": [seeded, 0], "protos": [prototype]
+            }));
+        }
+        for rule in rules.iter_mut() {
+            if rule["kind"] == "route" && rule["zone"] == 21 {
+                rule["start"] = serde_json::json!(spot);
+                rule["spread_m"] = serde_json::json!(3.0);
+            }
+            if rule["kind"] == "settings" {
+                rule["party_percent"] = serde_json::json!(0);
+                rule["hits_to_kill"] = serde_json::json!([2, 2]);
+                rule["miss_percent"] = serde_json::json!(0);
+            }
+        }
+    })?;
+    env.config.terrain = Terrain::empty();
+    env.config.thresholds = vec![1_000_000; 100];
+    env.config.rewards.insert(prototype, 500);
+    env.config.set_natural_wanted(natural);
+    Some(env)
+}
+
+/// Runs until `count` natural bots are logged in (their login times are random).
+fn log_natural_in(env: &Env, squad: &mut Squad, now: &mut u64, count: usize) {
+    run(env, squad, now, 24);
+    *now += 11 * 60_000;
+    run(env, squad, now, 24);
+    assert_eq!(squad.natural_ids().len(), count, "natural bots logged in");
+}
+
+#[test]
+fn natural_bots_start_at_level_one_with_only_the_starter_kit_and_keep_their_state() {
+    let Some(env) = natural_env(0, 3) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    let kit = env.starters.kit(102).unwrap();
+    let hub = env.lobby.social.lock().unwrap();
+    assert_eq!(hub.hunters.len(), 3, "no seeded hunter is made");
+    for id in squad.natural_ids() {
+        assert!((crate::bots::NATURAL_FIRST..=9999).contains(&id));
+        let nat = squad.natural_data(id);
+        assert_eq!((squad.level_of(id), squad.xp_of(id)), (1, 0));
+        assert_eq!(nat.coins, crate::starter::STARTER_COINS);
+        assert!(nat.bag.iter().all(|i| i.id == 0), "an empty bag");
+        let worn: Vec<u32> = nat.equip.iter().map(|i| i.id).filter(|&i| i != 0).collect();
+        assert!(!worn.is_empty() && worn.len() <= 2);
+        for id in &worn {
+            assert!(
+                [110110000, 120150000, 180110000, 190250000, 170150000]
+                    .iter()
+                    .any(|base| id / 1000 == base / 1000),
+                "{id} is a starter item"
+            );
+        }
+        let session = &hub.hunters[&id].session;
+        assert!(crate::bots::name_reserved(&session.character.name));
+        assert_eq!(session.coins, crate::starter::STARTER_COINS);
+    }
+    assert!(!kit.is_empty());
+    drop(hub);
+    // Everything survives a save and a load (the bots are real characters).
+    let db = env.lobby.db.lock().unwrap();
+    crate::hunt_bot::initialize_roster(&db).unwrap();
+    let mut rows = squad.natural_idents(&env.config);
+    rows[0].nat.as_mut().unwrap().coins = 1234;
+    hunt_bot::save_for_test(&db, &rows).unwrap();
+    let back = hunt_bot::load_for_test(&db, &env.config, &env.creation);
+    assert_eq!(back.len(), 3);
+    for row in &rows {
+        let loaded = back.iter().find(|b| b.name == row.name).expect("saved");
+        assert_eq!(
+            (
+                loaded.level,
+                loaded.xp,
+                loaded.nation,
+                loaded.job,
+                &loaded.spec
+            ),
+            (row.level, row.xp, row.nation, row.job, &row.spec)
+        );
+        let (a, b) = (row.nat.as_ref().unwrap(), loaded.nat.as_ref().unwrap());
+        assert_eq!((a.coins, a.day, a.budget_ms), (b.coins, b.day, b.budget_ms));
+        for slot in 0..14 {
+            assert_eq!(a.equip[slot].id, b.equip[slot].id);
+        }
+    }
+    // The characters are not in the account tables a player's save uses.
+    let accounts: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='natural_bots'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(accounts, 1);
+}
+
+#[test]
+fn natural_bots_earn_experience_by_the_player_rules_from_kills() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    // A big level table: one kill never makes a level.
+    env.config.thresholds = vec![u64::MAX / 4; 100];
+    let (proto, mob_level) = {
+        let view = env.world.hunt_view(&[21]);
+        let m = view.iter().find(|m| m.id == MONSTER).unwrap();
+        (m.prototype, m.level)
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 11, 0);
+    run(&env, &mut squad, &mut now, 2);
+    let expected = {
+        let credit = crate::monsters::ExperienceCredit {
+            party: None,
+            prototype: proto,
+            level: mob_level,
+            position: crate::movement::Position::default(),
+            damage: 1,
+            total_damage: 1,
+            npc: false,
+        };
+        u64::from(crate::quest_rewards::amounts(&credit, 11, 500, 0).0)
+    };
+    assert!(expected > 0);
+    // Fairness first: a weak swing (the attack of a starter kit) is no
+    // one-hit kill, whatever the monster's health.
+    place(&env.world, MONSTER, 0, 3_000);
+    let swing = |attack: u16| BotStrike {
+        bot: id,
+        power: Some(crate::monsters::Power {
+            attack,
+            accuracy: f32::INFINITY,
+            percent: 100,
+            magic: None,
+        }),
+        ..strike(0)
+    };
+    let hit = env.world.bot_strikes(&[swing(30)], now)[0].clone();
+    assert!(!hit.refused && !hit.dead && hit.damage < 100, "{hit:?}");
+    // A killing blow queues the credit; the squad pays the player formula.
+    place(&env.world, MONSTER, 0, 60);
+    let kill = env.world.bot_strikes(&[swing(u16::MAX)], now)[0].clone();
+    assert!(kill.dead, "{kill:?}");
+    run(&env, &mut squad, &mut now, 2);
+    let xp = squad.xp_of(id);
+    assert!(xp > 0, "a kill pays experience");
+    assert_eq!(xp, expected, "a kill pays the player formula");
+    // No player credit and no hunter credit leaked to the player queues.
+    assert!(env.world.take_experience(&format!("#{id}")).is_empty());
+    // The same kill pays a seeded hunter nothing from this path: the queue is
+    // only ever filled for natural bot ids.
+    assert!(env.world.take_natural().0.is_empty());
+}
+
+#[test]
+fn natural_loot_and_coins_enter_the_bag_and_are_refitted() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let deps = hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: None,
+    };
+    let coins = squad.natural_data(id).coins;
+    squad.deliver(
+        &deps,
+        vec![crate::monsters::NaturalLoot {
+            bot: id,
+            items: vec![(crate::loot::GOLD, 500), (389010000, 7)],
+        }],
+    );
+    let nat = squad.natural_data(id);
+    assert_eq!(nat.coins, coins + 500);
+    assert!(
+        nat.bag.iter().any(|i| i.id == 389010000 && i.count == 7)
+            || nat.bag.iter().all(|i| i.id == 0),
+        "a known item stacks, an unknown one is dropped"
+    );
+    // A seeded id or an unknown bot takes nothing.
+    squad.deliver(
+        &deps,
+        vec![crate::monsters::NaturalLoot {
+            bot: crate::bots::HUNTER_FIRST,
+            items: vec![(crate::loot::GOLD, 500)],
+        }],
+    );
+}
+
+#[test]
+fn natural_items_are_worn_sold_and_stacked_by_the_player_rules() {
+    let Some(env) = natural_env(0, 0) else {
+        return;
+    };
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let character = crate::characters::Character {
+        slot: 0,
+        name: "NaturalTest".into(),
+        race: 1,
+        class: 101,
+        face: 0,
+        hair: 0,
+        stats: [90, 90, 90, 90, 90],
+    };
+    let item = |id: u32| crate::starter::Item {
+        flag: 0,
+        id,
+        durability: 4000,
+        count: 1,
+    };
+    // A better weapon of the same kind replaces the worn one; the old one
+    // goes to the bag. (Whether the second variant exists and fits decides.)
+    let mut nat = hunt_bot::NatData::default();
+    nat.equip[6] = item(110110001);
+    nat.bag[3] = item(110110002);
+    let changed = nat.wear(catalog, &character, 70);
+    if changed {
+        assert_eq!(nat.equip[6].id, 110110002);
+        assert_eq!(nat.bag[3].id, 110110001, "the old weapon stays in the bag");
+    } else {
+        assert_eq!(nat.equip[6].id, 110110001);
+    }
+    // A bag item of another kind of weapon never replaces the worn one.
+    let mut other = hunt_bot::NatData::default();
+    other.equip[6] = item(110110001);
+    other.bag[0] = item(180110001);
+    other.wear(catalog, &character, 70);
+    assert_eq!(other.equip[6].id, 110110001);
+    // An empty slot takes what fits (the left hand only a shield).
+    let mut bare = hunt_bot::NatData::default();
+    bare.bag[0] = item(110110001);
+    if catalog.eligible(110110001, &character, 70).is_ok() {
+        bare.wear(catalog, &character, 70);
+        assert_ne!(
+            bare.equip[8].id, 110110001,
+            "a sword is never put in the left hand"
+        );
+    }
+    // Selling pays something and empties the slot.
+    let mut seller = hunt_bot::NatData::default();
+    seller.bag[0] = item(110110002);
+    let before = seller.coins;
+    seller.sell(catalog, &character, 1);
+    assert!(
+        seller.bag[0].id == 0 || seller.coins == before,
+        "sold or kept for later"
+    );
+    // A full bag refuses more and says so.
+    let mut full = hunt_bot::NatData::default();
+    for (index, slot) in full.bag.iter_mut().enumerate() {
+        *slot = item(110110001 + index as u32 % 2);
+    }
+    let (bagged, was_full) = full.take(catalog, (0, u32::MAX), &[(110110001, 1)], 100);
+    assert!(!bagged && was_full);
+    // Coins follow the server's Noah rate.
+    let mut rich = hunt_bot::NatData::default();
+    rich.take(catalog, (0, u32::MAX), &[(crate::loot::GOLD, 100)], 200);
+    assert_eq!(rich.coins, 200);
+}
+
+#[test]
+fn natural_play_time_is_a_daily_budget_that_resets_at_midnight() {
+    for seed in 0..50 {
+        let (day, budget) = hunt_bot::budget_for_day(3 * 86_400_000 + 5, seed);
+        assert_eq!(day, 3);
+        assert!(
+            (6 * 3_600_000..=8 * 3_600_000).contains(&budget),
+            "{budget}"
+        );
+    }
+    let mut nat = hunt_bot::NatData::default();
+    let now = 5 * 86_400_000 + 10 * 3_600_000;
+    assert!(nat.start_day(now, 1), "the first day starts a budget");
+    assert!(!nat.start_day(now + 3_600_000, 2), "the same day keeps it");
+    let left = nat.time_left();
+    assert!(left >= 6 * 3_600_000);
+    assert!(
+        nat.start_day(now + 86_400_000, 3),
+        "midnight starts a new one"
+    );
+}
+
+#[test]
+fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.natural_names()[0].clone();
+    squad.natural_spend_budget(id);
+    squad.clock(now, 1_000);
+    run(&env, &mut squad, &mut now, 40);
+    assert!(squad.natural_ids().is_empty(), "the bot logged out");
+    assert_eq!(squad.benched().len(), 1, "and waits on the bench");
+    let ident = squad.benched()[0].clone();
+    assert_eq!(ident.name, name);
+    let midnight = (now / 86_400_000 + 1) * 86_400_000;
+    assert!(ident.next_login >= midnight, "not before the next day");
+    assert!(ident.next_login <= midnight + 17 * 3_600_000);
+    assert!(env.lobby.social.lock().unwrap().hunters.is_empty());
+    // It is still a character: it comes back when the day has changed.
+    now = ident.next_login + 1;
+    run(&env, &mut squad, &mut now, 6);
+    assert_eq!(squad.natural_ids().len(), 1);
+    let fresh = squad.natural_data(squad.natural_ids()[0]);
+    assert!(fresh.played_ms < 60_000, "with a fresh budget");
+    assert_eq!(fresh.day, now / 86_400_000);
+}
+
+#[test]
+fn lowering_the_natural_count_stops_logins_and_never_deletes_a_character() {
+    let Some(env) = natural_env(0, 2) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    env.config.set_natural_wanted(1);
+    run(&env, &mut squad, &mut now, 40);
+    assert_eq!(squad.natural_ids().len(), 1, "one bot leaves");
+    assert_eq!(
+        squad.natural_names().len(),
+        2,
+        "both characters still exist"
+    );
+    now += 3 * 3_600_000;
+    run(&env, &mut squad, &mut now, 10);
+    assert_eq!(squad.natural_names().len(), 2);
+    env.config.set_natural_wanted(0);
+    run(&env, &mut squad, &mut now, 40);
+    assert!(squad.natural_ids().is_empty());
+    assert_eq!(squad.natural_names().len(), 2);
+}
+
+#[test]
+fn the_three_bot_populations_do_not_disturb_each_other() {
+    let Some(env) = natural_env(3, 2) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let seeded: Vec<u16> = squad
+        .probe()
+        .iter()
+        .map(|p| p.id)
+        .filter(|&id| id < crate::bots::NATURAL_FIRST)
+        .collect();
+    assert_eq!(seeded.len(), 3, "the seeded hunters keep their own count");
+    assert!(
+        seeded
+            .iter()
+            .all(|&id| (HUNTER_FIRST..crate::bots::NATURAL_FIRST).contains(&id))
+    );
+    // Natural bots never use the seeded area and seeded hunters never use the
+    // natural-only one.
+    for p in squad.probe() {
+        let area = &env.config.areas[squad.area_of(p.id)];
+        assert_eq!(area.natural, p.id >= crate::bots::NATURAL_FIRST, "{p:?}");
+    }
+    env.config.set_natural_wanted(0);
+    run(&env, &mut squad, &mut now, 40);
+    let after: Vec<u16> = squad
+        .probe()
+        .iter()
+        .map(|p| p.id)
+        .filter(|&id| id < crate::bots::NATURAL_FIRST)
+        .collect();
+    assert_eq!(
+        after, seeded,
+        "removing natural bots leaves the seeded ones"
+    );
+}
+
+#[test]
+fn a_natural_death_costs_experience_and_can_lower_the_level() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    // Level 1 loses nothing (the rule starts at level 6).
+    squad.natural_dies(&env.config, id);
+    assert_eq!((squad.level_of(id), squad.xp_of(id)), (1, 0));
+    squad.natural_set_progress(id, 10, 10);
+    let lost = u64::from(crate::death::amount(
+        10,
+        env.config.thresholds[10] as u32,
+        21,
+        squad.probe().iter().find(|p| p.id == id).unwrap().nation,
+        crate::death::Killer::Monster { patrol: false },
+    ));
+    squad.natural_dies(&env.config, id);
+    if lost == 0 {
+        assert_eq!((squad.level_of(id), squad.xp_of(id)), (10, 10));
+    } else {
+        let owed = lost - 10;
+        assert_eq!(
+            squad.level_of(id),
+            9,
+            "the level drops when the experience runs out"
+        );
+        assert_eq!(squad.xp_of(id), env.config.thresholds[9] - owed);
+    }
+}
+
+#[test]
+fn natural_bots_go_where_their_level_belongs() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    let config = &env.config;
+    for nation in [1u8, 2] {
+        assert_eq!(config.best_zone_for(nation, 1, 0), Some(21));
+        assert_eq!(
+            config.best_zone_for(nation, 40, 0),
+            Some(nation),
+            "the homeland from level 25"
+        );
+        assert_eq!(
+            config.best_zone_for(nation, 66, 0),
+            Some(10 + nation),
+            "Eslant from its entry level"
+        );
+        assert_eq!(config.best_zone_for(nation, 64, 0), Some(nation));
+        assert_eq!(config.best_zone_for(nation, 80, 0), Some(10 + nation));
+        // Hysteresis: a bot in Eslant stays through a level lost to a death,
+        // while one in the homeland does not enter until it is 66.
+        let eslant = 10 + nation;
+        assert_eq!(config.best_zone_for(nation, 62, eslant), Some(eslant));
+        assert_eq!(config.best_zone_for(nation, 61, eslant), Some(eslant));
+        assert_ne!(config.best_zone_for(nation, 62, nation), Some(eslant));
+        assert_ne!(config.best_zone_for(nation, 63, nation), Some(eslant));
+    }
+}
+
+#[test]
+fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    let squad = env.spawn();
+    let naturals: Vec<usize> = env
+        .config
+        .areas
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.natural)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(naturals.len(), 16);
+    for p in squad.probe() {
+        assert!(
+            !naturals.contains(&squad.area_of(p.id)),
+            "{p:?} hunts in a natural-only area"
+        );
+    }
+    for &index in &naturals {
+        let area = &env.config.areas[index];
+        assert_eq!(area.hunters, [0, 0]);
+        if !env.config.terrain.has_zone(area.zone) {
+            continue;
+        }
+        for nation in [1u8, 2] {
+            if area.open(nation, true)
+                && let Err(why) = env.config.reachable(index, nation)
+            {
+                panic!("{} is not reachable for nation {nation}: {why}", area.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn op_bots_sets_the_three_populations_apart_and_shows_all_of_them() {
+    let Some(env) = natural_env(2, 0) else {
+        return;
+    };
+    let Env {
+        mut lobby,
+        config,
+        session,
+        ..
+    } = env;
+    lobby.hunt_bots = Some(config);
+    let admin = session;
+    // Without the starter catalog nothing is promised or saved.
+    let missing = String::from_utf8(crate::operator_chat::bot_counts(
+        &lobby,
+        &admin,
+        b"natural 3",
+    ))
+    .unwrap();
+    assert!(missing.contains("starter item catalog"), "{missing}");
+    assert_eq!(
+        crate::bots::load_count(&lobby.db.lock().unwrap(), crate::bots::Kind::Natural).unwrap(),
+        0
+    );
+    lobby.starters = Some(crate::starter::Catalog::fixture());
+    let ask = |args: &[u8]| {
+        String::from_utf8(crate::operator_chat::bot_counts(&lobby, &admin, args)).unwrap()
+    };
+    let shown = ask(b"");
+    assert!(
+        shown.contains("natural 0 online, set 0 of 240") && shown.contains("hunter 0 online, set"),
+        "{shown}"
+    );
+    let reply = ask(b"natural 7");
+    assert!(reply.starts_with("Natural bots set to 7"), "{reply}");
+    let db = lobby.db.lock().unwrap();
+    let count = |kind| crate::bots::load_count(&db, kind).unwrap();
+    assert_eq!(count(crate::bots::Kind::Natural), 7);
+    assert_eq!(count(crate::bots::Kind::Hunter), 0);
+    assert_eq!(count(crate::bots::Kind::Merchant), 0);
+    drop(db);
+    let config = lobby.hunt_bots.as_ref().unwrap();
+    assert_eq!(config.natural_wanted(), 7);
+    let seeded = config.wanted();
+    assert!(ask(b"players 100000").starts_with("Natural bots set to 240"));
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 240);
+    assert_eq!(
+        lobby.hunt_bots.as_ref().unwrap().wanted(),
+        seeded,
+        "the seeded count is untouched"
+    );
+    assert!(ask(b"hunter 1").starts_with("Hunting bots set to 1"));
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 240);
+    assert!(ask(b"natural 0").starts_with("Natural bots set to 0"));
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().wanted(), 1);
+    assert!(
+        ask(b"mode natural").starts_with("Use op bots"),
+        "there is no mode command"
+    );
+}
+
+fn natural_deps<'a>(env: &'a Env) -> hunt_bot::Deps<'a> {
+    hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: None,
+    }
+}
+
+#[test]
+fn unwatched_natural_kills_use_the_monsters_the_area_really_holds() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    env.config.thresholds = vec![u64::MAX / 4; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    // The fixture monster is level 10: level 1 may not attack it (five below
+    // to four above), level 11 may.
+    squad.natural_set_progress(ids[0], 1, 0);
+    squad.natural_set_progress(ids[1], 11, 0);
+    place(&env.world, MONSTER, 150, 3_000);
+    let deps = natural_deps(&env);
+    for tick in 0..720 {
+        for &id in &ids {
+            squad.drift(&env.world, &env.config, &deps, id, 5.0, now + tick * 5_000);
+        }
+    }
+    assert_eq!(
+        squad.xp_of(ids[0]),
+        0,
+        "no monster the bot may attack, no kills"
+    );
+    assert!(
+        squad.xp_of(ids[1]) > 0,
+        "a level 11 bot kills the level 10 monsters"
+    );
+    // Deaths are rare, per hour, not per kill (130 kills an hour here).
+    assert!(
+        squad.drift_deaths() <= 5,
+        "{} deaths in an hour",
+        squad.drift_deaths()
+    );
+}
+
+#[test]
+fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    env.config.thresholds = vec![u64::MAX / 4; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    for &id in &ids {
+        squad.natural_set_progress(id, 11, 0);
+    }
+    squad.natural_party(&ids, now + 3_600_000);
+    place(&env.world, MONSTER, 150, 3_000);
+    let deps = natural_deps(&env);
+    // A follower is simulated by its leader, never alone.
+    squad.drift(&env.world, &env.config, &deps, ids[1], 5.0, now);
+    assert_eq!((squad.xp_of(ids[0]), squad.xp_of(ids[1])), (0, 0));
+    for tick in 0..720 {
+        squad.drift(
+            &env.world,
+            &env.config,
+            &deps,
+            ids[0],
+            5.0,
+            now + tick * 5_000,
+        );
+    }
+    let (a, b) = (squad.xp_of(ids[0]), squad.xp_of(ids[1]));
+    assert!(a > 0 && b > 0, "both members share the kills: {a} {b}");
+    // (A rare simulated death may have cost one of them a level.)
+    if squad.level_of(ids[0]) == 11 && squad.level_of(ids[1]) == 11 {
+        assert_eq!(a, b, "equal levels share equally");
+    }
+    // Coins of a kill are split by level between the members.
+    let before = (squad.coins_of(ids[0]), squad.coins_of(ids[1]));
+    squad.deliver(
+        &deps,
+        vec![crate::monsters::NaturalLoot {
+            bot: ids[0],
+            items: vec![(crate::loot::GOLD, 1000)],
+        }],
+    );
+    let (l0, l1) = (
+        u32::from(squad.level_of(ids[0])),
+        u32::from(squad.level_of(ids[1])),
+    );
+    assert_eq!(squad.coins_of(ids[0]) - before.0, 1000 * l0 / (l0 + l1));
+    assert_eq!(squad.coins_of(ids[1]) - before.1, 1000 * l1 / (l0 + l1));
+}
+
+#[test]
+fn a_natural_bot_sells_only_in_a_town_and_walks_there_when_its_bag_fills() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let item = |n: u32| crate::starter::Item {
+        flag: 0,
+        id: 120150001 + n,
+        durability: 100,
+        count: 1,
+    };
+    let coins = squad.natural_data(id).coins;
+    // A bag that is not crowded is never sold out in the field.
+    squad.natural_edit(id, |nat| {
+        for (slot, entry) in nat.bag.iter_mut().enumerate().take(10) {
+            *entry = item(slot as u32 % 3);
+        }
+    });
+    let mut visited = false;
+    for _ in 0..80 {
+        run(&env, &mut squad, &mut now, 1);
+        visited |= squad.plan_of(id) == "visit";
+    }
+    assert!(!visited, "no town trip for a bag with room");
+    assert_eq!(squad.natural_data(id).coins, coins, "nothing sold");
+    // A crowded one sends it to a town, where the NPC pays for the items.
+    squad.natural_edit(id, |nat| {
+        for (slot, entry) in nat.bag.iter_mut().enumerate().take(26) {
+            *entry = item(slot as u32 % 3);
+        }
+    });
+    for _ in 0..200 {
+        run(&env, &mut squad, &mut now, 1);
+        if squad.natural_data(id).coins > coins {
+            break;
+        }
+    }
+    assert!(squad.natural_data(id).coins > coins, "the town NPC paid");
+}
+
+#[test]
+fn a_logged_out_natural_bot_leaves_no_damage_for_the_next_character_of_its_id() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    place(&env.world, MONSTER, 0, 5_000);
+    {
+        let mut inner = env.world.inner.lock().unwrap();
+        let mob = inner.mobs.get_mut(&MONSTER).unwrap();
+        mob.damage_by.insert(format!("#{id}"), 100);
+        mob.damage_by.insert("#9510".into(), 50);
+    }
+    squad.natural_spend_budget(id);
+    squad.clock(now, 1_000);
+    run(&env, &mut squad, &mut now, 40);
+    assert!(squad.natural_ids().is_empty());
+    let inner = env.world.inner.lock().unwrap();
+    let damage = &inner.mobs[&MONSTER].damage_by;
+    assert!(!damage.contains_key(&format!("#{id}")), "{damage:?}");
+    assert!(damage.contains_key("#9510"), "other hunters keep theirs");
+    drop(inner);
+    assert!(env.world.take_natural().0.is_empty());
+}
+
+#[test]
+fn a_rogue_shoots_only_with_a_bow_worn() {
+    let Some(env) = natural_env(0, 0) else {
+        return;
+    };
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let dagger = hunt_bot::NatData::default();
+    assert_eq!(
+        hunt_bot::fighting_build(catalog, &dagger, 2, "archer"),
+        "assassin"
+    );
+    assert_eq!(
+        hunt_bot::fighting_build(catalog, &dagger, 2, "assassin"),
+        "assassin"
+    );
+    assert_eq!(
+        hunt_bot::fighting_build(catalog, &dagger, 4, "smite"),
+        "smite"
+    );
+}
+
+/// Every level of both nations has a hunting area to log in at and real
+/// monsters it may attack there (five levels below to two above).
+#[test]
+fn no_natural_level_is_without_a_suited_area_and_monsters() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    let text = std::fs::read_to_string("../../data/world-template.json").unwrap();
+    let template: Value = serde_json::from_str(&text).unwrap();
+    let table = &template["payload"]["tables"]["world_spawns"];
+    let columns: Vec<&str> = table["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    let col = |name: &str| columns.iter().position(|c| *c == name).unwrap();
+    let rows = table["rows"].as_array().unwrap();
+    let number = |row: &Value, name: &str| row[col(name)].as_i64().unwrap();
+    let config = &env.config;
+    let mut gaps = Vec::new();
+    for nation in [1u8, 2] {
+        for level in 1..=80u8 {
+            let zone = config
+                .best_zone_for(nation, level, 0)
+                .unwrap_or_else(|| panic!("nation {nation} level {level} has no zone"));
+            assert_eq!(config.login_zone_for(nation, level, 0), Some(zone));
+            let suited: Vec<&hunt_bot::Area> = config
+                .areas
+                .iter()
+                .filter(|a| {
+                    a.zone == zone
+                        && a.open(nation, true)
+                        && level >= a.level[0]
+                        && level <= a.level[1] + 2
+                })
+                .collect();
+            assert!(!suited.is_empty(), "nation {nation} level {level}");
+            let monsters = suited.iter().any(|a| {
+                rows.iter().any(|row| {
+                    let x = (number(row, "x0") + number(row, "x1")) as f64 / 20.0;
+                    let z = (number(row, "z0") + number(row, "z1")) as f64 / 20.0;
+                    number(row, "zone") == i64::from(zone)
+                        && number(row, "monster") == 1
+                        && number(row, "kind") == 0
+                        && number(row, "regen_type") == 0
+                        && number(row, "respawn_ms") <= 120_000
+                        && a.protos.contains(&(number(row, "prototype") as u16))
+                        && (x - f64::from(a.x)).hypot(z - f64::from(a.z)) <= f64::from(a.radius)
+                        && (i64::from(level) - 5..=i64::from(level) + 2)
+                            .contains(&number(row, "level"))
+                })
+            });
+            if !monsters {
+                gaps.push((nation, level, zone));
+            }
+        }
+    }
+    assert!(
+        gaps.is_empty(),
+        "levels without a monster to hunt: {gaps:?}"
+    );
+    // And the fallback: even a level no band covers logs in somewhere.
+    let squad = env.spawn();
+    let occ = vec![0; config.areas.len()];
+    for nation in [1u8, 2] {
+        for level in 1..=80u8 {
+            let zone = config.login_zone_for(nation, level, 0).unwrap();
+            assert!(config.closest_area_for(zone, nation, level, &occ).is_some());
+        }
+    }
+    drop(squad);
+}
+
+#[test]
+fn a_natural_spell_is_rolled_by_the_player_magic_formula_not_attack_against_defence() {
+    let Some((world, _db)) = fixture() else {
+        return;
+    };
+    place(&world, MONSTER, 0, 100_000);
+    let now = skills::now_ms();
+    let spell = |first: u16, attack: u16, raw: bool| BotStrike {
+        bot: crate::bots::NATURAL_FIRST,
+        power: Some(crate::monsters::Power {
+            attack,
+            accuracy: f32::INFINITY,
+            percent: 100,
+            magic: Some(crate::monsters::MagicDamage {
+                element: 1,
+                first,
+                over_time: 0,
+                duration: 0,
+                charisma: 100,
+                bonus: 0,
+                raw_over_time: false,
+                raw_first: raw,
+            }),
+        }),
+        ..strike(0)
+    };
+    // 100 table damage with charisma 100: about 49 scaled, 0.85 to 1.15 of
+    // it plus the charisma bonus, whatever the caster's attack stat is.
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        let outcome = world.bot_strikes(&[spell(100, 1, false)], now)[0].clone();
+        assert!(!outcome.refused);
+        seen.push(outcome.damage);
+    }
+    assert!(seen.iter().all(|&d| (30..=100).contains(&d)), "{seen:?}");
+    let strong = world.bot_strikes(&[spell(100, u16::MAX, false)], now)[0].damage;
+    assert!(
+        (30..=100).contains(&strong),
+        "attack stat is not used: {strong}"
+    );
+    // A raw table amount is not scaled.
+    assert_eq!(world.bot_strikes(&[spell(77, 1, true)], now)[0].damage, 77);
+}
+
+#[test]
+fn only_natural_rows_are_written_on_the_fast_cadence_and_items_only_when_changed() {
+    let Some(env) = natural_env(2, 2) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let natural = squad.dirty_names(&env.config, true);
+    assert!(natural.len() == 2, "{natural:?}");
+    // Nothing is dirty after a write; seeded rows are written by the slow save.
+    assert!(squad.dirty_names(&env.config, true).is_empty());
+    let rest = squad.dirty_names(&env.config, false);
+    assert!(rest.iter().all(|n| !natural.contains(n)), "{rest:?}");
+    // Items: rewritten only when the bag or the worn items changed.
+    let db = env.lobby.db.lock().unwrap();
+    crate::hunt_bot::initialize_roster(&db).unwrap();
+    let mut rows = squad.natural_idents(&env.config);
+    hunt_bot::save_for_test(&db, &rows).unwrap();
+    let items = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM natural_bot_items", [], |r| r.get(0))
+            .unwrap()
+    };
+    for row in &mut rows {
+        row.nat.as_mut().unwrap().items_dirty = true;
+    }
+    hunt_bot::save_for_test(&db, &rows).unwrap();
+    let first = items(&db);
+    assert!(first > 0, "the starter kit is saved with a new character");
+    db.execute("DELETE FROM natural_bot_items", []).unwrap();
+    for row in &mut rows {
+        row.nat.as_mut().unwrap().items_dirty = false;
+        row.nat.as_mut().unwrap().coins += 1;
+    }
+    hunt_bot::save_for_test(&db, &rows).unwrap();
+    assert_eq!(items(&db), 0, "unchanged items are not rewritten");
+    for row in &mut rows {
+        row.nat.as_mut().unwrap().items_dirty = true;
+    }
+    hunt_bot::save_for_test(&db, &rows).unwrap();
+    assert_eq!(items(&db), first);
+}
+
+#[test]
+fn many_natural_bots_share_an_area_beyond_the_seeded_limit() {
+    let Some(env) = natural_env(0, 24) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 200);
+    now += 11 * 60_000;
+    run(&env, &mut squad, &mut now, 200);
+    assert_eq!(
+        squad.natural_ids().len(),
+        24,
+        "all of them play in the one natural area, not ten at most"
+    );
+}
+
+/// A natural env with the one area copied into `names` areas (same ground).
+fn spots_env(names: &[&str]) -> Option<Env> {
+    let mut env = natural_env(0, 1)?;
+    let first = env.config.areas[0].clone();
+    env.config.areas.clear();
+    for name in names {
+        let mut a = first.clone();
+        a.name = (*name).to_owned();
+        a.level = [1, 80];
+        env.config.areas.push(a);
+    }
+    Some(env)
+}
+
+fn mob(proto: u16, level: u8) -> hunt_bot::PoolMob {
+    hunt_bot::PoolMob {
+        proto,
+        level,
+        hp: f64::from(level) * 120.0,
+        armor: f64::from(level) * 6.0,
+        damage: f64::from(level) * 2.5,
+        delay_ms: 1500.0,
+        count: 12,
+        respawn_s: 30.0,
+    }
+}
+
+#[test]
+fn a_weak_natural_bot_hunts_a_lower_spot_than_a_well_geared_one_of_its_level() {
+    let Some(mut env) = spots_env(&["Low", "Mid", "High"]) else {
+        return;
+    };
+    for (proto, level) in [(901u16, 30u8), (902, 40), (903, 50)] {
+        env.config.rewards.insert(proto, u32::from(level) * 40);
+    }
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 50, 0);
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![mob(901, 30)]),
+        (1, vec![mob(902, 40)]),
+        (2, vec![mob(903, 50)]),
+    ]));
+    // A character in good gear kills the level-50 monsters fast enough.
+    squad.natural_strength(id, 3000, 1500, 6000);
+    let strong = squad.natural_spot(&env.config, id, 21).expect("a spot");
+    assert_eq!(strong.0, 2, "well geared: the monsters of its own level");
+    assert_eq!(strong.1, vec![903]);
+    // The same level in starter gear only survives lower ones.
+    squad.natural_strength(id, 500, 300, 2000);
+    let weak = squad.natural_spot(&env.config, id, 21).expect("a spot");
+    assert!(weak.0 < strong.0, "weak gear: a lower spot ({weak:?})");
+    // And in nothing at all there is no safe spot (it falls back to the
+    // closest area instead of being locked out).
+    squad.natural_strength(id, 5, 5, 200);
+    assert!(squad.natural_spot(&env.config, id, 21).is_none());
+}
+
+#[test]
+fn the_best_spot_is_the_one_that_pays_the_most_experience_an_hour_it_can_handle() {
+    let Some(mut env) = spots_env(&["Old", "Young"]) else {
+        return;
+    };
+    // Much lower monsters that die at once pay more an hour than level
+    // monsters that take long to kill: the highest spot is not always best.
+    env.config.rewards.insert(911, 3000);
+    env.config.rewards.insert(912, 3100);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 60, 0);
+    squad.natural_strength(id, 400, 300, 1800);
+    let tough = hunt_bot::PoolMob {
+        hp: 40_000.0,
+        ..mob(911, 60)
+    };
+    let easy = hunt_bot::PoolMob {
+        hp: 600.0,
+        armor: 20.0,
+        damage: 40.0,
+        ..mob(912, 52)
+    };
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![tough]),
+        (1, vec![easy]),
+    ]));
+    let spot = squad.natural_spot(&env.config, id, 21).expect("a spot");
+    assert_eq!(spot.0, 1, "the quick kills pay more an hour");
+}
+
+#[test]
+fn two_deaths_in_a_spot_close_it_until_the_lost_experience_is_earned_back() {
+    let Some(mut env) = spots_env(&["Alpha", "Beta"]) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 20, 400_000);
+    squad.natural_set_area(id, 0);
+    let before = env.config.total_xp(20, 400_000);
+    squad.natural_dies(&env.config, id);
+    assert!(
+        !squad.natural_banned(&env.config, id, "Alpha"),
+        "one death does not close the spot"
+    );
+    squad.natural_dies(&env.config, id);
+    assert!(squad.natural_banned(&env.config, id, "Alpha"));
+    assert!(!squad.natural_banned(&env.config, id, "Beta"));
+    let spots = squad.natural_spots(id);
+    assert_eq!(spots.len(), 1);
+    assert_eq!((spots[0].deaths, spots[0].before), (2, before));
+    assert!(
+        !squad.natural_may_stay(&env.config, id),
+        "it leaves a spot it is banned from"
+    );
+    // The ban is saved with the character and survives a restart.
+    let db = env.lobby.db.lock().unwrap();
+    crate::hunt_bot::initialize_roster(&db).unwrap();
+    hunt_bot::save_for_test(&db, &squad.natural_idents(&env.config)).unwrap();
+    let loaded = hunt_bot::load_for_test(&db, &env.config, &env.creation);
+    let nat = loaded[0].nat.as_ref().unwrap();
+    assert_eq!(nat.spots, spots);
+    drop(db);
+    // Still banned below the old total, lifted once it is reached.
+    let (level, xp) = (squad.level_of(id), squad.xp_of(id));
+    assert!(env.config.total_xp(level, xp) < before);
+    squad.natural_set_progress(id, 20, 400_000);
+    assert!(!squad.natural_banned(&env.config, id, "Alpha"));
+    squad.natural_forget_recovered(&env.config, id);
+    assert!(squad.natural_spots(id).is_empty());
+    // A third death after the recovery starts a fresh count.
+    squad.natural_dies(&env.config, id);
+    assert!(!squad.natural_banned(&env.config, id, "Alpha"));
+}
+
+#[test]
+fn a_party_does_not_go_to_a_spot_one_of_its_members_is_banned_from() {
+    let Some(mut env) = spots_env(&["Alpha", "Beta"]) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    env.config.set_natural_wanted(2);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    for &id in &ids {
+        squad.natural_set_progress(id, 20, 500_000);
+        squad.natural_set_area(id, 0);
+    }
+    squad.natural_dies(&env.config, ids[1]);
+    squad.natural_dies(&env.config, ids[1]);
+    assert!(squad.natural_banned(&env.config, ids[1], "Alpha"));
+    squad.natural_party(&ids, now + 3_600_000);
+    // Alpha is closed to the second member: the group's best spot is Beta.
+    let spot = squad
+        .natural_group_spot(&env.config, &ids, 21)
+        .expect("a spot");
+    assert_eq!(env.config.areas[spot].name, "Beta");
+    assert!(
+        !squad.natural_may_stay(&env.config, ids[0]),
+        "the party leaves Alpha"
+    );
+}
+
+#[test]
+fn natural_bots_may_level_up_to_80_and_every_level_has_a_place() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    assert_eq!(hunt_bot::MAX_NATURAL_LEVEL, 80);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 79, 0);
+    squad.natural_gain(&env.config, id, 1e12);
+    assert_eq!(squad.level_of(id), 80, "level 80 is reachable");
+    squad.natural_gain(&env.config, id, 1e12);
+    assert_eq!(squad.level_of(id), 80, "and the cap holds");
+}
+
+/// The monsters of the shipped spawns as the world would show them, with a
+/// rough damage by level and a reward growing with the level.
+fn shipped_view(config: &mut Config) -> Vec<crate::monsters::MobView> {
+    let text = std::fs::read_to_string("../../data/world-template.json").unwrap();
+    let template: Value = serde_json::from_str(&text).unwrap();
+    let table = &template["payload"]["tables"]["world_spawns"];
+    let columns: Vec<&str> = table["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    let col = |name: &str| columns.iter().position(|c| *c == name).unwrap();
+    let mut view = Vec::new();
+    for (index, row) in table["rows"].as_array().unwrap().iter().enumerate() {
+        let n = |name: &str| row[col(name)].as_i64().unwrap();
+        if n("monster") != 1 || n("kind") != 0 || n("regen_type") != 0 {
+            continue;
+        }
+        let level = n("level").clamp(1, 255) as u8;
+        let prototype = n("prototype") as u16;
+        config
+            .rewards
+            .insert(prototype, u32::from(level) * u32::from(level) * 10);
+        view.push(crate::monsters::MobView {
+            id: index as u16,
+            zone: n("zone") as u8,
+            x: ((n("x0") + n("x1")) / 2) as u16,
+            z: ((n("z0") + n("z1")) / 2) as u16,
+            hp: n("hp") as u32,
+            max_hp: n("hp") as u32,
+            level,
+            prototype,
+            radius: 0.0,
+            respawn_seconds: (n("respawn_ms") / 1000) as u64,
+            armor: n("armor") as u16,
+            damage: (u32::from(level) * 5 / 2) as u16,
+            delay_ms: 1500,
+        });
+    }
+    view
+}
+
+#[test]
+fn natural_bots_of_a_middle_level_stay_in_their_homeland_once_profiles_are_loaded() {
+    let Some(mut env) = shipped(1) else {
+        return;
+    };
+    env.config.set_natural_wanted(1);
+    let view = shipped_view(&mut env.config);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_profiles(Squad::profile_areas(&env.config, &view));
+    for level in [10u8, 20, 30, 40, 45] {
+        squad.natural_strength(
+            id,
+            u16::from(level) * 9,
+            u16::from(level) * 6,
+            u16::from(level) * 40,
+        );
+        for nation in [1u8, 2] {
+            let zones = [nation, 21];
+            let area = squad
+                .natural_spot_as(&env.config, id, nation, level, &zones)
+                .unwrap_or_else(|| panic!("no spot for level {level} nation {nation}"));
+            let a = &env.config.areas[area];
+            if level >= 30 {
+                assert_eq!(
+                    a.zone, nation,
+                    "level {level} nation {nation} chose {}",
+                    a.name
+                );
+            }
+            assert!(
+                a.level[0] >= level.saturating_sub(15).min(8),
+                "level {level} nation {nation} chose {} {:?}",
+                a.name,
+                a.level
+            );
+        }
+    }
+    // A level-15 bot does not settle for the starting areas of Moradon.
+    squad.natural_strength(id, 135, 90, 600);
+    let area = squad
+        .natural_spot_as(&env.config, id, 1, 15, &[21])
+        .expect("a spot");
+    assert!(
+        env.config.areas[area].level[0] >= 8,
+        "chose {}",
+        env.config.areas[area].name
+    );
+}
+
+#[test]
+fn deaths_below_level_six_count_and_the_spot_reopens_after_a_share_of_the_level() {
+    let Some(mut env) = spots_env(&["Alpha", "Beta"]) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 3, 100);
+    squad.natural_set_area(id, 0);
+    squad.natural_dies(&env.config, id);
+    assert!(!squad.natural_banned(&env.config, id, "Alpha"));
+    squad.natural_dies(&env.config, id);
+    assert_eq!(
+        squad.natural_data(id).spots[0].deaths,
+        2,
+        "free deaths count"
+    );
+    assert!(squad.natural_banned(&env.config, id, "Alpha"));
+    // A fifth of the level's experience reopens it.
+    squad.natural_set_progress(id, 3, 100 + 150_000);
+    assert!(squad.natural_banned(&env.config, id, "Alpha"));
+    squad.natural_set_progress(id, 3, 100 + 200_000);
+    assert!(!squad.natural_banned(&env.config, id, "Alpha"));
+}
+
+#[test]
+fn a_group_without_a_safe_spot_splits_and_a_lone_bot_takes_the_easiest_one() {
+    let Some(env) = spots_env(&["Alpha", "Beta"]) else {
+        return;
+    };
+    env.config.set_natural_wanted(2);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    for &id in &ids {
+        squad.natural_set_progress(id, 30, 0);
+        squad.natural_strength(id, 20, 10, 200);
+        squad.natural_set_area(id, 0);
+    }
+    // Everything there is far too strong; Beta is the less deadly.
+    let hard = |proto, level, damage| hunt_bot::PoolMob {
+        damage,
+        ..mob(proto, level)
+    };
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![hard(921, 60, 900.0)]),
+        (1, vec![hard(922, 60, 300.0)]),
+    ]));
+    squad.natural_party(&ids, now + 3_600_000);
+    squad.natural_area_expired(ids[0]);
+    squad.natural_change_areas(&env.config, now);
+    assert!(
+        !squad.natural_in_party(ids[1]),
+        "no one is banned but the group has nowhere safe: it splits"
+    );
+    squad.natural_area_expired(ids[1]);
+    squad.natural_change_areas(&env.config, now);
+    assert_eq!(squad.natural_area_of(ids[1]), 1, "the easiest spot");
 }

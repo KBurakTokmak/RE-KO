@@ -1,0 +1,37 @@
+CREATE TABLE IF NOT EXISTS natural_bots (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    nation INTEGER NOT NULL CHECK(nation IN (1,2)),
+    race INTEGER NOT NULL,
+    class INTEGER NOT NULL,
+    job INTEGER NOT NULL CHECK(job BETWEEN 1 AND 4),
+    spec TEXT NOT NULL DEFAULT '',
+    face INTEGER NOT NULL,
+    hair INTEGER NOT NULL,
+    level INTEGER NOT NULL CHECK(level BETWEEN 1 AND 80),
+    xp INTEGER NOT NULL DEFAULT 0,
+    coins INTEGER NOT NULL DEFAULT 0 CHECK(coins >= 0),
+    seed INTEGER NOT NULL DEFAULT 0,
+    zone INTEGER NOT NULL,
+    area TEXT NOT NULL DEFAULT '',
+    x REAL NOT NULL,
+    z REAL NOT NULL,
+    online INTEGER NOT NULL DEFAULT 0,
+    next_login INTEGER NOT NULL DEFAULT 0,
+    session_end INTEGER NOT NULL DEFAULT 0,
+    born INTEGER NOT NULL DEFAULT 0,
+    play_day INTEGER NOT NULL DEFAULT 0,
+    play_budget_ms INTEGER NOT NULL DEFAULT 0,
+    played_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    spots TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS natural_bot_items (
+    name TEXT NOT NULL COLLATE NOCASE,
+    place TEXT NOT NULL CHECK(place IN ('bag','equip')),
+    slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 27),
+    item_id INTEGER NOT NULL,
+    durability INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    flag INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(name, place, slot)
+)

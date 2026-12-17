@@ -11,7 +11,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("hunt_bots.sql"))
 }
 
-fn valid_spec(job: u8, spec: &str) -> bool {
+pub(super) fn valid_spec(job: u8, spec: &str) -> bool {
     match job {
         1 => spec.is_empty(),
         2 => matches!(spec, "archer" | "assassin"),
@@ -58,6 +58,7 @@ pub(super) fn load_roster(
                 born: u64::try_from(r.get::<_, i64>(17)?).unwrap_or(0),
                 resume: r.get::<_, i64>(14)? != 0,
                 dirty: false,
+                nat: None,
             },
         ))
     });
@@ -120,6 +121,12 @@ pub(super) fn save_roster(
 ) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     let stamp = i64::try_from(skills::now_ms() / 1000).unwrap_or(0);
+    let natural: Vec<&Identity> = rows
+        .iter()
+        .map(|(i, _)| i)
+        .filter(|i| i.nat.is_some())
+        .collect();
+    super::natural::save(&tx, &natural, stamp)?;
     {
         let mut upsert = tx.prepare(
             "INSERT INTO hunt_bots(name,nation,race,class,job,spec,face,hair,level,xp,seed,zone,
@@ -129,7 +136,7 @@ pub(super) fn save_roster(
                 hair=?8,level=?9,xp=?10,seed=?11,zone=?12,area=?13,x=?14,z=?15,online=?16,
                 next_login=?17,session_end=?18,born=?19,updated_at=?20",
         )?;
-        for (i, online) in rows {
+        for (i, online) in rows.iter().filter(|(i, _)| i.nat.is_none()) {
             upsert.execute(rusqlite::params![
                 i.name,
                 i.nation,
@@ -215,6 +222,10 @@ pub(crate) struct Deps<'a> {
     pub creation: &'a CreationRules,
     /// The server's experience rate in percent (100 is 1x).
     pub exp_percent: u32,
+    /// The server's Noah rate in percent (100 is 1x).
+    pub coin_percent: u32,
+    /// The starter kits (new natural bots start with one).
+    pub starters: Option<&'a crate::starter::Catalog>,
 }
 
 /// Counters of what happened (reports and tests).
@@ -236,6 +247,8 @@ pub(crate) struct Counters {
     pub mp_potions: usize,
     pub loot_walks: usize,
     pub stall_recoveries: usize,
+    /// Simulated deaths of natural bots nobody watched.
+    pub drift_deaths: usize,
 }
 
 /// Zones closed to ordinary play right now.
@@ -276,7 +289,7 @@ impl Config {
     ) -> Option<(usize, usize, f32)> {
         let mut best: Option<(usize, usize, f32)> = None;
         for (i, area) in self.areas.iter().enumerate() {
-            if area.zone != zone || area.hunters[usize::from(nation) - 1] == 0 {
+            if area.zone != zone || !area.open(nation, true) {
                 continue;
             }
             for (k, &(x, z, _)) in self.route_to_area(i, nation).iter().enumerate() {
@@ -294,7 +307,7 @@ impl Config {
         self.areas
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.zone == zone && a.hunters[usize::from(nation) - 1] > 0)
+            .filter(|(_, a)| a.zone == zone && a.open(nation, true))
             .map(|(i, a)| (i, (a.x - at.0).hypot(a.z - at.1)))
             .filter(|&(i, d)| d <= self.areas[i].radius + 15.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -405,7 +418,7 @@ impl Config {
     }
 
     /// Whether the area suits a hunter of this level.
-    fn suits(&self, area: &Area, level: u8) -> bool {
+    pub(super) fn suits(&self, area: &Area, level: u8) -> bool {
         level.saturating_add(2) >= area.level[0]
             && level <= area.level[1].saturating_add(self.settings.outgrown_above)
     }
@@ -421,7 +434,7 @@ impl Config {
 
 impl Brain {
     /// Adds experience; returns whether the level changed.
-    fn gain(&mut self, config: &Config, amount: f64) -> bool {
+    pub(super) fn gain(&mut self, config: &Config, amount: f64) -> bool {
         if !config.levelling() || amount <= 0.0 {
             return false;
         }
@@ -430,7 +443,11 @@ impl Brain {
         self.xp_frac -= whole;
         self.xp = self.xp.saturating_add(whole as u64);
         self.row_dirty = true;
-        let max = config.settings.max_level;
+        let max = if self.nat.is_some() {
+            super::natural::MAX_LEVEL
+        } else {
+            config.settings.max_level
+        };
         let mut changed = false;
         loop {
             let need = config
@@ -484,7 +501,19 @@ pub(super) fn relevel(
     session.progress.level = level;
     let before: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
     let key = gear_key(config, brain.job, &brain.spec, level);
-    if key != brain.gear {
+    if brain.nat.is_some() {
+        // A natural bot keeps what it owns; a new level may open an item it carries.
+        if let Some(nat) = brain.nat.as_mut() {
+            nat.equip_better(
+                deps.catalog,
+                &session.character,
+                level,
+                brain.job == 2 && brain.spec == "archer",
+            );
+            session.equipment = nat.equip;
+            session.inventory = nat.bag;
+        }
+    } else if key != brain.gear {
         let mut dressed = session.clone();
         match dress_seeded(
             config,
@@ -514,6 +543,7 @@ pub(super) fn relevel(
         .map_or(0, |&t| t as u32);
     session.rewards.experience = brain.xp.min(u64::from(u32::MAX)) as u32;
     brain.stats = stats;
+    brain.charisma = u16::from(session.character.stats[4]);
     let pursuit = brain.supplies.pursuit;
     let progress = brain.supplies.progress;
     brain.supplies = support::Supplies::new(session.skills.max_mana);
@@ -521,17 +551,30 @@ pub(super) fn relevel(
     brain.supplies.progress = progress;
     brain.max_hp = session.skills.max_hp;
     brain.hp = brain.max_hp;
+    if matches!(brain.state, State::Dead { .. }) {
+        // A natural bot that lost a level to its death stays dead.
+        brain.hp = 0;
+        session.skills.hp = 0;
+    }
     brain.dirty = true;
     brain.row_dirty = true;
+    let fighting = match brain.nat.as_deref() {
+        Some(nat) => natural::effective_spec(deps.catalog, nat, brain.job, &brain.spec),
+        None => brain.spec.clone(),
+    };
+    brain.role = role_of(brain.job, &fighting);
     let (skills, heals) = carry_skills(
         config,
         brain.job,
-        &brain.spec,
+        &fighting,
         level,
         brain.nation,
         &mut brain.rng,
     );
     brain.skills = skills;
+    if brain.nat.is_some() {
+        natural::direct_damage_only(&mut brain.skills);
+    }
     brain.heals = heals;
     brain.cast = None;
     brain.heal = None;
@@ -596,6 +639,7 @@ impl Brain {
             born: self.born,
             resume: true,
             dirty: false,
+            nat: self.nat.clone(),
         }
     }
 
@@ -770,12 +814,24 @@ impl Brain {
         match self.plan {
             Plan::Hunt => {}
             Plan::Visit(None) => {
+                self.sell_requested |= self.nat.is_some();
+                self.refit |= self.nat.is_some();
                 let [lo, hi] = config.settings.town_minutes;
                 let until = now + self.rng.range(lo, hi) * 60_000;
                 self.plan = Plan::Visit(Some(until));
             }
             Plan::Visit(Some(_)) | Plan::Shelter => {}
-            Plan::Logout => self.done = Some(Done::Logout),
+            Plan::Logout => {
+                if self.nat.is_some() && !self.sold_at_exit {
+                    // A natural bot sells in town first (this tick's refit),
+                    // then logs out the next time it checks.
+                    self.sold_at_exit = true;
+                    self.sell_requested = true;
+                    self.refit = true;
+                } else {
+                    self.done = Some(Done::Logout);
+                }
+            }
             Plan::Transfer => self.done = Some(Done::Transfer),
         }
         self.pause(config, now, false);
@@ -788,8 +844,15 @@ impl Brain {
             Plan::Hunt => false,
             Plan::Visit(Some(until)) => {
                 if now >= until {
-                    self.plan = Plan::Hunt;
                     self.row_dirty = true;
+                    if let Some(next) = self.after.take() {
+                        // A natural bot's trip to Moradon is over: back through the gate.
+                        self.plan = Plan::Transfer;
+                        self.transfer_to = next;
+                        self.pause(config, now, false);
+                        return true;
+                    }
+                    self.plan = Plan::Hunt;
                     return false;
                 }
                 self.pause(config, now, false);
@@ -964,10 +1027,17 @@ impl Squad {
         self.parties.len()
     }
 
-    fn occupancy(&self, config: &Config) -> Vec<usize> {
+    /// Hunters standing in each area: the seeded ones (the natural bots are
+    /// counted apart, by `occupancy_of`, against their own limit).
+    pub(super) fn occupancy(&self, config: &Config) -> Vec<usize> {
+        self.occupancy_of(config, false)
+    }
+
+    pub(super) fn occupancy_of(&self, config: &Config, natural: bool) -> Vec<usize> {
         let mut occ = vec![0; config.areas.len()];
         for b in &self.brains {
-            if !matches!(b.state, State::Away)
+            if b.natural() == natural
+                && !matches!(b.state, State::Away)
                 && matches!(b.plan, Plan::Hunt | Plan::Visit(_) | Plan::Shelter)
             {
                 occ[b.area] += 1;
@@ -978,7 +1048,7 @@ impl Squad {
 
     /// A different area of the zone that suits every level, has room and a way.
     #[allow(clippy::too_many_arguments)]
-    fn pick_area(
+    pub(super) fn pick_area(
         &mut self,
         config: &Config,
         zone: u8,
@@ -987,15 +1057,16 @@ impl Squad {
         size: usize,
         exclude: Option<usize>,
         occ: &[usize],
+        natural: bool,
     ) -> Option<usize> {
         let mut options: Vec<(usize, u64)> = Vec::new();
         for (i, area) in config.areas.iter().enumerate() {
             if area.zone != zone
                 || Some(i) == exclude
-                || area.hunters[usize::from(nation) - 1] == 0
+                || !area.open(nation, natural)
                 || !config.suits(area, levels.0)
                 || !config.suits(area, levels.1)
-                || occ[i] + size > config.settings.max_per_area
+                || occ[i] + size > config.area_cap(natural)
             {
                 continue;
             }
@@ -1018,7 +1089,7 @@ impl Squad {
         })
     }
 
-    fn leave_party(&mut self, slot: usize, now: u64, cooldown: bool) {
+    pub(super) fn leave_party(&mut self, slot: usize, now: u64, cooldown: bool) {
         let Some(id) = self.brains[slot].party.take() else {
             return;
         };
@@ -1034,7 +1105,7 @@ impl Squad {
         }
     }
 
-    fn set_plan(&mut self, slot: usize, plan: Plan, now: u64) {
+    pub(super) fn set_plan(&mut self, slot: usize, plan: Plan, now: u64) {
         let brain = &mut self.brains[slot];
         brain.plan = plan;
         brain.done = None;
@@ -1042,12 +1113,12 @@ impl Squad {
         brain.row_dirty = true;
     }
 
-    fn slot(id: u16) -> usize {
+    pub(super) fn slot(id: u16) -> usize {
         usize::from(id - HUNTER_FIRST)
     }
 
     /// Starts a logout: walk to town, vanish there.
-    fn start_logout(&mut self, slot: usize, retire: bool, now: u64) {
+    pub(super) fn start_logout(&mut self, slot: usize, retire: bool, now: u64) {
         self.leave_party(slot, now, false);
         self.brains[slot].retire = retire;
         self.set_plan(slot, Plan::Logout, now);
@@ -1107,6 +1178,10 @@ impl Squad {
             if plan != Plan::Hunt {
                 continue;
             }
+            if self.brains[slot].natural() {
+                self.decide_natural(config, slot, now);
+                continue;
+            }
             let b = &self.brains[slot];
             let (level, born, session_end) = (b.level, b.born, b.session_end);
             if level >= s.max_level
@@ -1124,17 +1199,23 @@ impl Squad {
                 self.start_logout(slot, false, now);
             }
         }
+        self.natural_clock(now, self.dt_ms);
         self.keep_parties(now);
         self.change_areas(config, now);
         if now >= self.next_manage {
             self.next_manage = now + 5_000;
             self.balance(config, deps, now, &mut added);
+            self.balance_natural(config, deps, now, &mut added);
             self.form_parties(config, now);
         }
         (added, removed)
     }
 
     fn finish_logout(&mut self, config: &Config, slot: usize, now: u64) {
+        if self.brains[slot].natural() {
+            self.finish_natural_logout(config, slot, now);
+            return;
+        }
         let s = &config.settings;
         let brain = &self.brains[slot];
         let mut ident = brain.identity(config);
@@ -1188,9 +1269,18 @@ impl Squad {
     /// start of its homeland.
     fn finish_transfer(&mut self, config: &Config, slot: usize, now: u64) {
         let (nation, level) = (self.brains[slot].nation, self.brains[slot].level);
+        if self.brains[slot].natural() {
+            let zone = match std::mem::take(&mut self.brains[slot].transfer_to) {
+                0 => nation,
+                zone => zone,
+            };
+            self.natural_arrival(config, slot, zone, now);
+            return;
+        }
         let zone = nation;
         let occ = self.occupancy(config);
-        let Some(area) = self.pick_area(config, zone, nation, (level, level), 1, None, &occ) else {
+        let Some(area) = self.pick_area(config, zone, nation, (level, level), 1, None, &occ, false)
+        else {
             self.start_logout(slot, true, now);
             return;
         };
@@ -1272,16 +1362,37 @@ impl Squad {
         }
     }
 
+    /// Whether a hunter (a natural bot: with its party) may stay where it is:
+    /// no member is banned from the spot, and it still suits the level where
+    /// the world shows no monsters yet.
+    pub(super) fn stay_ok(&self, config: &Config, slot: usize) -> bool {
+        let b = &self.brains[slot];
+        let area = &config.areas[b.area];
+        if !b.natural() {
+            return config.suits(area, b.level);
+        }
+        !self
+            .party_slots(slot)
+            .iter()
+            .any(|&m| self.brains[m].banned_from(config, &area.name))
+            && if self.profiles.is_empty() {
+                config.suits(area, b.level)
+            } else {
+                b.fallback_area || self.profiles.contains_key(&b.area)
+            }
+    }
+
     /// Every 15 to 60 minutes a hunter (or a whole party, by its leader) looks
     /// for another area; some go through the town first.
-    fn change_areas(&mut self, config: &Config, now: u64) {
+    pub(super) fn change_areas(&mut self, config: &Config, now: u64) {
         let s = &config.settings;
         let mut occ = self.occupancy(config);
+        let mut occ_natural = self.occupancy_of(config, true);
         for slot in 0..self.brains.len() {
             let b = &self.brains[slot];
             if matches!(b.state, State::Away)
                 || b.plan != Plan::Hunt
-                || (now < b.area_until && config.suits(&config.areas[b.area], b.level))
+                || (now < b.area_until && self.stay_ok(config, slot))
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
             {
                 continue;
@@ -1299,18 +1410,74 @@ impl Squad {
             let (zone, nation, current) = (b.zone, b.nation, b.area);
             let [a, z] = s.area_minutes;
             let next_time = now + self.rng.range(a, z) * 60_000;
+            let natural = b.natural();
+            let occ = if natural { &mut occ_natural } else { &mut occ };
             for &m in &members {
                 occ[self.brains[m].area] = occ[self.brains[m].area].saturating_sub(1);
             }
-            let pick = self.pick_area(
-                config,
-                zone,
-                nation,
-                (lo, hi),
-                members.len(),
-                Some(current),
-                &occ,
-            );
+            let mut safe = None;
+            let mut pick;
+            let mut fallback = false;
+            if natural {
+                for &m in &members {
+                    self.brains[m].clear_recovered_spots(config);
+                }
+                let mut spot = self.best_spot(config, nation, &[zone], &members, occ);
+                if spot.is_none() && members.len() > 1 {
+                    // Nothing all of them may hunt: the members banned from
+                    // the leader's own best spot leave the party, or, when no
+                    // one is banned, all of them (the group is too weak for
+                    // anywhere); each then chooses alone on the next tick.
+                    let banned: Vec<usize> = self
+                        .best_spot(config, nation, &[zone], &[slot], occ)
+                        .map(|c| {
+                            members
+                                .iter()
+                                .copied()
+                                .filter(|&m| {
+                                    m != slot
+                                        && self.brains[m]
+                                            .banned_from(config, &config.areas[c.area].name)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let leaving: Vec<usize> = if banned.is_empty() {
+                        members.iter().copied().filter(|&m| m != slot).collect()
+                    } else {
+                        banned
+                    };
+                    for m in leaving {
+                        self.leave_party(m, now, true);
+                        self.brains[m].area_until = now;
+                    }
+                    for &m in &members {
+                        occ[self.brains[m].area] += 1;
+                    }
+                    continue;
+                }
+                if spot.is_none() {
+                    // Alone and nothing is safe: the easiest spot there is.
+                    spot = self.easiest_spot(config, nation, &[zone], &members, occ);
+                }
+                safe = spot.as_ref().map(|c| c.safe.clone());
+                pick = spot.map(|c| c.area);
+                if pick.is_none() {
+                    pick = config.closest_area(zone, nation, lo, occ);
+                    fallback = pick.is_some();
+                }
+            } else {
+                pick = self.pick_area(
+                    config,
+                    zone,
+                    nation,
+                    (lo, hi),
+                    members.len(),
+                    Some(current),
+                    occ,
+                    natural,
+                );
+            }
             let Some(area) = pick else {
                 for &m in &members {
                     occ[self.brains[m].area] += 1;
@@ -1319,11 +1486,16 @@ impl Squad {
                 continue;
             };
             occ[area] += members.len();
-            let visit = self.rng.range(1, 100) <= u64::from(s.town_visit_percent);
+            if let Some(safe) = &safe {
+                self.settle(&members, safe);
+            }
+            let visit =
+                area != current && self.rng.range(1, 100) <= u64::from(s.town_visit_percent);
             for &m in &members {
                 let brain = &mut self.brains[m];
                 brain.area = area;
                 brain.area_until = next_time;
+                brain.fallback_area = fallback;
                 brain.row_dirty = true;
                 if visit {
                     brain.plan = Plan::Visit(None);
@@ -1360,7 +1532,7 @@ impl Squad {
         let targets = config.targets_for(wanted);
         let mut counts: BTreeMap<(u8, u8), usize> = BTreeMap::new();
         for b in &self.brains {
-            if matches!(b.state, State::Away) || b.plan == Plan::Logout {
+            if matches!(b.state, State::Away) || b.plan == Plan::Logout || b.natural() {
                 continue;
             }
             // A hunter on its way out of Moradon belongs to its homeland.
@@ -1384,6 +1556,7 @@ impl Squad {
                     .filter(|&i| {
                         let b = &self.brains[i];
                         !matches!(b.state, State::Away | State::Dead { .. })
+                            && !b.natural()
                             && b.plan != Plan::Logout
                             && b.plan != Plan::Transfer
                             && b.zone == zone
@@ -1406,6 +1579,7 @@ impl Squad {
                     .filter(|&i| {
                         let b = &self.brains[i];
                         !matches!(b.state, State::Away | State::Dead { .. })
+                            && !b.natural()
                             && b.plan == Plan::Hunt
                             && b.zone == zone
                             && b.nation == nation
@@ -1479,6 +1653,7 @@ impl Squad {
         let slot = self
             .brains
             .iter()
+            .take(HUNTER_MAX)
             .position(|b| matches!(b.state, State::Away))?;
         let id = HUNTER_FIRST + slot as u16;
         let occ = self.occupancy(config);
@@ -1516,6 +1691,7 @@ impl Squad {
                         1,
                         None,
                         &occ,
+                        false,
                     )
                 });
             let Some(area) = area else {
@@ -1642,12 +1818,12 @@ impl Squad {
         if partied + 2 > want {
             return;
         }
-        let mut groups: BTreeMap<(u8, u8, usize), Vec<usize>> = BTreeMap::new();
+        let mut groups: BTreeMap<(u8, u8, usize, bool), Vec<usize>> = BTreeMap::new();
         for &i in &hunting {
             let b = &self.brains[i];
             if b.party.is_none() && b.party_cd <= now {
                 groups
-                    .entry((b.zone, b.nation, b.area))
+                    .entry((b.zone, b.nation, b.area, b.natural()))
                     .or_default()
                     .push(i);
             }
@@ -1806,7 +1982,7 @@ impl Squad {
         }
     }
 
-    fn add_xp(&mut self, config: &Config, slot: usize, amount: f64) {
+    pub(super) fn add_xp(&mut self, config: &Config, slot: usize, amount: f64) {
         if self.brains[slot].gain(config, amount) {
             self.counters.level_ups += 1;
         }
@@ -1815,7 +1991,8 @@ impl Squad {
     /// Gives hunters that nobody watches the experience of an estimated rate.
     pub(super) fn drift_xp(&mut self, config: &Config, deps: &Deps, slot: usize, seconds: f64) {
         let b = &self.brains[slot];
-        if b.plan != Plan::Hunt
+        if b.natural()
+            || b.plan != Plan::Hunt
             || !matches!(
                 b.state,
                 State::Idle { .. } | State::Rest | State::Fight { .. }
@@ -1829,21 +2006,43 @@ impl Squad {
     }
 
     /// Saves what changed: returns the rows and the names to delete.
-    pub(crate) fn take_dirty(&mut self, config: &Config) -> (Vec<(Identity, bool)>, Vec<String>) {
+    pub(crate) fn take_dirty(
+        &mut self,
+        config: &Config,
+        natural_only: bool,
+    ) -> (Vec<(Identity, bool)>, Vec<String>) {
         let mut rows = Vec::new();
         for b in &mut self.brains {
+            if natural_only && !b.natural() {
+                continue;
+            }
             if b.row_dirty && !matches!(b.state, State::Away) {
                 b.row_dirty = false;
                 rows.push((b.identity(config), true));
+                if let Some(nat) = b.nat.as_mut() {
+                    nat.items_dirty = false;
+                }
             }
         }
-        for ident in &mut self.bench {
+        let seeded: &mut [Identity] = if natural_only {
+            &mut []
+        } else {
+            &mut self.bench
+        };
+        for ident in seeded.iter_mut().chain(self.nat_bench.iter_mut()) {
             if ident.dirty {
                 ident.dirty = false;
                 rows.push((ident.clone(), false));
+                if let Some(nat) = ident.nat.as_mut() {
+                    nat.items_dirty = false;
+                }
             }
         }
-        let deletes = std::mem::take(&mut self.deleted);
+        let deletes = if natural_only {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.deleted)
+        };
         // A name saved and deleted in one batch stays deleted only if it is gone.
         rows.retain(|(i, _)| !deletes.contains(&i.name));
         (rows, deletes)
@@ -1859,9 +2058,20 @@ impl Squad {
                     .find(|b| b.name == ident.name && !matches!(b.state, State::Away))
                 {
                     b.row_dirty = true;
+                    if let Some(nat) = b.nat.as_mut() {
+                        nat.items_dirty = true;
+                    }
                 }
-            } else if let Some(b) = self.bench.iter_mut().find(|b| b.name == ident.name) {
+            } else if let Some(b) = self
+                .bench
+                .iter_mut()
+                .chain(self.nat_bench.iter_mut())
+                .find(|b| b.name == ident.name)
+            {
                 b.dirty = true;
+                if let Some(nat) = b.nat.as_mut() {
+                    nat.items_dirty = true;
+                }
             }
         }
         self.deleted.extend(deletes);
@@ -1998,14 +2208,14 @@ impl Squad {
 
     /// Writes the changed rows like the periodic save does (tests).
     pub(crate) fn persist(&mut self, db: &Connection, config: &Config) -> bool {
-        let (rows, deletes) = self.take_dirty(config);
+        let (rows, deletes) = self.take_dirty(config, false);
         save_roster(db, &rows, &deletes).is_ok()
     }
 
     /// Takes the dirty rows, fails the write and queues them again (tests);
     /// returns how many rows were queued.
     pub(crate) fn fail_a_save(&mut self, config: &Config) -> usize {
-        let (rows, deletes) = self.take_dirty(config);
+        let (rows, deletes) = self.take_dirty(config, false);
         let broken = Connection::open_in_memory().unwrap();
         assert!(save_roster(&broken, &rows, &deletes).is_err());
         self.requeue(&rows, deletes);

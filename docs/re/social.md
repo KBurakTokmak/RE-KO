@@ -259,7 +259,8 @@ There are 110 merchant bot stall spots: Moradon 70 (35 per nation), Luferson Cas
 (Karus) and El Morad Castle 20.
 
 Owner rule: how many bots of each kind stand is an administrator setting, 0 on
-a new save: `op bots merchant <n>` and `op bots hunter <n>`. The counts are kept
+a new save: `op bots merchant <n>`, `op bots hunter <n>` and `op bots natural <n>`
+(three independent populations; `op bots` shows all three). The counts are kept
 in the runtime table `bot_counts` (created by the server, never part of the
 world template) and survive restarts. Merchant bots appear or leave at once
 (`merchant_bot::resize`): spots fill one zone and nation after another in turn
@@ -269,8 +270,10 @@ and its name is free again. Hunters scale every zone's head count down to the
 setting (`Config::targets`, largest remainders); extra hunters walk to town and
 log out without retiring (`parked`), stay on the bench and log in again first
 when the count rises; new ones log in at most three per 5 s manage tick. Bots live in `Hub.bots`, never in `Hub.players`.
-Ids 9600 to 9999 are reserved for server-only bots (`bots.rs`: merchants
-9600 to 9709, hunting bots later from 9710; `Session::new` refuses them). The
+Ids 9400 to 9999 are reserved for server-only bots (`bots.rs`: merchants
+9400 to 9509, seeded hunters 9510 to 9759, natural bots 9760 to 9999;
+`Session::new` refuses them). Each population has its own range, count and
+names (a removed bot's name is released), so resizing one never moves another. Player ids are handed out below 9400 (200 fewer than before; at most 20 players are online and a restart resets the counter, so about 9,400 connections per run remain). The
 reserved-name set and the random generator live in `bots.rs` too, with a
 nickname generator for the hunting bots (patterns and word lists in
 `data/hunt-bots.json`, ASCII, 4 to 20 characters). Online counts, `/online`, rankings, the party
@@ -348,12 +351,137 @@ and character creation and renaming refuse it while the server runs.
   bots are off. Not verifiable without a client: the sitting pose, advert
   bubbles and icons, re-publish on restock and the face and hair models.
 
+### Natural bots
+
+A third population, `op bots natural <n>` (0 on a new save, at most 240, ids 9760
+to 9999, runtime table `bot_counts` kind `natural`). A natural bot is a server-only
+character that lives like a new player instead of wearing invented gear: it
+starts at level 1 in Moradon with only the ordinary starter kit and Noah
+(`starter::Catalog::kit`, `starter::STARTER_COINS`) and has only what it earns.
+It shares the movement, combat, party and support code of the seeded hunters
+(one `Squad`, `hunt_natural.rs`); the differences are:
+
+- Persistence: the runtime tables `natural_bots` (level, experience, Noah, look,
+  position, session and budget state) and `natural_bot_items` (bag and worn items),
+  created by migration `055-hunt-bots-natural` and by the server, never part of
+  the world template. Natural bots are not rows of the player tables (those are
+  keyed by account and slot across about thirty tables, ranking and online
+  counts); their names are reserved like the other bots' (`bots::reserve`).
+  Lowering the count never deletes a character: the newest ones stop logging in,
+  and any of them online over the count walks to town and logs out (the oldest
+  are kept). Rows are written at once when a bot logs out or levels up and every
+  15 s otherwise (the stopper ends the process without a flush, so at most about
+  15 s of progress is lost). `op bots natural` answers with an error, and saves
+  nothing, when the starter item catalog is missing. The admin tool does not list
+  them yet (the tables are readable).
+- Fairness: a natural bot swings with its real attack and hit rate and at its
+  weapon's delay (`BotStrike.power`, rolled by `World::natural_damage_roll`: hit
+  roll against the monster's evasion, `attack * 200 / (defence + 240)` with the
+  basic-hit spread, skills scale it; a spell instead rolls the player magic
+  formula from its table damage, charisma and the monster's resistance, and a
+  basic swing makes no second miss roll), and takes full monster damage against its
+  real defence and HP; the seeded hunters keep the "hits to kill" model. Credit
+  and loot are keyed by the bot id; a bot that logs out has its damage on living
+  monsters and its pending credit removed (`World::purge_natural`), and pending
+  credit is paid before logouts are processed, so a new character reusing an id
+  inherits nothing and the next kill goes to whoever is still there.
+- Experience: players' rules. A kill queues a `NaturalCredit` per natural bot
+  with damage (`World::queue_natural_credits`, read from `Mob::natural_damage()`,
+  never `damage_by` by hand); the squad converts it with
+  `quest_rewards::amounts` (damage share of the total including players and
+  seeded hunters, level penalty, party modifier and split by level for members
+  within 50 m) and the server's experience rate. Natural bots therefore count
+  like players in the shares of a monster. The king experience bonus and
+  national points are not applied. Seeded hunters keep their invented gains.
+- Loot: a natural bot whose damage beats the best player or party takes the loot
+  (`World::natural_loot`, rolled by `loot::Book::roll_for_bot` with the real
+  drop tables, no drop box) ahead of seeded hunters; coins follow the Noah rate.
+  It wears an item it may wear when it beats the worn one (armour by defence,
+  a weapon of the same kind by attack, a shield in the left hand; no two-handed
+  or sealed items) and sells what it will not need within five levels at the real
+  NPC price only in a town: on arriving through a gate, on a town visit and on the
+  walk to log out. A bag with 24 or more used slots sends a bot hunting alone to
+  the town of its zone (Moradon from Eslant) and back. Party coins are split by
+  level between the members, items go to the winner. A rogue is an archer or an
+  assassin by build; an archer fights as an archer only with a bow worn (it wears
+  a bow it loots and may use, otherwise it fights as an assassin). Tier 2: potions
+  and arrows stay virtual and free, durability and repair are not simulated, and
+  nothing is bought.
+- Death: the player rule (`death::amount`: 5 % of the level's experience, none
+  below level 6 or in exempt zones); the level can drop.
+- Abstract mode (no player in the zone): simulated kills at
+  `drift_kills_per_hour`, drawn from the monsters the area really holds (alive in
+  the world, the area's prototypes, inside its radius) that the bot may attack
+  (the bot's safe monsters, see Places), with their real reward
+  and drop table. A party is simulated once, by its leader: shared kill rate,
+  experience by the party formula for every member, one loot roll per kill with
+  coins split by level. Death is a risk per hour (0.03 plus 0.8 times the share
+  of its health a kill costs a member, at most 0.7 an hour; without a read world
+  0.1 plus 0.12 per level the monsters stand above it), each costing the player
+  death experience, so a bot grinding alone keeps progressing.
+- Play budget: each bot plays 6 to 8 hours a day (random per bot and UTC day,
+  stored), in sessions of 1 to 3 hours with 20 to 60 minute breaks; when the
+  budget is spent it logs out and returns 0 to 16 hours after the next midnight.
+  Hook (tier 2): the choice between logging out and standing as a merchant
+  (`decide_natural`).
+- Level cap 80 (the level table's last row). Every level of both nations has a
+  natural-only or shared area whose monsters it may attack (two levels above to
+  five below), up to Eslant's Doom Soldier and Brahman areas for 74 to 80; a test
+  walks every level and nation against the shipped spawns. Gear tiers end at 75
+  (the last holds above). Natural-only homeland areas cover levels 49 to 66 where
+  the seeded areas leave gaps (migration `055-hunt-bots-natural`).
+- Places (`Squad::best_spot`, `rate`): the world is read every five minutes
+  (`refresh_profiles`, every area including the seeded ones natural bots may use: per area and monster kind its health, armor, melee damage,
+  delay, spawn count and respawn). A bot weighs every natural-open area of the
+  zones it may enter (Moradon, its homeland, Eslant from level 60) for its group
+  (itself, or its whole party): per monster kind within two levels above and 40
+  below its level, from its real attack (or spell damage), defence, health and
+  swing speed, the seconds a kill takes, the share of health a member loses per
+  kill (`danger`, at most 0.35 counts as safe) and the experience an hour (real
+  reward by the player formula, kills an hour from kill time, walking and rest,
+  limited by the spawns' respawn). An area is worth the mean experience an hour of
+  its safe kinds; the bot picks the best (a crowded area is worth a little less)
+  and attacks only those safe kinds (`Brain::safe`). Weak gear therefore goes to
+  a much lower spot, strong gear to monsters of its own level or the better paying
+  lower ones, and both change as gear and level improve (re-weighed when the area
+  time ends, 15 to 60 minutes). A zone is left only for a spot worth 1.25 times
+  its best one here, checked once a minute, and a bot waits 45 minutes after
+  arriving before it considers another zone. Only before the world is read the plain level band (`Config::suits`, `best_zone`)
+  decides (bands are never compared with experience scores; once read, an area the
+  world shows nothing of is no spot); login
+  falls back to the closest area (`Config::closest_area`), and when none exists
+  the bot retries in 10 minutes. A bot that changes zone walks to the exit of its
+  zone's route (where no gate is mapped, as in Eslant, the arrival point) and
+  appears at the start of the destination; a failed arrival waits 10 minutes. 6 %
+  of area changes of homeland bots from level 25 are a visit to Moradon (3 to 8
+  minutes) and back. Natural-only areas have `"natural":true` and no seeded quota
+  (`Area::open`).
+- Capacity: natural bots are counted apart from the seeded hunters and hold up
+  to `natural_per_area` (default 40) per area, so a large `op bots natural` count
+  spreads over all suited areas; the seeded limit (10) is unchanged.
+- Dying: the second death in a spot (`SpotRec`: deaths, and the total experience
+  before the first of them) closes it to that bot until its total experience is
+  back to that value; a death that costs nothing (below level 6) counts too and
+  reopens after a fifth of the level's experience (at least 50) is earned. The
+  records are saved with the character (`natural_bots.spots`) and survive logout
+  and restart. A party avoids spots any member is closed to; when no spot suits
+  everyone, the members closed from the leader's best spot leave the party, or all
+  of them when no one is closed (nowhere is safe for the group). A bot alone with
+  no safe spot goes to the easiest one (the kind it loses the least health to).
+  Mages and priests leave out spells with no direct damage.
+- Saving: natural rows are written on the 15 s cadence and at logout or level-up;
+  seeded rows keep the slow `save_seconds` cadence. A bot's item rows are only
+  rewritten when its bag or worn items changed (`NatData::items_dirty`).
+- Clans, shopping, upgrades and chat interactions (tiers 2 to 4) are not
+  implemented: `Brain::sell_requested` (town arrival), the bench identities
+  (`Squad::nat_bench`) and `decide_natural` are the hooks.
+
 ### Hunting bots
 
 Owner rule: 250 server-only hunters leave town, walk to a hunting area, fight
 ordinary monsters, get hit back, die and come back, so a small server looks
 populated. Moradon has 40 (20 per nation), Luferson 105 (Karus) and El Morad 105
-(El Morad). Ids 9710 to 9959 (`bots.rs`). A hunter has a name, look, race-legal
+(El Morad). Ids 9510 to 9759 (`bots.rs`). A hunter has a name, look, race-legal
 class, stats and gear (`Session` mirror in `Hub.hunters`, never in
 `Hub.players`) and no socket or account (its progress is saved in the runtime table `hunt_bots`, see Persistence). Counts, rankings,
 parties, trades, whispers and player attacks cannot reach it; its target bar
@@ -377,11 +505,11 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   appearance odds. The client draws the effects from the real item ID; the
   hunter's hits-to-kill model and merchant stock are unchanged.
 - Data (`hunt_bot.rs`, `terrain.rs`): `world_reference_rules` rows `HUNT_BOT`
-  from `data/hunt-bots.json`, shipped by `051-hunt-bots`, `052-hunt-bots-looks`
-  and `054-hunt-bots-lives` (new rows are inserted; a row that still equals the
+  from `data/hunt-bots.json`, shipped by `051-hunt-bots`, `052-hunt-bots-looks`,
+  `054-hunt-bots-lives` and `055-hunt-bots-natural` (natural-only areas and the Eslant routes, tables of the natural bots) (new rows are inserted; a row that still equals the
   row of the previous revision, kept in `data/hunt-bots-051.json` and
   `data/hunt-bots-053.json`, is replaced; edited rows stay) and
-  mirrored in the template: settings (party, heal, experience, area, session and roster values), 34 areas (centre, radius, level band,
+  mirrored in the template: settings (party, heal, experience, area, session and roster values), 50 areas (centre, radius, level band,
   monster prototypes, head counts per nation, at most 10 each), routes (town
   start and waypoints), looks, gear tiers (plain and `spec`), skill rules (job,
   `spec`, skill number, level, and `heal` for priest heals) and name parts. A bad row only disables hunters

@@ -1057,6 +1057,24 @@ def hunt_bots_tier3(db, template):
     hunt_bot_baseline(HUNT_BOTS_053, db)
 
 
+# Owner request: natural bots, a third independent bot population of real-progression characters
+# (level 1 start, only earned level, items and Noah). Creates their runtime tables (never part of
+# the world template) and ships the natural-only hunting areas (three low-level Moradon areas,
+# homeland areas for levels 49 to 66 and the Eslant areas up to level 80 with their gate routes).
+# Existing and edited rows stay; a natural_bots table of an earlier draft gains the `spots` column.
+# See docs/re/social.md, "Natural bots".
+HUNT_NATURAL_SQL = Path(__file__).resolve().parents[1] / "crates" / "reko-server" / "src" / "hunt_natural.sql"
+
+
+def hunt_bots_natural(db, template):
+    for statement in HUNT_NATURAL_SQL.read_text(encoding="utf-8").split(";"):
+        if statement.strip():
+            db.execute(statement)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(natural_bots)")}
+    if "spots" not in columns:
+        db.execute("ALTER TABLE natural_bots ADD COLUMN spots TEXT NOT NULL DEFAULT ''")
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", hunt_bot_rows())
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1099,7 +1117,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('051-hunt-bots', hunt_bots),
               ('052-hunt-bots-looks', hunt_bots_looks),
               ('053-merchant-bot-spots', merchant_bot_spots),
-              ('054-hunt-bots-lives', hunt_bots_tier3))
+              ('054-hunt-bots-lives', hunt_bots_tier3),
+              ('055-hunt-bots-natural', hunt_bots_natural))
 
 
 def migrate_content(db, template=None):
