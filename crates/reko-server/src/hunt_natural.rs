@@ -190,7 +190,7 @@ pub(super) fn load(
     creation: &CreationRules,
     taken: &HashSet<String>,
 ) -> anyhow::Result<Vec<Identity>> {
-    const OUTDATED: &str = "the natural bot tables are out of date: stop the server, back up the save and run `python scripts/database_manager.py update` (migrations 056-natural-economy and 057-natural-quests)";
+    const OUTDATED: &str = "the natural bot tables are out of date: stop the server, back up the save and run `python scripts/database_manager.py update` (migrations 056-natural-economy, 057-natural-quests and 058-natural-clans)";
     let Ok(mut query) = db.prepare(
         "SELECT name,nation,race,job,spec,face,hair,level,xp,coins,seed,zone,area,x,z,online,
                 next_login,session_end,born,play_day,play_budget_ms,played_ms,spots,stall_until,stall_prices
@@ -207,6 +207,12 @@ pub(super) fn load(
     if db
         .prepare("SELECT slot,item_id,durability,count,flag FROM natural_bot_inn LIMIT 0")
         .is_err()
+        || db
+            .prepare("SELECT name,clan_id,fame FROM natural_bot_clans LIMIT 0")
+            .is_err()
+        || db
+            .prepare("SELECT a,b,seconds FROM natural_bot_pals LIMIT 0")
+            .is_err()
     {
         anyhow::bail!(OUTDATED);
     }
@@ -1856,8 +1862,10 @@ impl Squad {
             now,
             &mut rng,
         ) {
-            Ok((session, mut brain)) => {
+            Ok((mut session, mut brain)) => {
                 self.nat_bench.remove(index);
+                session.clan = self.clan_info_of(&brain.name);
+                brain.clan = session.clan.id;
                 let stall = brain
                     .nat
                     .as_ref()

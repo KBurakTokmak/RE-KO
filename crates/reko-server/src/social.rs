@@ -626,7 +626,8 @@ impl Hub {
     /// behavior overrides the clan fame in memory only) or the clan fame.
     pub fn display_fame(&self, id: u16) -> u8 {
         let Some(p) = self.players.get(&id) else {
-            return 0;
+            // A bot (a natural bot may be in a clan).
+            return self.bot_session(id).map_or(0, |s| s.clan.fame);
         };
         if self
             .events

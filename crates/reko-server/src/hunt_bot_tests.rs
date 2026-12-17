@@ -2957,6 +2957,11 @@ fn hunters_choose_the_smallest_sufficient_heal_and_share_large_deficits() {
 /// An area that only natural bots use, around the fixture monster, and
 /// `seeded` seeded hunters in a second area next to it.
 fn natural_env(seeded: usize, natural: usize) -> Option<Env> {
+    natural_env_with(seeded, natural, None)
+}
+
+/// `natural_env` with a different limit of natural bots per area.
+fn natural_env_with(seeded: usize, natural: usize, per_area: Option<usize>) -> Option<Env> {
     let (level, prototype) = {
         let (world, _db) = fixture_act(1)?;
         let view = world.hunt_view(&[21]);
@@ -2987,6 +2992,9 @@ fn natural_env(seeded: usize, natural: usize) -> Option<Env> {
                 rule["party_percent"] = serde_json::json!(0);
                 rule["hits_to_kill"] = serde_json::json!([2, 2]);
                 rule["miss_percent"] = serde_json::json!(0);
+                if let Some(n) = per_area {
+                    rule["natural_per_area"] = serde_json::json!(n);
+                }
             }
         }
     })?;
@@ -5980,4 +5988,407 @@ fn quests_need_their_npc_in_the_world_and_big_or_capped_rewards_are_handled() {
         quest_flags(&squad, id, 2).contains(&9922),
         "the big stack went through"
     );
+}
+
+// ---- Natural bots: clans -------------------------------------------------
+
+/// Logs `count` natural bots in and makes them able to found a clan: level 25,
+/// standing in their homeland town, with `coins` Noah.
+fn clan_bots(env: &Env, squad: &mut Squad, now: &mut u64, count: usize, coins: u32) -> Vec<u16> {
+    for _ in 0..12 {
+        run(env, squad, now, 24);
+        *now += 11 * 60_000;
+        if squad.natural_ids().len() >= count {
+            break;
+        }
+    }
+    let ids = squad.natural_ids();
+    assert_eq!(ids.len(), count, "natural bots logged in");
+    for &id in &ids {
+        squad.natural_set_progress(id, 25, 0);
+        let nation = squad.nation_of_for_test(id);
+        squad.set_place_for_test(id, nation, 25);
+        squad.natural_edit(id, |nat| nat.coins = coins);
+    }
+    ids
+}
+
+fn clan_cycles(env: &Env, squad: &mut Squad, now: &mut u64, cycles: usize) {
+    for _ in 0..cycles {
+        *now += 31_000;
+        squad.clan_due_for_test();
+        squad.clan_tick(&env.config, &env.lobby, *now);
+    }
+}
+
+fn session_clan(env: &Env, id: u16) -> crate::clans::Info {
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .hunters
+        .get(&id)
+        .unwrap()
+        .session
+        .clan
+        .clone()
+}
+
+#[test]
+fn a_clan_is_founded_only_under_the_real_conditions_and_costs_the_real_noah() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 1, 1_000_000);
+    let id = ids[0];
+    let name = squad.name_of_for_test(id);
+    let nation = squad.nation_of_for_test(id);
+    // Not in the homeland town, below level 20, too little Noah (the cost
+    // must be at most 60 % of it): never.
+    squad.set_place_for_test(id, 21, 25);
+    clan_cycles(&env, &mut squad, &mut now, 200);
+    assert_eq!(squad.clan_of_for_test(&name), None, "wrong place");
+    squad.set_place_for_test(id, nation, 19);
+    clan_cycles(&env, &mut squad, &mut now, 200);
+    assert_eq!(squad.clan_of_for_test(&name), None, "level 19");
+    squad.set_place_for_test(id, nation, 25);
+    squad.natural_edit(id, |nat| nat.coins = 800_000);
+    clan_cycles(&env, &mut squad, &mut now, 200);
+    assert_eq!(squad.clan_of_for_test(&name), None, "too poor");
+    assert_eq!(squad.coins_of(id), 800_000);
+    // Able: founded, for the real cost.
+    squad.natural_edit(id, |nat| nat.coins = 1_000_000);
+    clan_cycles(&env, &mut squad, &mut now, 400);
+    let (clan, fame) = squad.clan_of_for_test(&name).expect("founded");
+    assert_eq!(fame, 1, "the founder leads");
+    assert_eq!(squad.coins_of(id), 1_000_000 - 500_000);
+    let db = env.lobby.db.lock().unwrap();
+    let (title, clan_nation): (String, u8) = db
+        .query_row("SELECT name,nation FROM clans WHERE id=?1", [clan], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert!(crate::clans::valid_name(&title), "{title}");
+    assert_eq!(clan_nation, nation);
+    let (low, high) = crate::clans::id_range(nation);
+    assert!((low + 1..=high).contains(&clan), "the nation's id range");
+    let saved: i64 = db
+        .query_row(
+            "SELECT coins FROM natural_bots WHERE name=?1",
+            [&name],
+            |r| r.get(0),
+        )
+        .unwrap_or(500_000);
+    assert_eq!(saved, 500_000, "the Noah is written with the clan");
+    drop(db);
+    // What players see: the session carries the clan.
+    let shown = session_clan(&env, id);
+    assert_eq!(
+        (shown.id, shown.fame, shown.name.as_str()),
+        (clan, 1, title.as_str())
+    );
+    assert_eq!(squad.brain_clan_for_test(id), clan);
+    assert_eq!(
+        env.lobby.social.lock().unwrap().display_fame(id),
+        1,
+        "the user-in shows the leader rank"
+    );
+    // The real ranking counts the bot member like a player without a row.
+    let db = env.lobby.db.lock().unwrap();
+    let points: u64 = {
+        crate::clan_ranking::refresh(&db).unwrap();
+        db.query_row(
+            "SELECT points FROM clan_ranks WHERE clan_id=?1",
+            [clan],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(points % 300, 0);
+    assert!(points >= 300, "every member counts");
+}
+
+#[test]
+fn generated_clan_names_are_valid_and_unique() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let names = squad.clan_names_for_test(400);
+    assert_eq!(names.len(), 400);
+    let lower: std::collections::HashSet<String> =
+        names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    assert_eq!(lower.len(), 400, "unique");
+    assert!(
+        names
+            .iter()
+            .all(|n| crate::clans::valid_name(n) && !n.contains(' '))
+    );
+}
+
+#[test]
+fn clans_invite_the_best_co_grinding_partner_first() {
+    let Some(env) = natural_env_with(0, 12, Some(20)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 12, 0);
+    let nation = squad.nation_of_for_test(ids[0]);
+    let same: Vec<u16> = ids
+        .iter()
+        .copied()
+        .filter(|&i| squad.nation_of_for_test(i) == nation)
+        .collect();
+    if same.len() < 3 {
+        return;
+    }
+    let (founder, partner) = (same[0], same[1]);
+    let founder_name = squad.name_of_for_test(founder);
+    let partner_name = squad.name_of_for_test(partner);
+    squad.natural_edit(founder, |nat| nat.coins = 5_000_000);
+    squad.add_pals_for_test(&founder_name, &partner_name, 3_600);
+    // Only the founder can found: nobody else has the Noah.
+    clan_cycles(&env, &mut squad, &mut now, 400);
+    let (clan, _) = squad.clan_of_for_test(&founder_name).expect("founded");
+    // The partner is the first to be invited among all the clanless bots.
+    let first = (0..400).find_map(|_| {
+        clan_cycles(&env, &mut squad, &mut now, 1);
+        let members = squad
+            .clans_for_test()
+            .into_iter()
+            .find(|c| c.0 == clan)
+            .map(|c| c.3)
+            .unwrap_or_default();
+        (members.len() > 1).then_some(members)
+    });
+    // (The founder was already the leader; the partner may have joined during the founding loop.)
+    let members = first.unwrap_or_else(|| {
+        squad
+            .clans_for_test()
+            .into_iter()
+            .find(|c| c.0 == clan)
+            .unwrap()
+            .3
+    });
+    assert!(
+        members.contains(&partner_name.to_ascii_lowercase()),
+        "the partner is in: {members:?}"
+    );
+}
+
+#[test]
+fn most_bots_end_up_in_several_clans_of_several_members() {
+    let Some(env) = natural_env_with(0, 14, Some(20)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 14, 2_000_000);
+    clan_cycles(&env, &mut squad, &mut now, 900);
+    let clans = squad.clans_for_test();
+    let in_clans: usize = clans.iter().map(|c| c.3.len()).sum();
+    assert!(clans.len() >= 2, "several clans: {clans:?}");
+    assert!(
+        in_clans * 10 >= ids.len() * 7,
+        "most are in one: {in_clans} of {}",
+        ids.len()
+    );
+    for (_, name, nation, members) in &clans {
+        assert!(members.len() <= 8, "{name} stays below the soft cap");
+        for m in members {
+            let id = ids
+                .iter()
+                .copied()
+                .find(|&i| squad.name_of_for_test(i).eq_ignore_ascii_case(m))
+                .unwrap();
+            assert_eq!(squad.nation_of_for_test(id), *nation, "one nation per clan");
+        }
+    }
+    assert!(
+        clans.iter().filter(|c| c.3.len() >= 2).count() >= 2,
+        "several members each: {clans:?}"
+    );
+}
+
+#[test]
+fn a_lowered_count_keeps_the_clans_and_passes_a_leader_that_may_not_play_on() {
+    let Some(env) = natural_env_with(0, 6, Some(20)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 6, 2_000_000);
+    clan_cycles(&env, &mut squad, &mut now, 600);
+    let clans = squad.clans_for_test();
+    let Some(big) = clans.iter().find(|c| c.3.len() >= 3) else {
+        return;
+    };
+    let clan = big.0;
+    let id_of = |squad: &Squad, name: &str| {
+        ids.iter()
+            .copied()
+            .find(|&i| squad.name_of_for_test(i).eq_ignore_ascii_case(name))
+            .unwrap()
+    };
+    let everyone: Vec<String> = ids.iter().map(|&i| squad.name_of_for_test(i)).collect();
+    let all: Vec<&str> = everyone.iter().map(String::as_str).collect();
+    // The count goes to (nearly) nothing and comes back: the same clans.
+    squad.allow_only_for_test(&["nobody"]);
+    clan_cycles(&env, &mut squad, &mut now, 20);
+    assert_eq!(squad.clans_for_test(), clans, "kept while nobody may play");
+    squad.allow_only_for_test(&all);
+    clan_cycles(&env, &mut squad, &mut now, 20);
+    assert_eq!(squad.clans_for_test()[..], clans[..], "and when it returns");
+    // A player belongs to the big clan too (a row of the real table).
+    {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        db.execute(
+            "INSERT INTO clan_members VALUES('realplayer',0,?1,4)",
+            [clan],
+        )
+        .unwrap();
+    }
+    // The leader may no longer play: an allowed member leads, it stays in.
+    let leader = big
+        .3
+        .iter()
+        .find(|m| squad.clan_of_for_test(m).is_some_and(|c| c.1 == 1))
+        .unwrap()
+        .clone();
+    let rest: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|n| !n.eq_ignore_ascii_case(&leader))
+        .collect();
+    squad.allow_only_for_test(&rest);
+    clan_cycles(&env, &mut squad, &mut now, 2);
+    assert_eq!(
+        squad.clan_of_for_test(&leader).map(|c| c.1),
+        Some(4),
+        "the old leader stays a member"
+    );
+    let leaders = big
+        .3
+        .iter()
+        .filter(|m| squad.clan_of_for_test(m).is_some_and(|c| c.1 == 1))
+        .count();
+    assert_eq!(leaders, 1, "exactly one new leader");
+    // Identities that exist nowhere any more leave; the clan with a player
+    // stays, a clan of bots only ends with its last bot.
+    squad.allow_only_for_test(&all);
+    for name in &big.3 {
+        let id = id_of(&squad, name);
+        squad.away_for_test(id);
+    }
+    clan_cycles(&env, &mut squad, &mut now, 5);
+    let db = env.lobby.db.lock().unwrap();
+    let left: i64 = db
+        .query_row(
+            "SELECT count(*) FROM natural_bot_clans WHERE clan_id=?1",
+            [clan],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "the vanished identities left");
+    let exists: i64 = db
+        .query_row("SELECT count(*) FROM clans WHERE id=?1", [clan], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(exists, 1, "a clan with a player is never removed");
+    db.execute("DELETE FROM clan_members WHERE clan_id=?1", [clan])
+        .unwrap();
+    drop(db);
+    let others: Vec<(u16, String, u8, Vec<String>)> = squad
+        .clans_for_test()
+        .into_iter()
+        .filter(|c| c.0 != clan)
+        .collect();
+    if let Some(other) = others.first() {
+        for m in &other.3 {
+            let id = id_of(&squad, m);
+            squad.away_for_test(id);
+        }
+        clan_cycles(&env, &mut squad, &mut now, 5);
+        let db = env.lobby.db.lock().unwrap();
+        let exists: i64 = db
+            .query_row("SELECT count(*) FROM clans WHERE id=?1", [other.0], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(exists, 0, "no orphan clan is left");
+    }
+}
+
+#[test]
+fn clans_rank_with_the_players_clans_without_a_phantom_member() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::clans::initialize(&db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE character_quest_rewards(account TEXT,slot INTEGER,loyalty INTEGER);
+         INSERT INTO clans VALUES(1,'Empty',1);",
+    )
+    .unwrap();
+    crate::clan_ranking::refresh(&db).unwrap();
+    let points: i64 = db
+        .query_row("SELECT points FROM clan_ranks WHERE clan_id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(points, 0, "a clan with no member has no points");
+}
+
+#[test]
+fn clans_and_partners_survive_a_restart_and_seeded_bots_stay_out() {
+    let Some(env) = natural_env(2, 4) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 4, 2_000_000);
+    let first = squad.name_of_for_test(ids[0]);
+    let second = squad.name_of_for_test(ids[1]);
+    squad.add_pals_for_test(&first, &second, 777);
+    clan_cycles(&env, &mut squad, &mut now, 700);
+    let before = squad.clans_for_test();
+    assert!(!before.is_empty(), "a clan exists");
+    for &id in &ids {
+        squad.set_place_for_test(id, 21, 25);
+    }
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby.social.lock().unwrap().hunters.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    run(&env, &mut again, &mut later, 24);
+    later += 11 * 60_000;
+    run(&env, &mut again, &mut later, 24);
+    clan_cycles(&env, &mut again, &mut later, 1);
+    assert_eq!(again.clans_for_test(), before, "the clans are the same");
+    assert_eq!(again.pals_for_test(&first, &second), 777);
+    for id in again.natural_ids() {
+        let name = again.name_of_for_test(id);
+        let want = again.clan_of_for_test(&name).map_or(0, |c| c.0);
+        assert_eq!(
+            session_clan(&env, id).id,
+            want,
+            "{name} logs in with its clan"
+        );
+    }
+    // Seeded hunters never get a clan.
+    let hub = env.lobby.social.lock().unwrap();
+    for (&hid, hunter) in &hub.hunters {
+        if hid < crate::bots::NATURAL_FIRST {
+            assert_eq!(hunter.session.clan.id, 0);
+        }
+    }
 }

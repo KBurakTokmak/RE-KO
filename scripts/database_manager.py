@@ -1098,6 +1098,15 @@ def hunt_bots_natural_quests(db, template):
             db.execute(statement)
 
 
+# Owner request (tier 4): natural bots found and join clans. Adds the membership table (their clan
+# members have no character row, so the real clan tables cannot hold them) and the co-grinding
+# table that recruiting reads. Runtime tables, never part of the world template. Repeatable.
+def hunt_bots_natural_clans(db, template):
+    for statement in HUNT_NATURAL_SQL.read_text(encoding="utf-8").split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1143,7 +1152,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('054-hunt-bots-lives', hunt_bots_tier3),
               ('055-hunt-bots-natural', hunt_bots_natural),
               ('056-natural-economy', hunt_bots_natural_economy),
-              ('057-natural-quests', hunt_bots_natural_quests))
+              ('057-natural-quests', hunt_bots_natural_quests),
+              ('058-natural-clans', hunt_bots_natural_clans))
 
 
 def migrate_content(db, template=None):

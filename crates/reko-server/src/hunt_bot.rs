@@ -50,6 +50,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "hunt_clans.rs"]
+mod clanning;
 #[path = "hunt_economy.rs"]
 mod economy;
 #[path = "hunt_life.rs"]
@@ -1384,6 +1386,8 @@ struct Brain {
     quest_check: u64,
     /// Natural bots: when quests were last looked at for a town trip (ms).
     quest_eval: u64,
+    /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
+    clan: u16,
     /// Natural bots: next look at the stalls (ms) and the earliest next supply trip.
     trade_at: u64,
     supply_check: u64,
@@ -1474,6 +1478,7 @@ impl Brain {
             stall_flushed: false,
             quest_check: 0,
             quest_eval: 0,
+            clan: 0,
             trade_at: 0,
             supply_check: 0,
             charisma: 0,
@@ -1535,6 +1540,8 @@ pub(crate) struct Squad {
     next_trade: u64,
     /// Next refresh of the town tariffs the bots pay.
     next_economy: u64,
+    /// The natural bots' clans (`hunt_clans.rs`).
+    clans: clanning::Book,
 }
 
 impl Squad {
@@ -2241,6 +2248,7 @@ fn realize(
         stall_flushed: false,
         quest_check: 0,
         quest_eval: 0,
+        clan: 0,
         trade_at: 0,
         supply_check: 0,
         charisma: u16::from(session.character.stats[4]),
@@ -2340,6 +2348,7 @@ pub(crate) fn spawn(
         dt_ms: 0,
         next_trade: 0,
         next_economy: 0,
+        clans: clanning::Book::default(),
     };
     let deps = Deps {
         catalog,
@@ -4103,6 +4112,7 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 squad.nat_exp = deps.exp_percent;
                 squad.refresh_profiles(world, config, now);
                 step(world, &tick.social, config, &deps, &mut squad, now);
+                squad.clan_tick(config, &tick, now);
                 if now >= squad.next_trade {
                     squad.next_trade = now + 5_000;
                     squad.browse_stalls(config, &tick, now);

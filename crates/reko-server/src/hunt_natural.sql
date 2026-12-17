@@ -55,4 +55,16 @@ CREATE TABLE IF NOT EXISTS natural_bot_quests (
     c3 INTEGER NOT NULL DEFAULT 0,
     c4 INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(name, quest)
+);
+CREATE TABLE IF NOT EXISTS natural_bot_clans (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    clan_id INTEGER NOT NULL,
+    fame INTEGER NOT NULL CHECK(fame IN (1,2,4))
+);
+CREATE INDEX IF NOT EXISTS natural_clan_members ON natural_bot_clans(clan_id);
+CREATE TABLE IF NOT EXISTS natural_bot_pals (
+    a TEXT NOT NULL COLLATE NOCASE,
+    b TEXT NOT NULL COLLATE NOCASE,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(a, b)
 )

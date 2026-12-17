@@ -26,6 +26,61 @@ impl Info {
             && (self.id == other.id || (self.alliance != 0 && self.alliance == other.alliance))
     }
 }
+/// Real creation rules: level, Noah cost and the member limit.
+pub(crate) const CREATE_LEVEL: u8 = 20;
+pub(crate) const CREATE_COST: u32 = 500_000;
+pub(crate) const MAX_MEMBERS: u16 = 36;
+
+/// The id range of a nation's clans (Karus 1 to 15000, El Morad above).
+pub(crate) fn id_range(nation: u8) -> (u16, u16) {
+    if nation == 1 {
+        (0, 14999)
+    } else {
+        (15000, 30000)
+    }
+}
+
+/// A valid clan name: 1 to 20 printable ASCII characters, no outer spaces.
+pub(crate) fn valid_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 20
+        && text.trim() == text
+        && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// What others see when a clan is founded (`3C 01`).
+pub(crate) fn create_packet(player: u16, clan: u16, name: &str, coins: u32) -> Vec<u8> {
+    let mut p = vec![0x3c, 1, 1];
+    p.extend(player.to_le_bytes());
+    p.extend(clan.to_le_bytes());
+    string(&mut p, name);
+    p.extend([5, 0]);
+    p.extend(coins.to_le_bytes());
+    p
+}
+
+/// What others see when a member joins (`3C 02`).
+pub(crate) fn join_packet(player: u16, info: &Info) -> Vec<u8> {
+    let mut p = role_packet(2, player, info.id, info.fame);
+    p.extend([info.rank]);
+    for v in [info.alliance, info.cape, 0] {
+        p.extend(v.to_le_bytes());
+    }
+    string(&mut p, &info.name);
+    p.extend([info.grade, info.ranking]);
+    p
+}
+
+/// A member left or the clan ended (`3C 03`).
+pub(crate) fn leave_packet(player: u16) -> Vec<u8> {
+    role_packet(3, player, 0, 0)
+}
+
+/// A member's rank changed (`3C 10`).
+pub(crate) fn fame_packet(player: u16, clan: u16, fame: u8) -> Vec<u8> {
+    role_packet(0x10, player, clan, fame)
+}
+
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(include_str!("clans.sql"))?;
     db.execute_batch(include_str!("clan_marks.sql"))?;
@@ -146,7 +201,7 @@ fn apply(
             if s.position.zone != s.character.nation() {
                 return Err(9);
             }
-            if s.progress.level < 20 {
+            if s.progress.level < CREATE_LEVEL {
                 return Err(2);
             }
             let Some(text) = args
@@ -158,11 +213,7 @@ fn apply(
             else {
                 return Err(3);
             };
-            if text.is_empty()
-                || text.len() > 20
-                || text.trim() != text
-                || !text.bytes().all(|b| (0x20..0x7f).contains(&b))
-            {
+            if !valid_name(text) {
                 return Err(3);
             }
             let tx = db.unchecked_transaction().map_err(|_| 1)?;
@@ -177,8 +228,7 @@ fn apply(
                 return Err(3);
             }
             let nation = s.character.nation();
-            let minimum = if nation == 1 { 0 } else { 15000 };
-            let maximum = if nation == 1 { 14999 } else { 30000 };
+            let (minimum, maximum) = id_range(nation);
             let id: u16 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(id),?2)+1 FROM clans WHERE nation=?1",
@@ -190,7 +240,7 @@ fn apply(
                 return Err(6);
             }
             let before = crate::starter::coins(&tx, account, s.character.slot).map_err(|_| 1)?;
-            if before < 500000 {
+            if before < CREATE_COST {
                 return Err(4);
             }
             tx.execute(
@@ -203,9 +253,9 @@ fn apply(
                 params![account, s.character.slot, id],
             )
             .map_err(|_| 1)?;
-            if tx.execute("UPDATE character_wallets SET coins=coins-500000 WHERE account=?1 AND slot=?2 AND coins>=500000",params![account,s.character.slot]).map_err(|_|1)?!=1{return Err(4);}
+            if tx.execute("UPDATE character_wallets SET coins=coins-?3 WHERE account=?1 AND slot=?2 AND coins>=?3",params![account,s.character.slot,CREATE_COST]).map_err(|_|1)?!=1{return Err(4);}
             tx.commit().map_err(|_| 1)?;
-            s.coins = before - 500000;
+            s.coins = before - CREATE_COST;
             s.clan = Info {
                 id,
                 name: text.into(),
@@ -217,12 +267,7 @@ fn apply(
                 ranking: 0,
                 mark_version: 0,
             };
-            let mut p = vec![0x3c, 1, 1];
-            p.extend(s.player_id.to_le_bytes());
-            p.extend(id.to_le_bytes());
-            string(&mut p, text);
-            p.extend([5, 0]);
-            p.extend(s.coins.to_le_bytes());
+            let p = create_packet(s.player_id, id, text, s.coins);
             changed(h, s, p);
         }
         2 if args.len() == 2 => {
@@ -250,7 +295,7 @@ fn apply(
             if !near(s.position, other.position, 50) || h.clan_invites.contains_key(&target) {
                 return Err(2);
             }
-            if member_count(db, s.clan.id)? >= 36 {
+            if member_count(db, s.clan.id)? >= MAX_MEMBERS {
                 return Err(8);
             }
             let mut p = vec![0x3c, 0x11, 1];
@@ -293,7 +338,7 @@ fn apply(
                 return Err(3);
             }
             let tx = db.unchecked_transaction().map_err(|_| 0)?;
-            if member_count(&tx, clan)? >= 36 {
+            if member_count(&tx, clan)? >= MAX_MEMBERS {
                 return Err(8);
             }
             tx.execute(
@@ -303,13 +348,7 @@ fn apply(
             .map_err(|_| 0)?;
             tx.commit().map_err(|_| 0)?;
             s.clan = Info { fame: 4, ..info };
-            let mut p = role_packet(2, s.player_id, clan, 4);
-            p.extend([s.clan.rank]);
-            for v in [s.clan.alliance, s.clan.cape, 0] {
-                p.extend(v.to_le_bytes());
-            }
-            string(&mut p, &s.clan.name);
-            p.extend([s.clan.grade, s.clan.ranking]);
+            let p = join_packet(s.player_id, &s.clan);
             changed(h, s, p);
         }
         3 if args.is_empty() => {
@@ -397,7 +436,7 @@ fn apply(
             crate::clan_fund::apply_refunds(h, Some(s), &refunds);
             if sub == 9 {
                 s.clan.fame = 2;
-                changed(h, s, role_packet(0x10, s.player_id, s.clan.id, 2));
+                changed(h, s, fame_packet(s.player_id, s.clan.id, 2));
             }
             if let Some(target) = h.named(target_name) {
                 let other = h.players[&target].s.clone();

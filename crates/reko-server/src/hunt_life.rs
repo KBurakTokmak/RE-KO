@@ -1864,11 +1864,14 @@ impl Squad {
                 let [lo, hi] = s.party_size;
                 let size = self.rng.range(lo as u64, hi as u64) as usize;
                 let mut members = vec![anchor];
+                // Clanmates of the anchor first (natural bots), then the rest.
+                let clan = self.brains[anchor].clan;
                 near.sort_by_key(|&i| {
                     let job = self.brains[i].job;
                     let priest_missing =
                         job == 4 && !members.iter().any(|&m| self.brains[m].job == 4);
-                    (!priest_missing, self.rng.range(0, 1000))
+                    let mate = clan != 0 && self.brains[i].clan == clan;
+                    (!priest_missing, !mate, self.rng.range(0, 1000))
                 });
                 // Different jobs before repeats.
                 let mut rest = Vec::new();

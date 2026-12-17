@@ -2,7 +2,8 @@
 //!
 //! Known 1453 server behavior (`UPDATE_KNIGHTS_RATING`): a clan's points are
 //! the sum of its members' total NP (RE-KO adds the clan fund, owner rule, so
-//! donating never lowers a clan), and the best five clans get the ranking
+//! donating never lowers a clan; clans of natural bots compete for the same
+//! symbols, each bot member counting 300), and the best five clans get the ranking
 //! symbol 1..5 (0 = none). The known server ranks both nations in one list;
 //! RE-KO ranks each nation separately (owner requirement). The ranking byte
 //! travels in MYINFO and player IN after the clan grade, and changes are
@@ -41,14 +42,27 @@ pub(crate) fn positions(clans: &[(u16, u8, u64)]) -> HashMap<u16, u8> {
 /// Rewrites `clan_ranks` and returns the clans whose grade or ranking changed
 /// (new clans count as changed). Call inside the caller's transaction.
 pub(crate) fn refresh(db: &Connection) -> rusqlite::Result<Vec<Standing>> {
+    // Natural bots in a clan count like players without a loyalty row (300 each).
+    let bots = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='natural_bot_clans'",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok();
     let clans: Vec<(u16, u8, u64)> = db
-        .prepare(
-            "SELECT c.id,c.nation,COALESCE(SUM(COALESCE(r.loyalty,300)),0)
-             +COALESCE((SELECT balance FROM clan_funds WHERE clan_id=c.id),0)
+        .prepare(&format!(
+            "SELECT c.id,c.nation,COALESCE(SUM(CASE WHEN m.clan_id IS NULL THEN 0 ELSE COALESCE(r.loyalty,300) END),0)
+             +COALESCE((SELECT balance FROM clan_funds WHERE clan_id=c.id),0){}
              FROM clans c LEFT JOIN clan_members m ON m.clan_id=c.id
              LEFT JOIN character_quest_rewards r ON r.account=m.account AND r.slot=m.slot
              GROUP BY c.id",
-        )?
+            if bots {
+                "+300*(SELECT count(*) FROM natural_bot_clans WHERE clan_id=c.id)"
+            } else {
+                ""
+            }
+        ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let old: HashMap<u16, (u8, u8)> = db

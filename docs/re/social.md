@@ -610,9 +610,60 @@ It shares the movement, combat, party and support code of the seeded hunters
     finished quest sends it, from a party too (it leaves it), to the town of
     its NPC (its homeland town or Moradon, through the gates); a quest whose
     town it may not enter is given up at its next visit.
-  - Startup: `natural::load` also requires migration 057 and fails loudly
+  - Startup: `natural::load` also requires migration 057 (and 058, below) and fails loudly
     otherwise.
-- Clans and chat interactions (tier 3 and 4) are not implemented: the bench
+- Clans (`hunt_clans.rs`, tables `natural_bot_clans` and `natural_bot_pals`,
+  migration `058-natural-clans`; natural bots only, seeded hunters never join
+  one). The clans are real rows of `clans` (ids from the nation's real range,
+  unique names, ranking, name over the head, `clan_ranks`), made and used with
+  the real rules from `clans.rs`: founding needs level 20, 500,000 Noah, a bot
+  standing in its homeland town and a free valid name (1 to 20 printable
+  characters); invitations stay within a nation and below the real limit of 36
+  members. A bot has no character row, so its membership cannot be a row of
+  `clan_members` (it points at `lobby_characters`): `natural_bot_clans` (name,
+  clan, rank 1 leader, 2 assistant, 4 member) holds it instead, and the
+  online bot's hub session carries the clan data players see (the user-in and
+  the `3C` join, leave, rank and founding packets go to players in view). The
+  clan ranking counts each bot member as 300 points like a player without a
+  loyalty row (an empty clan has none); bot clans compete with the players'
+  clans for the five ranking symbols of their nation. Not covered: clan funds, marks, alliances and wars of bot
+  clans (nobody can ask a bot for them), and a bot clan has no player member
+  (players join only through an invitation of a real leader, which a bot never
+  sends). Bots never change a player's membership, rank or clan; a clan with
+  a player in it is never ended by the bots.
+  - Cycle every 30 s (`Squad::clan_tick`, after the step, db then hub lock),
+    each action one transaction. Founding: a bot of level 20 or more in its
+    homeland town whose Noah covers the cost at most 60 % (so it is never
+    bankrupted), one in 10 cycles (one in 40 when its nation has a clan with
+    room), while a nation has fewer clans (with a member that may play) than
+    the larger of two and a third of its bots that may play. Inviting: a clan below 8 members (the soft cap; the real limit
+    is 36) with an online leader or assistant takes the clanless bot of its
+    nation that hunted longest in a party with its members (partners are
+    tracked in seconds, saved every five minutes, never above 4,000 pairs);
+    a partner of at least five minutes joins with odds 1 in 3 per cycle, a
+    stranger 1 in 12, so most bots end up in a clan and partners share one.
+    Proximity is not required (bots cannot walk to each other for it). A
+    clan of three gets one assistant. A member leaves rarely (about every 50
+    online hours); it can be invited again.
+  - Parties prefer clanmates: when a party forms, the anchor's clanmates are
+    picked first (after a missing priest).
+  - Leadership and removal: a bot over the administrator's count only stays
+    away; it keeps its membership, so lowering `op bots natural` (even to 0,
+    or a count that failed to read) and raising it again keeps every clan and
+    member. A membership ends only when the identity exists nowhere (not
+    logged in, not benched) for three cycles in a row and its `natural_bots`
+    row is gone, so a saved bot the loader skipped this run keeps its clan. A leader that may not
+    play passes the leadership to a member that may (an assistant first, then
+    the highest level) and stays in as a member; a clan whose members may all
+    not play is dormant (no invitations, no founding counted). When the last
+    bot of a clan goes, the clan is deleted unless a player belongs to it
+    (then only the bot rows go). A clan row removed elsewhere drops the bots'
+    rows at the next cycle.
+  - Admin tool: bot clans appear in its clan filter list (they have no
+    characters); bots are not characters there.
+  - Startup: `natural::load` also requires migration 058 and fails loudly
+    otherwise; the clan book is read once per start.
+- Chat interactions of natural bots are not implemented: the bench
   identities (`Squad::nat_bench`) are the hook.
 
 ### Hunting bots
