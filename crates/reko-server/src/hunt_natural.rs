@@ -1066,6 +1066,18 @@ impl Config {
             .store(count, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Asks the hunting loop to wipe every natural bot (`op bots natural reset`).
+    pub(crate) fn request_natural_reset(&self) {
+        self.natural_reset
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a reset was asked for since the last call (clears the request).
+    pub(crate) fn take_natural_reset(&self) -> bool {
+        self.natural_reset
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The natural bot count asked for, at most the id range.
     pub(crate) fn natural_wanted(&self) -> usize {
         self.natural_wanted
@@ -1717,6 +1729,95 @@ impl Squad {
         self.nat_bench.push(ident);
     }
 
+    /// Carries out a requested natural bot reset (the loop calls this every
+    /// tick, before anything else of the tick touches the bots).
+    pub(crate) fn run_reset(&mut self, config: &Config, lobby: &Lobby, now: u64) {
+        if !config.take_natural_reset() {
+            return;
+        }
+        // db, then social; no World call is made while they are held.
+        let db = lobby.db.lock().unwrap();
+        let mut hub = lobby.social.lock().unwrap();
+        match self.reset_natural(&db, &mut hub, now) {
+            Ok(count) => tracing::info!(count, "natural bots reset"),
+            Err(error) => tracing::error!(%error, "natural bot reset failed"),
+        }
+    }
+
+    /// Wipes every natural bot as if their accounts were deleted
+    /// (`op bots natural reset`): online ones leave at once (stall closed,
+    /// party left, removed from the view like a logout), benched ones are
+    /// forgotten, the `natural_*` rows and the clans the bots formed (unless a
+    /// player belongs to one) are deleted in one transaction, and their names
+    /// are released. Nothing changes when the transaction fails. Returns how
+    /// many characters were removed. Lock order: `db`, then `social`; the
+    /// world is told through `forget`/`purge` by the tick that follows, with
+    /// no lock held.
+    pub(crate) fn reset_natural(
+        &mut self,
+        db: &rusqlite::Connection,
+        hub: &mut Hub,
+        now: u64,
+    ) -> rusqlite::Result<usize> {
+        let tx = db.unchecked_transaction()?;
+        for table in [
+            "natural_bot_items",
+            "natural_bot_inn",
+            "natural_bot_quests",
+            "natural_bot_pals",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        // The clans cascade to their progress, ranking, mark and alliance rows.
+        tx.execute(
+            "DELETE FROM clans WHERE id IN (SELECT clan_id FROM natural_bot_clans)
+             AND NOT EXISTS (SELECT 1 FROM clan_members m WHERE m.clan_id=clans.id)",
+            [],
+        )?;
+        tx.execute("DELETE FROM natural_bot_clans", [])?;
+        let saved = tx.execute("DELETE FROM natural_bots", [])?;
+        tx.commit()?;
+        let mut names: Vec<String> = Vec::new();
+        let mut reset_ids: Vec<u16> = Vec::new();
+        for slot in 0..self.brains.len() {
+            if matches!(self.brains[slot].state, State::Away) || !self.brains[slot].natural() {
+                continue;
+            }
+            let id = self.brains[slot].id;
+            reset_ids.push(id);
+            names.push(self.brains[slot].name.clone());
+            self.leave_party(slot, now, false);
+            hub.remove_hunter(id);
+            self.forget.push(id);
+            self.purge.push(id);
+            let b = &mut self.brains[slot];
+            b.state = State::Away;
+            b.plan = Plan::Hunt;
+            b.retire = false;
+            b.parked = false;
+            b.nat = None;
+            b.sold_at_exit = false;
+            b.stall_open = false;
+            b.stall_flushed = false;
+            b.stall_pick = false;
+            b.row_dirty = false;
+            b.done = None;
+            b.clan = 0;
+        }
+        self.humans.drop_bots(&reset_ids);
+        names.extend(self.nat_bench.drain(..).map(|i| i.name));
+        for name in &names {
+            crate::bots::release(name);
+            self.names.remove(&name.to_ascii_lowercase());
+        }
+        self.nat_allowed.clear();
+        self.clans = clanning::Book::default();
+        // Sales and coins queued for stalls that are gone.
+        hub.nat_sales.clear();
+        hub.nat_coins.clear();
+        Ok(names.len().max(saved))
+    }
+
     /// Keeps the natural population at the administrator's count: new level-1
     /// characters when it is short, logins of those whose time and budget
     /// allow. Characters over the count stay in the table and simply do not
@@ -1885,13 +1986,20 @@ impl Squad {
                     && area.open(nation, true)
                     && occ[a] < config.area_cap(true)
             });
+        // Natural stalls stand in Moradon only: an old saved one elsewhere is
+        // dropped (the bot keeps its goods).
+        if ident.zone != 21
+            && let Some(nat) = ident.nat.as_mut()
+        {
+            nat.stall = None;
+        }
         // A bot whose stall is open stands again in the town it stood in.
         let stalled = ident
             .nat
             .as_ref()
             .and_then(|n| n.stall.as_ref())
             .is_some_and(|s| s.until > now)
-            && matches!(ident.zone, 1 | 2 | 21);
+            && ident.zone == 21;
         let zone = if stalled {
             ident.zone
         } else {
@@ -1949,6 +2057,14 @@ impl Squad {
                     brain.plan = Plan::Stall(until);
                     brain.stall_open = true;
                     brain.sold_at_exit = true;
+                    // A stall planned but not yet placed at a merchant spot
+                    // (saved before it opened) is placed now; one already
+                    // standing at a spot stays.
+                    let at = (brain.x, brain.z);
+                    brain.stall_pick = !config
+                        .stall_spots
+                        .iter()
+                        .any(|s| (s.0 - at.0).hypot(s.1 - at.1) <= 25.0);
                 } else if let Some(nat) = brain.nat.as_mut() {
                     nat.stall = None;
                 }

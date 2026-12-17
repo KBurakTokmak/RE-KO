@@ -1279,6 +1279,20 @@ fn add_missing(
     Ok(())
 }
 
+/// The stall spots of a zone as (x, z, height) in decimetres, whatever the
+/// nation (empty without merchant bot rows). Natural bots stand at them too.
+pub(crate) fn stall_spots(db: &Connection, zone: u8) -> Vec<(f32, f32, i16)> {
+    match Config::load(db) {
+        Ok(Some(config)) => config
+            .spots
+            .iter()
+            .filter(|spot| spot.zone == zone)
+            .map(|spot| (f32::from(spot.x), f32::from(spot.z), spot.y))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Most merchant bots the stall spots allow.
 pub(crate) fn capacity(market: &Market) -> usize {
     market.config.spots.len()

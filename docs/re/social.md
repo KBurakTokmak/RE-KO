@@ -378,6 +378,27 @@ It shares the movement, combat, party and support code of the seeded hunters
   15 s of progress is lost). `op bots natural` answers with an error, and saves
   nothing, when the starter item catalog is missing. The admin tool does not list
   them yet (the tables are readable).
+- Reset: `op bots natural reset` wipes every natural bot as if their accounts
+  were deleted. The chat task only sets a flag on the shared config; the hunting
+  loop executes it on its next tick: online bots leave at once (stall closed,
+  party left, removed from the view), benched ones are forgotten, all `natural_*`
+  rows and the clans the bots formed (with their ranking, mark and alliance rows;
+  a clan a player joined is kept) are deleted in one transaction (nothing changes
+  if it fails), and the names are released. The stored count is kept, so new
+  level-1 characters are made up to it. Seeded hunters, merchants, player clans
+  and player data are untouched.
+- Stalls: a natural bot stands as a merchant only when it leaves through Moradon
+  (elsewhere it logs out keeping its goods). When it begins to stand it moves to
+  a free Moradon stall spot of the seeded merchants (any nation's spot of zone
+  21, up to 1.5 m off the exact spot, not within 3 m of a standing merchant or
+  another natural stall), or, when every spot is taken, to a random point of the
+  spots' bounding box, 2 m from the others (best effort: after 60 attempts it
+  accepts any reachable point), always reachable on foot from a spot and clear of
+  player stalls too. A saved stall that was not yet placed at a spot is placed
+  when the bot logs in again; an old saved stall outside Moradon is dropped and
+  the bot keeps its goods. The new place is shown to
+  nearby players (user-out and user-in) and saved with the bot's row, so a
+  restart reopens the stall in the same place.
 - Fairness: a natural bot swings with its real attack and hit rate and at its
   weapon's delay (`BotStrike.power`, rolled by `World::natural_damage_roll`: hit
   roll against the monster's evasion, `attack * 200 / (defence + 240)` with the

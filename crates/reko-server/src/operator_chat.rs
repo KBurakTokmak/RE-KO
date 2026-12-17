@@ -272,13 +272,15 @@ fn rate(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
 }
 
 const BOTS_USAGE: &[u8] =
-    b"Use op bots, op bots merchant <count>, op bots hunter <count> or op bots natural <count> (0 removes them).";
+    b"Use op bots, op bots merchant <count>, op bots hunter <count>, op bots natural <count> (0 removes them) or op bots natural reset (deletes every natural bot's progress).";
 
 /// `op bots [merchant|hunter|natural <count>]`: show or persist the head count
 /// of the three independent populations: merchant bots (stalls appear or close
 /// at once), seeded hunting bots (they log in, or walk to town and log out,
 /// over the next minutes) and natural bots (real-progression characters; a
-/// lower count only stops the newest from logging in).
+/// lower count only stops the newest from logging in). `op bots natural reset`
+/// wipes every natural bot and the clans they formed; the hunting loop does it
+/// on its next tick and the stored count then makes new level-1 characters.
 pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
     use crate::bots::Kind;
     let Ok(text) = std::str::from_utf8(args) else {
@@ -323,6 +325,35 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
         "natural" | "naturals" | "player" | "players" | "real" => Kind::Natural,
         _ => return BOTS_USAGE.to_vec(),
     };
+    let rest: Vec<&str> = words.collect();
+    if matches!(kind, Kind::Natural) && rest.len() == 1 && rest[0].eq_ignore_ascii_case("reset") {
+        let Some(config) = lobby.hunt_bots.as_ref() else {
+            return b"The natural bots are not available on this server.".to_vec();
+        };
+        let saved: i64 = lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM natural_bots", [], |row| row.get(0))
+            .unwrap_or(0);
+        let online = lobby
+            .social
+            .lock()
+            .unwrap()
+            .hunters
+            .keys()
+            .filter(|&&id| id >= crate::bots::NATURAL_FIRST)
+            .count();
+        let total = usize::try_from(saved).unwrap_or(0).max(online);
+        config.request_natural_reset();
+        tracing::info!(operator=%actor.character.name, total, "operator natural bot reset requested");
+        return format!(
+            "Natural bot reset requested: {total} character(s) and their clans will be removed within a few seconds; new level-1 characters are then made up to the count ({}).",
+            config.natural_wanted()
+        )
+        .into_bytes();
+    }
+    let mut words = rest.into_iter();
     let (Some(Ok(count)), None) = (words.next().map(str::parse::<usize>), words.next()) else {
         return BOTS_USAGE.to_vec();
     };
@@ -400,7 +431,7 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
 }
 
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter|natural <count>], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
+    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter|natural <count>|natural reset], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
 }
 
 const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";

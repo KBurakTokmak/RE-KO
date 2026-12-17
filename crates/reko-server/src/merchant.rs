@@ -112,6 +112,13 @@ fn stop_viewing(hub: &mut Hub, id: u16) {
     }
 }
 
+impl Stall {
+    /// Where the seller stands.
+    pub(crate) fn position(&self) -> Position {
+        self.position
+    }
+}
+
 pub(crate) fn close(hub: &mut Hub, id: u16) {
     stop_viewing(hub, id);
     if let Some(stall) = hub.stalls.remove(&id) {

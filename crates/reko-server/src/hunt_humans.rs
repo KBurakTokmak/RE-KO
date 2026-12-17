@@ -316,6 +316,13 @@ fn level_ok(a: u8, b: u8) -> bool {
     (b <= a * 3 / 2 && b >= a * 2 / 3) || a.abs_diff(b) <= 8
 }
 
+impl Favours {
+    /// Forgets the favours asked of bots that were removed (a reset).
+    pub(super) fn drop_bots(&mut self, bots: &[u16]) {
+        self.tasks.retain(|t| !bots.contains(&t.bot));
+    }
+}
+
 impl Squad {
     /// Whether a bot party has a player in it (its bots then stay put).
     pub(super) fn held_party(&self, party: Option<u32>) -> bool {

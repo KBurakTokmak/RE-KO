@@ -843,6 +843,7 @@ impl Brain {
                     // A natural bot with goods stands at a stall instead of vanishing.
                     self.plan = Plan::Stall(until);
                     self.stall_open = true;
+                    self.stall_pick = true;
                     self.row_dirty = true;
                 } else if self.nat.is_some() && !self.sold_at_exit {
                     // A natural bot sells in town first (this tick's refit),

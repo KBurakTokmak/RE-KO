@@ -3543,6 +3543,13 @@ fn op_bots_sets_the_three_populations_apart_and_shows_all_of_them() {
     assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 1_000);
     assert!(ask(b"natural 0").starts_with("Natural bots set to 0"));
     assert_eq!(lobby.hunt_bots.as_ref().unwrap().wanted(), 1);
+    assert!(!lobby.hunt_bots.as_ref().unwrap().take_natural_reset());
+    assert!(ask(b"natural reset").starts_with("Natural bot reset requested"));
+    assert!(lobby.hunt_bots.as_ref().unwrap().take_natural_reset());
+    assert!(
+        !lobby.hunt_bots.as_ref().unwrap().take_natural_reset(),
+        "the request is taken once"
+    );
     assert!(
         ask(b"mode natural").starts_with("Use op bots"),
         "there is no mode command"
@@ -7742,4 +7749,329 @@ fn live_rate_updates_do_not_block_hunter_ticks_or_party_kill_rewards() {
         "hunter tick or reward worker blocked"
     );
     worker.join().unwrap();
+}
+
+// ---- Natural bots: stall places and the reset ----------------------------
+
+/// Stands a natural bot up at a stall (a listed item) as a bot leaving town does.
+fn stall_up(env: &Env, squad: &mut Squad, id: u16, item: crate::starter::Item, now: u64) {
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(env);
+        nat.bag[0] = item;
+    }
+    let rec = crate::hunt_bot::StallRec {
+        until: now + 30 * 60_000,
+        prices: vec![(0, item.id, 300_000)],
+    };
+    stand_by_player(env, squad, id, now);
+    squad.begin_stall(&env.config, id, rec, now);
+}
+
+fn hunter_at(env: &Env, id: u16) -> (f32, f32) {
+    let hub = env.lobby.social.lock().unwrap();
+    let p = hub.hunters[&id].session.position;
+    (f32::from(p.x), f32::from(p.z))
+}
+
+fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+#[test]
+fn natural_stalls_take_the_moradon_merchant_spots_and_keep_off_the_taken_ones() {
+    let Some(mut env) = natural_env(0, 3) else {
+        return;
+    };
+    with_economy(&mut env);
+    let (all, merchant) = {
+        let db = env.lobby.db.lock().unwrap();
+        let all = crate::merchant_bot::stall_spots(&db, 21);
+        assert!(all.len() > 20, "the Moradon spot list of the merchants");
+        let catalog = env.lobby.combat.as_ref().unwrap();
+        let market = crate::merchant_bot::Market::load(&db, catalog)
+            .unwrap()
+            .expect("merchant rules");
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::merchant_bot::resize(&mut hub, &db, &market, catalog, 1, skills::now_ms(), 3)
+            .unwrap();
+        let merchant: Vec<(f32, f32)> = hub
+            .bots
+            .values()
+            .map(|b| {
+                (
+                    f32::from(b.session.position.x),
+                    f32::from(b.session.position.z),
+                )
+            })
+            .collect();
+        (all, merchant)
+    };
+    assert_eq!(merchant.len(), 1);
+    let near_zone21 = |p: (f32, f32)| all.iter().any(|s| apart((s.0, s.1), p) <= 25.0);
+    // Three spots, one of them under a standing merchant.
+    let others: Vec<(f32, f32, i16)> = all
+        .iter()
+        .copied()
+        .filter(|s| apart((s.0, s.1), merchant[0]) > 40.0)
+        .take(2)
+        .collect();
+    env.config.stall_spots = vec![(merchant[0].0, merchant[0].1, 0), others[0], others[1]];
+    env.config.thresholds = vec![1_000_000; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    let item = pricey_item(&env);
+    let ids = squad.natural_ids();
+    for &id in &ids[..2] {
+        stall_up(&env, &mut squad, id, item, now);
+        run(&env, &mut squad, &mut now, 3);
+    }
+    let spots: Vec<(f32, f32)> = ids[..2].iter().map(|&id| hunter_at(&env, id)).collect();
+    for p in &spots {
+        assert!(
+            others.iter().any(|s| apart((s.0, s.1), *p) <= 25.0),
+            "a free Moradon spot (taken ones stay empty): {p:?}"
+        );
+        assert!(near_zone21(*p));
+        assert!(apart(*p, merchant[0]) > 40.0, "not on the merchant");
+    }
+    assert!(apart(spots[0], spots[1]) > 20.0, "two stalls, two places");
+    // Every spot is taken: a third bot stands in the spots' box, two metres off the others.
+    let third = ids[2];
+    stall_up(&env, &mut squad, third, item, now);
+    run(&env, &mut squad, &mut now, 3);
+    let p = hunter_at(&env, third);
+    let xs = env.config.stall_spots.iter().map(|s| s.0);
+    let zs = env.config.stall_spots.iter().map(|s| s.1);
+    let (x0, x1) = (
+        xs.clone().fold(f32::MAX, f32::min),
+        xs.fold(f32::MIN, f32::max),
+    );
+    let (z0, z1) = (
+        zs.clone().fold(f32::MAX, f32::min),
+        zs.fold(f32::MIN, f32::max),
+    );
+    assert!(p.0 >= x0 - 1.0 && p.0 <= x1 + 1.0 && p.1 >= z0 - 1.0 && p.1 <= z1 + 1.0);
+    for other in spots.iter().chain(merchant.iter()) {
+        assert!(apart(p, *other) >= 20.0, "two metres from {other:?}: {p:?}");
+    }
+    // The place is what is saved, so a restart stands there again.
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    for &id in &ids {
+        let name = squad.name_of_for_test(id);
+        let (x, z): (f32, f32) = env
+            .lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT x,z FROM natural_bots WHERE name=?1", [&name], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let shown = hunter_at(&env, id);
+        assert!(
+            apart((x * 10.0, z * 10.0), shown) <= 10.0,
+            "{name}: {x} {z}"
+        );
+    }
+}
+
+#[test]
+fn a_stall_is_planned_in_moradon_only() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let item = pricey_item(&env);
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let character = character_of(&env, &squad, id);
+    let nation = squad.nation_of_for_test(id);
+    let offer = |squad: &mut Squad, zone: u8| {
+        // (A visit may sell the goods: give them again each time.)
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+        nat.stall = None;
+        squad.exit_visit_stalls_for_test(&env.config, catalog, &character, id, zone, now)
+    };
+    assert!(offer(&mut squad, 21), "a stall in Moradon");
+    assert!(
+        !offer(&mut squad, nation),
+        "no stall in the homeland town: the bot logs out"
+    );
+}
+
+#[test]
+fn a_natural_reset_removes_every_natural_bot_and_their_clans_and_nothing_else() {
+    let Some(mut env) = natural_env(1, 6) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 6, 2_000_000);
+    clan_cycles(&env, &mut squad, &mut now, 400);
+    let names = squad.natural_names();
+    let db = |sql: &str| -> i64 {
+        env.lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    // One bot stands at a stall with goods; a player clan exists too.
+    let item = pricey_item(&env);
+    stall_up(&env, &mut squad, ids[0], item, now);
+    run(&env, &mut squad, &mut now, 3);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO clans(id,name,nation) VALUES(29999,'PlayerClanX',1)",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db("SELECT count(*) FROM natural_bot_clans") > 0,
+        "bot clans exist"
+    );
+    assert!(db("SELECT count(*) FROM clans") >= 2);
+    let seeded = env
+        .lobby
+        .social
+        .lock()
+        .unwrap()
+        .hunters
+        .keys()
+        .filter(|&&id| id < crate::bots::NATURAL_FIRST)
+        .count();
+    assert_eq!(seeded, 1);
+    assert!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .stalls
+            .contains_key(&ids[0]),
+        "the stall is open"
+    );
+
+    env.config.request_natural_reset();
+    squad.run_reset(&env.config, &env.lobby, now);
+    run(&env, &mut squad, &mut now, 2);
+
+    assert!(squad.natural_ids().is_empty(), "no natural bot is online");
+    assert!(
+        squad.benched().iter().all(|i| i.nat.is_none()),
+        "none benched"
+    );
+    for table in [
+        "natural_bots",
+        "natural_bot_items",
+        "natural_bot_inn",
+        "natural_bot_quests",
+        "natural_bot_clans",
+        "natural_bot_pals",
+    ] {
+        assert_eq!(db(&format!("SELECT count(*) FROM {table}")), 0, "{table}");
+    }
+    assert_eq!(
+        db("SELECT count(*) FROM clans"),
+        1,
+        "only the player clan is left"
+    );
+    assert_eq!(db("SELECT count(*) FROM clans WHERE name='PlayerClanX'"), 1);
+    {
+        let hub = env.lobby.social.lock().unwrap();
+        assert!(hub.stalls.is_empty(), "stalls are closed");
+        assert_eq!(hub.hunters.len(), seeded, "the seeded hunter stays");
+        assert!(
+            hub.hunters
+                .keys()
+                .all(|&id| id < crate::bots::NATURAL_FIRST)
+        );
+    }
+    for name in &names {
+        assert!(!crate::bots::name_reserved(name), "{name} is free again");
+    }
+
+    // The stored count stays: new level-1 characters appear.
+    assert_eq!(env.config.natural_wanted(), 6);
+    for _ in 0..12 {
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+        if squad.natural_ids().len() >= 6 {
+            break;
+        }
+    }
+    let fresh = squad.natural_ids();
+    assert_eq!(fresh.len(), 6, "the population starts over");
+    for id in fresh {
+        assert_eq!((squad.level_of(id), squad.xp_of(id)), (1, 0));
+    }
+}
+
+#[test]
+fn a_stall_outside_moradon_is_not_moved_and_a_restored_unplaced_stall_is_placed() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    env.config.stall_spots = vec![(3300.0, 4050.0, 0), (3230.0, 4050.0, 0)];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let item = pricey_item(&env);
+    let at_spot = |p: (f32, f32)| {
+        env.config
+            .stall_spots
+            .iter()
+            .any(|s| apart((s.0, s.1), p) <= 25.0)
+    };
+    // Outside Moradon the bot stays where it stands.
+    stall_up(&env, &mut squad, id, item, now);
+    let nation = squad.nation_of_for_test(id);
+    squad.set_place_for_test(id, nation, 1);
+    let before = hunter_at(&env, id);
+    assert!(!at_spot(before), "the test post is not a stall spot");
+    run(&env, &mut squad, &mut now, 3);
+    assert_eq!(
+        hunter_at(&env, id),
+        before,
+        "no Moradon spot outside Moradon"
+    );
+    // In Moradon, a stall saved before it was placed is placed on login.
+    squad.set_place_for_test(id, 21, 1);
+    let rec = crate::hunt_bot::StallRec {
+        until: now + 30 * 60_000,
+        prices: vec![(0, item.id, 300_000)],
+    };
+    squad.begin_stall(&env.config, id, rec, now);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.hunters.clear();
+        hub.stalls.clear();
+    }
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    run(&env, &mut again, &mut later, 24);
+    let id = again.natural_ids()[0];
+    run(&env, &mut again, &mut later, 3);
+    assert_eq!(again.plan_of(id), "stall");
+    assert!(at_spot(hunter_at(&env, id)), "placed on a merchant spot");
 }

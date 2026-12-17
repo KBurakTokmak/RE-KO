@@ -844,8 +844,10 @@ pub(super) fn town_visit(
         if brain.zone == 21 {
             nat.upgrade_gear(econ, catalog, level, brain.zone, &mut brain.rng);
         }
-        // On its way out it may stand as a merchant instead of vanishing.
+        // On its way out it may stand as a merchant instead of vanishing, in
+        // Moradon only (it keeps its goods when it logs out elsewhere).
         if brain.plan == Plan::Logout
+            && brain.zone == 21
             && brain.sold_at_exit
             && nat.stall.is_none()
             && brain.rng.range(1, 100) <= MERCHANT_PERCENT
@@ -1107,11 +1109,126 @@ impl Squad {
         }
     }
 
+    /// Moves a natural bot that begins to stand at a stall to a free Moradon
+    /// stall spot of the seeded merchants (a little off the exact spot), or at
+    /// a random point of the spots' bounding box when none is free, and shows
+    /// it there. Seeded merchants and other natural stalls keep their places.
+    fn place_stall(&mut self, config: &Config, hub: &mut Hub, slot: usize) {
+        const SPACING_DM: f32 = 30.0;
+        let b = &self.brains[slot];
+        let id = b.id;
+        let zone = b.zone;
+        if zone != 21 {
+            // Natural stalls stand in Moradon only.
+            self.brains[slot].stall_pick = false;
+            return;
+        }
+        let spots = &config.stall_spots;
+        let mut taken: Vec<(f32, f32)> = hub
+            .bots
+            .values()
+            .filter(|m| m.session.position.zone == zone)
+            .map(|m| {
+                (
+                    f32::from(m.session.position.x),
+                    f32::from(m.session.position.z),
+                )
+            })
+            .collect();
+        // Player stalls too (any open stall of the zone but its own).
+        taken.extend(
+            hub.stalls
+                .iter()
+                .filter(|&(&owner, st)| owner != id && st.position().zone == zone)
+                .map(|(_, st)| (f32::from(st.position().x), f32::from(st.position().z))),
+        );
+        taken.extend(
+            self.brains
+                .iter()
+                .enumerate()
+                .filter(|&(i, o)| i != slot && o.zone == zone && matches!(o.plan, Plan::Stall(_)))
+                .map(|(_, o)| (o.x, o.z)),
+        );
+        let near = |taken: &[(f32, f32)], p: (f32, f32), gap: f32| {
+            taken.iter().any(|t| (t.0 - p.0).hypot(t.1 - p.1) < gap)
+        };
+        let walkable = |p: (f32, f32)| config.terrain.walkable(zone, p.0 / 10.0, p.1 / 10.0);
+        // Reachable on foot from the spot it is near (no enclosed pocket).
+        let reachable = |from: (f32, f32), p: (f32, f32)| {
+            config.terrain.connected(
+                zone,
+                (from.0 / 10.0, from.1 / 10.0),
+                (p.0 / 10.0, p.1 / 10.0),
+            )
+        };
+        let mut rng = Rng::new(self.rng.next());
+        let mut free: Vec<(f32, f32)> = spots
+            .iter()
+            .map(|&(x, z, _)| (x, z))
+            .filter(|&p| !near(&taken, p, SPACING_DM))
+            .collect();
+        let mut pick = None;
+        while !free.is_empty() && pick.is_none() {
+            let (x, z) = free.swap_remove(rng.range(0, free.len() as u64 - 1) as usize);
+            // Up to 1.5 m either way so that a spot reused later does not stack.
+            for _ in 0..8 {
+                let jitter = |rng: &mut Rng| rng.range(0, 300) as f32 / 10.0 - 15.0;
+                let p = (x + jitter(&mut rng), z + jitter(&mut rng));
+                if walkable(p) && reachable((x, z), p) && !near(&taken, p, 10.0) {
+                    pick = Some(p);
+                    break;
+                }
+            }
+            if pick.is_none() && walkable((x, z)) {
+                pick = Some((x, z));
+            }
+        }
+        if pick.is_none() && !spots.is_empty() {
+            // Every spot is taken: anywhere in their box, two metres from the others.
+            let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+            for &(x, z, _) in spots {
+                lo = (lo.0.min(x), lo.1.min(z));
+                hi = (hi.0.max(x), hi.1.max(z));
+            }
+            for attempt in 0..80 {
+                let at = |rng: &mut Rng, lo: f32, hi: f32| {
+                    lo + rng.range(0, 10_000) as f32 / 10_000.0 * (hi - lo)
+                };
+                let p = (at(&mut rng, lo.0, hi.0), at(&mut rng, lo.1, hi.1));
+                if walkable(p)
+                    && reachable((spots[0].0, spots[0].1), p)
+                    && (attempt >= 60 || !near(&taken, p, 20.0))
+                {
+                    pick = Some(p);
+                    break;
+                }
+            }
+        }
+        let b = &mut self.brains[slot];
+        b.stall_pick = false;
+        let Some((x, z)) = pick else {
+            // No spot list (or nothing walkable): it stands where it is.
+            return;
+        };
+        b.x = x;
+        b.z = z;
+        b.y = config.height_dm(zone, x, z);
+        b.path.clear();
+        b.moving = false;
+        b.row_dirty = true;
+        let position = b.pos();
+        // `announce`: viewers that already see it get the record again at the new place.
+        hub.place_hunter(id, position, true);
+    }
+
     /// Opens the stalls of bots that just began standing (the tick after
     /// their rows were written, so the rows always hold what is listed), and
     /// ends the stall of a bot whose stall is gone (sold out) or empty.
     pub(super) fn run_stalls(&mut self, config: &Config, hub: &mut Hub, now: u64) {
         for slot in 0..self.brains.len() {
+            if self.brains[slot].stall_pick && self.brains[slot].stall_open {
+                self.place_stall(config, hub, slot);
+            }
             let b = &mut self.brains[slot];
             let Plan::Stall(until) = b.plan else {
                 continue;
@@ -1237,6 +1354,30 @@ impl Squad {
         b.nat
             .as_mut()?
             .plan_stall(econ, catalog, character, level, now, &mut Rng::new(5))
+    }
+
+    /// Whether a bot leaving through town in this zone plans a stall (it has
+    /// 60 chances; `false` for every zone but Moradon).
+    pub(crate) fn exit_visit_stalls_for_test(
+        &mut self,
+        config: &Config,
+        catalog: &Catalog,
+        character: &Character,
+        id: u16,
+        zone: u8,
+        now: u64,
+    ) -> bool {
+        let b = &mut self.brains[Self::slot(id)];
+        b.zone = zone;
+        b.plan = Plan::Logout;
+        b.sold_at_exit = true;
+        for _ in 0..60 {
+            town_visit(config, catalog, b, character, now);
+            if b.nat.as_ref().is_some_and(|n| n.stall.is_some()) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The seller's stall lines (bag slot, item, price).

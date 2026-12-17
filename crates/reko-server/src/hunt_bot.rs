@@ -45,7 +45,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -522,6 +522,12 @@ pub(crate) struct Config {
     wanted: AtomicUsize,
     /// Administrator count of natural bots (`op bots natural`).
     natural_wanted: AtomicUsize,
+    /// A reset of every natural bot (`op bots natural reset`) waits here until
+    /// the hunting loop takes it on its next tick.
+    natural_reset: AtomicBool,
+    /// The Moradon stall spots of the seeded merchants (x, z, height in
+    /// decimetres): natural bots open their stalls at them too.
+    pub(crate) stall_spots: Vec<(f32, f32, i16)>,
     /// The shops, upgrade table and price rules natural bots use (read once).
     economy: std::sync::OnceLock<economy::Economy>,
     quests: std::sync::OnceLock<quests::Book>,
@@ -645,6 +651,8 @@ impl Config {
             long_quiet: AtomicUsize::new(0),
             wanted: AtomicUsize::new(usize::MAX),
             natural_wanted: AtomicUsize::new(0),
+            natural_reset: AtomicBool::new(false),
+            stall_spots: crate::merchant_bot::stall_spots(db, 21),
             economy: std::sync::OnceLock::new(),
             quests: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -1411,6 +1419,8 @@ struct Brain {
     stall_open: bool,
     /// ... and its row has been written first (the stall opens the tick after).
     stall_flushed: bool,
+    /// ... and it first picks its place among the Moradon stall spots.
+    stall_pick: bool,
     /// Natural bots: when a town visit for quests is next worth it.
     quest_check: u64,
     /// Natural bots: when quests were last looked at for a town trip (ms).
@@ -1511,6 +1521,7 @@ impl Brain {
             sold_at_exit: false,
             stall_open: false,
             stall_flushed: false,
+            stall_pick: false,
             quest_check: 0,
             quest_eval: 0,
             clan: 0,
@@ -2316,6 +2327,7 @@ fn realize(
         sold_at_exit: false,
         stall_open: false,
         stall_flushed: false,
+        stall_pick: false,
         quest_check: 0,
         quest_eval: 0,
         clan: 0,
@@ -4250,6 +4262,7 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                     config.refresh_economy(&tick.db.lock().unwrap());
                 }
                 squad.nat_exp = deps.exp_percent;
+                squad.run_reset(config, &tick, now);
                 squad.refresh_profiles(world, config, now);
                 step(world, &tick.social, config, &deps, &mut squad, now);
                 squad.clan_tick(config, &tick, now);
