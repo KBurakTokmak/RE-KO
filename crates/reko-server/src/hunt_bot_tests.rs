@@ -7073,6 +7073,10 @@ fn an_invitation_joins_the_party_that_sent_it_and_favours_have_their_own_limit()
     squad.force_party(&ids);
     let pid = *squad.party_ids().iter().max().unwrap();
     squad.make_for_test(ids[0], 2, 40);
+    // Swift picks a random eligible Rogue. Give this fixture exactly one.
+    for &id in &ids[1..] {
+        squad.make_for_test(id, 1, 40);
+    }
     env.lobby
         .social
         .lock()
