@@ -378,7 +378,7 @@ impl ShopRules {
         Ok(rules)
     }
 
-    fn allows(&self, id: u32, group: i32, grade: i32) -> bool {
+    pub(crate) fn allows(&self, id: u32, group: i32, grade: i32) -> bool {
         !self.families.contains(&(id / 1_000_000))
             && !self.items.contains(&id)
             && !self.max_grade.get(&group).is_some_and(|cap| grade > *cap)
@@ -836,6 +836,37 @@ impl Market {
         }
     }
 
+    /// The stall price of one unit an outside owner (a natural bot) lists, by
+    /// the same rules as the merchant bots' own stock: normal and high-plus
+    /// gear by its value band, pool items by their pool price rule, anything
+    /// else by the NPC price with the ordinary markup. `None` for items a
+    /// stall cannot sell (an NPC pays full price for them, or no price).
+    pub(crate) fn price_item(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(g) = self.equipment.iter().find(|g| g.product.id == id) {
+            return u32::try_from(self.gear_price(g)).ok();
+        }
+        if let Some(h) = self.high_plus.iter().find(|g| g.product.id == id) {
+            return u32::try_from(self.high_plus_price(h, rng)).ok();
+        }
+        let pools = [
+            &self.scrolls,
+            &self.materials,
+            &self.chests,
+            &self.uniques,
+            &self.fragments,
+        ];
+        let found = pools.iter().find_map(|p| p.iter().find(|p| p.id == id));
+        let own;
+        let product = match found {
+            Some(p) => p,
+            None => {
+                own = product(catalog, id, 1, 1, None, 1)?;
+                &own
+            }
+        };
+        Some(self.ordinary(product, rng).price)
+    }
+
     /// A fresh random stock and merchant message.
     pub(crate) fn generate(&self, rng: &mut Rng) -> Stock {
         let s = &self.config.settings;
@@ -930,6 +961,11 @@ impl Market {
         }
         let advert = self.advert(&taken, rng);
         Stock { advert, lines }
+    }
+
+    /// A general merchant message (for a stall that has no category leader).
+    pub(crate) fn advert_line(&self, rng: &mut Rng) -> String {
+        self.advert(&HashMap::new(), rng)
     }
 
     fn advert(&self, taken: &HashMap<Category, usize>, rng: &mut Rng) -> String {

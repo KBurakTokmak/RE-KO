@@ -19,8 +19,10 @@ struct Buff {
     duration: u64,
 }
 #[derive(Clone, Copy)]
-struct Potion {
+pub(super) struct Potion {
     id: u32,
+    /// The potion item that triggers the spell (natural bots drink real ones).
+    item: u32,
     mp: bool,
     amount: u16,
     cooldown: u64,
@@ -50,6 +52,7 @@ impl Book {
                 {
                     book.drinks.push(Potion {
                         id,
+                        item: spell.use_item,
                         mp,
                         amount: crate::combat::integer(row, 3) as u16,
                         cooldown: spell.cooldown_ms.max(2000),
@@ -93,6 +96,16 @@ impl Book {
         }
         book.drinks.sort_by_key(|p| p.amount);
         book
+    }
+
+    /// The potion items of one kind (HP or MP) with what each restores,
+    /// smallest first.
+    pub(super) fn potions(&self, mp: bool) -> Vec<(u32, u16)> {
+        self.drinks
+            .iter()
+            .filter(|p| p.mp == mp && p.item != 0)
+            .map(|p| (p.item, p.amount))
+            .collect()
     }
 }
 
@@ -152,7 +165,7 @@ impl Reservations {
 #[derive(Default)]
 pub(super) struct Supplies {
     pub(super) mana: u16,
-    max_mana: u16,
+    pub(super) max_mana: u16,
     regen_at: u64,
     pub(super) drink_at: u64,
     drink: Option<(Potion, u64)>,
@@ -299,7 +312,14 @@ impl Brain {
     fn mana_starved(&self) -> bool {
         !self.heals.iter().any(|h| h.info.mana <= self.supplies.mana)
     }
-    fn drink(&mut self, book: &Book, now: u64, out: &mut Vec<Out>, counters: &mut Counters) {
+    fn drink(
+        &mut self,
+        book: &Book,
+        real: bool,
+        now: u64,
+        out: &mut Vec<Out>,
+        counters: &mut Counters,
+    ) {
         let s = &mut self.supplies;
         if let Some((p, until)) = s.drink {
             if now >= until {
@@ -332,7 +352,14 @@ impl Brain {
         } else {
             s.max_mana - s.mana
         };
-        let mut choices = book.drinks.iter().filter(|p| p.mp != hp);
+        // A natural bot drinks only what it carries.
+        let bag = self.nat.as_ref().filter(|_| real).map(|n| n.bag);
+        let mut choices = book.drinks.iter().filter(|p| {
+            p.mp != hp
+                && bag.as_ref().is_none_or(|bag| {
+                    p.item != 0 && bag.iter().any(|i| i.id == p.item && i.count > 0)
+                })
+        });
         if let Some(&p) = choices
             .clone()
             .find(|p| p.amount >= missing)
@@ -340,6 +367,10 @@ impl Brain {
         {
             s.drink_at = now + p.cooldown;
             s.drink = Some((p, now + p.cast));
+            if let Some(nat) = self.nat.as_mut().filter(|_| real) {
+                nat.take_item(p.item, 1);
+                self.row_dirty = true;
+            }
             out.push(Out {
                 actor: self.id,
                 target: Some(self.id),
@@ -362,7 +393,13 @@ impl Brain {
             || self.mana_starved()
             || now < self.next_heal
         {
-            self.drink(book, now, acts.out, acts.counters);
+            self.drink(
+                book,
+                config.economy().is_some(),
+                now,
+                acts.out,
+                acts.counters,
+            );
             if self.supplies.drink.is_some() {
                 return true;
             }
@@ -670,23 +707,55 @@ mod tests {
         b.supplies = Supplies::new(1000);
         b.supplies.mana = 10;
         let mut out = Vec::new();
-        b.drink(&book, 0, &mut out, &mut counters);
+        b.drink(&book, false, 0, &mut out, &mut counters);
         assert_eq!(b.hp, 100);
-        b.drink(&book, 500, &mut out, &mut counters);
+        b.drink(&book, false, 500, &mut out, &mut counters);
         assert_eq!(b.hp, 500);
-        b.drink(&book, 1999, &mut out, &mut counters);
+        b.drink(&book, false, 1999, &mut out, &mut counters);
         assert_eq!(out.len(), 2);
-        b.drink(&book, 2000, &mut out, &mut counters);
-        b.drink(&book, 2500, &mut out, &mut counters);
+        b.drink(&book, false, 2000, &mut out, &mut counters);
+        b.drink(&book, false, 2500, &mut out, &mut counters);
         assert_eq!(b.supplies.mana, 1000);
         assert_eq!(out.len(), 4);
         assert_eq!((counters.hp_potions, counters.mp_potions), (1, 1));
         b.hp = 1;
-        b.drink(&book, 4000, &mut out, &mut counters);
+        b.drink(&book, false, 4000, &mut out, &mut counters);
         b.hp = 0;
         b.reset_supplies(1000);
         assert!(b.supplies.drink.is_none());
         assert_eq!(b.hp, 0);
+    }
+    #[test]
+    fn natural_bots_drink_only_potions_they_carry_one_per_drink() {
+        let Ok(catalog) = skills::Catalog::load(&reko_common::game_dir()) else {
+            return;
+        };
+        let book = Book::load(&catalog);
+        let hp = book.potions(false);
+        assert!(hp.len() >= 4 && hp.iter().all(|(item, _)| item / 1_000_000 == 389));
+        assert!(!book.potions(true).is_empty());
+        let (item, _) = hp[0];
+        let mut counters = Counters::default();
+        let mut b = Brain::vacant(HUNTER_FIRST);
+        b.max_hp = 500;
+        b.hp = 100;
+        b.supplies = Supplies::new(1000);
+        b.supplies.mana = 1000;
+        b.nat = Some(Box::default());
+        let mut out = Vec::new();
+        // Nothing carried: no drink (the seeded hunters' free supply is gone).
+        b.drink(&book, true, 0, &mut out, &mut counters);
+        assert!(b.supplies.drink.is_none() && out.is_empty());
+        b.nat.as_mut().unwrap().bag[3] = crate::starter::Item {
+            id: item,
+            durability: 1,
+            count: 2,
+            flag: 0,
+        };
+        b.drink(&book, true, 0, &mut out, &mut counters);
+        assert!(b.supplies.drink.is_some());
+        assert_eq!(b.nat.as_ref().unwrap().count_of(item), 1, "one is used");
+        assert!(b.nat.as_ref().unwrap().items_dirty);
     }
     #[test]
     fn hp_and_armour_expire_once_and_never_stack() {

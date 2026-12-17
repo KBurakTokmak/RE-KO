@@ -8,10 +8,8 @@
 //! the world template). They share the movement, combat, party and support
 //! code of the seeded hunters in `hunt_bot.rs`; the differences live here.
 //!
-//! Tier-2 to tier-4 hooks: `Brain::sell_requested` (a town arrival, where
-//! shopping, repairs and upgrades belong), `Squad::decide_natural` (the
-//! offline choice between logging out and standing as a merchant) and the
-//! `nat_bench` identities (clan membership and chat triggers read them).
+//! The economy (shops, inn, upgrades, stalls) is in `hunt_economy.rs`; clans and
+//! chat (later tiers) hook into the `nat_bench` identities.
 use super::*;
 use crate::combat::integer;
 use crate::loot::GOLD;
@@ -20,6 +18,8 @@ use crate::starter::Item;
 use rusqlite::params;
 
 pub(super) const SQL: &str = include_str!("hunt_natural.sql");
+/// Slots of the inn (8 pages of 24), as the real inn.
+pub(super) const INN_SLOTS: usize = 192;
 /// Level cap of a natural bot (the level table has 80 rows).
 pub(super) const MAX_LEVEL: u8 = 80;
 const DAY_MS: u64 = 86_400_000;
@@ -68,7 +68,7 @@ const KILL_OVERHEAD_S: f64 = 6.0;
 /// Share by which a spot in another zone must beat the best one here.
 const ZONE_MARGIN: f64 = 1.25;
 /// Largest wallet (as for players).
-const MAX_COINS: u32 = 2_100_000_000;
+pub(super) const MAX_COINS: u32 = 2_100_000_000;
 
 /// What a natural bot owns besides its level and experience.
 #[derive(Clone, Debug, Default)]
@@ -85,6 +85,52 @@ pub(crate) struct NatData {
     pub items_dirty: bool,
     /// Spots where it died (see `SpotRec`).
     pub spots: Vec<SpotRec>,
+    /// The inn (192 slots once used; empty until the first visit).
+    pub inn: Vec<Item>,
+    pub inn_dirty: bool,
+    /// Offline merchant mode: until when it stands at a stall, and the price
+    /// of each listed bag slot.
+    pub stall: Option<StallRec>,
+    /// Potions (HP, MP) and arrows used off-screen but not yet taken from the
+    /// bag (fractions; not saved).
+    pub burn: [f64; 3],
+    /// The server has shops (arrows are real); set by `fit`, not saved.
+    pub real: bool,
+}
+
+/// A natural bot's stall: when it ends and, for each listed bag slot, the item
+/// that was priced there and its unit price.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StallRec {
+    pub until: u64,
+    pub prices: Vec<(usize, u32, u32)>,
+}
+
+impl StallRec {
+    pub(super) fn prices_text(&self) -> String {
+        self.prices
+            .iter()
+            .map(|(slot, item, price)| format!("{slot}:{item}:{price}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    pub(super) fn from_row(until: u64, text: &str) -> Option<Self> {
+        (until > 0).then(|| Self {
+            until,
+            prices: text
+                .split(';')
+                .filter_map(|p| {
+                    let mut parts = p.split(':');
+                    Some((
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?,
+                    ))
+                })
+                .collect(),
+        })
+    }
 }
 
 /// Deaths of one bot in one hunting spot. After `BAN_DEATHS` the spot is
@@ -134,20 +180,27 @@ pub(super) fn load(
     config: &Config,
     creation: &CreationRules,
     taken: &HashSet<String>,
-) -> Vec<Identity> {
+) -> anyhow::Result<Vec<Identity>> {
+    const OUTDATED: &str = "the natural bot tables are out of date: stop the server, back up the save and run `python scripts/database_manager.py update` (migration 056-natural-economy)";
     let Ok(mut query) = db.prepare(
         "SELECT name,nation,race,job,spec,face,hair,level,xp,coins,seed,zone,area,x,z,online,
-                next_login,session_end,born,play_day,play_budget_ms,played_ms,spots
+                next_login,session_end,born,play_day,play_budget_ms,played_ms,spots,stall_until,stall_prices
          FROM natural_bots ORDER BY name",
     ) else {
-        return Vec::new();
+        anyhow::bail!(OUTDATED);
     };
     let Ok(items) = db.prepare(
         "SELECT place,slot,item_id,durability,count,flag FROM natural_bot_items WHERE name=?1",
     ) else {
-        return Vec::new();
+        anyhow::bail!(OUTDATED);
     };
     let mut items = items;
+    if db
+        .prepare("SELECT slot,item_id,durability,count,flag FROM natural_bot_inn LIMIT 0")
+        .is_err()
+    {
+        anyhow::bail!(OUTDATED);
+    }
     let Ok(rows) = query.query_map([], |r| {
         let ms = |i: usize| -> rusqlite::Result<u64> {
             Ok(u64::try_from(r.get::<_, i64>(i)?).unwrap_or(0))
@@ -178,11 +231,12 @@ pub(super) fn load(
                 budget_ms: ms(20)?,
                 played_ms: ms(21)?,
                 spots: NatData::spots_from(&r.get::<_, String>(22)?),
+                stall: StallRec::from_row(ms(23)?, &r.get::<_, String>(24)?),
                 ..NatData::default()
             })),
         })
     }) else {
-        return Vec::new();
+        anyhow::bail!(OUTDATED);
     };
     let mut good = Vec::new();
     let mut seen = HashSet::new();
@@ -244,10 +298,32 @@ pub(super) fn load(
                     _ => {}
                 }
             }
+            if let Ok(mut inn) = db.prepare(
+                "SELECT slot,item_id,durability,count,flag FROM natural_bot_inn WHERE name=?1",
+            ) {
+                nat.inn = vec![Item::default(); INN_SLOTS];
+                if let Ok(rows) = inn.query_map([&ident.name], |r| {
+                    Ok((
+                        r.get::<_, usize>(0)?,
+                        Item {
+                            id: r.get(1)?,
+                            durability: r.get(2)?,
+                            count: r.get(3)?,
+                            flag: r.get(4)?,
+                        },
+                    ))
+                }) {
+                    for (slot, item) in rows.flatten() {
+                        if slot < INN_SLOTS {
+                            nat.inn[slot] = item;
+                        }
+                    }
+                }
+            }
         }
         good.push(ident);
     }
-    good
+    Ok(good)
 }
 
 /// Writes natural bots (one transaction owned by the caller).
@@ -255,13 +331,13 @@ pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite:
     let mut upsert = tx.prepare(
         "INSERT INTO natural_bots(name,nation,race,class,job,spec,face,hair,level,xp,coins,seed,
             zone,area,x,z,online,next_login,session_end,born,play_day,play_budget_ms,played_ms,
-            updated_at,spots)
+            updated_at,spots,stall_until,stall_prices)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,
-            ?23,?24,?25)
+            ?23,?24,?25,?26,?27)
          ON CONFLICT(name) DO UPDATE SET nation=?2,race=?3,class=?4,job=?5,spec=?6,face=?7,
             hair=?8,level=?9,xp=?10,coins=?11,seed=?12,zone=?13,area=?14,x=?15,z=?16,online=?17,
             next_login=?18,session_end=?19,born=?20,play_day=?21,play_budget_ms=?22,
-            played_ms=?23,updated_at=?24,spots=?25",
+            played_ms=?23,updated_at=?24,spots=?25,stall_until=?26,stall_prices=?27",
     )?;
     let mut clear = tx.prepare("DELETE FROM natural_bot_items WHERE name=?1")?;
     let mut put = tx.prepare(
@@ -299,7 +375,21 @@ pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite:
             big(nat.played_ms),
             stamp,
             nat.spots_text(),
+            big(nat.stall.as_ref().map_or(0, |s| s.until)),
+            nat.stall
+                .as_ref()
+                .map(StallRec::prices_text)
+                .unwrap_or_default(),
         ])?;
+        if nat.inn_dirty {
+            tx.execute("DELETE FROM natural_bot_inn WHERE name=?1", [&i.name])?;
+            for (slot, item) in nat.inn.iter().enumerate().filter(|(_, it)| it.id != 0) {
+                tx.execute(
+                    "INSERT INTO natural_bot_inn(name,slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![i.name, slot, item.id, item.durability, item.count, item.flag],
+                )?;
+            }
+        }
         if !nat.items_dirty {
             continue;
         }
@@ -337,7 +427,10 @@ pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite:
 /// only with a bow worn, otherwise it fights as an assassin.
 pub(super) fn effective_spec(catalog: &Catalog, nat: &NatData, job: u8, spec: &str) -> String {
     if job == 2 && spec == "archer" {
-        let bow = is_bow(catalog, nat.equip[6].id) || is_bow(catalog, nat.equip[8].id);
+        // (With shops in the world a bow needs arrows: out of them it fights
+        // as an assassin until it has bought more.)
+        let bow = (is_bow(catalog, nat.equip[6].id) || is_bow(catalog, nat.equip[8].id))
+            && (!nat.real || nat.arrows() > 0);
         return if bow { "archer" } else { "assassin" }.into();
     }
     spec.to_owned()
@@ -449,6 +542,42 @@ impl NatData {
         (bagged, full)
     }
 
+    /// The worn slot an item would take: one it may wear and that beats what
+    /// is there (armour by defence, a weapon of the same family by attack, an
+    /// empty slot by anything fitting).
+    pub(super) fn better_slot(
+        &self,
+        catalog: &Catalog,
+        id: u32,
+        character: &Character,
+        level: u8,
+    ) -> Option<usize> {
+        if catalog.two_handed(id) || catalog.eligible(id, character, level).is_err() {
+            return None;
+        }
+        let (attack, armour) = power(catalog, id);
+        (0..14)
+            .filter(|&s| catalog.equip_slot(id, s))
+            .find(|&slot| {
+                let worn = self.equip[slot];
+                match slot {
+                    // Right hand: the same kind of weapon with more attack.
+                    6 => {
+                        worn.id != 0
+                            && attack > power(catalog, worn.id).0
+                            && family(catalog, id) == family(catalog, worn.id)
+                    }
+                    // Left hand: only a shield (defence, no attack).
+                    8 => {
+                        attack == 0
+                            && armour > 0
+                            && (worn.id == 0 || armour > power(catalog, worn.id).1)
+                    }
+                    _ => worn.id == 0 || armour > power(catalog, worn.id).1,
+                }
+            })
+    }
+
     /// Wears every item of the bag that the character may wear and that beats
     /// what it wears: armour by defence, a weapon of the same family by
     /// attack, an empty slot by anything fitting. Returns whether anything changed.
@@ -462,35 +591,13 @@ impl NatData {
         let mut changed = self.take_bow(catalog, character, level, archer);
         for _ in 0..40 {
             let mut swap: Option<(usize, usize)> = None;
-            'bag: for (index, item) in self.bag.iter().enumerate() {
-                if item.id == 0 || item.sealed() || item.count != 1 || catalog.two_handed(item.id) {
+            for (index, item) in self.bag.iter().enumerate() {
+                if item.id == 0 || item.sealed() || item.count != 1 {
                     continue;
                 }
-                if catalog.eligible(item.id, character, level).is_err() {
-                    continue;
-                }
-                let (attack, armour) = power(catalog, item.id);
-                for slot in (0..14).filter(|&s| catalog.equip_slot(item.id, s)) {
-                    let worn = self.equip[slot];
-                    let better = match slot {
-                        // Right hand: the same kind of weapon with more attack.
-                        6 => {
-                            worn.id != 0
-                                && attack > power(catalog, worn.id).0
-                                && family(catalog, item.id) == family(catalog, worn.id)
-                        }
-                        // Left hand: only a shield (defence, no attack).
-                        8 => {
-                            attack == 0
-                                && armour > 0
-                                && (worn.id == 0 || armour > power(catalog, worn.id).1)
-                        }
-                        _ => worn.id == 0 || armour > power(catalog, worn.id).1,
-                    };
-                    if better {
-                        swap = Some((index, slot));
-                        break 'bag;
-                    }
+                if let Some(slot) = self.better_slot(catalog, item.id, character, level) {
+                    swap = Some((index, slot));
+                    break;
                 }
             }
             let Some((index, slot)) = swap else {
@@ -554,48 +661,7 @@ impl NatData {
         true
     }
 
-    /// Sells to an NPC what the bot does not need, at the real NPC price (a
-    /// sixth of the unit price unless the item sells in full): anything but
-    /// an item it will be able to wear within five levels. Returns whether it sold.
-    pub(super) fn sell_surplus(
-        &mut self,
-        catalog: &Catalog,
-        character: &Character,
-        level: u8,
-    ) -> bool {
-        let mut sold = false;
-        for index in 0..self.bag.len() {
-            let item = self.bag[index];
-            if item.id == 0 || item.sealed() {
-                continue;
-            }
-            let Some((base, Some(ext))) = catalog.item(item.id) else {
-                continue;
-            };
-            let soon = catalog.level_bound(item.id).is_some_and(|(low, _)| {
-                low > level
-                    && low <= level.saturating_add(5)
-                    && catalog.eligible(item.id, character, low).is_ok()
-                    && (0..14).any(|slot| catalog.equip_slot(item.id, slot))
-            });
-            if soon {
-                continue;
-            }
-            let unit = u64::try_from(integer(base, 20))
-                .unwrap_or(0)
-                .saturating_mul(u64::try_from(integer(ext, 13)).unwrap_or(0));
-            let value = crate::shops::sell_value(unit, u64::from(item.count), integer(base, 21));
-            self.coins = u32::try_from(u64::from(self.coins) + value)
-                .unwrap_or(MAX_COINS)
-                .min(MAX_COINS);
-            self.bag[index] = Item::default();
-            self.items_dirty = true;
-            sold = true;
-        }
-        sold
-    }
-
-    fn used_slots(&self) -> usize {
+    pub(super) fn used_slots(&self) -> usize {
         self.bag.iter().filter(|i| i.id != 0).count()
     }
 }
@@ -605,6 +671,18 @@ impl NatData {
 impl Brain {
     pub(super) fn natural(&self) -> bool {
         self.nat.is_some()
+    }
+
+    /// A natural bot without potions (or arrows) it needs.
+    pub(super) fn unsupplied(&self, config: &Config) -> bool {
+        config.economy().is_some()
+            && self.nat.as_ref().is_some_and(|n| {
+                n.unsupplied(
+                    &config.support,
+                    self.job,
+                    self.job == 2 && self.spec == "archer",
+                )
+            })
     }
 
     /// The swing of a natural bot: its real attack and hit rate, rolled by the
@@ -749,28 +827,25 @@ pub(super) fn fit(
     brain: &mut Brain,
     session: &mut Session,
 ) -> anyhow::Result<bool> {
+    if brain.nat.is_none() {
+        return Ok(false);
+    }
+    let before: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
+    // The shops, the inn and the anvil are in towns: a visit on arrival (or
+    // the walk to log out), never out in the field.
+    if std::mem::take(&mut brain.sell_requested) {
+        economy::town_visit(config, catalog, brain, &session.character, skills::now_ms());
+    }
     let Some(nat) = brain.nat.as_mut() else {
         return Ok(false);
     };
-    let before: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
+    nat.real = config.economy().is_some();
     nat.equip_better(
         catalog,
         &session.character,
         brain.level,
         brain.job == 2 && brain.spec == "archer",
     );
-    // An NPC sells only in a town: on arrival (or the walk to log out), never
-    // out in the field.
-    if std::mem::take(&mut brain.sell_requested) {
-        nat.sell_surplus(catalog, &session.character, brain.level);
-        // Selling can free a slot for an upgrade that waited for it.
-        nat.equip_better(
-            catalog,
-            &session.character,
-            brain.level,
-            brain.job == 2 && brain.spec == "archer",
-        );
-    }
     session.equipment = nat.equip;
     session.inventory = nat.bag;
     session.coins = nat.coins;
@@ -1099,6 +1174,10 @@ impl Squad {
             let Some(nat) = b.nat.as_mut() else {
                 continue;
             };
+            if matches!(b.plan, Plan::Stall(_)) {
+                // Standing at a stall is not play time.
+                continue;
+            }
             let minute = nat.played_ms / 60_000;
             nat.played_ms = nat.played_ms.saturating_add(dt);
             let mut rng = Rng::new(b.rng.next());
@@ -1219,6 +1298,7 @@ impl Squad {
                 .collect();
             rated.iter().sum::<f64>() / rated.len().max(1) as f64
         });
+        let shops = config.economy().is_some();
         for &m in &members {
             let level = self.brains[m].level;
             let per_hour = match danger {
@@ -1233,8 +1313,20 @@ impl Squad {
                 }
             }
             .min(DEATHS_MAX_PER_HOUR);
-            let chance = (per_hour * seconds / 3600.0 * 1_000_000.0) as u64;
             let b = &mut self.brains[m];
+            let (job, archer) = (b.job, b.role == Role::Archer);
+            let mut lacking = false;
+            if let Some(nat) = b.nat.as_mut().filter(|_| shops) {
+                lacking = nat.burn_supplies(&config.support, job, archer, seconds)
+                    || nat.unsupplied(&config.support, job, archer);
+            }
+            let per_hour = if lacking {
+                per_hour * economy::UNSUPPLIED_RISK
+            } else {
+                per_hour
+            }
+            .min(DEATHS_MAX_PER_HOUR * economy::UNSUPPLIED_RISK);
+            let chance = (per_hour * seconds / 3600.0 * 1_000_000.0) as u64;
             if b.rng.range(0, 999_999) < chance {
                 b.lose_on_death(config);
                 self.counters.drift_deaths += 1;
@@ -1287,7 +1379,7 @@ impl Squad {
     /// the administrator's lower head count, the zone its level belongs in
     /// (through the gates) and now and then a trip to Moradon.
     pub(super) fn decide_natural(&mut self, config: &Config, slot: usize, now: u64) {
-        let (stop, _nation, level, zone, wait, follower, area_over, alone, crowded) = {
+        let (stop, level, zone, wait, follower, area_over, alone, crowded, restock) = {
             let b = &self.brains[slot];
             let Some(nat) = b.nat.as_ref() else {
                 return;
@@ -1295,7 +1387,6 @@ impl Squad {
             let allowed = self.nat_allowed.contains(&b.name.to_ascii_lowercase());
             (
                 nat.played_ms >= nat.budget_ms || now >= b.session_end || !allowed,
-                b.nation,
                 b.level,
                 b.zone,
                 now < b.transfer_cd,
@@ -1303,11 +1394,26 @@ impl Squad {
                 now >= b.area_until,
                 b.party.is_none(),
                 nat.used_slots() >= CROWDED,
+                now >= b.supply_check && nat.coins >= 300 && b.unsupplied(config),
             )
         };
         if stop {
-            // Hook (tier 2): a bot that stops may stand as a merchant instead.
+            // (A bot that stops may stand as a merchant: see `economy::town_visit`.)
             self.start_logout(slot, false, now);
+            return;
+        }
+        // Without potions (or arrows) and with Noah to buy them it leaves its
+        // party and goes to a shop, even as a follower.
+        if restock && !wait && matches!(self.brains[slot].plan, Plan::Hunt) {
+            self.leave_party(slot, now, false);
+            if zone == 11 || zone == 12 {
+                self.set_plan(slot, Plan::Transfer, now);
+                let b = &mut self.brains[slot];
+                b.transfer_to = 21;
+                b.after = Some(zone);
+            } else {
+                self.set_plan(slot, Plan::Visit(None), now);
+            }
             return;
         }
         if wait || follower {
@@ -1442,6 +1548,7 @@ impl Squad {
         self.counters.logouts += 1;
         let mut rng = Rng::new(self.rng.next());
         if let Some(nat) = ident.nat.as_mut() {
+            nat.stall = None;
             nat.new_day(now, &mut rng);
             ident.next_login = if nat.left_ms() < 60_000 {
                 let hours = rng.range(0, NEXT_DAY_DELAY_HOURS);
@@ -1506,11 +1613,18 @@ impl Squad {
             {
                 ident.dirty = true;
             }
-            let due = ident.next_login <= now
-                && ident
-                    .nat
-                    .as_ref()
-                    .is_some_and(|n| n.left_ms() >= 10 * 60_000)
+            // A bot whose stall is still open (the server restarted) stands at it again.
+            let stalled = ident
+                .nat
+                .as_ref()
+                .and_then(|n| n.stall.as_ref())
+                .is_some_and(|s| s.until > now);
+            let due = (stalled
+                || ident.next_login <= now
+                    && ident
+                        .nat
+                        .as_ref()
+                        .is_some_and(|n| n.left_ms() >= 10 * 60_000))
                 && self.nat_allowed.contains(&ident.name.to_ascii_lowercase());
             if due && let Some(session) = self.login_natural(config, deps, index, now) {
                 added.push(session);
@@ -1617,9 +1731,20 @@ impl Squad {
                     && area.open(nation, true)
                     && occ[a] < config.area_cap(true)
             });
-        let zone = config
-            .login_zone(nation, level, ident.zone)
-            .unwrap_or(ident.zone);
+        // A bot whose stall is open stands again in the town it stood in.
+        let stalled = ident
+            .nat
+            .as_ref()
+            .and_then(|n| n.stall.as_ref())
+            .is_some_and(|s| s.until > now)
+            && matches!(ident.zone, 1 | 2 | 21);
+        let zone = if stalled {
+            ident.zone
+        } else {
+            config
+                .login_zone(nation, level, ident.zone)
+                .unwrap_or(ident.zone)
+        };
         let area = saved
             .filter(|&a| config.areas[a].zone == zone)
             .or_else(|| self.pick_area(config, zone, nation, (level, level), 1, None, &occ, true))
@@ -1640,7 +1765,7 @@ impl Squad {
             ident.born = now;
         }
         let mut spots = Vec::new();
-        let place = if ident.resume && ident.zone == config.areas[area].zone {
+        let place = if (ident.resume || stalled) && ident.zone == config.areas[area].zone {
             Place::Saved
         } else {
             Place::Town(&mut spots)
@@ -1658,6 +1783,19 @@ impl Squad {
         ) {
             Ok((session, mut brain)) => {
                 self.nat_bench.remove(index);
+                let stall = brain
+                    .nat
+                    .as_ref()
+                    .and_then(|n| n.stall.as_ref())
+                    .map(|s| s.until)
+                    .filter(|&until| until > now);
+                if let Some(until) = stall {
+                    brain.plan = Plan::Stall(until);
+                    brain.stall_open = true;
+                    brain.sold_at_exit = true;
+                } else if let Some(nat) = brain.nat.as_mut() {
+                    nat.stall = None;
+                }
                 if !self.profiles.is_empty() {
                     // Weigh its spot with its real strength at once.
                     brain.area_until = now;
@@ -1907,6 +2045,12 @@ impl Squad {
             .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
         let size = members.len();
         let mut out = Vec::new();
+        // Without potions (or arrows) a group plays it safer.
+        let limit = if members.iter().any(|&m| self.brains[m].unsupplied(config)) {
+            DANGER_MAX * economy::UNSUPPLIED_DANGER
+        } else {
+            DANGER_MAX
+        };
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
                 || !a.open(nation, true)
@@ -1941,7 +2085,7 @@ impl Squad {
                     continue;
                 }
                 let r = rate(&group, k, self.kill_xp(config, &group, k));
-                if r.danger <= DANGER_MAX {
+                if r.danger <= limit {
                     safe.push(k.proto);
                     worth += r.xp_hour;
                 }
@@ -2329,6 +2473,7 @@ impl Squad {
             Plan::Shelter => "shelter",
             Plan::Logout => "logout",
             Plan::Transfer => "transfer",
+            Plan::Stall(_) => "stall",
         }
     }
 }
@@ -2346,7 +2491,7 @@ impl NatData {
     }
 
     pub(crate) fn sell(&mut self, c: &Catalog, character: &Character, level: u8) -> bool {
-        self.sell_surplus(c, character, level)
+        self.dispose(None, c, character, level)
     }
 
     pub(crate) fn take(
@@ -2396,7 +2541,7 @@ pub(crate) fn load_for_test(
     config: &Config,
     creation: &CreationRules,
 ) -> Vec<Identity> {
-    load(db, config, creation, &HashSet::new())
+    load(db, config, creation, &HashSet::new()).unwrap()
 }
 
 /// Saves natural identities in one transaction (tests).

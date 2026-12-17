@@ -820,9 +820,20 @@ impl Brain {
                 let until = now + self.rng.range(lo, hi) * 60_000;
                 self.plan = Plan::Visit(Some(until));
             }
-            Plan::Visit(Some(_)) | Plan::Shelter => {}
+            Plan::Visit(Some(_)) | Plan::Shelter | Plan::Stall(_) => {}
             Plan::Logout => {
-                if self.nat.is_some() && !self.sold_at_exit {
+                if let Some(until) = self
+                    .nat
+                    .as_ref()
+                    .filter(|_| self.sold_at_exit)
+                    .and_then(|n| n.stall.as_ref())
+                    .map(|s| s.until)
+                {
+                    // A natural bot with goods stands at a stall instead of vanishing.
+                    self.plan = Plan::Stall(until);
+                    self.stall_open = true;
+                    self.row_dirty = true;
+                } else if self.nat.is_some() && !self.sold_at_exit {
                     // A natural bot sells in town first (this tick's refit),
                     // then logs out the next time it checks.
                     self.sold_at_exit = true;
@@ -862,6 +873,10 @@ impl Brain {
                 if self.done.is_some() || !self.go_town(config, now) {
                     self.pause(config, now, false);
                 }
+                true
+            }
+            Plan::Stall(_) => {
+                self.pause(config, now, false);
                 true
             }
             Plan::Transfer => {
@@ -2021,6 +2036,7 @@ impl Squad {
                 rows.push((b.identity(config), true));
                 if let Some(nat) = b.nat.as_mut() {
                     nat.items_dirty = false;
+                    nat.inn_dirty = false;
                 }
             }
         }
@@ -2035,6 +2051,7 @@ impl Squad {
                 rows.push((ident.clone(), false));
                 if let Some(nat) = ident.nat.as_mut() {
                     nat.items_dirty = false;
+                    nat.inn_dirty = false;
                 }
             }
         }
@@ -2132,6 +2149,7 @@ impl Squad {
                     Plan::Shelter => "shelter",
                     Plan::Logout => "logout",
                     Plan::Transfer => "transfer",
+                    Plan::Stall(_) => "stall",
                 },
                 party: b.party,
             })

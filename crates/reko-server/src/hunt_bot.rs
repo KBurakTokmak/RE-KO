@@ -50,6 +50,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "hunt_economy.rs"]
+mod economy;
 #[path = "hunt_life.rs"]
 mod life;
 #[path = "hunt_natural.rs"]
@@ -57,6 +59,34 @@ mod natural;
 #[path = "hunt_support.rs"]
 mod support;
 pub(crate) use life::{Closed, Counters, Deps};
+#[cfg(test)]
+pub(crate) use natural::StallRec;
+
+impl Config {
+    /// The natural bots' economy tables (`None` until `load_economy` ran).
+    fn economy(&self) -> Option<&economy::Economy> {
+        self.economy.get()
+    }
+
+    /// Reads the economy tables once (the save's shop rules, upgrade table
+    /// and merchant price rules).
+    pub(crate) fn load_economy(
+        &self,
+        db: &rusqlite::Connection,
+        catalog: &Catalog,
+        merchants: Option<&[crate::shops::Merchant]>,
+    ) {
+        self.economy
+            .get_or_init(|| economy::Economy::build(db, catalog, merchants));
+    }
+
+    /// Reads the town tariffs and pays the surcharges bots owed to the treasury.
+    pub(crate) fn refresh_economy(&self, db: &rusqlite::Connection) {
+        if let Some(economy) = self.economy() {
+            economy.refresh(db);
+        }
+    }
+}
 pub(crate) use natural::NatData;
 #[cfg(test)]
 pub(crate) const MAX_NATURAL_LEVEL: u8 = natural::MAX_LEVEL;
@@ -468,6 +498,8 @@ pub(crate) struct Config {
     wanted: AtomicUsize,
     /// Administrator count of natural bots (`op bots natural`).
     natural_wanted: AtomicUsize,
+    /// The shops, upgrade table and price rules natural bots use (read once).
+    economy: std::sync::OnceLock<economy::Economy>,
     /// Tests: every 4,000-node search fails as if the target were too far.
     #[cfg(test)]
     pub(crate) too_far: std::sync::atomic::AtomicBool,
@@ -584,6 +616,7 @@ impl Config {
             long_quiet: AtomicUsize::new(0),
             wanted: AtomicUsize::new(usize::MAX),
             natural_wanted: AtomicUsize::new(0),
+            economy: std::sync::OnceLock::new(),
             #[cfg(test)]
             too_far: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -1179,6 +1212,8 @@ enum Plan {
     Logout,
     /// Walking out of Moradon to its homeland.
     Transfer,
+    /// A natural bot standing at its stall in town until the time.
+    Stall(u64),
 }
 
 /// A hunter that reached the end of its way out.
@@ -1327,6 +1362,13 @@ struct Brain {
     sell_requested: bool,
     /// A natural bot on its way out has sold what it carried in town.
     sold_at_exit: bool,
+    /// Natural bots: open the stall in the hub (just began standing).
+    stall_open: bool,
+    /// ... and its row has been written first (the stall opens the tick after).
+    stall_flushed: bool,
+    /// Natural bots: next look at the stalls (ms) and the earliest next supply trip.
+    trade_at: u64,
+    supply_check: u64,
     /// Base charisma of a natural bot (spell damage scales with it).
     charisma: u16,
     /// Monsters (prototypes) of its area a natural bot judged safe for its
@@ -1410,6 +1452,10 @@ impl Brain {
             refit: false,
             sell_requested: false,
             sold_at_exit: false,
+            stall_open: false,
+            stall_flushed: false,
+            trade_at: 0,
+            supply_check: 0,
             charisma: 0,
             safe: Vec::new(),
             zone_check: 0,
@@ -1465,6 +1511,10 @@ pub(crate) struct Squad {
     nat_exp: u32,
     /// Time the last tick covered (ms).
     dt_ms: u64,
+    /// Next look of natural bots at the stalls.
+    next_trade: u64,
+    /// Next refresh of the town tariffs the bots pay.
+    next_economy: u64,
 }
 
 impl Squad {
@@ -2167,6 +2217,10 @@ fn realize(
         refit: false,
         sell_requested: false,
         sold_at_exit: false,
+        stall_open: false,
+        stall_flushed: false,
+        trade_at: 0,
+        supply_check: 0,
         charisma: u16::from(session.character.stats[4]),
         safe: Vec::new(),
         zone_check: 0,
@@ -2231,7 +2285,7 @@ pub(crate) fn spawn(
         names.insert(row.name.to_ascii_lowercase());
         reserve(&row.name);
     }
-    let nat_bench = natural::load(db, config, creation, &names);
+    let nat_bench = natural::load(db, config, creation, &names)?;
     for row in &nat_bench {
         names.insert(row.name.to_ascii_lowercase());
         reserve(&row.name);
@@ -2262,6 +2316,8 @@ pub(crate) fn spawn(
         next_profiles: 0,
         nat_exp: 100,
         dt_ms: 0,
+        next_trade: 0,
+        next_economy: 0,
     };
     let deps = Deps {
         catalog,
@@ -3143,6 +3199,25 @@ impl Brain {
         } else {
             None
         };
+        // An archer shoots real arrows: none left, no shot.
+        if self.role == Role::Archer && self.nat.is_some() && config.economy().is_some() {
+            let need = match pick {
+                Some(i) if self.skills[i].info.kind == 2 => self.skills[i].info.arrows.max(1),
+                _ => 1,
+            };
+            if !self
+                .nat
+                .as_mut()
+                .is_some_and(|n| n.take_arrows(need.into()))
+            {
+                // Out of arrows: a refit turns it into a melee fighter until it
+                // has restocked.
+                self.next_swing = now + 1000;
+                self.refit = true;
+                return;
+            }
+            self.row_dirty = true;
+        }
         let hits = self
             .rng
             .range(u64::from(s.hits_to_kill[0]), u64::from(s.hits_to_kill[1]))
@@ -3532,6 +3607,8 @@ pub(crate) fn step(
     let (credits, loots) = world.take_natural();
     squad.credit_natural(config, deps, credits);
     squad.deliver_loot(deps, loots);
+    // Sales of stalls first: a bot that logs out this tick leaves with them.
+    squad.apply_sales(&mut social.lock().unwrap());
     // Plans, parties, logins and logouts.
     let (added, removed) = squad.decide(config, deps, &closed, now);
     {
@@ -3539,6 +3616,7 @@ pub(crate) fn step(
         for id in removed {
             hub.remove_hunter(id);
         }
+        squad.apply_sales(&mut hub);
         squad.sync_leaders(&mut hub);
         for (id, hint) in hub.hunter_pickups.drain() {
             if let Some(b) = id
@@ -3557,6 +3635,8 @@ pub(crate) fn step(
             hub.hunters.insert(id, Hunter { session });
             hub.place_hunter(id, position, true);
         }
+        // (After the logins: a bot restored at its stall opens it at once.)
+        squad.run_stalls(config, &mut hub, now);
     }
     let forget = std::mem::take(&mut squad.forget);
     if !forget.is_empty() {
@@ -3904,15 +3984,15 @@ fn save(lobby: &Lobby, squad: &mut Squad, natural_only: bool) {
     let Some(config) = lobby.hunt_bots.as_ref() else {
         return;
     };
+    let db = lobby.db.lock().unwrap();
+    // Sales of a stall committed since the last tick are applied before the
+    // rows are written, or a stale bag would put the sold item back.
+    squad.apply_sales(&mut lobby.social.lock().unwrap());
     let (rows, deletes) = squad.take_dirty(config, natural_only);
     if rows.is_empty() && deletes.is_empty() {
         return;
     }
-    let result = {
-        let db = lobby.db.lock().unwrap();
-        life::save_roster(&db, &rows, &deletes)
-    };
-    if let Err(error) = result {
+    if let Err(error) = life::save_roster(&db, &rows, &deletes) {
         tracing::warn!(%error, "hunter roster not saved; trying again later");
         squad.requeue(&rows, deletes);
     }
@@ -3987,9 +4067,20 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                     starters: tick.starters.as_ref(),
                 };
                 let now = skills::now_ms();
+                if config.economy().is_none() {
+                    config.load_economy(&tick.db.lock().unwrap(), catalog, Some(&tick.merchants));
+                }
+                if now >= squad.next_economy {
+                    squad.next_economy = now + 30_000;
+                    config.refresh_economy(&tick.db.lock().unwrap());
+                }
                 squad.nat_exp = deps.exp_percent;
                 squad.refresh_profiles(world, config, now);
                 step(world, &tick.social, config, &deps, &mut squad, now);
+                if now >= squad.next_trade {
+                    squad.next_trade = now + 5_000;
+                    squad.browse_stalls(config, &tick, now);
+                }
                 // Natural bots' rows are written soon after a logout or level
                 // and every 15 s otherwise (the stopper ends the process
                 // without a chance to flush); the seeded rows are written on

@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS natural_bots (
     play_budget_ms INTEGER NOT NULL DEFAULT 0,
     played_ms INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,
-    spots TEXT NOT NULL DEFAULT ''
+    spots TEXT NOT NULL DEFAULT '',
+    stall_until INTEGER NOT NULL DEFAULT 0,
+    stall_prices TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS natural_bot_items (
     name TEXT NOT NULL COLLATE NOCASE,
@@ -34,4 +36,13 @@ CREATE TABLE IF NOT EXISTS natural_bot_items (
     count INTEGER NOT NULL DEFAULT 1,
     flag INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(name, place, slot)
+);
+CREATE TABLE IF NOT EXISTS natural_bot_inn (
+    name TEXT NOT NULL COLLATE NOCASE,
+    slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 191),
+    item_id INTEGER NOT NULL,
+    durability INTEGER NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    flag INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(name, slot)
 )

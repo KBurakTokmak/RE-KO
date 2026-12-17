@@ -1075,6 +1075,23 @@ def hunt_bots_natural(db, template):
         db.execute("ALTER TABLE natural_bots ADD COLUMN spots TEXT NOT NULL DEFAULT ''")
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", hunt_bot_rows())
 
+# Owner request (tier 2): natural bots shop, upgrade, store items in an inn of their own and may
+# stand as merchants. Adds the stall columns to the natural bot table and the inn table (runtime
+# tables, never part of the world template). Repeatable; keeps existing rows.
+NATURAL_ECONOMY_COLUMNS = {"stall_until": "INTEGER NOT NULL DEFAULT 0",
+                           "stall_prices": "TEXT NOT NULL DEFAULT ''"}
+
+
+def hunt_bots_natural_economy(db, template):
+    for statement in HUNT_NATURAL_SQL.read_text(encoding="utf-8").split(";"):
+        if statement.strip():
+            db.execute(statement)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(natural_bots)")}
+    for name, declaration in NATURAL_ECONOMY_COLUMNS.items():
+        if name not in columns:
+            db.execute(f"ALTER TABLE natural_bots ADD COLUMN {name} {declaration}")
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1118,7 +1135,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('052-hunt-bots-looks', hunt_bots_looks),
               ('053-merchant-bot-spots', merchant_bot_spots),
               ('054-hunt-bots-lives', hunt_bots_tier3),
-              ('055-hunt-bots-natural', hunt_bots_natural))
+              ('055-hunt-bots-natural', hunt_bots_natural),
+              ('056-natural-economy', hunt_bots_natural_economy))
 
 
 def migrate_content(db, template=None):

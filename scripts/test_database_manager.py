@@ -1174,9 +1174,9 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-5:]],
+        self.assertEqual([r for r, _ in self.shipped[-6:]],
                          ["051-hunt-bots", "052-hunt-bots-looks", "053-merchant-bot-spots", "054-hunt-bots-lives",
-                          "055-hunt-bots-natural"])
+                          "055-hunt-bots-natural", "056-natural-economy"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1198,6 +1198,18 @@ class DatabaseTests(unittest.TestCase):
                 manager.hunt_bots_natural(db, None)
             row = db.execute("SELECT level, spots FROM natural_bots").fetchone()
             self.assertEqual(tuple(row), (5, ""))
+
+    def test_natural_economy_migration_adds_columns_and_the_inn_and_is_repeatable(self):
+        with manager.connect(self.save) as db:
+            db.execute("CREATE TABLE natural_bots (name TEXT PRIMARY KEY, level INTEGER)")
+            db.execute("INSERT INTO natural_bots VALUES ('Tester', 5)")
+            for _ in range(2):
+                manager.hunt_bots_natural_economy(db, None)
+            row = db.execute("SELECT level, stall_until, stall_prices FROM natural_bots").fetchone()
+            self.assertEqual(tuple(row), (5, 0, ""))
+            db.execute("INSERT INTO natural_bot_inn VALUES ('Tester', 191, 1, 1, 1, 0)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO natural_bot_inn VALUES ('Tester', 192, 1, 1, 1, 0)")
 
     def test_update_applies_the_hunt_bot_migration_once(self):
         with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-3:]):

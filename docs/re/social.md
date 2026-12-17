@@ -472,9 +472,86 @@ It shares the movement, combat, party and support code of the seeded hunters
 - Saving: natural rows are written on the 15 s cadence and at logout or level-up;
   seeded rows keep the slow `save_seconds` cadence. A bot's item rows are only
   rewritten when its bag or worn items changed (`NatData::items_dirty`).
-- Clans, shopping, upgrades and chat interactions (tiers 2 to 4) are not
-  implemented: `Brain::sell_requested` (town arrival), the bench identities
-  (`Squad::nat_bench`) and `decide_natural` are the hooks.
+- Economy (`hunt_economy.rs`, tables `natural_bot_inn` and the `stall_*` columns of
+  `natural_bots`, migration `056-natural-economy`; natural bots only, the seeded
+  hunters keep their free supply). Everything a bot does with items happens in a
+  town visit (arrival, or the walk to log out), in this order: wearable inn items
+  come out, an NPC buys what it does not need (or the item is kept, see net
+  worth), potions and arrows are bought, a better wearable piece the shops sell
+  is bought and worn, and in Moradon upgrade scrolls are bought and used.
+  Prices are the real NPC unit prices (item price times the extension factor;
+  the sell-back value of `shops::sell_value`). What a town sells is built from
+  the selling groups of that zone's loaded merchant NPCs (as `shops::trade`
+  checks them, with the shop rules); the live zone tariff applies as for a
+  player and the surcharge is credited to the treasury (`Economy::refresh`,
+  every 30 s). Not simulated: durability loss and repair.
+  - Supplies: potions (items 389xxx) and arrows (391xxx) are real bag items. A
+    drink uses one (`Brain::drink`), an archer's shot uses its arrows (a skill
+    its listed number), and no potion means no drink, no arrow no shot. A
+    visit buys up to 15 HP potions, 10 MP potions (not warriors) and 300
+    arrows (archers), the strongest potion that heals no more than 60 % of the
+    pool, spending at most 35 % of its Noah. A bot out of potions (or of
+    arrows) with 300 Noah or more leaves its party and goes to a town
+    (`decide_natural`, at most one trip every 20 minutes); an archer without
+    arrows fights as an assassin until it has bought more (also when it cannot
+    afford them) and judges spots by 60 % of the usual danger limit
+    until it has restocked; its unwatched hunting uses potions (5 HP, 3 MP and
+    150 arrows an hour) and its death risk is 1.6 times higher without them.
+  - Gear: at most 60 % of its Noah on the dearest wearable upgrade of a shop.
+    Upgrades use the anvil's recipes and rate roll (`upgrading::Book`,
+    `upgrading::succeeds`): only worn items it will keep using (not outgrown
+    within five levels), only recipes with one scroll sold by a shop, a success
+    rate of 40 % or more, up to +7, an attempt chain that spends scroll and
+    recipe Noah up to 45 % of the Noah it had when the visit began (one budget
+    for all slots); a failure destroys
+    the item as for a player. Upgrading an item only to sell it dearer is not
+    done.
+  - Net worth: Noah plus the market value (the price a merchant bot would ask,
+    `Market::price_item`, else the NPC price) of the bag, worn items and inn. A
+    spare tradable item is worth trading when its market value is at least 20,000
+    Noah and at least 1 % of the net worth (`TRADE_*` constants): it is kept
+    (stored in the inn) instead of sold to an NPC, so a bot with 100 million
+    ignores a 100,000 item and a poor one keeps it for a stall. Prices do not
+    change, only that choice. Supplies and items it will wear within five levels
+    are never sold.
+  - Inn: a bot's own inn of 192 slots (`natural_bot_inn`; no fee, as the real
+    inn charges none for items), shared stacks as in the real one. Valuable
+    spares go in; wearable ones come out at the next visit; a stall takes up to
+    twelve of the dearest out. A full inn leaves the item in the bag.
+  - Offline merchant: when a bot's play time ends or its session ends, 60 % of
+    the time (when it has something worth listing) it stands at a stall in
+    town for 45 to 150 minutes (`Plan::Stall`, row columns `stall_until` and
+    `stall_prices`, as `slot:item:price`, the item id is checked when the stall
+    opens) instead of logging out; the stall time is not play time and
+    the bot is not simulated while it stands. Listings come only from its bag
+    and inn, at the merchant bots' price rules (`Market::price_item`, never at
+    or under what an NPC pays), at most 12, in the hub like any stall
+    (`merchant::open_natural`). A player buys exactly as from another
+    merchant: `merchant::buy` settles a natural seller's rows as deltas (item
+    count down, Noah up, cap and listed item checked) in the same transaction
+    (`settle_natural_seller`), and queues a sale by the seller's name
+    (`Hub::nat_sales`, `NatSale`) that the squad applies as the same delta to
+    the standing bot or, if it logged out meanwhile, to its bench entry; never to
+    another bot that took the slot. The bot's row is flushed before the stall
+    opens (the tick after it begins standing). A sold-out or empty stall ends the
+    stand. The stall survives a restart: the bot stands again until its time
+    ends, in the town (zone) it stood in.
+  - Bot-to-bot trade (`Squad::browse_stalls`, every 5 s, one purchase per
+    bot per 60 to 180 s while it stands in town): a natural bot looks at every
+    published stall in its zone (players' and natural bots'; the seeded merchants'
+    only for upgrades, because their prices follow the same rules so nothing there
+    is under market) and buys single items that are a wearable upgrade for at
+    most 50 % of its Noah, or underpriced resale goods (market value at least
+    150 % of the price, price at most 20 % of its Noah, worth trading) it
+    will list later. Candidates are chosen from a snapshot with no lock held;
+    only the purchase takes db then hub. `merchant::bot_buy` moves items and Noah
+    of both sides in one transaction that also writes the buyer's whole state. Distance to the stall is not checked (same zone).
+  - Startup: `natural::load` fails loudly (the squad does not start) when the
+    natural tables lack migration 056; apply it with the server stopped.
+  - Admin tool: bots are not accounts; the admin tool does not edit these
+    tables (they are readable), so `ops.rs` is unchanged.
+- Clans and chat interactions (tier 3 and 4) are not implemented: the bench
+  identities (`Squad::nat_bench`) are the hook.
 
 ### Hunting bots
 

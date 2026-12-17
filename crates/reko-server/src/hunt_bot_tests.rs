@@ -4266,3 +4266,938 @@ fn a_group_without_a_safe_spot_splits_and_a_lone_bot_takes_the_easiest_one() {
     squad.natural_change_areas(&env.config, now);
     assert_eq!(squad.natural_area_of(ids[1]), 1, "the easiest spot");
 }
+
+// ---- Natural bots: economy ----------------------------------------------
+
+const MERCHANT_RULES: &str = include_str!("../../../data/merchant-bots.json");
+
+/// Loads the merchant price rules and the economy tables into the env's config.
+fn with_economy(env: &mut Env) {
+    let db = env.lobby.db.lock().unwrap();
+    let rules: Value = serde_json::from_str(MERCHANT_RULES).unwrap();
+    for (index, rule) in rules["rules"].as_array().unwrap().iter().enumerate() {
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES('MERCHANT_BOT',?1,?2)",
+            rusqlite::params![index, rule.to_string()],
+        )
+        .unwrap();
+    }
+    env.config
+        .load_economy(&db, env.lobby.combat.as_ref().unwrap(), None);
+}
+
+fn item_of(id: u32, count: u16) -> crate::starter::Item {
+    crate::starter::Item {
+        id,
+        durability: 5000,
+        count,
+        flag: 0,
+    }
+}
+
+/// An item a level 1 bot cannot wear that merchants price at 100,000 or more.
+fn pricey_item(env: &Env) -> crate::starter::Item {
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let mut bases: Vec<u32> = catalog.base_ids().collect();
+    bases.sort_unstable();
+    for base in bases {
+        for plus in 1..=4 {
+            let id = base + plus;
+            let Some(value) = env.config.economy_value(catalog, id) else {
+                continue;
+            };
+            if (100_000..=3_000_000).contains(&value)
+                && catalog.item(id).is_some_and(|(_, ext)| ext.is_some())
+                && catalog.level_bound(id).is_none_or(|(low, _)| low > 30)
+                && crate::trade::tradable(catalog, id).is_ok()
+                && crate::trade::stack_limit(catalog, id) > 0
+            {
+                return item_of(id, 1);
+            }
+        }
+    }
+    let mut seen = 0;
+    let mut best = 0;
+    for base in catalog.base_ids() {
+        for plus in 1..=4 {
+            if let Some(v) = env.config.economy_value(catalog, base + plus) {
+                seen += 1;
+                best = best.max(v);
+            }
+        }
+    }
+    panic!("no pricey item: {seen} priced, best {best}");
+}
+
+fn character_of(env: &Env, squad: &Squad, id: u16) -> crate::characters::Character {
+    let _ = squad;
+    env.lobby.social.lock().unwrap().hunters[&id]
+        .session
+        .character
+        .clone()
+}
+
+#[test]
+fn natural_bots_buy_real_potions_and_keep_them_when_selling() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = Default::default();
+        nat.coins = 100_000;
+        nat.items_dirty = true;
+    }
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    let nat = squad.nat_mut(id).clone();
+    let potions: Vec<_> = nat.bag.iter().filter(|i| i.id / 1_000_000 == 389).collect();
+    assert!(!potions.is_empty(), "potions bought: {:?}", nat.bag);
+    let paid: u64 = potions
+        .iter()
+        .map(|i| env.config.shop_price(i.id).unwrap() * u64::from(i.count))
+        .sum();
+    // (It may also have bought a piece of gear; the potions cost their shop price.)
+    assert!(u64::from(nat.coins) + paid <= 100_000, "real shop prices");
+    assert!(paid <= 35_000, "at most 35 % on supplies: {paid}");
+    // A second visit sells what is not needed but keeps the potions.
+    squad.nat_mut(id).bag[20] = item_of(110110001, 1);
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    let after = squad.nat_mut(id).clone();
+    assert!(after.bag.iter().any(|i| i.id / 1_000_000 == 389));
+}
+
+#[test]
+fn net_worth_decides_between_an_npc_and_trading() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let item = pricey_item(&env);
+    let value = env
+        .config
+        .economy_value(env.lobby.combat.as_ref().unwrap(), item.id)
+        .unwrap();
+    // A bot with 100 times the item's value sells it to an NPC ...
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = Default::default();
+        nat.coins = (value * 100).min(2_000_000_000) as u32;
+        nat.bag[0] = item;
+        nat.inn = Vec::new();
+    }
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    let nat = squad.nat_mut(id).clone();
+    assert!(
+        nat.bag.iter().all(|i| i.id != item.id) && nat.inn.iter().all(|i| i.id != item.id),
+        "an item worth 1 % of the net worth or less goes to an NPC"
+    );
+    assert!(u64::from(nat.coins) > value * 100, "and pays");
+    // ... a poor one keeps it for trading, in the inn (it is no use to it).
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = Default::default();
+        nat.coins = 1_000;
+        nat.bag[0] = item;
+    }
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    let nat = squad.nat_mut(id).clone();
+    assert!(nat.inn.iter().any(|i| i.id == item.id), "stored in the inn");
+    assert!(nat.bag.iter().all(|i| i.id != item.id));
+    assert!(nat.coins <= 1_000, "nothing sold: {}", nat.coins);
+}
+
+#[test]
+fn the_inn_keeps_items_across_a_restart_and_gives_them_back() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.natural_names()[0].clone();
+    let item = pricey_item(&env);
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = Default::default();
+        nat.coins = 1_000;
+        nat.bag[0] = item;
+    }
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    let stored: i64 = env
+        .lobby
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM natural_bot_inn WHERE name=?1 AND item_id=?2",
+            rusqlite::params![name, item.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1, "the inn row is written");
+    // A new squad (a restart) reads it back; withdrawing frees the slot.
+    env.lobby.social.lock().unwrap().hunters.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let benched = again.benched().iter().find(|i| i.name == name).cloned();
+    let nat = benched.and_then(|i| i.nat).expect("the character is back");
+    assert!(nat.inn.iter().any(|i| i.id == item.id));
+    let mut nat = *nat;
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let slot = nat.inn.iter().position(|i| i.id == item.id).unwrap();
+    assert!(nat.retrieve_for_test(catalog, slot));
+    assert!(nat.bag.iter().any(|i| i.id == item.id));
+    assert!(nat.inn.iter().all(|i| i.id != item.id));
+}
+
+fn player_coins(env: &Env) -> u32 {
+    crate::starter::coins(&env.lobby.db.lock().unwrap(), "test", 0).unwrap()
+}
+
+fn player_bag(env: &Env) -> [crate::starter::Item; 28] {
+    crate::starter::inventory(&env.lobby.db.lock().unwrap(), "test", 0).unwrap()
+}
+
+fn bot_rows(env: &Env, name: &str) -> (u32, Vec<(u32, u16)>) {
+    let db = env.lobby.db.lock().unwrap();
+    let coins = db
+        .query_row(
+            "SELECT coins FROM natural_bots WHERE name=?1",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut q = db
+        .prepare("SELECT item_id,count FROM natural_bot_items WHERE name=?1 AND place='bag'")
+        .unwrap();
+    let items = q
+        .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (coins, items)
+}
+
+/// Stands a natural bot next to the player.
+fn stand_by_player(env: &Env, squad: &mut Squad, id: u16, now: u64) {
+    let pos = env.session.position;
+    squad.stand_in_town(
+        id,
+        f32::from(pos.x) / 10.0 + 0.5,
+        f32::from(pos.z) / 10.0,
+        now,
+    );
+    let mut hub = env.lobby.social.lock().unwrap();
+    hub.place_hunter(
+        id,
+        Position {
+            x: pos.x + 5,
+            ..pos
+        },
+        true,
+    );
+    hub.refresh_views();
+}
+
+fn bag_without_supplies(env: &Env) -> [crate::starter::Item; 28] {
+    let _ = env;
+    let mut bag = [crate::starter::Item::default(); 28];
+    // Enough potions and arrows that a bot has nothing to shop for.
+    bag[24] = item_of(389_010_000, 20);
+    bag[25] = item_of(389_016_000, 20);
+    bag[26] = item_of(391_010_000, 400);
+    bag
+}
+
+#[test]
+fn a_natural_bot_stands_at_a_stall_a_player_buys_from_it_and_the_sale_survives() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.natural_names()[0].clone();
+    let item = pricey_item(&env);
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+        nat.coins = 5_000;
+    }
+    // The stall lists the item at the merchant bots' price for it (never under
+    // what an NPC pays), taken from the bot's own bag.
+    let character = character_of(&env, &squad, id);
+    let rec = squad
+        .plan_stall_for_test(&env.config, catalog, &character, id, now)
+        .expect("a stall for an item worth trading");
+    assert_eq!(rec.prices.len(), 1);
+    let (slot, priced, price) = rec.prices[0];
+    assert_eq!(priced, item.id);
+    assert_eq!(slot, 0);
+    let value = env.config.economy_value(catalog, item.id).unwrap();
+    assert!(
+        price >= 100_000 && u64::from(price) >= value / 2,
+        "{price} {value}"
+    );
+    assert!(rec.until > now);
+    stand_by_player(&env, &mut squad, id, now);
+    squad.begin_stall(&env.config, id, rec, now);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    run(&env, &mut squad, &mut now, 3);
+    assert_eq!(squad.plan_of(id), "stall");
+    {
+        let hub = env.lobby.social.lock().unwrap();
+        let lines = crate::merchant::stall_lines(&hub, id).expect("the stall is open");
+        assert_eq!(lines, vec![(item.id, 1, price)]);
+    }
+    // A player buys it: the item, the player's Noah and the bot's rows move in
+    // one transaction.
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE character_wallets SET coins=?1 WHERE account='test'",
+            [price + 1_000],
+        )
+        .unwrap();
+    let [lo, hi] = id.to_le_bytes();
+    crate::merchant::process(&env.lobby, env.player, &[0x68, 5, lo, hi]);
+    let mut packet = vec![0x68, 6];
+    packet.extend(item.id.to_le_bytes());
+    packet.extend(1u16.to_le_bytes());
+    packet.extend([0, 3]);
+    crate::merchant::process(&env.lobby, env.player, &packet);
+    assert_eq!(player_coins(&env), 1_000, "the player paid");
+    assert_eq!(player_bag(&env)[3].id, item.id);
+    let (coins, items) = bot_rows(&env, &name);
+    assert_eq!(coins, 5_000 + price, "the bot was paid");
+    assert!(items.iter().all(|(i, _)| *i != item.id), "and gave it up");
+    // Sold out: the stall closes and the bot logs out with the Noah, and no
+    // stale memory writes the sold item back.
+    run(&env, &mut squad, &mut now, 6);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    let (coins, items) = bot_rows(&env, &name);
+    assert_eq!(coins, 5_000 + price);
+    assert!(items.iter().all(|(i, _)| *i != item.id), "no duplicate");
+    assert!(squad.natural_ids().is_empty(), "the bot logged out");
+    let ident = squad.benched().iter().find(|i| i.name == name).unwrap();
+    let nat = ident.nat.as_ref().unwrap();
+    assert!(nat.stall.is_none());
+    assert_eq!(nat.coins, 5_000 + price);
+}
+
+#[test]
+fn a_stall_survives_a_restart_and_ends_on_time() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.natural_names()[0].clone();
+    let item = pricey_item(&env);
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+    }
+    let rec = crate::hunt_bot::StallRec {
+        until: now + 30 * 60_000,
+        prices: vec![(0, item.id, 300_000)],
+    };
+    squad.begin_stall(&env.config, id, rec, now);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby.social.lock().unwrap().hunters.clear();
+    env.lobby.social.lock().unwrap().stalls.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    run(&env, &mut again, &mut later, 24);
+    assert_eq!(again.natural_ids().len(), 1, "it stands again");
+    assert_eq!(again.plan_of(again.natural_ids()[0]), "stall");
+    {
+        let hub = env.lobby.social.lock().unwrap();
+        let lines = crate::merchant::stall_lines(&hub, again.natural_ids()[0]).unwrap();
+        assert_eq!(lines, vec![(item.id, 1, 300_000)]);
+    }
+    // It is no grinding: the budget does not run while it stands.
+    let before = again.nat_mut(again.natural_ids()[0]).played_ms;
+    run(&env, &mut again, &mut later, 20);
+    assert_eq!(again.nat_mut(again.natural_ids()[0]).played_ms, before);
+    // After its time it logs out (with the item it did not sell).
+    later = now + 31 * 60_000;
+    run(&env, &mut again, &mut later, 8);
+    assert!(again.natural_ids().is_empty());
+    let ident = again.benched().iter().find(|i| i.name == name).unwrap();
+    assert!(ident.nat.as_ref().unwrap().stall.is_none());
+    assert!(
+        ident
+            .nat
+            .as_ref()
+            .unwrap()
+            .bag
+            .iter()
+            .any(|i| i.id == item.id)
+    );
+}
+
+#[test]
+fn a_natural_bot_buys_an_upgrade_from_another_bots_stall_and_nothing_is_duplicated() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let (seller, buyer) = (ids[0], ids[1]);
+    let names = squad.natural_names();
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    // An item the buyer would wear (an empty or weaker slot).
+    let character = character_of(&env, &squad, buyer);
+    let level = squad.level_of(buyer);
+    squad.nat_mut(buyer).equip = Default::default();
+    let mut bases: Vec<u32> = catalog.base_ids().collect();
+    bases.sort_unstable();
+    let wear = bases
+        .into_iter()
+        .map(|b| b + 1)
+        .find(|&id| {
+            catalog.item(id).is_some_and(|(_, e)| e.is_some())
+                && crate::trade::tradable(catalog, id).is_ok()
+                && !is_stack(catalog, id)
+                && squad
+                    .nat_mut(buyer)
+                    .would_wear(catalog, &character, level, id)
+        })
+        .expect("a wearable item");
+    stand_by_player(&env, &mut squad, seller, now);
+    stand_by_player(&env, &mut squad, buyer, now);
+    // Let both finish their town visits, then set the scene.
+    run(&env, &mut squad, &mut now, 3);
+    squad.nat_mut(seller).bag = bag_without_supplies(&env);
+    squad.nat_mut(seller).bag[0] = item_of(wear, 1);
+    squad.nat_mut(seller).coins = 500;
+    squad.nat_mut(buyer).bag = bag_without_supplies(&env);
+    squad.nat_mut(buyer).equip = Default::default();
+    squad.nat_mut(buyer).coins = 100_000;
+    let rec = crate::hunt_bot::StallRec {
+        until: now + 3_600_000,
+        prices: vec![(0, wear, 10_000)],
+    };
+    squad.begin_stall(&env.config, seller, rec, now);
+    run(&env, &mut squad, &mut now, 2);
+    assert_eq!(squad.plan_of(seller), "stall");
+    squad.nat_mut(buyer).items_dirty = true;
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    let before = bot_rows(&env, &names[0]).0 + bot_rows(&env, &names[1]).0;
+    squad.browse_for_test(&env.config, &env.lobby, now);
+    let after = bot_rows(&env, &names[0]).0 + bot_rows(&env, &names[1]).0;
+    assert_eq!(before, after, "Noah is conserved");
+    assert_eq!(squad.nat_mut(buyer).coins, 90_000);
+    assert!(squad.nat_mut(buyer).bag.iter().any(|i| i.id == wear));
+    let owners: Vec<_> = names
+        .iter()
+        .filter(|n| bot_rows(&env, n).1.iter().any(|(i, _)| *i == wear))
+        .collect();
+    assert_eq!(owners.len(), 1, "exactly one bot owns the item: {owners:?}");
+    assert_eq!(owners[0], &names[1]);
+    // The seller learns of the sale before anything is saved again.
+    run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.nat_mut(seller).coins, 10_500);
+    assert!(squad.nat_mut(seller).bag.iter().all(|i| i.id != wear));
+}
+
+fn is_stack(catalog: &crate::combat::Catalog, id: u32) -> bool {
+    catalog
+        .item(id)
+        .is_some_and(|(row, _)| crate::combat::integer(row, 23) != 0)
+}
+
+#[test]
+fn a_natural_bot_resells_what_a_stall_sells_far_under_its_value_but_not_at_market_price() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let (seller, buyer) = (ids[0], ids[1]);
+    let names = squad.natural_names();
+    let item = pricey_item(&env);
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let value = env.config.economy_value(catalog, item.id).unwrap() as u32;
+    for (price, bought) in [(value, false), (value * 2 / 5, true)] {
+        squad_reset(&mut squad, seller, buyer, item, price, value, &env, now);
+        squad.browse_for_test(&env.config, &env.lobby, now);
+        let owns = squad.nat_mut(buyer).bag.iter().any(|i| i.id == item.id);
+        assert_eq!(owns, bought, "price {price} of value {value}");
+        let _ = &names;
+        // Reset for the next round.
+        squad.nat_mut(buyer).bag = Default::default();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn squad_reset(
+    squad: &mut Squad,
+    seller: u16,
+    buyer: u16,
+    item: crate::starter::Item,
+    price: u32,
+    value: u32,
+    env: &Env,
+    now: u64,
+) {
+    {
+        let nat = squad.nat_mut(seller);
+        nat.bag = bag_without_supplies(env);
+        nat.bag[0] = item;
+        nat.coins = 500;
+        nat.stall = None;
+    }
+    {
+        let nat = squad.nat_mut(buyer);
+        nat.bag = bag_without_supplies(env);
+        nat.equip = Default::default();
+        nat.coins = value.saturating_mul(5);
+    }
+    stand_by_player(env, squad, seller, now);
+    stand_by_player(env, squad, buyer, now);
+    squad.begin_stall(
+        &env.config,
+        seller,
+        crate::hunt_bot::StallRec {
+            until: now + 3_600_000,
+            prices: vec![(0, item.id, price)],
+        },
+        now,
+    );
+    squad.save_now(&env.config, &env.lobby);
+    let mut hub = env.lobby.social.lock().unwrap();
+    hub.stalls.clear();
+    let lines = squad.lines_for_test(seller);
+    crate::merchant::open_natural(&mut hub, seller, &lines, b"");
+}
+
+#[test]
+fn a_bot_out_of_potions_walks_to_a_shop_and_restocks_with_its_own_noah() {
+    for shops in [false, true] {
+        let Some(mut env) = natural_env(0, 1) else {
+            return;
+        };
+        if shops {
+            with_economy(&mut env);
+        }
+        let mut squad = env.spawn();
+        squad.wake();
+        let mut now = skills::now_ms();
+        log_natural_in(&env, &mut squad, &mut now, 1);
+        let id = squad.natural_ids()[0];
+        {
+            let nat = squad.nat_mut(id);
+            nat.bag = Default::default();
+            nat.coins = 5_000;
+        }
+        squad.allow_supply_trip(id);
+        squad.nat_mut(id).stall = None;
+        run(&env, &mut squad, &mut now, 20);
+        // With shops in the world it leaves its spot for a town; without
+        // them (no economy) nothing changes.
+        assert_eq!(
+            squad.plan_of(id),
+            if shops { "visit" } else { "hunt" },
+            "shops: {shops}"
+        );
+    }
+}
+
+#[test]
+fn a_bot_with_noah_buys_a_wearable_upgrade_from_the_shop() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.coins = 400_000;
+    }
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    let nat = squad.nat_mut(id).clone();
+    let worn = nat.equip.iter().filter(|i| i.id != 0).count();
+    assert!(worn > 0, "it bought and wore something: {:?}", nat.equip);
+    assert!(nat.coins < 400_000);
+    // At most 60 % of its Noah went on one piece of gear and 35 % on supplies.
+    assert!(400_000 - nat.coins <= 400_000 * 95 / 100);
+}
+
+/// Puts a natural bot's stall up (its goods in bag slot 0) next to the player
+/// and returns the price.
+fn open_stall(
+    env: &Env,
+    squad: &mut Squad,
+    now: &mut u64,
+    id: u16,
+    item: crate::starter::Item,
+    coins: u32,
+    price: u32,
+) {
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(env);
+        nat.bag[0] = item;
+        nat.coins = coins;
+    }
+    stand_by_player(env, squad, id, *now);
+    squad.begin_stall(
+        &env.config,
+        id,
+        crate::hunt_bot::StallRec {
+            until: *now + 3_600_000,
+            prices: vec![(0, item.id, price)],
+        },
+        *now,
+    );
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    run(env, squad, now, 3);
+    assert_eq!(squad.plan_of(id), "stall");
+}
+
+fn player_buys(env: &Env, seller: u16, item: u32, price: u32) {
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE character_wallets SET coins=?1 WHERE account='test'",
+            [price + 1_000],
+        )
+        .unwrap();
+    let [lo, hi] = seller.to_le_bytes();
+    crate::merchant::process(&env.lobby, env.player, &[0x68, 5, lo, hi]);
+    let mut packet = vec![0x68, 6];
+    packet.extend(item.to_le_bytes());
+    packet.extend(1u16.to_le_bytes());
+    packet.extend([0, 3]);
+    crate::merchant::process(&env.lobby, env.player, &packet);
+}
+
+#[test]
+fn a_sale_landing_as_the_seller_logs_out_reaches_its_bench_entry_and_never_another_bot() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let names = squad.natural_names();
+    let (seller, other) = (ids[0], ids[1]);
+    let item = pricey_item(&env);
+    open_stall(&env, &mut squad, &mut now, seller, item, 5_000, 250_000);
+    let other_coins = squad.nat_mut(other).coins;
+    player_buys(&env, seller, item.id, 250_000);
+    assert_eq!(player_coins(&env), 1_000);
+    // The squad has not seen the sale: the bot logs out with a stale bag and
+    // Noah, and its stall closes.
+    squad.finish_logout_for_test(&env.config, seller, now);
+    env.lobby.social.lock().unwrap().remove_hunter(seller);
+    squad.apply_sales_for_test(&env.lobby);
+    let bench = squad.benched().iter().find(|i| i.name == names[0]).unwrap();
+    let nat = bench.nat.as_ref().unwrap();
+    assert_eq!(nat.coins, 255_000, "the Noah is not lost");
+    assert!(nat.bag.iter().all(|i| i.id != item.id), "nor the item kept");
+    assert_eq!(
+        squad.nat_mut(other).coins,
+        other_coins,
+        "no other bot is touched"
+    );
+    // What a later save writes agrees with the rows the purchase wrote.
+    squad.save_now(&env.config, &env.lobby);
+    let (coins, items) = bot_rows(&env, &names[0]);
+    assert_eq!(coins, 255_000);
+    assert!(items.iter().all(|(i, _)| *i != item.id), "no duplicate");
+}
+
+#[test]
+fn a_sale_names_its_seller_so_a_reused_slot_is_never_credited() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let names = squad.natural_names();
+    let item = pricey_item(&env);
+    squad.nat_mut(ids[0]).bag[5] = item;
+    let before = [squad.nat_mut(ids[0]).coins, squad.nat_mut(ids[1]).coins];
+    // A sale of the second bot arrives: only the second bot changes.
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .nat_sales
+        .push(crate::social::NatSale {
+            name: names[1].to_ascii_uppercase(),
+            slot: 5,
+            item: item.id,
+            count: 1,
+            cost: 777,
+        });
+    squad.apply_sales_for_test(&env.lobby);
+    assert_eq!(squad.nat_mut(ids[0]).coins, before[0]);
+    assert!(squad.nat_mut(ids[0]).bag.iter().any(|i| i.id == item.id));
+    assert_eq!(squad.nat_mut(ids[1]).coins, before[1] + 777);
+}
+
+#[test]
+fn a_sale_adds_its_price_to_the_bots_noah_whatever_the_rows_hold() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.natural_names()[0].clone();
+    let item = pricey_item(&env);
+    open_stall(&env, &mut squad, &mut now, id, item, 5_000, 250_000);
+    // Noah earned since the last write is in memory only.
+    squad.nat_mut(id).coins += 1_234;
+    player_buys(&env, id, item.id, 250_000);
+    let (coins, _) = bot_rows(&env, &name);
+    assert_eq!(coins, 255_000, "the rows got the delta");
+    squad.apply_sales_for_test(&env.lobby);
+    assert_eq!(squad.nat_mut(id).coins, 256_234, "memory got the delta too");
+    squad.save_now(&env.config, &env.lobby);
+    assert_eq!(bot_rows(&env, &name).0, 256_234);
+}
+
+#[test]
+fn a_purchase_writes_the_buyers_whole_state_in_its_transaction() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let names = squad.natural_names();
+    let (seller, buyer) = (ids[0], ids[1]);
+    let item = pricey_item(&env);
+    let value = env
+        .config
+        .economy_value(env.lobby.combat.as_ref().unwrap(), item.id)
+        .unwrap() as u32;
+    open_stall(&env, &mut squad, &mut now, seller, item, 500, value * 2 / 5);
+    // The buyer holds unsaved changes: a bag item and Noah it earned.
+    {
+        let nat = squad.nat_mut(buyer);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[10] = item_of(110110001, 1);
+        nat.equip = Default::default();
+        nat.coins = value.saturating_mul(5);
+    }
+    squad.stand_in_town(buyer, 100.0, 100.0, now);
+    let pos = env.session.position;
+    env.lobby.social.lock().unwrap().place_hunter(
+        buyer,
+        Position {
+            x: pos.x + 7,
+            ..pos
+        },
+        true,
+    );
+    squad.browse_for_test(&env.config, &env.lobby, now);
+    let (coins, items) = bot_rows(&env, &names[1]);
+    assert!(items.iter().any(|(i, _)| *i == item.id), "the purchase");
+    assert!(
+        items.iter().any(|(i, _)| *i == 110110001),
+        "and the unsaved item"
+    );
+    assert_eq!(coins, value * 5 - value * 2 / 5, "and the unsaved Noah");
+}
+
+#[test]
+fn a_stall_lists_only_the_item_it_priced_and_restores_where_it_stood() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let item = pricey_item(&env);
+    open_stall(&env, &mut squad, &mut now, id, item, 5_000, 250_000);
+    let at = env.lobby.social.lock().unwrap().hunters[&id]
+        .session
+        .position;
+    // A different item in the priced slot is not listed.
+    squad.nat_mut(id).bag[0] = item_of(110110001, 1);
+    assert!(squad.stall_lines_for_test(id).is_empty());
+    squad.nat_mut(id).bag[0] = item;
+    assert_eq!(squad.stall_lines_for_test(id).len(), 1);
+    // After a restart the stall stands in the same place.
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby.social.lock().unwrap().hunters.clear();
+    env.lobby.social.lock().unwrap().stalls.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    run(&env, &mut again, &mut later, 24);
+    let back = env.lobby.social.lock().unwrap().hunters[&again.natural_ids()[0]]
+        .session
+        .position;
+    assert_eq!((back.zone, back.x, back.z), (at.zone, at.x, at.z));
+}
+
+#[test]
+fn natural_bot_tables_that_are_out_of_date_stop_the_bots_instead_of_starting_none() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    {
+        let db = env.lobby.db.lock().unwrap();
+        crate::hunt_bot::initialize_roster(&db).unwrap();
+        db.execute_batch(
+            "DROP TABLE natural_bots; CREATE TABLE natural_bots (name TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+    }
+    env.lobby.social.lock().unwrap().hunters.clear();
+    let result = hunt_bot::spawn(
+        &mut env.lobby.social.lock().unwrap(),
+        &env.lobby.db.lock().unwrap(),
+        &env.config,
+        env.lobby.combat.as_ref().unwrap(),
+        &env.creation,
+        skills::now_ms(),
+        7,
+    );
+    let error = result.err().expect("spawn fails loudly").to_string();
+    assert!(error.contains("056-natural-economy"), "{error}");
+}
+
+#[test]
+fn a_party_member_without_potions_leaves_its_party_for_a_shop() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    // Wait until both hunt, then form the party and take their potions.
+    for _ in 0..400 {
+        if ids.iter().all(|&id| squad.plan_of(id) == "hunt") {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 1);
+    }
+    assert!(ids.iter().all(|&id| squad.plan_of(id) == "hunt"));
+    squad.natural_party(&ids, now + 3_600_000);
+    for &id in &ids {
+        let nat = squad.nat_mut(id);
+        nat.bag = Default::default();
+        nat.coins = 5_000;
+        squad.allow_supply_trip(id);
+    }
+    run(&env, &mut squad, &mut now, 20);
+    assert!(
+        ids.iter()
+            .any(|&id| !squad.in_party(id) && squad.plan_of(id) == "visit"),
+        "someone went to a shop and left the party"
+    );
+    // The follower goes too (it cannot fight on without potions).
+    assert!(ids.iter().all(|&id| squad.plan_of(id) == "visit"));
+}
+
+#[test]
+fn an_archer_out_of_arrows_fights_as_an_assassin_until_it_has_more() {
+    let Some(env) = natural_env(0, 0) else {
+        return;
+    };
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let bow = (100..=220u32)
+        .flat_map(|p| [110_001, 111_001, 112_001, 120_001].map(|s| p * 1_000_000 + s))
+        .find(|&id| {
+            catalog
+                .item(id)
+                .is_some_and(|(row, _)| matches!(crate::combat::integer(row, 10), 70 | 71))
+        });
+    let Some(bow) = bow else {
+        return;
+    };
+    let mut nat = hunt_bot::NatData::default();
+    nat.equip[6] = item_of(bow, 1);
+    assert_eq!(
+        hunt_bot::fighting_build(catalog, &nat, 2, "archer"),
+        "archer"
+    );
+    nat.real = true;
+    assert_eq!(
+        hunt_bot::fighting_build(catalog, &nat, 2, "archer"),
+        "assassin"
+    );
+    nat.bag[0] = item_of(391_010_000, 100);
+    assert_eq!(
+        hunt_bot::fighting_build(catalog, &nat, 2, "archer"),
+        "archer"
+    );
+}

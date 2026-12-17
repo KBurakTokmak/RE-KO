@@ -1,4 +1,5 @@
 //! Native player selling merchants. Listings reserve existing inventory slots.
+use crate::social::NatSale;
 use crate::{
     chat, combat, inventory,
     lobby::Lobby,
@@ -75,9 +76,8 @@ fn reachable(hub: &Hub, buyer: u16, seller: u16) -> bool {
     let near = match hub.players.get(&seller) {
         Some(b) => eligible(b) && social::near(a.s.position, b.s.position, 10),
         None => hub
-            .bots
-            .get(&seller)
-            .is_some_and(|bot| social::near(a.s.position, bot.session.position, 10)),
+            .bot_session(seller)
+            .is_some_and(|bot| social::near(a.s.position, bot.position, 10)),
     };
     buyer != seller
         && hub.can_see(buyer, seller)
@@ -435,6 +435,256 @@ fn save_slot(db: &Connection, player: &Player, slot: usize, item: Item) -> rusql
     Ok(())
 }
 
+/// Settles a sale by a natural bot's stall in its own rows, as deltas: `count`
+/// of the listed item leave the bag slot and `cost` Noah are added. Fails
+/// (nothing written) when the rows do not hold the listed item (a stale
+/// listing) or the Noah would pass the cap. Returns the sale to apply to the
+/// bot's memory by name.
+fn settle_natural_seller(
+    tx: &Connection,
+    name: &str,
+    listing: &Listing,
+    count: u16,
+    cost: u32,
+) -> anyhow::Result<NatSale> {
+    let row: Option<Item> = tx
+        .query_row(
+            "SELECT item_id,durability,count,flag FROM natural_bot_items
+             WHERE name=?1 AND place='bag' AND slot=?2",
+            params![name, listing.source],
+            |r| {
+                Ok(Item {
+                    id: r.get(0)?,
+                    durability: r.get(1)?,
+                    count: r.get(2)?,
+                    flag: r.get(3)?,
+                })
+            },
+        )
+        .ok();
+    anyhow::ensure!(
+        row.is_some_and(|r| r.id == listing.original.id
+            && r.durability == listing.original.durability
+            && r.flag == listing.original.flag
+            && r.count >= count),
+        "The listed inventory changed."
+    );
+    anyhow::ensure!(
+        tx.execute(
+            "UPDATE natural_bots SET coins=coins+?2 WHERE name=?1 AND coins+?2<=?3",
+            params![name, cost, trade::COIN_MAX]
+        )? == 1,
+        "The seller's Noah limit would be exceeded."
+    );
+    anyhow::ensure!(
+        tx.execute(
+            "UPDATE natural_bot_items SET count=count-?3
+             WHERE name=?1 AND place='bag' AND slot=?2 AND count>=?3",
+            params![name, listing.source, count]
+        )? == 1,
+        "The listed inventory changed."
+    );
+    tx.execute(
+        "DELETE FROM natural_bot_items WHERE name=?1 AND place='bag' AND slot=?2 AND count=0",
+        params![name, listing.source],
+    )?;
+    Ok(NatSale {
+        name: name.to_owned(),
+        slot: listing.source,
+        item: listing.original.id,
+        count,
+        cost,
+    })
+}
+
+/// One listing of a published stall (for natural bots that browse).
+pub(crate) struct Offer {
+    pub seller: u16,
+    pub index: usize,
+    pub item: Item,
+    pub count: u16,
+    pub price: u32,
+}
+
+/// Every listing of the published stalls in a zone.
+pub(crate) fn offers(hub: &Hub, zone: u8) -> Vec<Offer> {
+    let mut found = Vec::new();
+    for (&seller, stall) in &hub.stalls {
+        if !stall.published || stall.position.zone != zone {
+            continue;
+        }
+        for (index, line) in stall.listings.iter().enumerate() {
+            if let Some(line) = line {
+                found.push(Offer {
+                    seller,
+                    index,
+                    item: line.original,
+                    count: line.count,
+                    price: line.price,
+                });
+            }
+        }
+    }
+    found.sort_by_key(|o| (o.seller, o.index));
+    found
+}
+
+/// Opens a natural bot's stall: `lines` are (bag slot, item, unit price).
+/// Replaces any stall it had.
+pub(crate) fn open_natural(hub: &mut Hub, id: u16, lines: &[(usize, Item, u32)], advert: &[u8]) {
+    let Some(session) = hub.bot_session(id) else {
+        return;
+    };
+    let (position, nation, name) = (
+        session.position,
+        session.character.nation(),
+        session.character.name.clone(),
+    );
+    close(hub, id);
+    let mut listings = [None; SLOTS];
+    for (slot, &(source, item, price)) in lines.iter().take(SLOTS).enumerate() {
+        listings[slot] = Some(Listing {
+            source,
+            original: item,
+            count: item.count,
+            price,
+        });
+    }
+    let stall = Stall {
+        position,
+        published: true,
+        listings,
+        advert: advert.to_vec(),
+    };
+    let mut packet = answer(7, 1);
+    packet.extend((advert.len() as u16).to_le_bytes());
+    packet.extend(advert);
+    packet.extend(id.to_le_bytes());
+    packet.push(0);
+    append_icons(&mut packet, &stall);
+    hub.stalls.insert(id, stall);
+    hub.broadcast_visual(id, None, None, &packet);
+    if !advert.is_empty() {
+        let chat = chat::packet(chat::MERCHANT_CHANNEL, nation, id, &name, advert);
+        hub.broadcast_visual(id, None, None, &chat);
+    }
+}
+
+/// A natural bot buys one listing (`count` of it) into its bag slot `dest`,
+/// paying `buyer_coins - price` as its new Noah. Items and Noah of both sides
+/// move in one transaction: the bot's rows, and the seller's (a player's bag
+/// and wallet, a natural bot's rows; a merchant bot has none, the Noah leaves
+/// the economy as for a player buyer). Returns the cost.
+pub(crate) fn bot_buy(
+    hub: &mut Hub,
+    db: &mut Connection,
+    catalog: &combat::Catalog,
+    buyer: (u16, &str, u32),
+    write_buyer: &dyn Fn(&Connection) -> anyhow::Result<()>,
+    offer: &Offer,
+    count: u16,
+) -> anyhow::Result<u32> {
+    let (buyer_id, buyer_name, buyer_coins) = buyer;
+    let seller = offer.seller;
+    let mut listing = hub
+        .stalls
+        .get(&seller)
+        .and_then(|s| s.listings.get(offer.index).copied().flatten())
+        .filter(|l| {
+            l.original == offer.item && count > 0 && count <= l.count && l.price == offer.price
+        })
+        .ok_or_else(|| anyhow::anyhow!("This item or quantity is no longer listed."))?;
+    anyhow::ensure!(
+        hub.stalls[&seller].published && buyer_id != seller,
+        "Cannot trade here."
+    );
+    let stack = trade::tradable(catalog, listing.original.id)?;
+    anyhow::ensure!(!stack && count == 1, "Bots buy single items only.");
+    let cost = listing
+        .price
+        .checked_mul(u32::from(count))
+        .ok_or_else(|| anyhow::anyhow!("Invalid price."))?;
+    anyhow::ensure!(buyer_coins >= cost, "Not enough Noah.");
+    let seller_player = hub.players.get(&seller);
+    let natural = match (seller_player, hub.hunters.get(&seller)) {
+        (None, Some(h)) => Some(h.session.character.name.clone()),
+        _ => None,
+    };
+    let tx = db.transaction()?;
+    let mut sold = None;
+    let mut seller_side = None;
+    if let Some(p) = seller_player {
+        let mut bag = starter::inventory(&tx, &p.account, p.s.character.slot)?;
+        anyhow::ensure!(
+            bag[listing.source] == listing.original,
+            "The listed inventory changed."
+        );
+        let before = starter::coins(&tx, &p.account, p.s.character.slot)?;
+        let wallet = before
+            .checked_add(cost)
+            .filter(|&n| n <= trade::COIN_MAX)
+            .ok_or_else(|| anyhow::anyhow!("The seller's Noah limit would be exceeded."))?;
+        listing.original.count -= count;
+        bag[listing.source] = if listing.original.count == 0 {
+            Item::default()
+        } else {
+            listing.original
+        };
+        listing.original.count += count;
+        save_slot(&tx, p, listing.source, bag[listing.source])?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE character_wallets SET coins=?3 WHERE account=?1 AND slot=?2",
+                params![p.account, p.s.character.slot, wallet]
+            )? == 1,
+            "Missing character wallet."
+        );
+        seller_side = Some((bag[listing.source], before, wallet));
+    } else if let Some(name) = &natural {
+        sold = Some(settle_natural_seller(&tx, name, &listing, count, cost)?);
+    }
+    // The bot's whole state (with the purchase) in the same transaction: a
+    // crash leaves either all of it or none.
+    write_buyer(&tx)?;
+    tx.commit()?;
+
+    listing.count -= count;
+    listing.original.count -= count;
+    if let Some(sale) = sold {
+        hub.nat_sales.push(sale);
+    }
+    hub.stalls.get_mut(&seller).unwrap().listings[offer.index] =
+        (listing.count > 0).then_some(listing);
+    if let Some((left, before, wallet)) = seller_side {
+        hub.refresh.insert(seller);
+        hub.send(seller, wallet::change(before, wallet));
+        hub.send(seller, inventory::count_packet(&[(listing.source, left)]));
+        let mut packet = vec![0x68, 9];
+        packet.extend(offer.item.id.to_le_bytes());
+        social::string(&mut packet, buyer_name);
+        hub.send(seller, packet);
+    }
+    if listing.count == 0 && offer.index < 4 {
+        let mut packet = vec![0x69, 2];
+        packet.extend(seller.to_le_bytes());
+        packet.extend([0, offer.index as u8]);
+        hub.send(seller, packet.clone());
+        hub.broadcast_visual(seller, None, None, &packet);
+    }
+    if hub.stalls[&seller].listings.iter().all(Option::is_none) {
+        close(hub, seller);
+        crate::merchant_bot::sold_out(hub, seller, crate::skills::now_ms());
+    }
+    tracing::info!(
+        buyer = buyer_name,
+        seller,
+        item = offer.item.id,
+        cost,
+        "natural bot merchant purchase committed"
+    );
+    Ok(cost)
+}
+
 fn buy(
     hub: &mut Hub,
     buyer: u16,
@@ -463,6 +713,12 @@ fn buy(
     // wallet to update, and the Noah paid to it leaves the economy.
     let b = hub.players.get(&seller);
     let seller_is_player = b.is_some();
+    // A natural bot standing at a stall: its items and Noah live in the
+    // natural bot tables, settled in the same transaction.
+    let natural = match (b, hub.hunters.get(&seller)) {
+        (None, Some(h)) => Some(h.session.character.name.clone()),
+        _ => None,
+    };
     let name = a.s.character.name.clone();
     let tx = db.transaction()?;
     let mut buyer_bag = starter::inventory(&tx, &a.account, a.s.character.slot)?;
@@ -540,6 +796,10 @@ fn buy(
         }
         None => None,
     };
+    let sold = match &natural {
+        Some(name) => Some(settle_natural_seller(&tx, name, &listing, count, cost)?),
+        None => None,
+    };
     listing.count -= count;
     listing.original.count -= count;
     save_slot(&tx, a, dest, buyer_bag[dest])?;
@@ -565,6 +825,9 @@ fn buy(
     }
     tx.commit()?;
 
+    if let Some(sale) = sold {
+        hub.nat_sales.push(sale);
+    }
     hub.stalls.get_mut(&seller).unwrap().listings[index] = (listing.count > 0).then_some(listing);
     let buyer_update = inventory::reward_packet(&buyer_before, &buyer_bag);
     let mut sides = vec![(buyer, buyer_bag, buyer_update, (buyer_wallet, buyer_after))];

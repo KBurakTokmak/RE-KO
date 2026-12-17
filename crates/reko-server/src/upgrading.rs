@@ -16,7 +16,7 @@ fn object(lobby: &Lobby, s: &Session, index: u16) -> anyhow::Result<(u8, Positio
     Ok(db.query_row("SELECT CAST(json_extract(data,'$.Type') AS INTEGER),CAST(round(json_extract(data,'$.PosX')*10) AS INTEGER),CAST(round(json_extract(data,'$.PosZ')*10) AS INTEGER) FROM world_reference_rules WHERE table_name='K_OBJECTPOS' AND rule_id=?1",[u32::from(s.position.zone)*100000+u32::from(index)],|r|Ok((r.get(0)?,Position{zone:s.position.zone,x:r.get(1)?,z:r.get(2)?,y:0})))?)
 }
 #[derive(Clone)]
-struct Recipe {
+pub(crate) struct Recipe {
     index: u32,
     origin: u32,
     kind: i32,
@@ -91,6 +91,153 @@ fn kind_matches(kind: i32, weapon: i32, id: u32) -> bool {
         _ => false,
     }
 }
+/// The original recipe for an origin item and exactly these (sorted)
+/// ingredients; `object` is the anvil's object id (`None`: any anvil).
+#[allow(clippy::too_many_arguments)]
+fn select_recipe<'a>(
+    candidates: &'a [Recipe],
+    origin: u32,
+    weapon_kind: i32,
+    class: u8,
+    accessory: bool,
+    enchant: bool,
+    ingredients: &[u32],
+    bonus: Option<u32>,
+    object: Option<u16>,
+) -> Option<&'a Recipe> {
+    candidates.iter().find(|r| {
+        let mut required: Vec<_> = r.required.iter().copied().filter(|i| *i != 0).collect();
+        required.sort_unstable();
+        let class_ok = match r.tier {
+            1 => class <= 1,
+            2 => class <= 2,
+            3 => class <= 3,
+            4 => class <= 4,
+            0 => accessory && enchant && class == 0,
+            _ => false,
+        };
+        r.origin == origin % 100000
+            && (r.index >= 300000 || r.index / 100000 == origin / 100000000)
+            && object.is_none_or(|o| r.npc == 0 || r.npc == o)
+            && required == ingredients
+            && class_ok
+            && (r.index >= 200000 || kind_matches(r.kind, weapon_kind, origin))
+            && bonus.is_none_or(|id| {
+                if r.tier == 4 {
+                    id == 379258000
+                } else {
+                    id == 700002000
+                }
+            })
+    })
+}
+
+/// The upgrade table and item classes, read once for natural bots.
+#[derive(Default)]
+pub(crate) struct Book {
+    recipes: Vec<Recipe>,
+    classes: std::collections::HashMap<u32, (u8, u8)>,
+}
+
+/// What one scroll upgrade of an item costs and gives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plan {
+    pub scroll: u32,
+    pub coins: u32,
+    pub upgraded: u32,
+    /// Chance in 10,000.
+    pub rate: u32,
+}
+
+impl Book {
+    pub(crate) fn load(db: &rusqlite::Connection) -> anyhow::Result<Self> {
+        let mut classes = std::collections::HashMap::new();
+        if let Ok(mut q) =
+            db.prepare("SELECT item_id,item_class,item_ext FROM world_upgrade_item_types")
+        {
+            for row in q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))? {
+                let (id, kind) = row?;
+                classes.insert(id, kind);
+            }
+        }
+        Ok(Self {
+            recipes: recipes(db)?,
+            classes,
+        })
+    }
+
+    fn class_of(&self, id: u32) -> Option<(u8, u8)> {
+        self.classes
+            .get(&id)
+            .or_else(|| self.classes.get(&(id / 1000 * 1000)))
+            .copied()
+    }
+
+    /// Every ordinary one-scroll upgrade of an item, whatever the scroll.
+    pub(crate) fn options(&self, catalog: &combat::Catalog, origin: u32) -> Vec<Plan> {
+        let mut scrolls: Vec<u32> = self
+            .recipes
+            .iter()
+            .filter(|r| r.origin == origin % 100000)
+            .filter_map(|r| {
+                let mut need = r.required.iter().copied().filter(|i| *i != 0);
+                let first = need.next()?;
+                need.next().is_none().then_some(first)
+            })
+            .collect();
+        scrolls.sort_unstable();
+        scrolls.dedup();
+        scrolls
+            .into_iter()
+            .filter_map(|s| self.plan(catalog, origin, s))
+            .collect()
+    }
+
+    /// The ordinary one-scroll upgrade of a non-accessory item with this
+    /// scroll (any anvil), by the same recipe rules as a player's anvil.
+    pub(crate) fn plan(&self, catalog: &combat::Catalog, origin: u32, scroll: u32) -> Option<Plan> {
+        let (base, ext) = catalog.item(origin)?;
+        let ext = ext?;
+        let (class, _) = self.class_of(origin)?;
+        let weapon = combat::integer(base, 10);
+        // Accessories, rebirth and reverse conversions are not for bots.
+        if origin / 100_000_000 == 3
+            || matches!(weapon, 91..=94)
+            || !matches!(class, 1..=4)
+            || matches!(combat::integer(ext, 7), 11 | 12)
+            || matches!(scroll, 379256000 | 379257000 | 379258000 | 700002000)
+        {
+            return None;
+        }
+        let r = select_recipe(
+            &self.recipes,
+            origin,
+            weapon,
+            class,
+            false,
+            false,
+            &[scroll],
+            None,
+            None,
+        )?;
+        let upgraded = origin.checked_add_signed(r.delta)?;
+        catalog.item(upgraded)?.1?;
+        Some(Plan {
+            scroll,
+            coins: r.coins,
+            upgraded,
+            rate: r.rate,
+        })
+    }
+}
+
+/// Whether an upgrade succeeds at this rate (in 10,000), as the anvil rolls it.
+pub(crate) fn succeeds(rate: u32, bonus: bool, seed: &mut u64) -> bool {
+    let upper = crate::loot::roll(seed, 9000, 10000);
+    crate::loot::roll(seed, 0, upper)
+        <= rate.saturating_add(if bonus { 1000 } else { 0 }).min(10000)
+}
+
 fn upgrade_item_type(tx: &rusqlite::Connection, item_id: u32) -> anyhow::Result<Option<(u8, u8)>> {
     let exact = tx
         .query_row(
@@ -243,34 +390,19 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
         })
         .collect();
     candidates.extend(light);
-    let recipe = candidates
-        .into_iter()
-        .find(|r| {
-            let mut required: Vec<_> = r.required.iter().copied().filter(|i| *i != 0).collect();
-            required.sort_unstable();
-            let class_ok = match r.tier {
-                1 => class <= 1,
-                2 => class <= 2,
-                3 => class <= 3,
-                4 => class <= 4,
-                0 => accessory && enchant && class == 0,
-                _ => false,
-            };
-            r.origin == origin % 100000
-                && (r.index >= 300000 || r.index / 100000 == origin / 100000000)
-                && (r.npc == 0 || r.npc == object_id)
-                && required == ingredients
-                && class_ok
-                && (r.index >= 200000 || kind_matches(r.kind, combat::integer(base, 10), origin))
-                && bonus.is_none_or(|id| {
-                    if r.tier == 4 {
-                        id == 379258000
-                    } else {
-                        id == 700002000
-                    }
-                })
-        })
-        .ok_or_else(|| anyhow::anyhow!("no matching original upgrade recipe"))?;
+    let recipe = select_recipe(
+        &candidates,
+        origin,
+        combat::integer(base, 10),
+        class,
+        accessory,
+        enchant,
+        &ingredients,
+        bonus,
+        Some(object_id),
+    )
+    .cloned()
+    .ok_or_else(|| anyhow::anyhow!("no matching original upgrade recipe"))?;
     let coins = starter::coins(&tx, account, s.character.slot)?;
     anyhow::ensure!(coins >= recipe.coins, "insufficient coins");
     let upgraded = origin
@@ -290,13 +422,7 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
         );
     }
     let mut rng = crate::skills::now_ms();
-    let upper = crate::loot::roll(&mut rng, 9000, 10000);
-    let success = mode == 2
-        || crate::loot::roll(&mut rng, 0, upper)
-            <= recipe
-                .rate
-                .saturating_add(if bonus.is_some() { 1000 } else { 0 })
-                .min(10000);
+    let success = mode == 2 || succeeds(recipe.rate, bonus.is_some(), &mut rng);
     let mut response = vec![0x5b, p[1], mode, u8::from(success)];
     if success {
         entries[0].0 = upgraded;

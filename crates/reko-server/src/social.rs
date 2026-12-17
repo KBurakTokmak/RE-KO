@@ -11,12 +11,25 @@ pub(crate) struct Player {
     pub account: String,
     pub s: Session,
 }
+/// A sale of a natural bot's stall, already written to its rows as a delta:
+/// `count` of `item` left bag slot `slot` and `cost` Noah came in.
+pub(crate) struct NatSale {
+    pub name: String,
+    pub slot: usize,
+    pub item: u32,
+    pub count: u16,
+    pub cost: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Hub {
     pub players: HashMap<u16, Player>,
     pub exchanges: HashMap<u16, crate::trade::Exchange>,
     pub challenges: Vec<crate::challenge::Pending>,
     pub stalls: HashMap<u16, crate::merchant::Stall>,
+    /// Sales by natural bots' stalls the bot squad has not applied yet,
+    /// by the seller's name (never by id: a slot can be reused).
+    pub nat_sales: Vec<NatSale>,
     pub merchant_views: HashMap<u16, u16>,
     /// Server-only merchant bots (no socket, never in `players`, so they are
     /// not online players for counts, parties, trades, whispers or combat).
@@ -726,6 +739,7 @@ impl Hub {
         if !self.hunters.contains_key(&id) {
             return;
         }
+        crate::merchant::close(self, id);
         // Far outside every view: the usual diff sends the user-out records.
         self.place_hunter(
             id,
