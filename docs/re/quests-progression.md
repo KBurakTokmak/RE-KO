@@ -11,6 +11,9 @@ login for an NPC outside interaction range. The server logs and refuses it
 without a chat warning or state change. Explicit quest actions and other errors
 retain their normal feedback; no distance or quest validation is bypassed.
 
+Natural bots (not accounts) take and finish a subset of these quests from the same
+tables; see the quests entry of the [natural bot notes](social.md).
+
 ## Capital quest lists
 
 Luferson's Melverick (24427) and Shymer (24435), and El Morad's Zalk (14427)

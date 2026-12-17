@@ -367,7 +367,9 @@ impl NatData {
         level: u8,
         item: &Item,
     ) -> bool {
-        catalog.level_bound(item.id).is_some_and(|(low, _)| {
+        self.keep.iter().any(|&(id, need)| {
+            id == item.id && self.count_of(id).saturating_sub(u32::from(item.count)) < need
+        }) || catalog.level_bound(item.id).is_some_and(|(low, _)| {
             low > level
                 && low <= level.saturating_add(5)
                 && catalog.eligible(item.id, character, low).is_ok()
@@ -378,7 +380,7 @@ impl NatData {
     /// Sells to an NPC what the bot does not need, keeps (in the bag, or
     /// moves to the inn) what is worth trading for its net worth. Supplies
     /// stay. Returns whether anything was sold.
-    pub(super) fn dispose(
+    pub(crate) fn dispose(
         &mut self,
         econ: Option<&Economy>,
         catalog: &Catalog,
@@ -745,7 +747,14 @@ impl NatData {
             }
         }
         let mut lines: Vec<(u64, usize, u32)> = Vec::new();
+        // The first `need` units of each quest item stay off the stall; only
+        // copies beyond that may be listed.
+        let mut reserved: HashMap<u32, u32> = self.keep.iter().copied().collect();
         for (slot, item) in self.bag.iter().enumerate() {
+            if let Some(left) = reserved.get_mut(&item.id).filter(|left| **left > 0) {
+                *left = left.saturating_sub(u32::from(item.count));
+                continue;
+            }
             if item.id == 0
                 || item.sealed()
                 || is_supply(item.id)
@@ -820,6 +829,9 @@ pub(super) fn town_visit(
     let archer = brain.job == 2 && brain.spec == "archer";
     nat.equip_better(catalog, character, level, archer);
     nat.retrieve_wearable(catalog, character, level);
+    // Quests first: finished ones pay, the items the active ones need are kept.
+    let quest_xp = quests::visit(config, catalog, brain, &mut nat, character, now);
+    let level = brain.level;
     nat.equip_better(catalog, character, level, archer);
     nat.dispose(econ, catalog, character, level);
     if let Some(econ) = econ {
@@ -843,6 +855,10 @@ pub(super) fn town_visit(
     nat.equip_better(catalog, character, level, archer);
     brain.supply_check = now + RESTOCK_MINUTES * 60_000;
     brain.nat = Some(nat);
+    if quest_xp > 0.0 {
+        // (With its data back: a natural bot's level cap depends on it.)
+        brain.gain(config, quest_xp);
+    }
 }
 
 /// What a bot browsing stalls wants of a listing: `Some(true)` an upgrade
@@ -1245,6 +1261,7 @@ impl Squad {
                 b.row_dirty = true;
                 if let Some(nat) = b.nat.as_mut() {
                     nat.items_dirty = true;
+                    nat.quests_dirty = true;
                 }
             }
         }

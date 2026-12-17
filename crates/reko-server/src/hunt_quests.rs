@@ -1,0 +1,964 @@
+//! Natural bots' quests (part of `hunt_bot`; seeded hunters never use them).
+//!
+//! A natural bot takes the same quests a player of its class, nation and level
+//! would: the quest book is built from the save's quest tables (the helper
+//! rows with their level, experience, class, nation and zone, the monster
+//! kill objectives and the item exchanges with their requirements and
+//! rewards). It covers the plain NPC quests a bot can finish by hunting:
+//! monster kill counts and collecting items that monsters drop, turned in
+//! at a town visit. Quests that need a dialogue choice made by a human,
+//! special items, job changes, entering dungeons or anything a hunting bot
+//! cannot reach are left out (see `docs/re/social.md` for the counts).
+//!
+//! Progress is the player's: kills count for the bot that did the most
+//! damage (and its party) like a player's, so both the watched kills and the
+//! unwatched simulation credit them through `Squad::quest_kill`; collected
+//! items are real bag items from the real drop rolls. State, counters and the
+//! one-time or repeatable rule follow the player quest states (1 accepted,
+//! 2 completed, 4 re-offered).
+use super::natural::{MAX_COINS, NatData};
+use super::*;
+use crate::combat::integer;
+use crate::npc_scripts as scripts;
+use rusqlite::Connection;
+
+/// A quest stops being worth taking when the bot is this many levels above it.
+pub(super) const OUTLEVELED_BY: u8 = 4;
+/// Quests a bot holds at once.
+pub(super) const MAX_ACTIVE: usize = 3;
+/// How much a spot holding the monsters of its quests adds to a spot's score
+/// (a share of its experience per hour; only among the safe kinds).
+pub(super) const SPOT_BONUS: f64 = 0.35;
+/// Minutes between two town visits made only to look for quests.
+pub(super) const QUEST_CHECK_MINUTES: u64 = 60;
+/// A quest's experience reward counts for this share of its Noah value
+/// when quests are compared (one in `XP_WEIGHT`).
+const XP_WEIGHT: u64 = 10;
+
+/// Pseudo-items of a quest exchange: Noah and the experience / national point
+/// rewards (see `npc_scripts`; the points are not tracked for bots).
+const COINS: u32 = 900_000_000;
+const EXPERIENCE: u32 = 900_001_000;
+const POINTS: [u32; 2] = [900_002_000, 900_003_000];
+/// The kill objective of an exchange (count is the QUEST_MONSTER row).
+const KILL_OBJECTIVE: u32 = 900_005_000;
+/// Marker pseudo-items (skill unlocks, job changes, player kills ...).
+const MARKERS: std::ops::RangeInclusive<u32> = 900_004_000..=900_011_000;
+
+/// A bot's state of one quest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BotQuest {
+    pub flag: u16,
+    /// 1 accepted, 2 completed (one-time), 4 abandoned or re-offered.
+    pub state: u8,
+    pub counts: [u8; 4],
+}
+
+/// One quest as the tables define it for a class and nation.
+#[derive(Clone, Debug)]
+pub(crate) struct Def {
+    pub flag: u16,
+    pub npc: u16,
+    /// The town its NPC stands in (1, 2 or 21).
+    pub zone: u8,
+    pub level: u8,
+    pub exp: u32,
+    /// 0 or 5 for any class, else the job (1..=4).
+    pub class: u8,
+    /// 0 or 3 for both nations.
+    pub nation: u8,
+    pub exchange: u32,
+    /// Kill objectives: (monster prototypes, count) per group.
+    pub kills: Vec<(Vec<u16>, u8)>,
+    /// Collected items: (item, count, monsters that drop it).
+    pub items: Vec<(u32, u32, Vec<u16>)>,
+    pub noah: u32,
+    /// The exchange's `bRandomFlag`.
+    pub kind: i64,
+    pub rewards: Vec<(u32, u32)>,
+    pub repeatable: bool,
+}
+
+impl Def {
+    /// Whether a bot of this job and nation may take it (the player rule).
+    pub(crate) fn fits(&self, job: u8, nation: u8) -> bool {
+        (matches!(self.nation, 0 | 3) || self.nation == nation)
+            && (matches!(self.class, 0 | 5) || self.class == job)
+    }
+
+    /// Whether the bot is too far above it for it to be worth taking.
+    pub(crate) fn outleveled(&self, level: u8) -> bool {
+        level > self.level.saturating_add(OUTLEVELED_BY)
+    }
+
+    /// The monsters that matter for it: kill targets and item droppers.
+    fn protos(&self) -> Vec<u16> {
+        let mut out: Vec<u16> = self
+            .kills
+            .iter()
+            .flat_map(|(p, _)| p.iter().copied())
+            .chain(self.items.iter().flat_map(|(_, _, p)| p.iter().copied()))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// The quests natural bots may take.
+#[derive(Debug, Default)]
+pub(crate) struct Book {
+    pub defs: Vec<Def>,
+    /// How many quests were left out and why (documentation, logs).
+    pub skipped: Vec<(&'static str, usize)>,
+}
+
+fn number(v: &serde_json::Value, key: &str) -> i64 {
+    v[key]
+        .as_str()
+        .and_then(|s| s.trim().parse().ok())
+        .or_else(|| v[key].as_i64())
+        .unwrap_or(0)
+}
+
+struct Row {
+    flag: u16,
+    npc: u16,
+    class: u8,
+    nation: u8,
+    status: u8,
+    level: u8,
+    exp: u32,
+    kind: u8,
+    exchange: u32,
+    talk: i64,
+    zone: u8,
+}
+
+impl Book {
+    /// Reads the quest tables. A failure is logged and leaves the book empty
+    /// (the bots then simply take no quests).
+    pub(crate) fn build(db: &Connection, catalog: &Catalog) -> Self {
+        match Self::try_build(db, catalog) {
+            Ok(book) => {
+                tracing::info!(
+                    quests = book.defs.len(),
+                    "quests natural bots can take loaded"
+                );
+                book
+            }
+            Err(error) => {
+                tracing::warn!(%error, "quest tables unreadable; natural bots take no quests");
+                Self::default()
+            }
+        }
+    }
+
+    fn rules(db: &Connection, table: &str) -> anyhow::Result<Vec<(i64, serde_json::Value)>> {
+        let mut q = db.prepare(
+            "SELECT rule_id,data FROM world_reference_rules WHERE table_name=?1 ORDER BY rule_id",
+        )?;
+        let rows = q.query_map([table], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, text) = row?;
+            out.push((id, serde_json::from_str(&text)?));
+        }
+        Ok(out)
+    }
+
+    fn try_build(db: &Connection, catalog: &Catalog) -> anyhow::Result<Self> {
+        let helpers: Vec<Row> = Self::rules(db, "QUEST_HELPER")?
+            .into_iter()
+            .map(|(_, v)| Row {
+                flag: number(&v, "sEventDataIndex") as u16,
+                npc: number(&v, "sNpcId") as u16,
+                class: number(&v, "bClass") as u8,
+                nation: number(&v, "bNation") as u8,
+                status: number(&v, "bEventStatus") as u8,
+                level: number(&v, "bLevel") as u8,
+                exp: number(&v, "nExp") as u32,
+                kind: number(&v, "bQuestType") as u8,
+                exchange: number(&v, "nExchangeIndex") as u32,
+                talk: number(&v, "nEventTalkIndex"),
+                zone: number(&v, "bZone") as u8,
+            })
+            .collect();
+        let monsters: HashMap<i64, serde_json::Value> =
+            Self::rules(db, "QUEST_MONSTER")?.into_iter().collect();
+        let exchanges: HashMap<i64, serde_json::Value> =
+            Self::rules(db, "ITEM_EXCHANGE")?.into_iter().collect();
+        // The monsters that drop each item directly (the quest items and other
+        // fixed drops; the generated equipment is no collection target).
+        let mut droppers: HashMap<u32, Vec<u16>> = HashMap::new();
+        if let Ok(mut q) = db.prepare(
+            "SELECT DISTINCT m.prototype,r.item FROM world_monster_loot m
+             JOIN world_drop_rules r ON r.drop_id=m.drop_id
+             WHERE r.slot>=2 AND r.item!=0 AND r.chance>0",
+        ) {
+            for row in q.query_map([], |r| Ok((r.get::<_, u16>(0)?, r.get::<_, u32>(1)?)))? {
+                let (proto, item) = row?;
+                droppers.entry(item).or_default().push(proto);
+            }
+        }
+        // The NPCs that stand in the world (spawns and merchants), by zone.
+        let mut npcs: HashSet<(u16, u8)> = HashSet::new();
+        for sql in [
+            "SELECT DISTINCT prototype,zone FROM world_spawns WHERE monster=0",
+            "SELECT DISTINCT prototype,zone FROM world_merchants",
+        ] {
+            if let Ok(mut q) = db.prepare(sql) {
+                for row in q.query_map([], |r| Ok((r.get::<_, u16>(0)?, r.get::<_, u8>(1)?)))? {
+                    npcs.insert(row?);
+                }
+            }
+        }
+        // A quest is a flag at an NPC for a class and nation, with the
+        // accepted row (the turn-in exchange) and the completed row.
+        let mut groups: std::collections::BTreeMap<(u16, u16, u8, u8), Vec<&Row>> =
+            Default::default();
+        for h in helpers.iter().filter(|h| h.flag > 0 && h.kind == 1) {
+            groups
+                .entry((h.flag, h.npc, h.class, h.nation))
+                .or_default()
+                .push(h);
+        }
+        let mut book = Self::default();
+        let skip = |why: &'static str, book: &mut Self| match book
+            .skipped
+            .iter_mut()
+            .find(|(w, _)| *w == why)
+        {
+            Some(entry) => entry.1 += 1,
+            None => book.skipped.push((why, 1)),
+        };
+        for ((flag, npc, class, nation), rows) in groups {
+            let Some(active) = rows
+                .iter()
+                .find(|h| h.status == 1 && h.exchange > 0 && h.talk > 0)
+            else {
+                skip("no turn-in flow", &mut book);
+                continue;
+            };
+            if !rows.iter().any(|h| h.status == 2) {
+                skip("no turn-in flow", &mut book);
+                continue;
+            }
+            if flag >= 32000
+                || matches!(npc, 18004 | 18017 | 18018 | 25000 | 11510 | 21510)
+                || scripts::suppression_zone(npc, flag).is_some()
+                || scripts::ACCEPT_ITEMS.iter().any(|(f, _)| *f == flag)
+            {
+                skip("special NPC or quest", &mut book);
+                continue;
+            }
+            if !matches!(active.zone, 1 | 2 | 21) {
+                skip("NPC outside the towns", &mut book);
+                continue;
+            }
+            if !npcs.is_empty() && !npcs.contains(&(npc, active.zone)) {
+                skip("NPC not in the world", &mut book);
+                continue;
+            }
+            let Some(rule) = exchanges.get(&i64::from(active.exchange)) else {
+                skip("no exchange", &mut book);
+                continue;
+            };
+            let kind = number(rule, "bRandomFlag");
+            if !(0..=101).contains(&kind) {
+                skip("special exchange", &mut book);
+                continue;
+            }
+            let mut def = Def {
+                flag,
+                npc,
+                zone: active.zone,
+                level: active.level,
+                exp: active.exp,
+                class,
+                nation,
+                exchange: active.exchange,
+                kills: Vec::new(),
+                items: Vec::new(),
+                noah: 0,
+                kind,
+                rewards: Vec::new(),
+                repeatable: scripts::REPEATABLE_QUESTS.contains(&flag),
+            };
+            let mut why: Option<&'static str> = None;
+            for i in 1..=11 {
+                let id = number(rule, &format!("nOriginItemNum{i}")) as u32;
+                let count = number(rule, &format!("nOriginItemCount{i}")) as u32;
+                if id == 0 {
+                    continue;
+                }
+                if id == KILL_OBJECTIVE {
+                    let Some(q) = monsters.get(&i64::from(count)) else {
+                        why = Some("no kill table");
+                        break;
+                    };
+                    for g in 1..=4 {
+                        let need = number(q, &format!("sCount{g}")).clamp(0, 255) as u8;
+                        if need == 0 {
+                            continue;
+                        }
+                        let protos: Vec<u16> = ['a', 'b', 'c', 'd']
+                            .iter()
+                            .map(|p| number(q, &format!("sNum{g}{p}")) as u16)
+                            .filter(|p| *p != 0)
+                            .collect();
+                        def.kills.push((protos, need));
+                    }
+                } else if id == COINS {
+                    def.noah = count;
+                } else if MARKERS.contains(&id) || id == EXPERIENCE || POINTS.contains(&id) {
+                    why = Some("marker or special requirement");
+                    break;
+                } else if count == 0 || catalog.item(id).is_none_or(|(_, ext)| ext.is_none()) {
+                    why = Some("unknown item");
+                    break;
+                } else {
+                    match droppers.get(&id) {
+                        Some(from) => def.items.push((id, count, from.clone())),
+                        None => {
+                            why = Some("item no monster drops");
+                            break;
+                        }
+                    }
+                }
+            }
+            if why.is_none() && def.kills.is_empty() && def.items.is_empty() {
+                why = Some("nothing to hunt");
+            }
+            if why.is_none() {
+                for i in 1..=5 {
+                    let mut id = number(rule, &format!("nExchangeItemNum{i}")) as u32;
+                    let count = number(rule, &format!("nExchangeItemCount{i}")) as u32;
+                    if id == 0 || count == 0 {
+                        continue;
+                    }
+                    if id == 285_002_292
+                        && let Some(alias) =
+                            scripts::skeleton_priest_reward(catalog, active.exchange)
+                    {
+                        id = alias;
+                    }
+                    if MARKERS.contains(&id) {
+                        why = Some("marker reward");
+                        break;
+                    }
+                    if !matches!(id, COINS | EXPERIENCE)
+                        && !POINTS.contains(&id)
+                        && catalog.item(id).is_none_or(|(_, ext)| ext.is_none())
+                    {
+                        why = Some("reward the client lacks");
+                        break;
+                    }
+                    def.rewards.push((id, count));
+                }
+            }
+            match why {
+                Some(why) => skip(why, &mut book),
+                None => book.defs.push(def),
+            }
+        }
+        Ok(book)
+    }
+
+    /// The definition of a quest for a bot of this job and nation (the most
+    /// specific one when several share the flag).
+    pub(crate) fn find(&self, flag: u16, job: u8, nation: u8) -> Option<&Def> {
+        self.defs
+            .iter()
+            .filter(|d| d.flag == flag && d.fits(job, nation))
+            .max_by_key(|d| u8::from(d.class == job) + u8::from(d.nation == nation))
+    }
+
+    /// Whether an area a bot of this nation and level may hunt in holds a
+    /// monster the quest wants (whether it is safe to fight is the spot
+    /// choice's business, never the quest's).
+    fn reachable(&self, config: &Config, def: &Def, nation: u8, level: u8) -> bool {
+        let wanted = def.protos();
+        let zones = Squad::natural_zones(nation, level);
+        config.areas.iter().any(|a| {
+            zones.contains(&a.zone)
+                && a.open(nation, true)
+                && a.protos.iter().any(|p| wanted.contains(p))
+        })
+    }
+
+    /// The quests a bot standing in a town of `zone` may take now, best first
+    /// (the Noah and the gear upgrades they reward, then the level closest to
+    /// its own).
+    pub(crate) fn offers<'a>(
+        &'a self,
+        config: &Config,
+        econ: Option<&economy::Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        who: &Who,
+        nat: &NatData,
+    ) -> Vec<&'a Def> {
+        let mut out: Vec<(u64, &Def)> = self
+            .defs
+            .iter()
+            .filter(|d| {
+                d.zone == who.zone
+                    && d.fits(who.job, who.nation)
+                    && (d.level < who.level || (d.level == who.level && u64::from(d.exp) <= who.xp))
+                    && !d.outleveled(who.level)
+                    && nat.quest(d.flag).is_none_or(|q| matches!(q.state, 0 | 4))
+                    && self
+                        .find(d.flag, who.job, who.nation)
+                        .is_some_and(|f| std::ptr::eq(f, *d))
+                    && self.reachable(config, d, who.nation, who.level)
+            })
+            .map(|d| (nat.reward_score(econ, catalog, character, who.level, d), d))
+            .collect();
+        out.sort_by_key(|(score, d)| {
+            (
+                std::cmp::Reverse(*score),
+                std::cmp::Reverse(d.level),
+                d.flag,
+            )
+        });
+        out.into_iter().map(|(_, d)| d).collect()
+    }
+}
+
+/// What the quest rules need to know of a bot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Who {
+    pub job: u8,
+    pub nation: u8,
+    pub level: u8,
+    pub xp: u64,
+    pub zone: u8,
+}
+
+impl NatData {
+    pub(crate) fn quest(&self, flag: u16) -> Option<&BotQuest> {
+        self.quests.iter().find(|q| q.flag == flag)
+    }
+
+    pub(crate) fn active_quests(&self) -> usize {
+        self.quests.iter().filter(|q| q.state == 1).count()
+    }
+
+    /// Recomputes what the active quests need: the items kept out of the
+    /// shops and the monsters worth hunting.
+    pub(super) fn refresh_quests(&mut self, book: &Book, job: u8, nation: u8) {
+        let mut keep = Vec::new();
+        let mut targets = Vec::new();
+        for q in self.quests.iter().filter(|q| q.state == 1) {
+            let Some(d) = book.find(q.flag, job, nation) else {
+                continue;
+            };
+            for (g, (protos, need)) in d.kills.iter().enumerate() {
+                if q.counts[g] < *need {
+                    targets.extend(protos.iter().copied());
+                }
+            }
+            for (item, need, from) in &d.items {
+                keep.push((*item, *need));
+                if self.count_of(*item) < *need {
+                    targets.extend(from.iter().copied());
+                }
+            }
+        }
+        keep.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (item, need) in keep {
+            match merged.last_mut() {
+                Some(last) if last.0 == item => last.1 += need,
+                _ => merged.push((item, need)),
+            }
+        }
+        let keep = merged;
+        targets.sort_unstable();
+        targets.dedup();
+        self.keep = keep;
+        self.targets = targets;
+    }
+
+    /// Counts a kill of `prototype` for the accepted quests (capped like a
+    /// player's, each quest on its own). Returns whether anything changed.
+    pub(super) fn credit_quest_kill(
+        &mut self,
+        book: &Book,
+        job: u8,
+        nation: u8,
+        prototype: u16,
+    ) -> bool {
+        let mut changed = false;
+        for q in self.quests.iter_mut().filter(|q| q.state == 1) {
+            let Some(d) = book.find(q.flag, job, nation) else {
+                continue;
+            };
+            if let Some((g, (_, need))) = d
+                .kills
+                .iter()
+                .enumerate()
+                .find(|(_, (protos, _))| protos.contains(&prototype))
+                && q.counts[g] < *need
+            {
+                q.counts[g] += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.quests_dirty = true;
+            self.refresh_quests(book, job, nation);
+        }
+        changed
+    }
+
+    /// Whether the accepted quest's objectives and costs are met.
+    pub(crate) fn quest_ready(&self, d: &Def, q: &BotQuest) -> bool {
+        q.state == 1
+            && d.kills
+                .iter()
+                .enumerate()
+                .all(|(g, (_, need))| q.counts[g] >= *need)
+            && d.items.iter().all(|(i, n, _)| self.count_of(*i) >= *n)
+            && self.coins >= d.noah
+    }
+
+    /// The worth of a quest's rewards for this bot: Noah, gear it would wear
+    /// (by what shops charge for it) and a tenth of the experience.
+    pub(crate) fn reward_score(
+        &self,
+        econ: Option<&economy::Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        d: &Def,
+    ) -> u64 {
+        let value = |&(id, count): &(u32, u32)| -> u64 {
+            match id {
+                COINS => u64::from(count),
+                EXPERIENCE => u64::from(count) / XP_WEIGHT,
+                _ if POINTS.contains(&id) => 0,
+                _ if self.better_slot(catalog, id, character, level).is_some() => {
+                    econ.map_or(1_000, |e| e.unit_value(catalog, id).max(1_000))
+                }
+                _ => 0,
+            }
+        };
+        match d.kind {
+            12 => d.rewards.iter().map(value).max().unwrap_or(0),
+            0 | 10 | 11 => d.rewards.iter().map(value).sum(),
+            _ => d.rewards.iter().map(value).sum::<u64>() / d.rewards.len().max(1) as u64,
+        }
+    }
+
+    /// The rewards a turn-in pays: all of them, the one the bot would use
+    /// best for a choice, or the roll of a random exchange (the player rules).
+    fn rewards_for(
+        &self,
+        econ: Option<&economy::Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        d: &Def,
+        rng: &mut Rng,
+    ) -> Vec<(u32, u32)> {
+        let all = &d.rewards;
+        match d.kind {
+            0 | 10 | 11 => all.clone(),
+            12 => {
+                let best = all.iter().max_by_key(|&&(id, count)| {
+                    self.reward_score(
+                        econ,
+                        catalog,
+                        character,
+                        level,
+                        &Def {
+                            rewards: vec![(id, count)],
+                            kind: 0,
+                            ..d.clone()
+                        },
+                    )
+                });
+                best.map(|&r| vec![r]).unwrap_or_default()
+            }
+            101 => {
+                let mut seed = rng.next();
+                let sum: u32 = all.iter().map(|r| r.1).sum();
+                if sum == 0 || sum > 10_000 {
+                    return Vec::new();
+                }
+                let slot = scripts::weighted_slot(
+                    all.iter().map(|r| r.1),
+                    crate::loot::roll(&mut seed, 0, 9999),
+                );
+                all.get(slot)
+                    .map(|&(id, _)| vec![(id, 1)])
+                    .unwrap_or_default()
+            }
+            kind => {
+                let mut seed = rng.next();
+                let slot =
+                    (crate::loot::roll(&mut seed, 0, kind as u32 * 1000) / 1000).min(4) as usize;
+                all.get(slot).map(|&r| vec![r]).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Hands in a finished quest: the items and Noah it asks for leave, the
+    /// rewards come in (the bag must have room for every item: otherwise
+    /// nothing changes and it tries again at the next visit). Returns the
+    /// experience reward.
+    #[allow(clippy::too_many_arguments)]
+    fn hand_in(
+        &mut self,
+        econ: Option<&economy::Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        weight: (u32, u32),
+        d: &Def,
+        rng: &mut Rng,
+    ) -> Option<u32> {
+        let rewards = self.rewards_for(econ, catalog, character, level, d, rng);
+        let mut work = self.clone();
+        for (item, count, _) in &d.items {
+            if !work.take_item(*item, u16::try_from(*count).ok()?) {
+                return None;
+            }
+        }
+        work.coins = work.coins.checked_sub(d.noah)?;
+        let mut experience = 0u32;
+        for &(id, count) in &rewards {
+            match id {
+                COINS => {
+                    // A wallet that cannot hold it refuses, as for a player.
+                    work.coins = work.coins.checked_add(count).filter(|&n| n <= MAX_COINS)?;
+                }
+                EXPERIENCE => experience = experience.saturating_add(count),
+                _ if POINTS.contains(&id) => {}
+                _ => {
+                    let stackable = catalog
+                        .item(id)
+                        .is_some_and(|(base, _)| integer(base, 23) != 0);
+                    let before = work.count_of(id);
+                    if stackable {
+                        let mut left = count;
+                        while left > 0 {
+                            let part = left.min(9999);
+                            work.receive(catalog, weight, &[(id, part as u16)], 100);
+                            left -= part;
+                        }
+                    } else {
+                        for _ in 0..count {
+                            work.receive(catalog, weight, &[(id, 1)], 100);
+                        }
+                    }
+                    if work.count_of(id) < before + count {
+                        return None;
+                    }
+                }
+            }
+        }
+        let done = if d.repeatable { 4 } else { 2 };
+        match work.quests.iter_mut().find(|q| q.flag == d.flag) {
+            Some(q) => {
+                q.state = done;
+                q.counts = [0; 4];
+            }
+            None => work.quests.push(BotQuest {
+                flag: d.flag,
+                state: done,
+                counts: [0; 4],
+            }),
+        }
+        work.quests_dirty = true;
+        work.items_dirty = true;
+        *self = work;
+        Some(experience)
+    }
+
+    /// Takes a quest (a fresh counter; an abandoned or re-offered one starts over).
+    pub(crate) fn accept_quest(&mut self, flag: u16) {
+        match self.quests.iter_mut().find(|q| q.flag == flag) {
+            Some(q) => {
+                q.state = 1;
+                q.counts = [0; 4];
+            }
+            None => self.quests.push(BotQuest {
+                flag,
+                state: 1,
+                counts: [0; 4],
+            }),
+        }
+        self.quests_dirty = true;
+    }
+
+    /// Gives a quest up (state 4, counters cleared), as a player's cancel does.
+    fn abandon_quest(&mut self, flag: u16) {
+        if let Some(q) = self.quests.iter_mut().find(|q| q.flag == flag) {
+            q.state = 4;
+            q.counts = [0; 4];
+            self.quests_dirty = true;
+        }
+    }
+}
+
+impl Brain {
+    pub(super) fn who(&self) -> Who {
+        Who {
+            job: self.job,
+            nation: self.nation,
+            level: self.level,
+            xp: self.xp,
+            zone: self.zone,
+        }
+    }
+
+    /// What a solo bot hunts for its quests: the monsters they want, as far
+    /// as its spot judged them safe (nothing else narrows what it attacks, so
+    /// once they are done it hunts everything safe again).
+    pub(super) fn focus(&self) -> Option<&[u16]> {
+        let nat = self.nat.as_ref()?;
+        (self.party.is_none()
+            && !self.safe.is_empty()
+            && nat.targets.iter().any(|t| self.safe.contains(t)))
+        .then_some(nat.targets.as_slice())
+    }
+
+    /// The town it should go to for a finished quest (the one it is in, if
+    /// that has one), after the cooldown of its last visit.
+    pub(super) fn quest_trip(&self, config: &Config, now: u64) -> Option<u8> {
+        let (Some(book), Some(nat)) = (config.quests(), self.nat.as_ref()) else {
+            return None;
+        };
+        if now < self.supply_check {
+            return None;
+        }
+        let zones = Squad::natural_zones(self.nation, self.level);
+        let ready: Vec<u8> = nat
+            .quests
+            .iter()
+            .filter_map(|q| {
+                let d = book.find(q.flag, self.job, self.nation)?;
+                (nat.quest_ready(d, q) && zones.contains(&d.zone)).then_some(d.zone)
+            })
+            .collect();
+        if ready.contains(&self.zone) {
+            Some(self.zone)
+        } else {
+            ready.first().copied()
+        }
+    }
+
+    /// Whether a town visit is worth it for quests it could take here (the
+    /// town of its zone, Moradon for a bot in Eslant), at most once an hour.
+    pub(super) fn quest_due(&self, config: &Config, now: u64) -> bool {
+        let (Some(book), Some(nat)) = (config.quests(), self.nat.as_ref()) else {
+            return false;
+        };
+        let town = if matches!(self.zone, 11 | 12) {
+            21
+        } else {
+            self.zone
+        };
+        now >= self.quest_check
+            && nat.active_quests() < MAX_ACTIVE
+            && book.defs.iter().any(|d| {
+                d.zone == town
+                    && d.fits(self.job, self.nation)
+                    && (d.level < self.level
+                        || (d.level == self.level && u64::from(d.exp) <= self.xp))
+                    && !d.outleveled(self.level)
+                    && nat.quest(d.flag).is_none_or(|q| q.state == 4)
+                    && book
+                        .find(d.flag, self.job, self.nation)
+                        .is_some_and(|f| std::ptr::eq(f, d))
+                    && book.reachable(config, d, self.nation, self.level)
+            })
+    }
+}
+
+/// A town visit's quest business (before shopping): quests it outgrew are
+/// dropped, finished ones handed in at the NPC of this town, new ones taken.
+pub(super) fn visit(
+    config: &Config,
+    catalog: &Catalog,
+    brain: &mut Brain,
+    nat: &mut NatData,
+    character: &Character,
+    now: u64,
+) -> f64 {
+    let Some(book) = config.quests() else {
+        return 0.0;
+    };
+    let zones = Squad::natural_zones(brain.nation, brain.level);
+    let mut experience = 0.0;
+    let econ = config.economy();
+    let (job, nation) = (brain.job, brain.nation);
+    brain.quest_check = now + QUEST_CHECK_MINUTES * 60_000;
+    // Quests it has outgrown (and not finished) are given up.
+    let stale: Vec<u16> = nat
+        .quests
+        .iter()
+        .filter(|q| q.state == 1)
+        .filter(|q| {
+            book.find(q.flag, job, nation).is_none_or(|d| {
+                !zones.contains(&d.zone) || (d.outleveled(brain.level) && !nat.quest_ready(d, q))
+            })
+        })
+        .map(|q| q.flag)
+        .collect();
+    for flag in stale {
+        nat.abandon_quest(flag);
+    }
+    // Hand in what is finished at this town's NPCs.
+    let finished: Vec<u16> = nat
+        .quests
+        .iter()
+        .filter(|q| q.state == 1)
+        .filter(|q| {
+            book.find(q.flag, job, nation)
+                .is_some_and(|d| d.zone == brain.zone && nat.quest_ready(d, q))
+        })
+        .map(|q| q.flag)
+        .collect();
+    for flag in finished {
+        let Some(d) = book.find(flag, job, nation) else {
+            continue;
+        };
+        let weight = (
+            u32::from(brain.stats.weight),
+            u32::from(brain.stats.max_weight),
+        );
+        if let Some(xp) = nat.hand_in(
+            econ,
+            catalog,
+            character,
+            brain.level,
+            weight,
+            d,
+            &mut brain.rng,
+        ) {
+            brain.refit = true;
+            experience += f64::from(xp);
+        }
+    }
+    // New quests, the best first.
+    let room = MAX_ACTIVE.saturating_sub(nat.active_quests());
+    if room > 0 {
+        let who = brain.who();
+        let picks: Vec<(u16, u16, u32)> = book
+            .offers(config, econ, catalog, character, &who, nat)
+            .into_iter()
+            .take(room)
+            .map(|d| (d.flag, d.npc, d.exchange))
+            .collect();
+        for (flag, npc, exchange) in picks {
+            tracing::debug!(
+                name = brain.name,
+                quest = flag,
+                npc,
+                exchange,
+                "natural bot took a quest"
+            );
+            nat.accept_quest(flag);
+        }
+    }
+    nat.refresh_quests(book, job, nation);
+    brain.row_dirty = true;
+    // (The experience is applied once the bot has its data back: the level
+    // cap of a natural bot depends on it.)
+    experience
+}
+
+impl Squad {
+    /// Counts a kill of `prototype` for the quests of a natural bot.
+    pub(super) fn quest_kill(&mut self, config: &Config, slot: usize, prototype: u16) {
+        let Some(book) = config.quests() else {
+            return;
+        };
+        let b = &mut self.brains[slot];
+        let (job, nation) = (b.job, b.nation);
+        if let Some(nat) = b.nat.as_mut()
+            && nat.credit_quest_kill(book, job, nation, prototype)
+        {
+            b.row_dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+impl Squad {
+    /// The quest states of a bot (tests).
+    pub(crate) fn quests_of(&self, id: u16) -> Vec<BotQuest> {
+        let mut out = self.brains[Self::slot(id)]
+            .nat
+            .as_ref()
+            .map(|n| n.quests.clone())
+            .unwrap_or_default();
+        out.sort_by_key(|q| q.flag);
+        out
+    }
+
+    /// Whether the bot would go to town for its quests now (tests).
+    pub(crate) fn quest_due_for_test(&self, config: &Config, id: u16, now: u64) -> bool {
+        self.brains[Self::slot(id)].quest_due(config, now)
+    }
+
+    /// The town a finished quest sends the bot to (tests).
+    pub(crate) fn quest_trip_for_test(&self, config: &Config, id: u16, now: u64) -> Option<u8> {
+        self.brains[Self::slot(id)].quest_trip(config, now)
+    }
+
+    /// What the bot hunts for its quests (tests).
+    pub(crate) fn focus_for_test(&self, id: u16) -> Option<Vec<u16>> {
+        self.brains[Self::slot(id)].focus().map(<[u16]>::to_vec)
+    }
+
+    /// Sets the monsters a bot's spot calls safe (tests).
+    pub(crate) fn set_safe_for_test(&mut self, id: u16, safe: &[u16]) {
+        self.brains[Self::slot(id)].safe = safe.to_vec();
+    }
+
+    /// Credits a kill (tests).
+    pub(crate) fn quest_kill_for_test(&mut self, config: &Config, id: u16, prototype: u16) {
+        self.quest_kill(config, Self::slot(id), prototype);
+    }
+
+    /// Sets a bot's level and zone for a visit (tests).
+    pub(crate) fn set_place_for_test(&mut self, id: u16, zone: u8, level: u8) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.zone = zone;
+        b.level = level;
+    }
+
+    /// Candidates for a solo bot among the given zones (tests): the spot
+    /// scores and the safe monsters of each area.
+    pub(crate) fn solo_candidates_for_test(
+        &self,
+        config: &Config,
+        id: u16,
+        zones: &[u8],
+    ) -> Vec<(usize, f64, Vec<u16>)> {
+        let slot = Self::slot(id);
+        let occ = self.occupancy_of(config, true);
+        self.candidates(config, self.brains[slot].nation, zones, &[slot], &occ)
+            .into_iter()
+            .map(|c| (c.area, c.score, c.safe))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl Book {
+    /// How many quests were skipped for a reason (tests, docs).
+    pub(crate) fn skipped_for(&self, why: &str) -> usize {
+        self.skipped
+            .iter()
+            .find(|(w, _)| *w == why)
+            .map_or(0, |(_, n)| *n)
+    }
+}

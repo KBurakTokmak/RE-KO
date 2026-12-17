@@ -38,7 +38,7 @@ struct Helper {
 /// completion (2). Supplementary 2086 scripts do this for the master and skill
 /// ingredients; 114/214 (Armband) and 316 (Holy Water of Poison) are included
 /// because 1453 exchanges consume their products twice (master and skill quest).
-const REPEATABLE_QUESTS: &[u16] = &[
+pub(crate) const REPEATABLE_QUESTS: &[u16] = &[
     114, 115, 116, 117, 118, 214, 215, 216, 217, 218, 307, 308, 309, 310, 311, 312, 313, 314, 315,
     316, 317, 318,
 ];
@@ -46,7 +46,7 @@ const REPEATABLE_QUESTS: &[u16] = &[
 /// Quest items handed over on acceptance. 1453 exchange 87 has no inputs and
 /// yields the Reconnaissance Order for quest 8; supplementary 2086 scripts give
 /// the seven-key order (9) and the Book of Suffering (430) the same way.
-const ACCEPT_ITEMS: &[(u16, u32)] = &[(8, 910044000), (9, 910050000), (430, 910127000)];
+pub(crate) const ACCEPT_ITEMS: &[(u16, u32)] = &[(8, 910044000), (9, 910050000), (430, 910127000)];
 
 /// 1453 `RunExchange` treats these pseudo-items as markers, never bag items.
 const MARKER_ITEMS: &[u32] = &[
@@ -271,7 +271,7 @@ fn entry_helper_special<'a>(all: &'a [Helper], h: &'a Helper, s: &Session) -> &'
 /// Suppression quests whose giver sends the player into the dungeon:
 /// Moradon Kugar's MSS I (600, owner-approved local entry) and the castle
 /// captains' MSS II/III (603/605). All use the 1453 START_POSITION of the zone.
-fn suppression_zone(npc: u16, flag: u16) -> Option<u8> {
+pub(crate) fn suppression_zone(npc: u16, flag: u16) -> Option<u8> {
     match (npc, flag) {
         (13009, 600) => Some(81),
         (11510 | 21510, 603) => Some(82),
@@ -685,7 +685,7 @@ fn exchange_rule(db: &Connection, id: u32) -> anyhow::Result<serde_json::Value> 
     Ok(serde_json::from_str(&text)?)
 }
 
-fn skeleton_priest_reward(catalog: &combat::Catalog, exchange: u32) -> Option<u32> {
+pub(crate) fn skeleton_priest_reward(catalog: &combat::Catalog, exchange: u32) -> Option<u32> {
     if matches!(exchange, 1028 | 1032)
         && catalog.item(285002292).is_none_or(|(_, ext)| ext.is_none())
     {
@@ -827,7 +827,7 @@ fn random_seed() -> u64 {
 /// 1453 `bRandomFlag` 101: the reward slot whose cumulative weight (out of
 /// 10000) covers `roll` (0..=9999). Rolls past the summed weights fall back to
 /// slot 0, as the native table defaults unfilled entries to the first slot.
-fn weighted_slot(weights: impl IntoIterator<Item = u32>, roll: u32) -> usize {
+pub(crate) fn weighted_slot(weights: impl IntoIterator<Item = u32>, roll: u32) -> usize {
     let mut total = 0;
     for (slot, weight) in weights.into_iter().enumerate() {
         total += weight;

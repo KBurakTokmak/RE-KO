@@ -96,6 +96,15 @@ pub(crate) struct NatData {
     pub burn: [f64; 3],
     /// The server has shops (arrows are real); set by `fit`, not saved.
     pub real: bool,
+    /// Its quests: accepted ones (state 1), finished one-time ones (2) and
+    /// re-offered ones (4), as a player's quest states.
+    pub quests: Vec<quests::BotQuest>,
+    pub quests_dirty: bool,
+    /// Items its active quests still need, with how many (that many are never
+    /// sold or stored) and the
+    /// monsters that count or drop for them (not saved; see `quests::refresh`).
+    pub keep: Vec<(u32, u32)>,
+    pub targets: Vec<u16>,
 }
 
 /// A natural bot's stall: when it ends and, for each listed bag slot, the item
@@ -181,7 +190,7 @@ pub(super) fn load(
     creation: &CreationRules,
     taken: &HashSet<String>,
 ) -> anyhow::Result<Vec<Identity>> {
-    const OUTDATED: &str = "the natural bot tables are out of date: stop the server, back up the save and run `python scripts/database_manager.py update` (migration 056-natural-economy)";
+    const OUTDATED: &str = "the natural bot tables are out of date: stop the server, back up the save and run `python scripts/database_manager.py update` (migrations 056-natural-economy and 057-natural-quests)";
     let Ok(mut query) = db.prepare(
         "SELECT name,nation,race,job,spec,face,hair,level,xp,coins,seed,zone,area,x,z,online,
                 next_login,session_end,born,play_day,play_budget_ms,played_ms,spots,stall_until,stall_prices
@@ -201,6 +210,11 @@ pub(super) fn load(
     {
         anyhow::bail!(OUTDATED);
     }
+    let Ok(mut quest_rows) = db.prepare(
+        "SELECT quest,state,c1,c2,c3,c4 FROM natural_bot_quests WHERE name=?1 ORDER BY quest",
+    ) else {
+        anyhow::bail!(OUTDATED);
+    };
     let Ok(rows) = query.query_map([], |r| {
         let ms = |i: usize| -> rusqlite::Result<u64> {
             Ok(u64::try_from(r.get::<_, i64>(i)?).unwrap_or(0))
@@ -298,6 +312,15 @@ pub(super) fn load(
                     _ => {}
                 }
             }
+            if let Ok(found) = quest_rows.query_map([&ident.name], |r| {
+                Ok(quests::BotQuest {
+                    flag: r.get(0)?,
+                    state: r.get(1)?,
+                    counts: [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?],
+                })
+            }) {
+                nat.quests = found.flatten().collect();
+            }
             if let Ok(mut inn) = db.prepare(
                 "SELECT slot,item_id,durability,count,flag FROM natural_bot_inn WHERE name=?1",
             ) {
@@ -387,6 +410,15 @@ pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite:
                 tx.execute(
                     "INSERT INTO natural_bot_inn(name,slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6)",
                     params![i.name, slot, item.id, item.durability, item.count, item.flag],
+                )?;
+            }
+        }
+        if nat.quests_dirty {
+            tx.execute("DELETE FROM natural_bot_quests WHERE name=?1", [&i.name])?;
+            for q in &nat.quests {
+                tx.execute(
+                    "INSERT INTO natural_bot_quests(name,quest,state,c1,c2,c3,c4) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![i.name, q.flag, q.state, q.counts[0], q.counts[1], q.counts[2], q.counts[3]],
                 )?;
             }
         }
@@ -840,6 +872,9 @@ pub(super) fn fit(
         return Ok(false);
     };
     nat.real = config.economy().is_some();
+    if let Some(book) = config.quests() {
+        nat.refresh_quests(book, brain.job, brain.nation);
+    }
     nat.equip_better(
         catalog,
         &session.character,
@@ -990,6 +1025,8 @@ struct Group {
     party: Option<u32>,
     damage: u32,
     bots: Vec<usize>,
+    /// One of its bots did the most damage: the kill counts for quests.
+    top: bool,
 }
 
 impl Squad {
@@ -1023,6 +1060,7 @@ impl Squad {
                 Some(g) => {
                     g.damage = g.damage.saturating_add(c.damage);
                     g.bots.push(slot);
+                    g.top |= c.top;
                 }
                 None => groups.push(Group {
                     prototype: c.prototype,
@@ -1032,6 +1070,7 @@ impl Squad {
                     party,
                     damage: c.damage,
                     bots: vec![slot],
+                    top: c.top,
                 }),
             }
         }
@@ -1076,6 +1115,9 @@ impl Squad {
                     crate::quest_rewards::amounts(&credit, self.brains[slot].level, reward, 0);
                 let xp = crate::rates::gain(xp, 100, 0, deps.exp_percent);
                 self.add_xp(config, slot, f64::from(xp));
+                if g.top {
+                    self.quest_kill(config, slot, g.prototype);
+                }
             }
         }
     }
@@ -1271,6 +1313,11 @@ impl Squad {
         let area = self.brains[slot].area;
         let s = &config.settings;
         let safe = self.brains[slot].safe.clone();
+        let focus: Option<Vec<u16>> = if members.len() == 1 {
+            self.brains[slot].focus().map(<[u16]>::to_vec)
+        } else {
+            None
+        };
         let pool: Vec<(u16, u8)> = self
             .drift_pool(world, config, area, now)
             .into_iter()
@@ -1279,7 +1326,7 @@ impl Squad {
                     && if safe.is_empty() {
                         level.saturating_add(s.level_below) >= high
                     } else {
-                        safe.contains(&proto)
+                        safe.contains(&proto) && focus.as_ref().is_none_or(|f| f.contains(&proto))
                     }
             })
             .collect();
@@ -1363,6 +1410,7 @@ impl Squad {
                 let xp = crate::rates::gain(xp, 100, 0, deps.exp_percent);
                 self.add_xp(config, m, f64::from(xp));
                 self.brains[m].row_dirty = true;
+                self.quest_kill(config, m, prototype);
             }
             // One loot roll for the kill; the winner is any member.
             let nation = self.brains[slot].nation;
@@ -1379,6 +1427,17 @@ impl Squad {
     /// the administrator's lower head count, the zone its level belongs in
     /// (through the gates) and now and then a trip to Moradon.
     pub(super) fn decide_natural(&mut self, config: &Config, slot: usize, now: u64) {
+        // Quests are looked at every 20 s at most: a town trip for a finished
+        // one (whatever town its NPC is in) and a visit to take new ones.
+        let (offer_due, trip) = {
+            let b = &mut self.brains[slot];
+            if now >= b.quest_eval {
+                b.quest_eval = now + 20_000;
+                (b.quest_due(config, now), b.quest_trip(config, now))
+            } else {
+                (false, None)
+            }
+        };
         let (stop, level, zone, wait, follower, area_over, alone, crowded, restock) = {
             let b = &self.brains[slot];
             let Some(nat) = b.nat.as_ref() else {
@@ -1393,7 +1452,7 @@ impl Squad {
                 b.party.is_some_and(|p| self.parties[&p].leader != b.id),
                 now >= b.area_until,
                 b.party.is_none(),
-                nat.used_slots() >= CROWDED,
+                nat.used_slots() >= CROWDED || offer_due,
                 now >= b.supply_check && nat.coins >= 300 && b.unsupplied(config),
             )
         };
@@ -1404,6 +1463,22 @@ impl Squad {
         }
         // Without potions (or arrows) and with Noah to buy them it leaves its
         // party and goes to a shop, even as a follower.
+        // A finished quest sends it to its NPC's town, from a party too.
+        if let Some(target) = trip
+            && !wait
+            && matches!(self.brains[slot].plan, Plan::Hunt)
+        {
+            self.leave_party(slot, now, false);
+            if target == zone {
+                self.set_plan(slot, Plan::Visit(None), now);
+            } else {
+                self.set_plan(slot, Plan::Transfer, now);
+                let b = &mut self.brains[slot];
+                b.transfer_to = target;
+                b.after = Some(zone);
+            }
+            return;
+        }
         if restock && !wait && matches!(self.brains[slot].plan, Plan::Hunt) {
             self.leave_party(slot, now, false);
             if zone == 11 || zone == 12 {
@@ -1796,6 +1871,9 @@ impl Squad {
                 } else if let Some(nat) = brain.nat.as_mut() {
                     nat.stall = None;
                 }
+                if let (Some(book), Some(nat)) = (config.quests(), brain.nat.as_mut()) {
+                    nat.refresh_quests(book, brain.job, brain.nation);
+                }
                 if !self.profiles.is_empty() {
                     // Weigh its spot with its real strength at once.
                     brain.area_until = now;
@@ -2091,9 +2169,25 @@ impl Squad {
                 }
             }
             if !safe.is_empty() {
+                let mut score = worth / safe.len() as f64;
+                // A spot with monsters its quests ask for is worth more (a
+                // bonus on the XP/hour of the safe kinds; never an unsafe
+                // kind); see `Brain::focus` for what a solo bot then hunts.
+                let wanting = members
+                    .iter()
+                    .filter(|&&m| {
+                        self.brains[m]
+                            .nat
+                            .as_ref()
+                            .is_some_and(|n| n.targets.iter().any(|t| safe.contains(t)))
+                    })
+                    .count();
+                if wanting > 0 {
+                    score *= 1.0 + quests::SPOT_BONUS * wanting as f64 / size as f64;
+                }
                 out.push(Candidate {
                     area: i,
-                    score: worth / safe.len() as f64,
+                    score,
                     safe,
                 });
             }
@@ -2322,6 +2416,7 @@ impl Squad {
         let b = &mut self.brains[Self::slot(id)];
         edit(b.nat.as_mut().expect("a natural bot"));
         b.nat.as_mut().unwrap().items_dirty = true;
+        b.nat.as_mut().unwrap().quests_dirty = true;
         b.refit = true;
         b.row_dirty = true;
     }

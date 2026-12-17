@@ -47,6 +47,9 @@ pub(crate) struct NaturalCredit {
     pub damage: u32,
     /// Everyone's damage, players' and every hunter's.
     pub total_damage: u64,
+    /// The bot did the most damage of all hunters and more than any player
+    /// or party: the kill counts for its quests (as the top player's does).
+    pub top: bool,
 }
 
 /// Loot a natural bot won: the items and coins (`loot::GOLD`) of one kill.
@@ -3248,6 +3251,12 @@ impl World {
             return;
         }
         let total = rewarded.values().map(|&n| u64::from(n)).sum::<u64>() + mob.hunter_damage();
+        let (hunter_top, players_top) = (mob.top_hunter_damage(), self.best_candidate(rewarded));
+        // One bot is the top dealer (a tie goes to the lowest id).
+        let top_bot = bots
+            .iter()
+            .max_by_key(|&&(id, damage)| (damage, std::cmp::Reverse(id)))
+            .map(|&(id, _)| id);
         let mut queue = self.natural.lock().unwrap();
         for (bot, damage) in bots {
             queue.credits.push(NaturalCredit {
@@ -3257,6 +3266,9 @@ impl World {
                 position: mob.position,
                 damage,
                 total_damage: total,
+                top: Some(bot) == top_bot
+                    && damage >= hunter_top
+                    && u64::from(damage) > players_top,
             });
         }
         let extra = queue.credits.len().saturating_sub(MAX_NATURAL_QUEUE);

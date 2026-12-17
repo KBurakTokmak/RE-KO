@@ -56,6 +56,8 @@ mod economy;
 mod life;
 #[path = "hunt_natural.rs"]
 mod natural;
+#[path = "hunt_quests.rs"]
+mod quests;
 #[path = "hunt_support.rs"]
 mod support;
 pub(crate) use life::{Closed, Counters, Deps};
@@ -66,6 +68,16 @@ impl Config {
     /// The natural bots' economy tables (`None` until `load_economy` ran).
     fn economy(&self) -> Option<&economy::Economy> {
         self.economy.get()
+    }
+
+    /// The natural bots' quest book (`None` until `load_quests` ran).
+    pub(crate) fn quests(&self) -> Option<&quests::Book> {
+        self.quests.get()
+    }
+
+    /// Reads the quest tables once per start (an edit of them takes a restart).
+    pub(crate) fn load_quests(&self, db: &rusqlite::Connection, catalog: &Catalog) {
+        self.quests.get_or_init(|| quests::Book::build(db, catalog));
     }
 
     /// Reads the economy tables once (the save's shop rules, upgrade table
@@ -500,6 +512,7 @@ pub(crate) struct Config {
     natural_wanted: AtomicUsize,
     /// The shops, upgrade table and price rules natural bots use (read once).
     economy: std::sync::OnceLock<economy::Economy>,
+    quests: std::sync::OnceLock<quests::Book>,
     /// Tests: every 4,000-node search fails as if the target were too far.
     #[cfg(test)]
     pub(crate) too_far: std::sync::atomic::AtomicBool,
@@ -617,6 +630,7 @@ impl Config {
             wanted: AtomicUsize::new(usize::MAX),
             natural_wanted: AtomicUsize::new(0),
             economy: std::sync::OnceLock::new(),
+            quests: std::sync::OnceLock::new(),
             #[cfg(test)]
             too_far: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -1366,6 +1380,10 @@ struct Brain {
     stall_open: bool,
     /// ... and its row has been written first (the stall opens the tick after).
     stall_flushed: bool,
+    /// Natural bots: when a town visit for quests is next worth it.
+    quest_check: u64,
+    /// Natural bots: when quests were last looked at for a town trip (ms).
+    quest_eval: u64,
     /// Natural bots: next look at the stalls (ms) and the earliest next supply trip.
     trade_at: u64,
     supply_check: u64,
@@ -1454,6 +1472,8 @@ impl Brain {
             sold_at_exit: false,
             stall_open: false,
             stall_flushed: false,
+            quest_check: 0,
+            quest_eval: 0,
             trade_at: 0,
             supply_check: 0,
             charisma: 0,
@@ -2219,6 +2239,8 @@ fn realize(
         sold_at_exit: false,
         stall_open: false,
         stall_flushed: false,
+        quest_check: 0,
+        quest_eval: 0,
         trade_at: 0,
         supply_check: 0,
         charisma: u16::from(session.character.stats[4]),
@@ -2791,6 +2813,7 @@ impl Brain {
                         mob.level.saturating_add(s.level_below) >= self.level
                     } else {
                         self.safe.contains(&mob.prototype)
+                            && self.focus().is_none_or(|f| f.contains(&mob.prototype))
                     }
             } else {
                 mob.level.saturating_add(s.level_below) >= self.level
@@ -4069,6 +4092,9 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 let now = skills::now_ms();
                 if config.economy().is_none() {
                     config.load_economy(&tick.db.lock().unwrap(), catalog, Some(&tick.merchants));
+                }
+                if config.quests().is_none() {
+                    config.load_quests(&tick.db.lock().unwrap(), catalog);
                 }
                 if now >= squad.next_economy {
                     squad.next_economy = now + 30_000;

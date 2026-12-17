@@ -1092,6 +1092,12 @@ def hunt_bots_natural_economy(db, template):
             db.execute(f"ALTER TABLE natural_bots ADD COLUMN {name} {declaration}")
 
 
+def hunt_bots_natural_quests(db, template):
+    for statement in HUNT_NATURAL_SQL.read_text(encoding="utf-8").split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1136,7 +1142,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('053-merchant-bot-spots', merchant_bot_spots),
               ('054-hunt-bots-lives', hunt_bots_tier3),
               ('055-hunt-bots-natural', hunt_bots_natural),
-              ('056-natural-economy', hunt_bots_natural_economy))
+              ('056-natural-economy', hunt_bots_natural_economy),
+              ('057-natural-quests', hunt_bots_natural_quests))
 
 
 def migrate_content(db, template=None):

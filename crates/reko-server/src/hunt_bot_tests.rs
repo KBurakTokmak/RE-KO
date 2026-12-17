@@ -5201,3 +5201,783 @@ fn an_archer_out_of_arrows_fights_as_an_assassin_until_it_has_more() {
         "archer"
     );
 }
+
+// ---- Natural bots: quests ------------------------------------------------
+
+/// One synthetic quest of the save's quest tables (a Moradon quest).
+struct TestQuest {
+    flag: u16,
+    level: u8,
+    class: u8,
+    nation: u8,
+    /// Kill objective: monster prototype and count.
+    kill: Option<(u16, u8)>,
+    /// Collected items.
+    items: Vec<(u32, u32)>,
+    rewards: Vec<(u32, u32)>,
+    /// The quest NPC and the town it stands in.
+    npc: u16,
+    zone: u8,
+}
+
+impl TestQuest {
+    fn kills(flag: u16, level: u8, proto: u16, count: u8, rewards: &[(u32, u32)]) -> Self {
+        Self {
+            flag,
+            level,
+            class: 5,
+            nation: 0,
+            kill: Some((proto, count)),
+            items: Vec::new(),
+            rewards: rewards.to_vec(),
+            npc: 13009,
+            zone: 21,
+        }
+    }
+
+    fn collects(flag: u16, level: u8, items: &[(u32, u32)], rewards: &[(u32, u32)]) -> Self {
+        Self {
+            kill: None,
+            items: items.to_vec(),
+            ..Self::kills(flag, level, 0, 0, rewards)
+        }
+    }
+}
+
+const QUEST_COINS: u32 = 900_000_000;
+const QUEST_XP: u32 = 900_001_000;
+const SCROLL: u32 = 379_021_000;
+const POTION: u32 = 389_010_000;
+const ARROWS: u32 = 391_010_000;
+
+/// Writes the quests as the real tables hold them (and a monster that drops
+/// the scroll) and loads the quest book.
+fn with_quests(env: &mut Env, proto: u16, quests: &[TestQuest]) {
+    let db = env.lobby.db.lock().unwrap();
+    crate::loot::initialize(&db).unwrap();
+    db.execute("INSERT INTO world_monster_loot VALUES(?1,0,7000)", [proto])
+        .unwrap();
+    db.execute(
+        "INSERT INTO world_drop_rules VALUES(7000,2,?1,10000)",
+        [SCROLL],
+    )
+    .unwrap();
+    let put = |table: &str, id: i64, data: Value| {
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES(?1,?2,?3)",
+            rusqlite::params![table, id, data.to_string()],
+        )
+        .unwrap();
+    };
+    for (n, q) in quests.iter().enumerate() {
+        let exchange = 9_000 + i64::from(q.flag);
+        for (k, status) in [0, 1, 2, 4].into_iter().enumerate() {
+            put(
+                "QUEST_HELPER",
+                800_000 + n as i64 * 10 + k as i64,
+                serde_json::json!({
+                    "nIndex": "1", "bMessageType": "2", "bLevel": q.level.to_string(),
+                    "nExp": "0", "bClass": q.class.to_string(), "bNation": q.nation.to_string(),
+                    "bQuestType": "1", "bZone": q.zone.to_string(), "sNpcId": q.npc.to_string(),
+                    "sEventDataIndex": q.flag.to_string(), "bEventStatus": status.to_string(),
+                    "nEventTriggerIndex": "100", "nEventCompleteIndex": "0",
+                    "nExchangeIndex": exchange.to_string(), "nEventTalkIndex": "500",
+                    "strLuaFilename": "13009_test.lua"
+                }),
+            );
+        }
+        let mut rule = serde_json::json!({ "bRandomFlag": "10" });
+        let mut origin = 1;
+        if let Some((proto, count)) = q.kill {
+            put(
+                "QUEST_MONSTER",
+                i64::from(q.flag),
+                serde_json::json!({
+                    "sQuestNum": q.flag.to_string(), "sNum1a": proto.to_string(),
+                    "sCount1": count.to_string()
+                }),
+            );
+            rule[format!("nOriginItemNum{origin}")] = "900005000".into();
+            rule[format!("nOriginItemCount{origin}")] = q.flag.to_string().into();
+            origin += 1;
+        }
+        for (item, count) in &q.items {
+            rule[format!("nOriginItemNum{origin}")] = item.to_string().into();
+            rule[format!("nOriginItemCount{origin}")] = count.to_string().into();
+            origin += 1;
+        }
+        for (i, (item, count)) in q.rewards.iter().enumerate() {
+            rule[format!("nExchangeItemNum{}", i + 1)] = item.to_string().into();
+            rule[format!("nExchangeItemCount{}", i + 1)] = count.to_string().into();
+        }
+        put("ITEM_EXCHANGE", exchange, rule);
+    }
+    env.config
+        .load_quests(&db, env.lobby.combat.as_ref().unwrap());
+}
+
+fn area_proto(env: &Env) -> u16 {
+    env.config.areas[0].protos[0]
+}
+
+/// Visits the town (zone 21) with the bot at `level`.
+fn visit_town(env: &Env, squad: &mut Squad, now: &mut u64, id: u16, level: u8) {
+    if squad.level_of(id) != level {
+        squad.natural_set_progress(id, level, 0);
+    }
+    squad.set_place_for_test(id, 21, level);
+    squad.stand_in_town(id, 330.0, 405.0, *now);
+    run(env, squad, now, 4);
+}
+
+fn quest_flags(squad: &Squad, id: u16, state: u8) -> Vec<u16> {
+    let mut out: Vec<u16> = squad
+        .quests_of(id)
+        .iter()
+        .filter(|q| q.state == state)
+        .map(|q| q.flag)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn have(squad: &Squad, id: u16, item: u32) -> u32 {
+    squad
+        .natural_data(id)
+        .bag
+        .iter()
+        .filter(|i| i.id == item)
+        .map(|i| u32::from(i.count))
+        .sum()
+}
+
+fn quest_counts(squad: &Squad, id: u16, flag: u16) -> [u8; 4] {
+    squad
+        .quests_of(id)
+        .iter()
+        .find(|q| q.flag == flag)
+        .map(|q| q.counts)
+        .unwrap()
+}
+
+#[test]
+fn the_quest_book_holds_only_quests_a_hunting_bot_can_finish() {
+    let Some(mut env) = natural_env(0, 0) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    let quests = [
+        TestQuest::kills(9101, 1, proto, 3, &[(QUEST_XP, 100)]),
+        TestQuest::collects(9102, 1, &[(SCROLL, 2)], &[(QUEST_COINS, 100)]),
+        // Nothing drops a potion directly.
+        TestQuest::collects(9103, 1, &[(POTION, 2)], &[(QUEST_COINS, 100)]),
+        // A job-change marker reward is no hunting quest.
+        TestQuest::kills(9104, 1, proto, 3, &[(900_006_000, 1)]),
+    ];
+    with_quests(&mut env, proto, &quests);
+    let book = env.config.quests().unwrap();
+    let mut got: Vec<u16> = book.defs.iter().map(|d| d.flag).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![9101, 9102]);
+    assert_eq!(book.skipped_for("item no monster drops"), 1);
+    assert_eq!(book.skipped_for("marker reward"), 1);
+}
+
+#[test]
+fn bots_take_eligible_quests_and_give_up_outleveled_ones() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let ident = squad.natural_idents(&env.config)[0].clone();
+    let other_class = (ident.job % 4) + 1;
+    let other_nation = if ident.nation == 1 { 2 } else { 1 };
+    let quests = [
+        TestQuest::kills(9201, 1, proto, 5, &[(QUEST_XP, 1_000)]),
+        TestQuest::kills(9202, 2, proto, 5, &[(QUEST_XP, 1_000)]),
+        // Too high for a level 5 bot, another class, another nation.
+        TestQuest::kills(9203, 20, proto, 5, &[(QUEST_XP, 1_000)]),
+        TestQuest {
+            class: other_class,
+            ..TestQuest::kills(9204, 1, proto, 5, &[(QUEST_XP, 1_000)])
+        },
+        TestQuest {
+            nation: other_nation,
+            ..TestQuest::kills(9205, 1, proto, 5, &[(QUEST_XP, 1_000)])
+        },
+    ];
+    with_quests(&mut env, proto, &quests);
+    visit_town(&env, &mut squad, &mut now, id, 5);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9201, 9202]);
+    // Level 6: quest 9201 (level 1) is more than four levels below it and is
+    // given up; 9202 (level 2) is still worth it.
+    visit_town(&env, &mut squad, &mut now, id, 6);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9202]);
+    assert_eq!(quest_flags(&squad, id, 4), vec![9201]);
+    // Level 7: 9202 goes too, and nothing outleveled is taken again.
+    visit_town(&env, &mut squad, &mut now, id, 7);
+    assert!(quest_flags(&squad, id, 1).is_empty());
+    assert_eq!(quest_flags(&squad, id, 4), vec![9201, 9202]);
+}
+
+#[test]
+fn bots_prefer_quests_that_pay_noah_or_gear_they_would_wear() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let character = character_of(&env, &squad, id);
+    // A piece the level 5 bot would wear.
+    let wear = {
+        let probe = squad.natural_data(id);
+        catalog
+            .item_ids()
+            .find(|&i| probe.would_wear(catalog, &character, 5, i))
+    };
+    let mut quests = vec![
+        TestQuest::kills(9301, 1, proto, 5, &[(QUEST_COINS, 100_000)]),
+        TestQuest::kills(9302, 1, proto, 5, &[(QUEST_XP, 5_000)]),
+        TestQuest::kills(9303, 1, proto, 5, &[(QUEST_XP, 1_000)]),
+        TestQuest::kills(9304, 1, proto, 5, &[(SCROLL, 1)]),
+    ];
+    if let Some(wear) = wear {
+        quests.push(TestQuest::kills(9305, 1, proto, 5, &[(wear, 1)]));
+    }
+    with_quests(&mut env, proto, &quests);
+    visit_town(&env, &mut squad, &mut now, id, 5);
+    let taken = quest_flags(&squad, id, 1);
+    assert_eq!(taken.len(), 3, "at most three at once: {taken:?}");
+    assert!(taken.contains(&9301), "Noah first: {taken:?}");
+    if wear.is_some() {
+        assert!(taken.contains(&9305), "then gear it would wear: {taken:?}");
+    } else {
+        assert!(taken.contains(&9302), "then the most experience: {taken:?}");
+    }
+    assert!(
+        !taken.contains(&9304),
+        "a reward it cannot use ranks last: {taken:?}"
+    );
+}
+
+#[test]
+fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    env.config.thresholds = vec![u64::MAX / 4; 100];
+    let proto = {
+        let view = env.world.hunt_view(&[21]);
+        view.iter().find(|m| m.id == MONSTER).unwrap().prototype
+    };
+    with_quests(
+        &mut env,
+        proto,
+        &[
+            TestQuest::kills(9401, 8, proto, 5, &[(QUEST_COINS, 1_000)]),
+            // Another monster: never counted.
+            TestQuest::kills(9402, 8, proto + 1, 5, &[(QUEST_COINS, 1_000)]),
+            TestQuest::kills(9403, 8, proto, 5, &[(QUEST_COINS, 1_000)]),
+        ],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 11, 0);
+    squad.natural_edit(id, |nat| {
+        nat.accept_quest(9401);
+        nat.accept_quest(9402);
+    });
+    // Unwatched hunting counts, up to the quest's count and no further.
+    place(&env.world, MONSTER, 150, 3_000);
+    let deps = natural_deps(&env);
+    for tick in 0..720 {
+        squad.drift(&env.world, &env.config, &deps, id, 5.0, now + tick * 5_000);
+    }
+    assert_eq!(quest_counts(&squad, id, 9401)[0], 5, "capped at its count");
+    assert_eq!(quest_counts(&squad, id, 9402)[0], 0, "another monster");
+    // A watched kill: the world queues the credit and the squad counts it.
+    squad.natural_edit(id, |nat| nat.accept_quest(9403));
+    place(&env.world, MONSTER, 0, 60);
+    let kill = env.world.bot_strikes(
+        &[BotStrike {
+            bot: id,
+            power: Some(crate::monsters::Power {
+                attack: u16::MAX,
+                accuracy: f32::INFINITY,
+                percent: 100,
+                magic: None,
+            }),
+            ..strike(0)
+        }],
+        now,
+    )[0]
+    .clone();
+    assert!(kill.dead, "{kill:?}");
+    run(&env, &mut squad, &mut now, 2);
+    assert_eq!(quest_counts(&squad, id, 9403)[0], 1, "the watched kill");
+    // (Finished, it is handed in at the next visit.)
+    let finished = squad
+        .quests_of(id)
+        .into_iter()
+        .find(|q| q.flag == 9401)
+        .unwrap();
+    assert!(
+        finished.state == 2 || finished.counts[0] == 5,
+        "{finished:?}"
+    );
+}
+
+#[test]
+fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::collects(
+            9501,
+            1,
+            &[(SCROLL, 3)],
+            &[(QUEST_COINS, 25_000), (QUEST_XP, 400), (POTION, 5)],
+        )],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9501]);
+    // The monster that drops the item is worth hunting for it.
+    assert!(squad.natural_data(id).targets.contains(&proto));
+    let deps = natural_deps(&env);
+    let drop = |n: u16| {
+        vec![crate::monsters::NaturalLoot {
+            bot: id,
+            items: vec![(SCROLL, n)],
+        }]
+    };
+    squad.deliver(&deps, drop(2));
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9501], "two of three");
+    assert_eq!(have(&squad, id, SCROLL), 2, "kept, not sold to the NPC");
+    squad.deliver(&deps, drop(1));
+    let (xp, coins) = (squad.xp_of(id), squad.coins_of(id));
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(quest_flags(&squad, id, 2), vec![9501], "one-time: done");
+    assert_eq!(have(&squad, id, SCROLL), 0, "the items were handed in");
+    assert_eq!(have(&squad, id, POTION), 5, "the reward item");
+    assert_eq!(squad.coins_of(id), coins + 25_000);
+    assert_eq!(squad.xp_of(id), xp + 400);
+    // Again: nothing more is paid and the quest is not offered again.
+    let (xp, coins) = (squad.xp_of(id), squad.coins_of(id));
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!((squad.xp_of(id), squad.coins_of(id)), (xp, coins));
+    assert_eq!(quest_flags(&squad, id, 2), vec![9501]);
+    assert!(quest_flags(&squad, id, 1).is_empty());
+}
+
+#[test]
+fn a_repeatable_quest_is_offered_again_and_a_full_bag_delays_the_turn_in() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let proto = area_proto(&env);
+    // 114 is one of the repeatable ingredient quests (it ends in state 4).
+    with_quests(
+        &mut env,
+        proto,
+        &[
+            TestQuest::kills(114, 1, proto, 1, &[(QUEST_COINS, 5_000)]),
+            TestQuest::kills(9601, 1, proto, 1, &[(POTION, 3)]),
+        ],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(quest_flags(&squad, id, 1), vec![114, 9601]);
+    squad.quest_kill_for_test(&env.config, id, proto);
+    assert_eq!(quest_counts(&squad, id, 114)[0], 1);
+    // A bag full of potions (supplies are never sold): 9601 cannot be handed
+    // in yet, the Noah quest can, and being repeatable it is taken again at once.
+    squad.nat_mut(id).bag = [item_of(POTION, 9999); 28];
+    let coins = squad.coins_of(id);
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(squad.coins_of(id), coins + 5_000, "paid once");
+    assert_eq!(quest_flags(&squad, id, 1), vec![114, 9601]);
+    assert_eq!(quest_counts(&squad, id, 114), [0; 4], "starts over");
+    assert_eq!(quest_counts(&squad, id, 9601)[0], 1, "9601 waits for room");
+    // With room it goes through.
+    squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(quest_flags(&squad, id, 2), vec![9601]);
+    assert_eq!(have(&squad, id, POTION), 3);
+}
+
+#[test]
+fn quest_progress_survives_a_restart() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[
+            TestQuest::kills(9701, 1, proto, 9, &[(QUEST_COINS, 5_000)]),
+            TestQuest::kills(9702, 1, proto, 1, &[(QUEST_COINS, 7_000)]),
+        ],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    for _ in 0..4 {
+        squad.quest_kill_for_test(&env.config, id, proto);
+    }
+    // 9702 is finished and handed in; 9701 is under way.
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    let before = squad.quests_of(id);
+    assert_eq!(quest_flags(&squad, id, 2), vec![9702]);
+    assert_eq!(quest_counts(&squad, id, 9701)[0], 4);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby.social.lock().unwrap().hunters.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    run(&env, &mut again, &mut later, 24);
+    let id = again.natural_ids()[0];
+    assert_eq!(again.quests_of(id), before, "state and counters are saved");
+    assert!(
+        again.natural_data(id).targets.contains(&proto),
+        "and its targets are known again"
+    );
+}
+
+#[test]
+fn bots_go_to_town_for_quests_only_when_it_is_worth_it() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::kills(9801, 1, proto, 1, &[(QUEST_COINS, 5_000)])],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    // A bot that logs in with a quest to take goes to town and takes it.
+    assert_eq!(quest_flags(&squad, id, 1), vec![9801]);
+    squad.set_place_for_test(id, 21, 3);
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert!(
+        !squad.quest_due_for_test(&env.config, id, now),
+        "just looked"
+    );
+    // Finished: due as soon as the supply cooldown is over.
+    squad.quest_kill_for_test(&env.config, id, proto);
+    assert_eq!(squad.quest_trip_for_test(&env.config, id, now), None);
+    assert_eq!(
+        squad.quest_trip_for_test(&env.config, id, now + 21 * 60_000),
+        Some(21)
+    );
+    // A bot in a zone whose town holds no quest NPC of its own has no reason.
+    squad.set_place_for_test(id, 1, 3);
+    assert!(!squad.quest_due_for_test(&env.config, id, now + 21 * 60_000));
+    // (A finished one still sends it to its NPC's town, Moradon.)
+}
+
+#[test]
+fn a_quest_spot_gets_a_bonus_but_never_an_unsafe_monster() {
+    let Some(mut env) = spots_env(&["Low", "Mid", "High"]) else {
+        return;
+    };
+    for (area, (proto, level)) in [(901u16, 30u8), (902, 40), (903, 50)]
+        .into_iter()
+        .enumerate()
+    {
+        env.config.rewards.insert(proto, u32::from(level) * 40);
+        env.config.areas[area].protos = vec![proto];
+    }
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 50, 0);
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![mob(901, 30)]),
+        (1, vec![mob(902, 40)]),
+        (2, vec![mob(903, 50)]),
+    ]));
+    squad.natural_strength(id, 3000, 1500, 6000);
+    let plain = squad.solo_candidates_for_test(&env.config, id, &[21]);
+    let score = |c: &[(usize, f64, Vec<u16>)], area: usize| {
+        c.iter().find(|x| x.0 == area).map(|x| x.1).unwrap()
+    };
+    squad.natural_edit(id, |nat| nat.targets = vec![902]);
+    let wanted = squad.solo_candidates_for_test(&env.config, id, &[21]);
+    assert!(
+        (score(&wanted, 1) / score(&plain, 1) - 1.35).abs() < 1e-9,
+        "a bonus"
+    );
+    assert_eq!(score(&wanted, 0), score(&plain, 0), "others are unchanged");
+    assert_eq!(score(&wanted, 2), score(&plain, 2));
+    assert_eq!(
+        wanted.iter().find(|c| c.0 == 1).unwrap().2,
+        plain.iter().find(|c| c.0 == 1).unwrap().2,
+        "the safe list itself is not narrowed"
+    );
+    // The same bot weak enough that the level 50 monsters are not safe: a
+    // quest for them changes nothing.
+    squad.natural_edit(id, |nat| nat.targets.clear());
+    squad.natural_strength(id, 500, 300, 2000);
+    let weak_plain = squad.solo_candidates_for_test(&env.config, id, &[21]);
+    squad.natural_edit(id, |nat| nat.targets = vec![903]);
+    let weak_quest = squad.solo_candidates_for_test(&env.config, id, &[21]);
+    assert!(
+        weak_plain.iter().all(|c| !c.2.contains(&903)),
+        "the monsters are not safe for it: {weak_plain:?}"
+    );
+    assert_eq!(weak_plain.len(), weak_quest.len());
+    for (a, b) in weak_plain.iter().zip(&weak_quest) {
+        assert_eq!(
+            (a.0, a.1, &a.2),
+            (b.0, b.1, &b.2),
+            "no bonus, no unsafe kind"
+        );
+    }
+}
+
+#[test]
+fn quest_experience_follows_the_natural_level_cap_not_the_seeded_one() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::kills(
+            9901,
+            60,
+            proto,
+            1,
+            &[(QUEST_XP, 1_500_000)],
+        )],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 62, 0);
+    squad.natural_edit(id, |nat| nat.accept_quest(9901));
+    squad.quest_kill_for_test(&env.config, id, proto);
+    visit_town(&env, &mut squad, &mut now, id, 62);
+    run(&env, &mut squad, &mut now, 2);
+    assert_eq!(quest_flags(&squad, id, 2), vec![9901]);
+    assert_eq!(squad.level_of(id), 63, "levelled past the seeded cap of 60");
+    assert_eq!(squad.xp_of(id), 500_000);
+}
+
+#[test]
+fn a_finished_quest_in_another_town_sends_the_bot_there_and_unreachable_ones_go() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let nation = squad.natural_idents(&env.config)[0].nation;
+    let other = if nation == 1 { 2 } else { 1 };
+    let home = TestQuest {
+        zone: nation,
+        ..TestQuest::kills(9911, 1, proto, 1, &[(QUEST_COINS, 100)])
+    };
+    let abroad = TestQuest {
+        zone: other,
+        ..TestQuest::kills(9912, 1, proto, 1, &[(QUEST_COINS, 100)])
+    };
+    {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS world_merchants (
+             id INTEGER PRIMARY KEY,prototype INTEGER NOT NULL,appearance INTEGER NOT NULL,name TEXT NOT NULL,
+             selling_group INTEGER NOT NULL,nation INTEGER NOT NULL,level INTEGER NOT NULL,kind INTEGER NOT NULL,
+             zone INTEGER NOT NULL,x INTEGER NOT NULL,z INTEGER NOT NULL,y INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO world_merchants VALUES(11002,13009,0,'Q1',0,0,1,34,1,1,1,0);
+             INSERT INTO world_merchants VALUES(11003,13009,0,'Q2',0,0,1,34,2,1,1,0);",
+        )
+        .unwrap();
+    }
+    with_quests(&mut env, proto, &[home, abroad]);
+    squad.set_place_for_test(id, 21, 60);
+    squad.natural_set_progress(id, 60, 0);
+    squad.natural_edit(id, |nat| nat.accept_quest(9911));
+    let later = now + 60 * 60_000;
+    assert_eq!(
+        squad.quest_trip_for_test(&env.config, id, later),
+        None,
+        "not finished"
+    );
+    squad.quest_kill_for_test(&env.config, id, proto);
+    assert_eq!(
+        squad.quest_trip_for_test(&env.config, id, later),
+        Some(nation),
+        "it goes to the town of the NPC"
+    );
+    // From Eslant too, and standing in that town it just visits.
+    squad.set_place_for_test(id, 10 + nation, 60);
+    assert_eq!(
+        squad.quest_trip_for_test(&env.config, id, later),
+        Some(nation)
+    );
+    squad.set_place_for_test(id, nation, 60);
+    assert_eq!(
+        squad.quest_trip_for_test(&env.config, id, later),
+        Some(nation)
+    );
+    // A quest whose town the bot cannot go to is given up at its next visit.
+    squad.natural_edit(id, |nat| nat.accept_quest(9912));
+    squad.quest_kill_for_test(&env.config, id, proto);
+    visit_town(&env, &mut squad, &mut now, id, 60);
+    assert_eq!(quest_flags(&squad, id, 4), vec![9912]);
+}
+
+#[test]
+fn only_the_needed_count_of_a_quest_item_is_protected_and_the_focus_ends_with_the_quest() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    with_quests(&mut env, proto, &[]);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let character = character_of(&env, &squad, id);
+    squad.natural_edit(id, |nat| {
+        nat.bag = [crate::starter::Item::default(); 28];
+        nat.bag[0] = item_of(SCROLL, 3);
+        nat.bag[1] = item_of(SCROLL, 4);
+        nat.bag[2] = item_of(SCROLL, 3);
+        nat.keep = vec![(SCROLL, 5)];
+    });
+    squad.natural_edit(id, |nat| {
+        nat.dispose(None, catalog, &character, 5);
+    });
+    let kept = have(&squad, id, SCROLL);
+    assert!(
+        (5..10).contains(&kept),
+        "the surplus went to the NPC: {kept} kept"
+    );
+    // The focus: only while a safe quest monster is a target, alone.
+    squad.set_safe_for_test(id, &[901, 902]);
+    squad.natural_edit(id, |nat| nat.targets = vec![902]);
+    assert_eq!(squad.focus_for_test(id), Some(vec![902]));
+    squad.natural_edit(id, |nat| nat.targets.clear());
+    assert_eq!(
+        squad.focus_for_test(id),
+        None,
+        "done: everything safe again"
+    );
+    squad.natural_edit(id, |nat| nat.targets = vec![950]);
+    assert_eq!(squad.focus_for_test(id), None, "never an unsafe monster");
+}
+
+#[test]
+fn quests_need_their_npc_in_the_world_and_big_or_capped_rewards_are_handled() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    env.config.thresholds = vec![1_000_000; 100];
+    let proto = area_proto(&env);
+    {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS world_merchants (
+             id INTEGER PRIMARY KEY,prototype INTEGER NOT NULL,appearance INTEGER NOT NULL,name TEXT NOT NULL,
+             selling_group INTEGER NOT NULL,nation INTEGER NOT NULL,level INTEGER NOT NULL,kind INTEGER NOT NULL,
+             zone INTEGER NOT NULL,x INTEGER NOT NULL,z INTEGER NOT NULL,y INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO world_merchants VALUES(11001,13009,0,'Quester',0,0,1,34,21,1,1,0);",
+        )
+        .unwrap();
+    }
+    let missing = TestQuest {
+        npc: 13016,
+        ..TestQuest::kills(9921, 1, proto, 1, &[(QUEST_COINS, 100)])
+    };
+    with_quests(
+        &mut env,
+        proto,
+        &[
+            TestQuest::kills(9920, 1, proto, 1, &[(QUEST_COINS, 100)]),
+            missing,
+            TestQuest::kills(9922, 1, proto, 1, &[(ARROWS, 10_000)]),
+            TestQuest::kills(9923, 1, proto, 1, &[(QUEST_COINS, 5_000)]),
+        ],
+    );
+    let book = env.config.quests().unwrap();
+    assert!(book.defs.iter().all(|d| d.flag != 9921));
+    assert_eq!(book.skipped_for("NPC not in the world"), 1);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
+    // A reward beyond one stack goes into several; a wallet that cannot hold
+    // the Noah refuses the hand-in (nothing is clamped or lost).
+    squad.natural_edit(id, |nat| {
+        nat.accept_quest(9922);
+        nat.accept_quest(9923);
+        nat.coins = 2_100_000_000 - 100;
+    });
+    squad.quest_kill_for_test(&env.config, id, proto);
+    visit_town(&env, &mut squad, &mut now, id, 3);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9923], "the Noah waits");
+    assert!(
+        squad.coins_of(id) >= 2_100_000_000 - 100,
+        "nothing was taken"
+    );
+    assert!(
+        quest_flags(&squad, id, 2).contains(&9922),
+        "the big stack went through"
+    );
+}

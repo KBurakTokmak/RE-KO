@@ -2037,6 +2037,7 @@ impl Squad {
                 if let Some(nat) = b.nat.as_mut() {
                     nat.items_dirty = false;
                     nat.inn_dirty = false;
+                    nat.quests_dirty = false;
                 }
             }
         }
@@ -2052,6 +2053,7 @@ impl Squad {
                 if let Some(nat) = ident.nat.as_mut() {
                     nat.items_dirty = false;
                     nat.inn_dirty = false;
+                    nat.quests_dirty = false;
                 }
             }
         }

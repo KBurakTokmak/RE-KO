@@ -550,6 +550,68 @@ It shares the movement, combat, party and support code of the seeded hunters
     natural tables lack migration 056; apply it with the server stopped.
   - Admin tool: bots are not accounts; the admin tool does not edit these
     tables (they are readable), so `ops.rs` is unchanged.
+- Quests (`hunt_quests.rs`, table `natural_bot_quests`, migration
+  `057-natural-quests`; natural bots only). A natural bot takes the quests a
+  player of its class, nation and level would, from the same tables the NPC
+  scripts use (the quest helper rows give level, minimum experience, class,
+  nation, town; the kill table and the item exchange give the objectives,
+  Noah cost and rewards). State is the player's: 1 accepted, 2 completed
+  (one-time), 4 abandoned or re-offered (the repeatable ingredient quests of
+  `npc_scripts::REPEATABLE_QUESTS` end in 4), kept per bot name with its four
+  kill counters; a one-time quest is never taken twice.
+  - Covered: plain NPC quests with a monster kill count (338 of the 793
+    class/nation quest entries of the tables) or items that monsters drop
+    directly (90), whose NPC is in Luferson, El Morad or Moradon. Left out
+    (counted at load, `Book::skipped`): 219 without an ordinary accept and
+    turn-in flow, 31 with a special NPC or quest (job change, suppression
+    entry, quest items handed out on acceptance, letter chains, chocolate), 85
+    that ask for an item no monster drops, 29 whose NPC is outside the three
+    towns, 1 whose reward the client lacks. No dialogue choices are made except
+    picking a reward of a choice exchange; player-kill and skill/job markers
+    are not covered. Experience-point and national-point rewards: experience
+    is paid, national points are not tracked for bots. Distance to the NPC
+    is not checked (the town of the zone is the NPC). A quest whose NPC is
+    not spawned in its town (spawns or merchants) is left out too. The quest
+    book is read once per start (an edit of the tables needs a restart).
+  - Taking and handing in happen in a town visit (`quests::visit`, before the
+    inn, selling and shopping): quests it has outgrown (more than four levels
+    above the quest and not finished) are given up, finished ones in this
+    town are handed in, then new eligible ones are taken, at most three at
+    once, best first: the Noah and the gear it would wear that the rewards
+    are worth (gear by what a shop charges, at least 1,000), a tenth of the
+    experience, then the level closest to its own. A quest needs an area its
+    nation may hunt in that holds one of its monsters (kill targets, or
+    droppers of the items). A bot whose bag has no room for the reward items
+    (or lacks the Noah cost) keeps the quest and tries at its next visit; the
+    hand-in is all or nothing, in the bot's memory, saved in one transaction
+    with its bag and Noah.
+  - Progress: a kill counts for the single bot that did the most damage of all
+    hunters (a tie goes to the lowest id) and more than any player or party
+    (the player rule: the top damage dealer and its party in range), through the existing natural kill credit; the
+    unwatched simulation counts every kill it simulates for the members of the
+    simulated group. Counts cap at the quest's count. Items are real bag items
+    from the real drops (`distribute`); the items an active quest needs are
+    kept: only the count an active quest still needs is protected, the
+    surplus may be sold. A reward stack above 9999 is split into stacks; a
+    hand-in whose Noah would pass the cap is refused (not clamped) and waits.
+    Experience is applied once the bot has its data back, so it follows the
+    natural level cap, not the seeded one. Party bots hand in at logout or
+    arrival like the others, and an arrival does its visit.
+  - Spots: a spot whose safe monsters include one of the bot's quest targets
+    (`NatData::targets`: kill targets not yet done and droppers of items not
+    yet collected) scores 35 % higher, and a bot hunting alone there then
+    attacks only those monsters, until the targets are done (then every safe
+    monster again). Only the monsters the danger limit already
+    calls safe count, so a quest never moves a bot onto a monster it cannot
+    handle.
+  - Visits: besides crowded bags and supplies, a bot goes to its town when a
+    quest is finished (after the 20-minute cooldown of a visit) or when it
+    could take quests (at most once an hour; an Eslant bot uses Moradon). A
+    finished quest sends it, from a party too (it leaves it), to the town of
+    its NPC (its homeland town or Moradon, through the gates); a quest whose
+    town it may not enter is given up at its next visit.
+  - Startup: `natural::load` also requires migration 057 and fails loudly
+    otherwise.
 - Clans and chat interactions (tier 3 and 4) are not implemented: the bench
   identities (`Squad::nat_bench`) are the hook.
 
