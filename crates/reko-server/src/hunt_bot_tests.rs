@@ -7317,3 +7317,237 @@ fn natural_coins_of_a_party_box_reach_the_bot_by_name() {
     assert_eq!(squad.coins_of(id), before + 123);
     assert!(env.lobby.social.lock().unwrap().nat_coins.is_empty());
 }
+
+// ---- Natural bots: builds (tier 6) ----------------------------------------
+
+#[test]
+fn natural_priests_heal_below_their_own_threshold_with_the_smallest_sufficient_heal() {
+    let Some(env) = small(1, |_| {}) else { return };
+    env.spawn().check_natural_heals(&env.config);
+}
+
+#[test]
+fn a_natural_priest_casts_malice_in_a_party_with_the_tables_mana_and_recast() {
+    let Some(env) = natural_env(0, 1) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let (first, again, paid, curses) = squad.malice_for_test(id, 1_000_000);
+    assert!(first, "cast");
+    assert!(!again, "recast not over");
+    assert_eq!((paid, curses), (40, 1));
+}
+
+#[test]
+fn a_natural_priest_never_grinds_alone_and_joins_the_natural_bots_of_its_area() {
+    let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
+        return;
+    };
+    let Some(env) = natural_env(0, 1) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.make_priest_for_test(id, &rules);
+    squad.wake();
+    for _ in 0..60 {
+        run(&env, &mut squad, &mut now, 1);
+        let state = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+        assert_ne!(state.state, "fight", "a lone priest does not fight");
+        assert_eq!(state.xp, 0);
+        assert!(squad.party_of_for_test(id).is_none());
+    }
+    // Another natural bot of its area and nation: they party up.
+    let Some(env) = natural_env(0, 3) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    let ids = squad.natural_ids();
+    squad.make_priest_for_test(ids[0], &rules);
+    for &other in &ids[1..] {
+        squad.make_for_test(other, 1, 1);
+    }
+    run(&env, &mut squad, &mut now, 60);
+    let nation = |i: u16| {
+        squad
+            .probe()
+            .into_iter()
+            .find(|p| p.id == i)
+            .unwrap()
+            .nation
+    };
+    if ids.iter().all(|&i| nation(i) == nation(ids[0])) {
+        assert!(
+            squad.party_of_for_test(ids[0]).is_some(),
+            "the priest found a party"
+        );
+    }
+}
+
+#[test]
+fn an_existing_natural_bot_is_rebuilt_from_its_level_with_real_points() {
+    let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
+        return;
+    };
+    let Some(env) = natural_env(0, 3) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    for id in squad.natural_ids() {
+        squad.set_level(id, 62);
+    }
+    run(&env, &mut squad, &mut now, 4);
+    for id in squad.natural_ids() {
+        let p = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+        let (_, points, attacks, heals, malice) = squad.build_of(id);
+        assert_eq!(
+            points.iter().map(|&v| u32::from(v)).sum::<u32>(),
+            2 * (62 - 9)
+        );
+        assert!(points[8] >= 1 && points[8] <= 2, "master tree opened");
+        if p.job == 4 {
+            assert!(malice.is_some() && !heals.is_empty());
+        } else {
+            assert!(malice.is_none() && heals.is_empty());
+        }
+        if p.job != 4 {
+            assert!(!attacks.is_empty(), "job {} opened attacks", p.job);
+        }
+        let _ = &rules;
+    }
+}
+
+#[test]
+fn zz_master() {
+    let c = crate::skills::Catalog::load(&reko_common::game_dir()).unwrap();
+    let mut v: Vec<_> = c
+        .spells
+        .values()
+        .filter(|s| {
+            s.skill_group % 10 == 8
+                && s.skill_group > 0
+                && (s.id / 1000 == 106
+                    || s.id / 1000 == 108
+                    || s.id / 1000 == 110
+                    || s.id / 1000 == 112)
+        })
+        .collect();
+    v.sort_by_key(|s| s.id);
+    for s in v {
+        let e: Vec<_> = (1u8..=4)
+            .filter(|t| c.effects.contains_key(&(*t, s.id)))
+            .collect();
+        eprintln!(
+            "MASTER {} p{} moral{} types{:?} eff{:?} mana{} cast{} cd{} item{} q{} {}",
+            s.id,
+            s.required_points,
+            s.moral,
+            s.types,
+            e,
+            s.mana,
+            s.cast_ms,
+            s.cooldown_ms,
+            s.use_item,
+            s.required_quest,
+            s.name
+        );
+    }
+}
+
+#[test]
+fn natural_priests_heal_and_buff_the_players_of_their_party() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, _pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    squad.natural_priest_for_test(&env.config, ids[3], 50);
+    let hurt = |env: &Env, percent: u16| {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let s = &mut hub.players.get_mut(&env.player).unwrap().s.skills;
+        s.hp = (u32::from(s.max_hp) * u32::from(percent) / 100) as u16;
+    };
+    // Healthy and unbuffed: a buff of the buff tree, nothing else.
+    hurt(&env, 100);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(
+        squad.tasks_for_test(),
+        vec![ids[3]],
+        "only the natural priest"
+    );
+    let spells = squad.task_spells_for_test();
+    let catalog = env.lobby.skills.as_ref().unwrap();
+    assert!(
+        catalog.spells[&spells[0][0]].types == [4, 0],
+        "a buff of the opened buff tree"
+    );
+    finish(&env, &mut squad, &mut now);
+    assert!(
+        player_buffs(&env).iter().any(|c| matches!(c, 1 | 2 | 8)),
+        "{:?}",
+        player_buffs(&env)
+    );
+    // Hurt below every threshold: a heal of its opened heals, in reach.
+    hurt(&env, 40);
+    now += 5000;
+    human_tick(&env, &mut squad, now);
+    let spells = squad.task_spells_for_test();
+    assert_eq!(spells.len(), 1, "one cast for the hurt player");
+    let spell = &catalog.spells[&spells[0][0]];
+    assert_eq!(spell.types, [3, 0], "a heal");
+    assert!(spell.required_points <= 50);
+    // A player out of the party's reach or dead is not looked after.
+    finish(&env, &mut squad, &mut now);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.players.get_mut(&env.player).unwrap().s.skills.hp = 0;
+    }
+    now += 5000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.tasks_for_test().is_empty(), "no heal for the dead");
+}
+
+#[test]
+fn a_lone_natural_priest_joins_an_existing_natural_party_with_room() {
+    let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
+        return;
+    };
+    let Some(env) = natural_env(0, 3) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    let ids = squad.natural_ids();
+    let nation = |squad: &Squad, i: u16| {
+        squad
+            .probe()
+            .into_iter()
+            .find(|p| p.id == i)
+            .unwrap()
+            .nation
+    };
+    if ids
+        .iter()
+        .any(|&i| nation(&squad, i) != nation(&squad, ids[0]))
+    {
+        return;
+    }
+    squad.make_for_test(ids[0], 1, 1);
+    squad.make_for_test(ids[1], 2, 1);
+    squad.force_party(&ids[..2]);
+    squad.make_priest_for_test(ids[2], &rules);
+    run(&env, &mut squad, &mut now, 4);
+    assert_eq!(
+        squad.party_of_for_test(ids[2]),
+        squad.party_of_for_test(ids[0]),
+        "the priest took the open seat"
+    );
+    assert!(squad.party_of_for_test(ids[2]).is_some());
+}

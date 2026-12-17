@@ -369,12 +369,13 @@ impl NatData {
     ) -> bool {
         self.keep.iter().any(|&(id, need)| {
             id == item.id && self.count_of(id).saturating_sub(u32::from(item.count)) < need
-        }) || catalog.level_bound(item.id).is_some_and(|(low, _)| {
-            low > level
-                && low <= level.saturating_add(5)
-                && catalog.eligible(item.id, character, low).is_ok()
-                && (0..14).any(|slot| catalog.equip_slot(item.id, slot))
-        })
+        }) || self.gear.grows_into(catalog, character, level, item.id)
+            || catalog.level_bound(item.id).is_some_and(|(low, _)| {
+                low > level
+                    && low <= level.saturating_add(5)
+                    && catalog.eligible(item.id, character, low).is_ok()
+                    && (0..14).any(|slot| catalog.equip_slot(item.id, slot))
+            })
     }
 
     /// Sells to an NPC what the bot does not need, keeps (in the bag, or

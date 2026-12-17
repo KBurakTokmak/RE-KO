@@ -177,6 +177,10 @@ pub(super) struct Supplies {
     pub(super) pickup: Option<(Position, u64)>,
 }
 impl Supplies {
+    /// Drinking or channelling a party buff.
+    pub(super) fn occupied(&self) -> bool {
+        self.channel.is_some() || self.drink.is_some()
+    }
     pub(super) fn refund(&mut self, cost: u16) {
         self.mana = self.mana.saturating_add(cost).min(self.max_mana);
     }
@@ -470,7 +474,13 @@ impl Brain {
             return false;
         }
         for &b in list {
-            if b.level > u16::from(self.level) || b.mana > self.supplies.mana {
+            // A natural priest has only the buffs it opened in the buff tree.
+            let opened = if self.natural() && self.job == 4 {
+                u16::from(self.points[6]) >= b.level
+            } else {
+                b.level <= u16::from(self.level)
+            };
+            if !opened || b.mana > self.supplies.mana {
                 continue;
             }
             if let Some(ally) = group
@@ -556,6 +566,7 @@ impl Squad {
         let mut acts = Acts {
             out: &mut Vec::new(),
             strikes: &mut Vec::new(),
+            curses: &mut Vec::new(),
             skill_hits: &mut HashSet::new(),
             heals: &mut Vec::new(),
             buffs: &mut Vec::new(),
@@ -671,6 +682,7 @@ impl Squad {
         let mut acts = Acts {
             out: &mut Vec::new(),
             strikes: &mut Vec::new(),
+            curses: &mut Vec::new(),
             skill_hits: &mut HashSet::new(),
             heals: &mut Vec::new(),
             buffs: &mut Vec::new(),

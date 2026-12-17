@@ -493,17 +493,27 @@ pub(super) fn relevel(
         .base_stats(brain.race, class)
         .ok_or_else(|| anyhow::anyhow!("no creation stats for class {class}"))?;
     session.character.class = class;
-    session.character.stats = allocate(
-        base,
-        config.settings.stat_weights[&brain.job.to_string()],
-        points_for(level),
-    );
+    session.character.stats = if brain.nat.is_some() {
+        builds::stats(base, brain.job, level)
+    } else {
+        allocate(
+            base,
+            config.settings.stat_weights[&brain.job.to_string()],
+            points_for(level),
+        )
+    };
     session.progress.level = level;
+    if brain.nat.is_some() {
+        session.progress.points = builds::skill_points(brain.job, &brain.spec, level, brain.seed);
+        brain.points = session.progress.points;
+    }
     let before: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
     let key = gear_key(config, brain.job, &brain.spec, level);
     if brain.nat.is_some() {
         // A natural bot keeps what it owns; a new level may open an item it carries.
         if let Some(nat) = brain.nat.as_mut() {
+            nat.gear = builds::GearPref::for_bot(brain.job, brain.seed).with_base(base);
+            nat.strip_ineligible(deps.catalog, &session.character, level);
             nat.equip_better(
                 deps.catalog,
                 &session.character,
@@ -563,19 +573,20 @@ pub(super) fn relevel(
         None => brain.spec.clone(),
     };
     brain.role = role_of(brain.job, &fighting);
-    let (skills, heals) = carry_skills(
-        config,
-        brain.job,
-        &fighting,
-        level,
-        brain.nation,
-        &mut brain.rng,
-    );
-    brain.skills = skills;
     if brain.nat.is_some() {
-        natural::direct_damage_only(&mut brain.skills);
+        brain.refit_kit(config, class, &fighting);
+    } else {
+        let (skills, heals) = carry_skills(
+            config,
+            brain.job,
+            &fighting,
+            level,
+            brain.nation,
+            &mut brain.rng,
+        );
+        brain.skills = skills;
+        brain.heals = heals;
     }
-    brain.heals = heals;
     brain.cast = None;
     brain.heal = None;
     Ok(changed_class || before != after)
@@ -964,6 +975,13 @@ impl Brain {
             return false;
         }
         let me = self.ally();
+        // A natural priest heals below a threshold of its own (70-80 %,
+        // varying a little each time); the seeded ones by the configured one.
+        let below = if self.natural() {
+            builds::heal_threshold(self.seed, &mut self.rng)
+        } else {
+            s.heal_below_percent
+        };
         let mut best: Option<(Ally, u32)> = None;
         let own = [me];
         let members: &[Ally] = info.map_or(&own[..], |i| &i.members[..]);
@@ -973,7 +991,7 @@ impl Brain {
             }
             let percent = reserved.projected(m) * 100 / u32::from(m.max_hp);
             let reach = (m.x - self.x).hypot(m.z - self.z) / 10.0;
-            if percent >= s.heal_below_percent || reach > s.heal_range_m {
+            if percent >= below || reach > s.heal_range_m {
                 continue;
             }
             if best.is_none_or(|(_, p)| percent < p) {
@@ -985,6 +1003,18 @@ impl Brain {
         };
         // The heal that restores what is missing without wasting the best one.
         let missing = u32::from(target.max_hp).saturating_sub(reserved.projected(&target));
+        if self.natural() {
+            let Some(index) = builds::choose_heal(
+                &self.heals,
+                now,
+                self.supplies.mana,
+                reserved.projected(&target),
+                target.max_hp,
+            ) else {
+                return false;
+            };
+            return self.begin_heal(index, target.id, now, reserved);
+        }
         let index = self
             .heals
             .iter()
@@ -1001,13 +1031,23 @@ impl Brain {
         let Some(index) = index else {
             return false;
         };
+        self.begin_heal(index, target.id, now, reserved)
+    }
+
+    fn begin_heal(
+        &mut self,
+        index: usize,
+        target: u16,
+        now: u64,
+        reserved: &mut support::Reservations,
+    ) -> bool {
         self.serial = self.serial.wrapping_add(1).max(1);
         self.supplies.mana -= self.heals[index].info.mana;
-        reserved.reserve_heal(target.id, self.heals[index].info.heal);
+        reserved.reserve_heal(target, self.heals[index].info.heal);
         self.heal = Some(HealCast {
             party: self.party,
             skill: index,
-            target: target.id,
+            target,
             done_at: now + self.heals[index].info.cast_ms,
             serial: self.serial,
         });
@@ -1831,6 +1871,7 @@ impl Squad {
     /// `party_percent` of them are in one.
     pub(super) fn form_parties(&mut self, config: &Config, now: u64) {
         let s = &config.settings;
+        self.seat_lone_priests(config, now);
         let hunting: Vec<usize> = (0..self.brains.len())
             .filter(|&i| {
                 let b = &self.brains[i];
@@ -1910,37 +1951,149 @@ impl Squad {
                     group.retain(|&i| i != anchor);
                     continue;
                 }
-                let id = self.next_party;
-                self.next_party += 1;
-                let [pa, pz] = s.party_minutes;
-                // The leader is a fighter by preference: warrior, rogue, mage, priest.
-                let leader = *members
-                    .iter()
-                    .min_by_key(|&&i| (self.brains[i].job, self.brains[i].id))
-                    .expect("a member");
-                for &m in &members {
-                    self.brains[m].party = Some(id);
-                    self.brains[m].row_dirty = true;
-                }
                 group.retain(|i| !members.contains(i));
                 partied += members.len();
-                self.parties.insert(
-                    id,
-                    Party {
-                        leader: self.brains[leader].id,
-                        members: members.iter().map(|&m| self.brains[m].id).collect(),
-                        until: now + self.rng.range(pa, pz) * 60_000,
-                    },
-                );
-                // The party hunts together in the leader's area.
-                let area = self.brains[leader].area;
-                let until = self.brains[leader].area_until;
-                for &m in &members {
-                    self.brains[m].area = area;
-                    self.brains[m].area_until = until;
-                }
-                self.counters.parties_formed += 1;
+                self.make_party(config, &members, now);
             }
+        }
+    }
+
+    /// Forms a party of the hunters at `members` (indices).
+    fn make_party(&mut self, config: &Config, members: &[usize], now: u64) {
+        let id = self.next_party;
+        self.next_party += 1;
+        let [pa, pz] = config.settings.party_minutes;
+        // The leader is a fighter by preference: warrior, rogue, mage, priest.
+        let leader = *members
+            .iter()
+            .min_by_key(|&&i| (self.brains[i].job, self.brains[i].id))
+            .expect("a member");
+        for &m in members {
+            self.brains[m].party = Some(id);
+            self.brains[m].row_dirty = true;
+        }
+        self.parties.insert(
+            id,
+            Party {
+                leader: self.brains[leader].id,
+                members: members.iter().map(|&m| self.brains[m].id).collect(),
+                until: now + self.rng.range(pa, pz) * 60_000,
+            },
+        );
+        // The party hunts together in the leader's area.
+        let area = self.brains[leader].area;
+        let until = self.brains[leader].area_until;
+        for &m in members {
+            self.brains[m].area = area;
+            self.brains[m].area_until = until;
+        }
+        self.counters.parties_formed += 1;
+    }
+
+    /// A natural priest never grinds alone: it waits (see `Brain::choose`)
+    /// and is never held back by the party cooldown. It joins any natural
+    /// party of its zone and nation that has room, within twice the party
+    /// level spread (it walks to the leader's area like any member), else
+    /// forms one with the lone natural bots of its area, whatever the
+    /// configured party share. With no partner at all it waits where it is
+    /// until its session ends (its day's budget keeps draining).
+    fn seat_lone_priests(&mut self, config: &Config, now: u64) {
+        let s = &config.settings;
+        let free = |b: &Brain, priest: bool| {
+            b.natural()
+                && b.party.is_none()
+                && (priest || b.party_cd <= now)
+                && b.plan == Plan::Hunt
+                && !matches!(b.state, State::Away | State::Dead { .. })
+        };
+        let priests: Vec<usize> = (0..self.brains.len())
+            .filter(|&i| self.brains[i].job == 4 && free(&self.brains[i], true))
+            .collect();
+        for p in priests {
+            if !free(&self.brains[p], true) {
+                continue;
+            }
+            let (zone, nation, area, level) = {
+                let b = &self.brains[p];
+                (b.zone, b.nation, b.area, b.level)
+            };
+            // A natural party with room: the nearest in level.
+            let room = s.party_size[1];
+            let spread = s.party_level_spread.saturating_mul(2);
+            let open = self
+                .parties
+                .iter()
+                // Parties with real players are joined only on invitation.
+                .filter(|(id, party)| party.members.len() < room && !self.held.contains(*id))
+                .filter_map(|(&id, party)| {
+                    let leader = &self.brains[Self::slot(party.leader)];
+                    let alive = !matches!(leader.state, State::Away | State::Dead { .. });
+                    (alive
+                        && leader.natural()
+                        && leader.zone == zone
+                        && leader.nation == nation
+                        && leader.level.abs_diff(level) <= spread
+                        && !party
+                            .members
+                            .iter()
+                            .any(|&m| self.brains[Self::slot(m)].job == 4))
+                    .then_some((leader.level.abs_diff(level), id))
+                })
+                .min();
+            if let Some((_, id)) = open {
+                let leader = self.parties[&id].leader;
+                let (to_area, until) = {
+                    let l = &self.brains[Self::slot(leader)];
+                    (l.area, l.area_until)
+                };
+                let member = self.brains[p].id;
+                self.parties
+                    .get_mut(&id)
+                    .expect("party")
+                    .members
+                    .push(member);
+                let b = &mut self.brains[p];
+                b.party = Some(id);
+                b.row_dirty = true;
+                b.area = to_area;
+                b.area_until = until;
+                self.counters.parties_formed += 1;
+                continue;
+            }
+            let mut mates: Vec<usize> = (0..self.brains.len())
+                .filter(|&i| {
+                    let b = &self.brains[i];
+                    i != p
+                        && free(b, false)
+                        && b.job != 4
+                        && b.zone == zone
+                        && b.nation == nation
+                        && b.area == area
+                        && b.level.abs_diff(level) <= s.party_level_spread
+                })
+                .collect();
+            if mates.is_empty() {
+                continue;
+            }
+            mates.sort_by_key(|&i| (self.brains[i].level.abs_diff(level), self.brains[i].id));
+            let [lo, hi] = s.party_size;
+            let size = self.rng.range(lo as u64, hi as u64).max(2) as usize;
+            let mut members = vec![p];
+            for i in mates {
+                if members.len() >= size {
+                    break;
+                }
+                if !members
+                    .iter()
+                    .any(|&m| self.brains[m].job == self.brains[i].job)
+                {
+                    members.push(i);
+                }
+            }
+            if members.len() < 2 {
+                continue;
+            }
+            self.make_party(config, &members, now);
         }
     }
 

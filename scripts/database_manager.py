@@ -1107,6 +1107,19 @@ def hunt_bots_natural_clans(db, template):
             db.execute(statement)
 
 
+# Owner request (tier 6): natural bots get real builds. Their stats and skill points are computed
+# from level, spec and seed, so only the spec needs re-rolling to the owner's odds (rogues 70 %
+# assassin / 30 % archery, mages 80 % fire / 15 % lightning / 5 % glacier), stably from the seed.
+# Every existing rogue and mage is re-rolled (same seed, same result); warriors and priests keep theirs.
+# Repeatable.
+def hunt_bots_natural_builds(db, template):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='natural_bots'").fetchone():
+        return
+    roll = "(((seed % 100) + 100) % 100)"
+    db.execute(f"UPDATE natural_bots SET spec=CASE WHEN {roll} < 70 THEN 'assassin' ELSE 'archer' END WHERE job=2")
+    db.execute(f"UPDATE natural_bots SET spec=CASE WHEN {roll} < 80 THEN 'fire' WHEN {roll} < 95 THEN 'lightning' ELSE 'ice' END WHERE job=3")
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1153,7 +1166,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('055-hunt-bots-natural', hunt_bots_natural),
               ('056-natural-economy', hunt_bots_natural_economy),
               ('057-natural-quests', hunt_bots_natural_quests),
-              ('058-natural-clans', hunt_bots_natural_clans))
+              ('058-natural-clans', hunt_bots_natural_clans),
+              ('059-natural-builds', hunt_bots_natural_builds))
 
 
 def migrate_content(db, template=None):

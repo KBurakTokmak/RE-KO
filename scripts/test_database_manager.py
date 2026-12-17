@@ -1174,10 +1174,10 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-6:]],
+        self.assertEqual([r for r, _ in self.shipped[-7:]],
                          ["053-merchant-bot-spots", "054-hunt-bots-lives",
                           "055-hunt-bots-natural", "056-natural-economy", "057-natural-quests",
-                          "058-natural-clans"])
+                          "058-natural-clans", "059-natural-builds"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1233,8 +1233,23 @@ class DatabaseTests(unittest.TestCase):
                 db.execute("INSERT INTO natural_bot_clans VALUES ('Other', 7, 3)")
             db.execute("INSERT INTO natural_bot_pals VALUES ('A', 'B', 60)")
 
+    def test_natural_builds_migration_rerolls_the_spec_by_the_odds_and_is_repeatable(self):
+        with manager.connect(self.save) as db:
+            db.execute("CREATE TABLE natural_bots (name TEXT PRIMARY KEY, job INTEGER, spec TEXT, seed INTEGER)")
+            for seed in range(100):
+                db.execute("INSERT INTO natural_bots VALUES (?, 2, 'archer', ?)", (f"r{seed}", seed - 50))
+                db.execute("INSERT INTO natural_bots VALUES (?, 3, 'ice', ?)", (f"m{seed}", seed * 7919 - 3))
+            db.execute("INSERT INTO natural_bots VALUES ('w', 1, '', 5)")
+            for _ in range(2):
+                manager.hunt_bots_natural_builds(db, None)
+            rogue = dict(db.execute("SELECT spec, count(*) FROM natural_bots WHERE job=2 GROUP BY spec").fetchall())
+            self.assertEqual(rogue, {"assassin": 70, "archer": 30})
+            mage = dict(db.execute("SELECT spec, count(*) FROM natural_bots WHERE job=3 GROUP BY spec").fetchall())
+            self.assertGreater(mage["fire"], 60)
+            self.assertEqual(db.execute("SELECT spec FROM natural_bots WHERE job=1").fetchone()[0], "")
+
     def test_update_applies_the_hunt_bot_migration_once(self):
-        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-4:]):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-5:]):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:

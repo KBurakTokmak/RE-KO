@@ -1,0 +1,1528 @@
+//! Natural bots (part of `hunt_bot`): real stat points, skill points and class
+//! builds, and the gear preferences that follow from them.
+//!
+//! A natural bot spends the points a player has: the creation points plus 3 per
+//! level through 60 and 5 afterwards, and 2 skill points per level from 10 on
+//! (a master tree only after 60, at most `level - 60` points; any other tree at
+//! most `level`). The build is a pure function of the class, the race's base
+//! stats, the level and the bot's persisted seed and spec, so a bot that is
+//! rebuilt from its level always gets the same result and never loses a point.
+//! The seeded hunters do not use any of this.
+use super::*;
+use crate::combat::integer;
+
+/// Stat order of a character: STR, HP, DEX, INT, MP.
+const STR: usize = 0;
+const HP: usize = 1;
+const DEX: usize = 2;
+const INT: usize = 3;
+const MP: usize = 4;
+/// No stat grows beyond this.
+const STAT_CAP: u32 = 255;
+/// An armour piece whose defence is within this share of the worn one is
+/// "the same": the one with the preferred stat bonus wins.
+pub(super) const SIGNIFICANT_PERCENT: i64 = 5;
+/// Share (percent) of one-handed warriors that carry a shield.
+const WARRIOR_SHIELD_PERCENT: u64 = 25;
+/// Level range in which a priest opens Malice (and only Malice) of the
+/// debuff tree.
+const MALICE_LEVEL: [u8; 2] = [30, 40];
+
+/// Stat points a bot of this level has spent in all (creation and levels).
+fn budget(level: u8) -> u32 {
+    u32::from(crate::stat_points::stat_budget(level))
+}
+
+/// Free skill points a bot of this level has earned in all.
+#[cfg(test)]
+pub(crate) fn skill_budget(level: u8) -> u32 {
+    2 * u32::from(level.saturating_sub(9))
+}
+
+/// splitmix64: a stable per-bot choice from its seed and a salt.
+fn hash(seed: u64, salt: u64) -> u64 {
+    let mut z = seed
+        .wrapping_add(salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The spec a new natural bot of a job chooses, by the owner's odds: rogues
+/// 70 % assassin / 30 % archery, mages 80 % fire / 15 % lightning / 5 % glacier
+/// (priests keep the seeded smite/wrath split; they heal and buff).
+pub(super) fn roll_spec(job: u8, rng: &mut Rng) -> &'static str {
+    let roll = rng.range(1, 100);
+    match job {
+        1 => "",
+        2 => {
+            if roll <= 70 {
+                "assassin"
+            } else {
+                "archer"
+            }
+        }
+        3 => match roll {
+            1..=80 => "fire",
+            81..=95 => "lightning",
+            _ => "ice",
+        },
+        _ => {
+            if roll <= 50 {
+                "smite"
+            } else {
+                "wrath"
+            }
+        }
+    }
+}
+
+// ---- Stat points ---------------------------------------------------------
+
+enum Stage {
+    /// Raise stats to absolute targets, in proportion, using exactly the
+    /// points the deficits need.
+    Goal(&'static [(usize, u32)]),
+    /// Until `level`'s cumulative points: reach the fixed targets, put every
+    /// other point in `rest`.
+    ByLevel {
+        until: u8,
+        fixed: &'static [(usize, u32)],
+        rest: usize,
+    },
+    /// Every further point: `main` until the cap, then HP.
+    Tail(usize),
+    /// Every further point alternates HP and MP.
+    Halves,
+}
+
+/// The +8 mage Chitin (INT 160, MP 104) and +8 mage Shell (INT 160, MP 120)
+/// robes' requirements, and the same for the priest (STR 104, INT 174 and
+/// STR 108, INT 190), from the item table.
+fn stages(job: u8) -> Vec<Stage> {
+    match job {
+        1 | 2 => {
+            let main = if job == 1 { STR } else { DEX };
+            vec![
+                Stage::ByLevel {
+                    until: 45,
+                    fixed: &[(HP, 90)],
+                    rest: main,
+                },
+                Stage::ByLevel {
+                    until: 60,
+                    fixed: &[(HP, 95)],
+                    rest: main,
+                },
+                Stage::Tail(main),
+            ]
+        }
+        3 => vec![
+            Stage::Goal(&[(INT, 160), (MP, 104)]),
+            Stage::Goal(&[(INT, 160), (MP, 120)]),
+            Stage::Halves,
+        ],
+        _ => vec![
+            // First the strength to wield the starter mace and shield.
+            Stage::Goal(&[(STR, 58)]),
+            Stage::Goal(&[(STR, 104), (INT, 174)]),
+            Stage::Goal(&[(STR, 108), (INT, 190)]),
+            Stage::Tail(HP),
+        ],
+    }
+}
+
+/// Takes `points` one at a time in proportion to what `want` still needs.
+fn spread(cur: &mut [u32; 5], want: [u32; 5], points: u32) {
+    let mut left = want;
+    for _ in 0..points {
+        let mut best: Option<usize> = None;
+        for i in 0..5 {
+            if left[i] == 0 {
+                continue;
+            }
+            // left[i] / want[i] largest, the lower index on ties.
+            if best.is_none_or(|b| {
+                u64::from(left[i]) * u64::from(want[b]) > u64::from(left[b]) * u64::from(want[i])
+            }) {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { break };
+        left[i] -= 1;
+        cur[i] += 1;
+    }
+}
+
+/// The stats of a natural bot of `job` and `level` from the race's `base`.
+/// Never above the points a player of that level has.
+pub(super) fn stats(base: [u8; 5], job: u8, level: u8) -> [u8; 5] {
+    let total = budget(level);
+    let mut cur: [u32; 5] = base.map(u32::from);
+    let mut spent = 0u32;
+    for stage in stages(job) {
+        if spent >= total {
+            break;
+        }
+        match stage {
+            Stage::Goal(targets) => {
+                let mut want = [0u32; 5];
+                for &(i, t) in targets {
+                    want[i] = t.saturating_sub(cur[i]);
+                }
+                let need: u32 = want.iter().sum();
+                let take = need.min(total - spent);
+                spread(&mut cur, want, take);
+                spent += take;
+                if take < need {
+                    break;
+                }
+            }
+            Stage::ByLevel { until, fixed, rest } => {
+                let end = budget(until);
+                let size = end.saturating_sub(spent);
+                let mut want = [0u32; 5];
+                for &(i, t) in fixed {
+                    want[i] = t.saturating_sub(cur[i]).min(size);
+                }
+                want[rest] += size - want.iter().sum::<u32>();
+                let take = size.min(total - spent);
+                spread(&mut cur, want, take);
+                spent += take;
+                if take < size {
+                    break;
+                }
+            }
+            Stage::Tail(main) => {
+                for _ in spent..total {
+                    let i = if cur[main] < STAT_CAP { main } else { HP };
+                    cur[i] += 1;
+                }
+                spent = total;
+            }
+            Stage::Halves => {
+                for n in 0..total - spent {
+                    cur[if n % 2 == 0 { HP } else { MP }] += 1;
+                }
+                spent = total;
+            }
+        }
+    }
+    cur.map(|v| v.min(STAT_CAP) as u8)
+}
+
+/// The first level from which `stats` meets every stat in `needs`
+/// (STR, HP, DEX, INT, MP), or `None` when not even level 80 does.
+#[cfg(test)]
+pub(super) fn first_level_meeting(base: [u8; 5], job: u8, needs: [i32; 5]) -> Option<u8> {
+    (1..=80u8).find(|&level| {
+        stats(base, job, level)
+            .iter()
+            .zip(needs)
+            .all(|(&s, n)| i32::from(s) >= n)
+    })
+}
+
+// ---- Skill points --------------------------------------------------------
+
+/// The main and the second skill tree (branch 5..=7) of a build.
+pub(super) fn trees(job: u8, spec: &str) -> (usize, usize) {
+    match (job, spec) {
+        // Attack, defence.
+        (1, _) => (5, 6),
+        // Archery (5) or assassin (6), explore (7).
+        (2, "archer") => (5, 7),
+        (2, _) => (6, 7),
+        // Fire (5), glacier (6), lightning (7).
+        (3, "lightning") => (7, 6),
+        (3, "ice") => (6, 7),
+        (3, _) => (5, 6),
+        // Buff (6) main, heal (5).
+        _ => (6, 5),
+    }
+}
+
+/// The highest master points a bot of a job puts into the master tree: a
+/// mage always keeps spending there (its second master skill is open at 62),
+/// the others stop at a random 5, 10, 15 or 20.
+pub(super) fn master_cap(job: u8, seed: u64) -> u8 {
+    if job == 3 {
+        20
+    } else {
+        5 * (1 + (hash(seed, 3) % 4) as u8)
+    }
+}
+
+/// The level a priest opens Malice at.
+fn malice_level(seed: u64) -> u8 {
+    MALICE_LEVEL[0] + (hash(seed, 4) % u64::from(MALICE_LEVEL[1] - MALICE_LEVEL[0] + 1)) as u8
+}
+
+/// The skill points a natural bot has put into its trees at `level`
+/// (index = branch, 0 = points still free; unspendable points stay free).
+/// Replays the levels from 10: 2 points each, main tree first (a tree takes at
+/// most its level in points, as the player rule), then the second tree; from
+/// 61 on the master tree takes points first.
+pub(super) fn skill_points(job: u8, spec: &str, level: u8, seed: u64) -> [u8; 9] {
+    let (main, second) = trees(job, spec);
+    let cap = master_cap(job, seed);
+    let malice_at = (job == 4).then(|| malice_level(seed));
+    let mut points = [0u8; 9];
+    for l in 10..=level {
+        for _ in 0..2 {
+            let room = |branch: usize, points: &[u8; 9]| u32::from(points[branch]) < u32::from(l);
+            let pick = if l >= 61 && points[8] < cap && u32::from(points[8]) < u32::from(l - 60) {
+                8
+            } else if malice_at.is_some_and(|at| l >= at) && points[7] < 3 {
+                // Malice (3 points) and nothing else of the debuff tree.
+                7
+            } else if room(main, &points) {
+                main
+            } else if room(second, &points) {
+                second
+            } else {
+                points[0] += 1;
+                continue;
+            };
+            points[pick] += 1;
+        }
+    }
+    points
+}
+
+// ---- Gear ----------------------------------------------------------------
+
+/// What a natural bot wants to wear: its job and its persisted choices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GearPref {
+    /// 0 keeps the plain "anything that fits and beats it" rules (tests and
+    /// bots without a build).
+    pub job: u8,
+    /// A warrior's weapon: two-handed, else one-handed.
+    pub two_handed: bool,
+    /// Wears a shield (priests always, one-handed warriors by chance).
+    pub shield: bool,
+    /// The race's base stats, to see which stats it will have in a few levels.
+    pub base: [u8; 5],
+}
+
+impl GearPref {
+    pub(super) fn for_bot(job: u8, seed: u64) -> Self {
+        let two_handed = job == 1 && hash(seed, 1).is_multiple_of(2);
+        Self {
+            job,
+            two_handed,
+            base: [0; 5],
+            shield: match job {
+                4 => true,
+                1 => !two_handed && hash(seed, 2) % 100 < WARRIOR_SHIELD_PERCENT,
+                _ => false,
+            },
+        }
+    }
+
+    /// The same choices with the race's base stats.
+    pub(super) fn with_base(self, base: [u8; 5]) -> Self {
+        Self { base, ..self }
+    }
+
+    /// Whether the character cannot wear the item now but its build will
+    /// allow it within five levels (the stats, class and level of that level).
+    pub(super) fn grows_into(
+        &self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        id: u32,
+    ) -> bool {
+        if self.job == 0 || self.base == [0; 5] || catalog.eligible(id, character, level).is_ok() {
+            return false;
+        }
+        (level.saturating_add(1)..=level.saturating_add(5).min(80)).any(|l| {
+            let mut later = character.clone();
+            later.stats = stats(self.base, self.job, l);
+            later.class = class_for((character.class / 100) as u8, self.job, l);
+            catalog.eligible(id, &later, l).is_ok()
+        })
+    }
+
+    /// The armour bonus the job prefers: STR for a warrior, DEX for a rogue,
+    /// HP for the casters (the item extension's bonus columns).
+    pub(super) fn armour_bonus(&self, catalog: &Catalog, id: u32) -> i32 {
+        let Some((_, Some(ext))) = catalog.item(id) else {
+            return 0;
+        };
+        let column = |c| integer(ext, c).max(0);
+        match self.job {
+            1 => column(30),
+            2 => column(32),
+            _ => column(35) + column(31),
+        }
+    }
+
+    /// What an accessory is worth to the job: warrior STR and HP, rogue DEX
+    /// and HP, mage MP and HP, priest HP.
+    pub(super) fn accessory_score(&self, catalog: &Catalog, id: u32) -> i32 {
+        let Some((_, Some(ext))) = catalog.item(id) else {
+            return 0;
+        };
+        let column = |c| integer(ext, c).max(0);
+        let hp = column(35) + column(31);
+        match self.job {
+            1 => column(30) + hp,
+            2 => column(32) + hp,
+            3 => column(36) + hp,
+            _ => hp,
+        }
+    }
+}
+
+/// Whether `new` defence is a real step above `worn`: more than the
+/// significance margin.
+pub(super) fn significantly_better(new: i32, worn: i32) -> bool {
+    i64::from(new) * 100 > i64::from(worn) * (100 + SIGNIFICANT_PERCENT)
+}
+
+/// Whether `new` defence is within the margin below `worn` or above it (not
+/// worse than 5 %): the preferred bonus decides.
+pub(super) fn about_as_good(new: i32, worn: i32) -> bool {
+    i64::from(new) * 100 >= i64::from(worn) * (100 - SIGNIFICANT_PERCENT)
+}
+
+// ---- Real skills ---------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RealKind {
+    Attack,
+    Heal,
+    /// The priest's Malice (the armour curse of the debuff tree).
+    Malice,
+}
+
+/// One skill of the skill table a natural bot may use once it has opened it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Real {
+    pub id: u32,
+    /// Tree of the skill (0 = the base tree, opened by level).
+    pub branch: u8,
+    pub need: u16,
+    pub kind: RealKind,
+    pub info: SkillInfo,
+    /// The curse of Malice (category, percent of armour left, seconds).
+    pub curse: Option<(u8, u16, u64)>,
+}
+
+impl Real {
+    /// Opened at this level with these tree points.
+    pub(super) fn opened(&self, level: u8, points: &[u8; 9]) -> bool {
+        if self.branch == 0 {
+            u16::from(level) >= self.need
+        } else {
+            u16::from(points[usize::from(self.branch)]) >= self.need
+        }
+    }
+}
+
+/// Every plain attack, single-target heal and Malice of the skill table by
+/// class, with the table's own mana, cast time, recast time and damage.
+pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
+    let mut out: HashMap<u16, Vec<Real>> = HashMap::new();
+    for spell in spells.spells.values() {
+        let class = (spell.id / 1000) as u16;
+        let branch = (spell.skill_group % 10) as u8;
+        if spell.skill_group == 0
+            || u32::from(spell.skill_group / 10) != u32::from(class)
+            || !(branch == 0 || (5..=8).contains(&branch))
+            || spell.required_quest != 0
+        {
+            continue;
+        }
+        let job = match class % 100 {
+            1 | 5 | 6 => 1,
+            2 | 7 | 8 => 2,
+            3 | 9 | 10 => 3,
+            4 | 11 | 12 => 4,
+            _ => continue,
+        };
+        let first = |table: u8| spells.effects.get(&(table, spell.id));
+        let mut curse = None;
+        let (kind, info) = if job == 4 && spell.moral == 2 && spell.types == [3, 0] {
+            // A friendly, instant, single-target HP heal.
+            let Some(row) = first(3) else { continue };
+            let amount = integer(row, 3);
+            if integer(row, 2) != 1
+                || amount <= 0
+                || integer(row, 4) != 0
+                || integer(row, 5) >= 2
+                || spell.use_item != 0
+                || spell.cooldown_ms > 6000
+            {
+                continue;
+            }
+            (
+                RealKind::Heal,
+                SkillInfo {
+                    kind: 3,
+                    mana: spell.mana,
+                    cast_ms: spell.cast_ms,
+                    cooldown_ms: spell.cooldown_ms,
+                    flies: false,
+                    arrows: 1,
+                    heal: amount as u32,
+                    magic: None,
+                    percent: 0,
+                },
+            )
+        } else if job == 4 && spell.moral == 7 && spell.types == [4, 0] && spell.id % 1000 == 703 {
+            let Some(row) = first(4) else { continue };
+            // Category 2 (armour): the share of armour left (column 7) for
+            // the duration in seconds (column 3), as a player's Malice.
+            if integer(row, 1) != 2 {
+                continue;
+            }
+            curse = Some((
+                2u8,
+                integer(row, 7).clamp(1, 100) as u16,
+                integer(row, 3).max(0) as u64,
+            ));
+            (
+                RealKind::Malice,
+                SkillInfo {
+                    kind: 4,
+                    mana: spell.mana,
+                    cast_ms: spell.cast_ms,
+                    cooldown_ms: spell.cooldown_ms,
+                    flies: false,
+                    arrows: 1,
+                    heal: 0,
+                    magic: None,
+                    percent: 0,
+                },
+            )
+        } else if spell.moral == 7
+            && (1..=3).contains(&spell.types[0])
+            && (spell.use_item == 0 || spell.types[0] == 2)
+            && !(job == 3 && spell.types[0] == 1)
+        {
+            let kind = spell.types[0];
+            let Some(row) = first(kind) else { continue };
+            let arrows = if kind == 2 {
+                integer(row, 5).clamp(1, 5) as u8
+            } else {
+                1
+            };
+            let magic = (kind == 3)
+                .then_some(row)
+                .map(|row| crate::monsters::MagicDamage {
+                    element: integer(row, 6).clamp(0, 6) as u8,
+                    first: integer(row, 3).min(0).unsigned_abs().min(32767) as u16,
+                    over_time: 0,
+                    duration: 0,
+                    charisma: 0,
+                    bonus: 0,
+                    raw_over_time: false,
+                    raw_first: integer(row, 2) == 2,
+                });
+            if kind == 3 && magic.is_none_or(|m| m.first == 0) {
+                continue;
+            }
+            // The table's damage share (type 1 and 2 rows: column 3), a volley
+            // lands every arrow.
+            let percent = if kind == 3 {
+                0
+            } else {
+                (integer(row, 3).clamp(0, 32767) as u16).saturating_mul(u16::from(arrows))
+            };
+            if kind != 3 && percent == 0 {
+                continue;
+            }
+            (
+                RealKind::Attack,
+                SkillInfo {
+                    kind,
+                    mana: spell.mana,
+                    cast_ms: spell.cast_ms,
+                    cooldown_ms: spell.cooldown_ms,
+                    flies: kind == 2 || (kind == 3 && spell.flying_effect != 0),
+                    arrows,
+                    heal: 0,
+                    magic,
+                    percent,
+                },
+            )
+        } else {
+            continue;
+        };
+        out.entry(class).or_default().push(Real {
+            id: spell.id,
+            branch,
+            need: spell.required_points,
+            kind,
+            info,
+            curse,
+        });
+    }
+    for list in out.values_mut() {
+        list.sort_by_key(|r| (r.need, r.id));
+    }
+    out
+}
+
+/// What a natural bot fights with: its opened attacks (arrow skills only with
+/// a bow, melee skills only without), its opened heals and Malice.
+pub(super) struct Kit {
+    pub attacks: Vec<Skill>,
+    pub heals: Vec<Skill>,
+    pub malice: Option<(Skill, (u8, u16, u64))>,
+}
+
+pub(super) fn kit(
+    config: &Config,
+    class: u16,
+    level: u8,
+    points: &[u8; 9],
+    archer: bool,
+    job: u8,
+) -> Kit {
+    kit_of(
+        config.real.get(&class).map_or(&[][..], Vec::as_slice),
+        level,
+        points,
+        archer,
+        job,
+    )
+}
+
+fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> Kit {
+    let mut kit = Kit {
+        attacks: Vec::new(),
+        heals: Vec::new(),
+        malice: None,
+    };
+    for real in list {
+        if !real.opened(level, points) {
+            continue;
+        }
+        let skill = Skill {
+            id: real.id,
+            info: real.info,
+            ready_at: 0,
+        };
+        match real.kind {
+            RealKind::Heal => kit.heals.push(skill),
+            RealKind::Malice => {
+                kit.malice = real.curse.map(|c| (skill, c));
+            }
+            RealKind::Attack => {
+                // A bow shoots, a blade or staff does not.
+                let fits = match real.info.kind {
+                    2 => archer,
+                    1 => !archer,
+                    _ => true,
+                };
+                if fits && (job != 3 || real.info.kind == 3) {
+                    kit.attacks.push(skill);
+                }
+            }
+        }
+    }
+    // The best heals first, as a player reaches for the strongest it has.
+    kit.heals.sort_by_key(|s| std::cmp::Reverse(s.info.heal));
+    kit
+}
+
+/// Buff-tree points a natural priest has (its favours and party buffs follow them).
+pub(super) fn buff_points(points: &[u8; 9]) -> u8 {
+    points[6]
+}
+
+/// Share of a member's health (percent) a heal should bring it to.
+const HEAL_TO_PERCENT: u64 = 95;
+
+/// The health percent below which a natural priest heals a member: its own
+/// 70-80 % (from its seed), varying by up to 2 points each decision.
+pub(super) fn heal_threshold(seed: u64, rng: &mut Rng) -> u32 {
+    let own = 70 + (hash(seed, 5) % 11) as i64;
+    (own + rng.range(0, 4) as i64 - 2).clamp(70, 80) as u32
+}
+
+/// The opened heal to cast on a member at `projected` of `max_hp`: the
+/// smallest that brings it to about 95 % or more, else the best one. Only
+/// heals that are off recast and affordable count.
+pub(super) fn choose_heal(
+    heals: &[Skill],
+    now: u64,
+    mana: u16,
+    projected: u32,
+    max_hp: u16,
+) -> Option<usize> {
+    let goal = (u64::from(max_hp) * HEAL_TO_PERCENT).div_ceil(100);
+    let need = goal.saturating_sub(u64::from(projected));
+    let ready = heals
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.ready_at <= now && h.info.mana <= mana);
+    ready
+        .clone()
+        .filter(|(_, h)| u64::from(h.info.heal) >= need)
+        .min_by_key(|(_, h)| (h.info.heal, h.info.mana))
+        .or_else(|| ready.max_by_key(|(_, h)| h.info.heal))
+        .map(|(i, _)| i)
+}
+
+/// A bot's stats, tree points, attack ids, heal ids and Malice id (tests).
+#[cfg(test)]
+pub(crate) type BuildView = ([u8; 5], [u8; 9], Vec<u32>, Vec<u32>, Option<u32>);
+
+#[cfg(test)]
+impl Squad {
+    /// What a bot fights with: stats, tree points, attack, heal and Malice ids.
+    pub(crate) fn build_of(&self, id: u16) -> BuildView {
+        let b = &self.brains[Self::slot(id)];
+        (
+            b.stats.bonus_stats.map(|v| v as u8),
+            b.points,
+            b.skills.iter().map(|s| s.id).collect(),
+            b.heals.iter().map(|s| s.id).collect(),
+            b.malice.map(|(s, _)| s.id),
+        )
+    }
+
+    /// Turns a natural bot into a priest of a race that has the class.
+    pub(crate) fn make_priest_for_test(
+        &mut self,
+        id: u16,
+        rules: &crate::characters::CreationRules,
+    ) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.job = 4;
+        b.spec = "wrath".into();
+        b.race = (1..=14u8)
+            .find(|&r| rules.base_stats(r, class_for(b.nation, 4, 1)).is_some())
+            .unwrap();
+    }
+
+    pub(crate) fn party_of_for_test(&self, id: u16) -> Option<u32> {
+        self.brains[Self::slot(id)].party
+    }
+
+    /// A natural priest in a party with Malice: casts it, then the recast
+    /// blocks it. Returns (first cast, second cast at once, mana paid, curses).
+    pub(crate) fn malice_for_test(&mut self, id: u16, now: u64) -> (bool, bool, u16, usize) {
+        let b = &mut self.brains[Self::slot(id)];
+        let info = SkillInfo {
+            kind: 4,
+            mana: 40,
+            cast_ms: 1500,
+            cooldown_ms: 7400,
+            flies: false,
+            arrows: 1,
+            heal: 0,
+            magic: None,
+            percent: 0,
+        };
+        b.malice = Some((
+            Skill {
+                id: 111703,
+                info,
+                ready_at: 0,
+            },
+            (2, 70, 30),
+        ));
+        b.party = Some(1);
+        b.supplies.mana = 100;
+        let mut curses = Vec::new();
+        let mut acts = Acts {
+            out: &mut Vec::new(),
+            strikes: &mut Vec::new(),
+            curses: &mut curses,
+            skill_hits: &mut HashSet::new(),
+            heals: &mut Vec::new(),
+            buffs: &mut Vec::new(),
+            reserved: &mut Default::default(),
+            counters: &mut Default::default(),
+        };
+        // (The chance roll: try until the first cast happens.)
+        let mut first = false;
+        for _ in 0..200 {
+            if b.cast_malice(5, now, 3.0, &mut acts) {
+                first = true;
+                break;
+            }
+        }
+        let again = (0..200).any(|_| b.cast_malice(5, now + 1000, 3.0, &mut acts));
+        let paid = 100 - b.supplies.mana;
+        (first, again, paid, acts.curses.len())
+    }
+
+    /// Natural priests heal below their own 70-80 %, with the smallest
+    /// opened heal that gets the member to ~95 % (else the best), by the
+    /// table's mana and recast.
+    pub(crate) fn check_natural_heals(&mut self, config: &Config) {
+        let ids = [HUNTER_FIRST, HUNTER_FIRST + 1];
+        let at = self.brains[0].pos();
+        self.wait_together(&ids, at);
+        for (i, b) in self.brains[..2].iter_mut().enumerate() {
+            b.job = 4;
+            b.level = 40;
+            b.nat = Some(Box::default());
+            b.seed = 100 + i as u64;
+            b.max_hp = 1000;
+            b.hp = 1000;
+            b.heals = [111536, 111527]
+                .into_iter()
+                .map(|id| Skill {
+                    id,
+                    info: config.info[&id],
+                    ready_at: 0,
+                })
+                .collect();
+        }
+        let (big, small) = (
+            self.brains[0].heals[0].info.heal,
+            self.brains[0].heals[1].info.heal,
+        );
+        assert!(big > small);
+        let group = self.party_views().into_values().next().unwrap();
+        let mut now = 0;
+        let mut cast = |this: &mut Self, hp: u16, max: u16, mana: u16, ready_at: u64| {
+            let b = &mut this.brains[0];
+            b.heal = None;
+            b.next_heal = 0;
+            b.supplies.mana = mana;
+            for h in &mut b.heals {
+                h.ready_at = ready_at;
+            }
+            let mut g = group.clone();
+            // The priest is full; the other member is hurt.
+            g.members[1].hp = hp;
+            g.members[1].max_hp = max;
+            now += 1;
+            let mut reserved = support::Reservations::default();
+            let started = this.brains[0].start_heal(config, Some(&g), now + 10, &mut reserved);
+            started.then(|| this.brains[0].heal.as_ref().unwrap().skill)
+        };
+        // The threshold: 69 % always heals, 81 % never (it is 70-80 %).
+        for seed in 0..40 {
+            self.brains[0].seed = seed;
+            assert!(cast(self, 690, 1000, 5000, 0).is_some(), "seed {seed}");
+            assert!(cast(self, 810, 1000, 5000, 0).is_none(), "seed {seed}");
+        }
+        // At 69 % the member lacks 26 % to 95 %. Sized so that the small heal
+        // just covers it, the small one (index 1) is chosen.
+        let max = (small * 100 / 27) as u16;
+        assert_eq!(
+            cast(self, (u32::from(max) * 69 / 100) as u16, max, 5000, 0),
+            Some(1)
+        );
+        // Sized so that only the big one covers it: the big one (index 0).
+        let max = (big * 100 / 27) as u16;
+        assert_eq!(
+            cast(self, (u32::from(max) * 69 / 100) as u16, max, 5000, 0),
+            Some(0)
+        );
+        // Even the best cannot reach 95 %: still the best.
+        let max = (big * 10).min(60000) as u16;
+        assert_eq!(cast(self, 1, max, 5000, 0), Some(0));
+        let max = 1000u16;
+        // Mana: only what it can pay; nothing when it cannot pay any.
+        let cost_small = self.brains[0].heals[1].info.mana;
+        let cost_big = self.brains[0].heals[0].info.mana;
+        if cost_big > cost_small {
+            assert_eq!(cast(self, 10, max, cost_small, 0), Some(1));
+        }
+        assert_eq!(cast(self, 10, max, cost_small - 1, 0), None);
+        // Recast not over: nothing.
+        assert_eq!(cast(self, 10, max, 5000, u64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::characters::CreationRules;
+    use crate::starter::Item;
+
+    fn creation() -> Option<CreationRules> {
+        CreationRules::load(&reko_common::game_dir()).ok()
+    }
+
+    /// Every race and class the creation rules know, as (race, job, base).
+    fn bases(rules: &CreationRules) -> Vec<(u8, u8, [u8; 5])> {
+        let mut out = Vec::new();
+        for nation in [1u8, 2] {
+            for race in 1..=14u8 {
+                for job in 1..=4u8 {
+                    let class = class_for(nation, job, 1);
+                    if let Some(base) = rules.base_stats(race, class) {
+                        out.push((race, job, base));
+                    }
+                }
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn every_level_of_every_class_spends_at_most_the_points_a_player_has() {
+        let Some(rules) = creation() else { return };
+        let all = bases(&rules);
+        assert!(all.len() >= 4);
+        for (_, job, base) in all {
+            let mut before = base;
+            for level in 1..=80u8 {
+                let stats = stats(base, job, level);
+                let spent: u32 = stats
+                    .iter()
+                    .zip(base)
+                    .map(|(&s, b)| u32::from(s) - u32::from(b))
+                    .sum();
+                assert!(spent <= budget(level), "job {job} level {level}");
+                // (Below the stat cap every point is spent.)
+                if stats.iter().all(|&s| s < 255) {
+                    assert_eq!(spent, budget(level), "job {job} level {level}");
+                }
+                assert!(
+                    stats.iter().zip(before).all(|(&s, b)| s >= b),
+                    "a stat never falls: job {job} level {level}"
+                );
+                before = stats;
+            }
+        }
+    }
+
+    #[test]
+    fn warrior_and_rogue_hit_their_hp_milestones_and_put_the_rest_in_the_main_stat() {
+        let Some(rules) = creation() else { return };
+        for (_, job, base) in bases(&rules).into_iter().filter(|b| b.1 <= 2) {
+            let main = if job == 1 { STR } else { DEX };
+            assert!(stats(base, job, 45)[HP] >= 90 && stats(base, job, 59)[HP] <= 95);
+            assert!(stats(base, job, 60)[HP] >= 95);
+            // HP stays at the milestone while the main stat takes the rest.
+            assert_eq!(stats(base, job, 60)[HP], 95.max(base[HP]));
+            let late = stats(base, job, 80);
+            assert!(late[main] > 150);
+            for stat in [STR, DEX].into_iter().filter(|&s| s != main) {
+                assert_eq!(late[stat], base[stat]);
+            }
+        }
+    }
+
+    #[test]
+    fn main_stat_stops_at_255_and_the_rest_goes_to_hp() {
+        let late = stats([65, 65, 60, 50, 50], 1, 80);
+        assert_eq!(late[STR], 255);
+        assert_eq!(
+            u32::from(late[HP]),
+            65 + budget(80) - (255 - 65),
+            "the points above the cap"
+        );
+    }
+
+    /// The +8 mage robes and priest armour need more points than level 45
+    /// needs (144 and 158 points; level 45 has 142): these are the real earliest levels.
+    #[test]
+    fn mage_and_priest_reach_the_chitin_and_shell_armour_requirements() {
+        let Some(rules) = creation() else { return };
+        for (_, job, base) in bases(&rules).into_iter().filter(|b| b.1 >= 3) {
+            let (chitin, shell) = if job == 3 {
+                ([0, 0, 0, 160, 104], [0, 0, 0, 160, 120])
+            } else {
+                ([104, 0, 0, 174, 0], [108, 0, 0, 190, 0])
+            };
+            let first = first_level_meeting(base, job, chitin).unwrap();
+            assert_eq!(first, if job == 3 { 46 } else { 51 }, "job {job} chitin");
+            assert!(first > 45, "level 45 has too few points (reported)");
+            let robe = first_level_meeting(base, job, shell).unwrap();
+            assert!(robe <= 60, "job {job} shell by 60, got {robe}");
+            // After the armour: the mage splits the rest, the priest takes HP.
+            let late = stats(base, job, 80);
+            if job == 3 {
+                assert!(late[HP] > base[HP] + 40 && late[MP] > 120);
+            } else {
+                assert!(late[HP] > base[HP] + 80);
+                assert_eq!(late[DEX], base[DEX]);
+            }
+        }
+    }
+
+    #[test]
+    fn skill_points_follow_the_player_rules_at_every_level_and_build() {
+        for (job, spec) in [
+            (1u8, ""),
+            (2, "assassin"),
+            (2, "archer"),
+            (3, "fire"),
+            (3, "lightning"),
+            (3, "ice"),
+            (4, "wrath"),
+        ] {
+            for seed in [1u64, 2, 3, 99, 12345] {
+                let (main, second) = trees(job, spec);
+                let mut before = [0u8; 9];
+                for level in 1..=80u8 {
+                    let p = skill_points(job, spec, level, seed);
+                    let total: u32 = p.iter().map(|&v| u32::from(v)).sum();
+                    assert_eq!(total, skill_budget(level), "{job} {spec} {level}");
+                    assert!(
+                        p.iter().zip(before).all(|(&v, b)| v >= b),
+                        "points are never taken back"
+                    );
+                    for &tree in &p[5..=7] {
+                        assert!(u32::from(tree) <= u32::from(level), "tree cap");
+                    }
+                    assert!(
+                        u32::from(p[8]) <= u32::from(level.saturating_sub(60)),
+                        "master tree only from 61, at most level-60"
+                    );
+                    assert_eq!(p[1..5], [0; 4]);
+                    if job != 4 {
+                        assert_eq!(p[7] * u8::from(main != 7 && second != 7), 0);
+                        assert_eq!(
+                            p[5] + p[6] + p[7],
+                            p[main] + p[second],
+                            "only the two build trees"
+                        );
+                    }
+                    before = p;
+                }
+                let late = skill_points(job, spec, 80, seed);
+                assert!(late[main] > 60 && late[second] >= 35, "{job} {spec}");
+                assert!(late[8] >= 5 && late[8] <= 20);
+                if job == 3 {
+                    assert!(skill_points(job, spec, 62, seed)[8] >= 2, "master 2 at 62");
+                    assert_eq!(late[8], 20);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_priest_opens_only_malice_of_the_debuff_tree_between_30_and_40() {
+        for seed in 0..200u64 {
+            let at = malice_level(seed);
+            assert!((30..=40).contains(&at));
+            assert_eq!(skill_points(4, "wrath", at - 1, seed)[7], 0);
+            assert_eq!(skill_points(4, "wrath", at, seed)[7], 2);
+            assert_eq!(skill_points(4, "wrath", 80, seed)[7], 3, "never more");
+            let p = skill_points(4, "wrath", 80, seed);
+            assert!(p[6] >= 60 && p[5] >= 20, "buff main, heal second");
+        }
+    }
+
+    #[test]
+    fn the_spec_odds_are_roughly_the_owners() {
+        let mut rng = Rng::new(7);
+        let n = 20_000;
+        let mut rogue = [0u32; 2];
+        let mut mage = [0u32; 3];
+        for _ in 0..n {
+            match roll_spec(2, &mut rng) {
+                "assassin" => rogue[0] += 1,
+                _ => rogue[1] += 1,
+            }
+            match roll_spec(3, &mut rng) {
+                "fire" => mage[0] += 1,
+                "lightning" => mage[1] += 1,
+                _ => mage[2] += 1,
+            }
+        }
+        let share = |c: u32| f64::from(c) * 100.0 / f64::from(n);
+        assert!((share(rogue[0]) - 70.0).abs() < 2.0);
+        assert!((share(mage[0]) - 80.0).abs() < 2.0);
+        assert!((share(mage[1]) - 15.0).abs() < 2.0);
+        assert!((share(mage[2]) - 5.0).abs() < 1.5);
+    }
+
+    fn heal(amount: u32, mana: u16, ready_at: u64) -> Skill {
+        Skill {
+            id: 1,
+            info: SkillInfo {
+                kind: 3,
+                mana,
+                cast_ms: 1500,
+                cooldown_ms: 0,
+                flies: false,
+                arrows: 1,
+                heal: amount,
+                magic: None,
+                percent: 0,
+            },
+            ready_at,
+        }
+    }
+
+    #[test]
+    fn the_heal_threshold_stays_in_70_to_80_and_varies() {
+        let mut rng = Rng::new(3);
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..50u64 {
+            for _ in 0..20 {
+                let t = heal_threshold(seed, &mut rng);
+                assert!((70..=80).contains(&t));
+                seen.insert(t);
+            }
+        }
+        assert!(seen.len() >= 9, "natural spread");
+        let own: Vec<u32> = (0..20).map(|_| heal_threshold(7, &mut rng)).collect();
+        assert!(own.iter().max().unwrap() - own.iter().min().unwrap() <= 4);
+    }
+
+    #[test]
+    fn the_smallest_heal_that_reaches_95_percent_is_chosen_else_the_best() {
+        // 1,000 max HP at 700: 250 missing to 95 %.
+        let heals = [
+            heal(600, 90, 0),
+            heal(260, 40, 0),
+            heal(100, 10, 0),
+            heal(300, 55, 0),
+        ];
+        assert_eq!(choose_heal(&heals, 0, 500, 700, 1000), Some(1));
+        // At 400 only the 600 heal reaches 95 % (550 needed).
+        assert_eq!(choose_heal(&heals, 0, 500, 400, 1000), Some(0));
+        // At 100 nothing reaches it: the best heal.
+        assert_eq!(choose_heal(&heals, 0, 500, 100, 1000), Some(0));
+        // Without the mana for the best, the best it can afford.
+        assert_eq!(choose_heal(&heals, 0, 60, 100, 1000), Some(3));
+        // Recast not over: skipped; nothing ready, nothing cast.
+        let busy = [heal(600, 90, 5000), heal(260, 40, 0)];
+        assert_eq!(choose_heal(&busy, 100, 500, 400, 1000), Some(1));
+        assert_eq!(choose_heal(&busy, 100, 10, 400, 1000), None);
+        // Nearly full: even the smallest heal is the sufficient one.
+        assert_eq!(choose_heal(&heals, 0, 500, 940, 1000), Some(2));
+    }
+
+    #[test]
+    fn every_class_can_wield_its_starter_kit_at_level_one() {
+        let Some(rules) = creation() else { return };
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let kit = [
+            (1u8, vec![110110000u32, 120150000]),
+            (2, vec![110110000]),
+            (3, vec![180110000]),
+            (4, vec![190250000, 170150000]),
+        ];
+        for (race, job, base) in bases(&rules) {
+            let ch = character(race, 101 + u16::from(job) - 1, stats(base, job, 1));
+            for id in kit.iter().find(|k| k.0 == job).map(|k| &k.1).unwrap() {
+                let needs = combat.stat_needs(*id).unwrap();
+                // (Only the items of the job's own kit count.)
+                let own = match job {
+                    1 => *id == 120150000 || *id == 110110000,
+                    2 => *id == 110110000,
+                    _ => true,
+                };
+                if own && job != 1 {
+                    assert!(
+                        ch.stats.iter().zip(needs).all(|(&s, n)| i32::from(s) >= n),
+                        "job {job} race {race} item {id}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_armour_margin_is_five_percent() {
+        assert!(significantly_better(106, 100));
+        assert!(!significantly_better(105, 100));
+        assert!(about_as_good(95, 100) && about_as_good(120, 100));
+        assert!(!about_as_good(94, 100));
+    }
+
+    fn catalogs() -> Option<(crate::combat::Catalog, skills::Catalog)> {
+        let game = reko_common::game_dir();
+        let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
+        if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+            return None;
+        }
+        let mut combat = crate::combat::Catalog::load(&game, rules).ok()?;
+        combat
+            .load_requirement_file(include_str!("../../../data/item-requirements.json"))
+            .ok()?;
+        Some((combat, skills::Catalog::load(&game).ok()?))
+    }
+
+    fn character(race: u8, class: u16, stats: [u8; 5]) -> Character {
+        Character {
+            slot: 0,
+            name: "Build".into(),
+            race,
+            class,
+            face: 0,
+            hair: 0,
+            stats,
+        }
+    }
+
+    #[test]
+    fn bots_refuse_armour_whose_stat_requirements_they_do_not_meet() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let Some(rules) = creation() else { return };
+        let base = rules.base_stats(3, 109).unwrap();
+        // The +8 Crimson Robe: level 45 stats cannot wear it, level 46 ones can.
+        let robe = 265001008;
+        let nat = NatData {
+            gear: GearPref::for_bot(3, 1),
+            ..NatData::default()
+        };
+        let weak = character(3, 109, stats(base, 3, 45));
+        assert!(nat.better_slot(&combat, robe, &weak, 45).is_none());
+        assert!(combat.eligible(robe, &weak, 45).is_err());
+        let strong = character(3, 109, stats(base, 3, 46));
+        assert!(nat.better_slot(&combat, robe, &strong, 46).is_some());
+        // Priest +8 Chitin: level 50 refused, level 51 worn.
+        let base = rules
+            .base_stats(2, 111)
+            .or(rules.base_stats(4, 111))
+            .unwrap();
+        let race = if rules.base_stats(2, 111).is_some() {
+            2
+        } else {
+            4
+        };
+        let priest = NatData {
+            gear: GearPref::for_bot(4, 1),
+            ..NatData::default()
+        };
+        let chitin = 285001008;
+        assert!(
+            priest
+                .better_slot(
+                    &combat,
+                    chitin,
+                    &character(race, 111, stats(base, 4, 50)),
+                    50
+                )
+                .is_none()
+        );
+        assert!(
+            priest
+                .better_slot(
+                    &combat,
+                    chitin,
+                    &character(race, 111, stats(base, 4, 51)),
+                    51
+                )
+                .is_some()
+        );
+    }
+
+    fn pref_seed(job: u8, want: impl Fn(&GearPref) -> bool) -> u64 {
+        (0..1000u64)
+            .find(|&s| want(&GearPref::for_bot(job, s)))
+            .unwrap()
+    }
+
+    #[test]
+    fn warriors_choose_one_or_two_handed_and_shields_by_chance_and_priests_always() {
+        let n = 10_000u64;
+        let prefs: Vec<GearPref> = (0..n).map(|s| GearPref::for_bot(1, s)).collect();
+        let two = prefs.iter().filter(|p| p.two_handed).count() as f64 / n as f64;
+        assert!((two - 0.5).abs() < 0.03);
+        assert!(prefs.iter().all(|p| !(p.two_handed && p.shield)));
+        let shield = prefs.iter().filter(|p| p.shield).count() as f64 / n as f64;
+        assert!(
+            (shield - 0.125).abs() < 0.03,
+            "shield among one-handers: 25 %"
+        );
+        assert!((0..500).all(|s| GearPref::for_bot(4, s).shield));
+        assert!(
+            (0..500).all(|s| !GearPref::for_bot(3, s).shield && !GearPref::for_bot(2, s).shield)
+        );
+
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let ch = character(1, 105, [255, 255, 255, 255, 255]);
+        let find = |kind: i32, f: &dyn Fn(&[reko_assets::CellValue]) -> bool| {
+            combat.base_ids().filter(|id| id % 1000 == 0).find(|&id| {
+                let (row, ext) = combat.item(id).unwrap();
+                ext.is_some()
+                    && integer(row, 12) == kind
+                    && f(row)
+                    && combat.eligible(id, &ch, 60).is_ok()
+                    && combat.equip_slot(id, if kind == 2 { 8 } else { 6 })
+            })
+        };
+        let one = find(1, &|row| integer(row, 15) > 0 && integer(row, 14) <= 1).unwrap();
+        let both = find(3, &|row| integer(row, 15) > 0 && integer(row, 14) <= 1).unwrap();
+        let shield = find(2, &|row| integer(row, 22) > 0 && integer(row, 15) == 0).unwrap();
+        let two_seed = pref_seed(1, |p| p.two_handed);
+        let one_seed = pref_seed(1, |p| !p.two_handed && !p.shield);
+        let shield_seed = pref_seed(1, |p| p.shield);
+        let wearing = |seed, id| {
+            let mut nat = NatData {
+                gear: GearPref::for_bot(1, seed),
+                ..NatData::default()
+            };
+            nat.equip[6] = Item {
+                id: one,
+                durability: 100,
+                count: 1,
+                flag: 0,
+            };
+            nat.better_slot(&combat, id, &ch, 60)
+        };
+        assert_eq!(
+            wearing(two_seed, both),
+            Some(6),
+            "a two-hander if it chose one"
+        );
+        assert_eq!(wearing(one_seed, both), None, "never otherwise");
+        assert_eq!(wearing(shield_seed, shield), Some(8));
+        assert_eq!(
+            wearing(one_seed, shield),
+            None,
+            "no shield without the choice"
+        );
+        assert_eq!(
+            wearing(two_seed, shield),
+            None,
+            "no shield beside a two-hander"
+        );
+        // Taking the two-hander puts a worn shield into the bag.
+        let mut nat = NatData {
+            gear: GearPref::for_bot(1, two_seed),
+            ..NatData::default()
+        };
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        nat.equip[6] = item(one);
+        nat.equip[8] = item(shield);
+        nat.bag[0] = item(both);
+        assert!(nat.equip_better(&combat, &ch, 60, false));
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (both, 0));
+        assert!(nat.bag.iter().any(|i| i.id == shield) && nat.bag.iter().any(|i| i.id == one));
+    }
+
+    #[test]
+    fn armour_within_the_margin_goes_by_the_preferred_bonus() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let ch = character(1, 105, [255, 255, 255, 255, 255]);
+        let armour = |id: u32| {
+            combat.item(id).map_or((0, 0, 0), |(row, ext)| {
+                let ext = ext.unwrap_or(&[]);
+                (
+                    integer(row, 12),
+                    integer(row, 22)
+                        + ext
+                            .get(14)
+                            .map_or(0, |c| integer(std::slice::from_ref(c), 0)),
+                    0,
+                )
+            })
+        };
+        let pref = GearPref::for_bot(1, 1);
+        // Chest pieces (slot kind 5) that a warrior may wear.
+        let chests: Vec<u32> = combat
+            .base_ids()
+            .flat_map(|b| (0..10).map(move |n| b + n))
+            .filter(|&id| {
+                armour(id).0 == 5 && armour(id).1 > 0 && combat.eligible(id, &ch, 80).is_ok()
+            })
+            .collect();
+        let mut found = None;
+        'scan: for &a in &chests {
+            for &b in &chests {
+                let (da, db) = (armour(a).1, armour(b).1);
+                if a != b
+                    && about_as_good(db, da)
+                    && !significantly_better(db, da)
+                    && pref.armour_bonus(&combat, b) > pref.armour_bonus(&combat, a)
+                {
+                    found = Some((a, b));
+                    break 'scan;
+                }
+            }
+        }
+        let Some((worn, better)) = found else {
+            panic!("no armour pair within the margin")
+        };
+        let mut nat = NatData {
+            gear: pref,
+            ..NatData::default()
+        };
+        nat.equip[4] = Item {
+            id: worn,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        assert_eq!(nat.better_slot(&combat, better, &ch, 80), Some(4));
+        // The same piece and the worn one swapped: less bonus, not worth it.
+        nat.equip[4].id = better;
+        if !significantly_better(armour(worn).1, armour(better).1) {
+            assert_ne!(nat.better_slot(&combat, worn, &ch, 80), Some(4));
+        }
+    }
+
+    #[test]
+    fn natural_bots_use_only_opened_skills_with_the_tables_own_numbers() {
+        let Some((_, spells)) = catalogs() else {
+            return;
+        };
+        let real = real_skills(&spells);
+        let list = &real[&105];
+        // Warrior at level 30 with 20 attack-tree points: attack skills up to 20.
+        let mut points = [0u8; 9];
+        points[5] = 20;
+        let kit = kit_of(list, 30, &points, false, 1);
+        assert!(!kit.attacks.is_empty());
+        for skill in &kit.attacks {
+            let real = list.iter().find(|r| r.id == skill.id).unwrap();
+            assert!(real.need <= 20, "skill {} needs {}", skill.id, real.need);
+            assert!(real.branch == 0 || real.branch == 5, "only the opened tree");
+            let spell = &spells.spells[&skill.id];
+            assert_eq!(
+                (skill.info.mana, skill.info.cast_ms, skill.info.cooldown_ms),
+                (spell.mana, spell.cast_ms, spell.cooldown_ms)
+            );
+            assert!(skill.info.percent > 0, "the table's damage share");
+        }
+        assert!(kit.attacks.iter().any(|s| s.id == 105515));
+        assert!(
+            !kit.attacks.iter().any(|s| s.id == 105520 + 40),
+            "p60 not open"
+        );
+        // The defence tree is not open: nothing from it.
+        assert!(!list.iter().any(|r| r.branch == 6
+            && r.kind == RealKind::Attack
+            && kit.attacks.iter().any(|s| s.id == r.id)));
+        // A mage's Fire ball: the table's 50 mana, 4.3 s recast and its damage.
+        let mage = &real[&109];
+        let mut points = [0u8; 9];
+        points[5] = 15;
+        let kit = kit_of(mage, 20, &points, false, 3);
+        let ball = kit.attacks.iter().find(|s| s.id == 109515).unwrap();
+        assert_eq!((ball.info.mana, ball.info.cooldown_ms), (50, 4300));
+        assert!(ball.info.magic.is_some_and(|m| m.first > 0));
+        assert!(
+            !kit.attacks.iter().any(|s| s.id == 109527),
+            "needs 27 points"
+        );
+        // A rogue: arrows only with a bow, blade skills only without.
+        let rogue = &real[&107];
+        let mut points = [0u8; 9];
+        points[5] = 20;
+        points[6] = 20;
+        let bow = kit_of(rogue, 30, &points, true, 2);
+        let blade = kit_of(rogue, 30, &points, false, 2);
+        assert!(bow.attacks.iter().all(|s| s.info.kind == 2) && !bow.attacks.is_empty());
+        assert!(blade.attacks.iter().all(|s| s.info.kind == 1) && !blade.attacks.is_empty());
+        // A priest: opened heals and Malice only with its points.
+        let priest = &real[&111];
+        let mut points = [0u8; 9];
+        points[5] = 12;
+        let kit = kit_of(priest, 35, &points, false, 4);
+        assert!(kit.malice.is_none());
+        assert!(
+            kit.heals
+                .iter()
+                .all(|h| spells.spells[&h.id].required_points <= 12)
+        );
+        assert!(
+            kit.heals
+                .windows(2)
+                .all(|w| w[0].info.heal >= w[1].info.heal)
+        );
+        points[7] = 3;
+        let kit = kit_of(priest, 35, &points, false, 4);
+        let (malice, curse) = kit.malice.expect("Malice with 3 points");
+        assert_eq!(malice.id, 111703);
+        assert_eq!((malice.info.mana, malice.info.cooldown_ms), (40, 7400));
+        assert_eq!(curse.0, 2);
+    }
+
+    #[test]
+    fn the_stat_goals_are_the_item_tables_requirements() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        // (item, [STR, HP, DEX, INT, MP]) the goals in `stages` aim at.
+        for (id, goal) in [
+            (265001008u32, [0, 0, 0, 160, 104]),
+            (275001008, [0, 0, 0, 160, 104]),
+            (266001008, [0, 0, 0, 160, 120]),
+            (276001008, [0, 0, 0, 160, 120]),
+            (285001008, [104, 0, 0, 174, 0]),
+            (295001008, [104, 0, 0, 174, 0]),
+            (286001008, [108, 0, 0, 190, 0]),
+            (296001008, [108, 0, 0, 190, 0]),
+            (190250000, [58, 0, 0, 66, 0]),
+            (170150000, [57, 0, 0, 0, 0]),
+        ] {
+            let needs = combat.stat_needs(id).unwrap();
+            // (The starter mace's STR is the priest's first goal, 58.)
+            assert_eq!(needs, goal, "item {id}");
+        }
+        assert!(stages(4).len() == 4 && stages(3).len() == 3);
+    }
+
+    #[test]
+    fn gear_it_grows_into_within_five_levels_is_kept_not_sold() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let Some(rules) = creation() else { return };
+        let base = rules.base_stats(3, 109).unwrap();
+        let robe = Item {
+            id: 265001008,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        let at = |level: u8| {
+            let ch = character(3, 109, stats(base, 3, level));
+            let mut nat = NatData {
+                gear: GearPref::for_bot(3, 1).with_base(base),
+                ..NatData::default()
+            };
+            nat.bag[0] = robe;
+            let sold = nat.dispose(None, &combat, &ch, level);
+            (sold, nat.bag[0].id)
+        };
+        // Level 41: wearable at 46, within five levels: kept.
+        assert_eq!(at(41), (false, robe.id));
+        // Level 40: still six levels off: sold.
+        assert_eq!(at(40), (true, 0));
+    }
+
+    #[test]
+    fn malice_and_master_skills_come_from_the_real_table_rows() {
+        let Some((_, spells)) = catalogs() else {
+            return;
+        };
+        let real = real_skills(&spells);
+        for class in [111u16, 112] {
+            let mut points = [0u8; 9];
+            points[7] = 3;
+            let kit = kit_of(&real[&class], 35, &points, false, 4);
+            let (malice, curse) = kit.malice.expect("Malice");
+            assert_eq!(malice.id, u32::from(class) * 1000 + 703);
+            assert_eq!(curse, (2, 75, 150), "the row's armour share and seconds");
+        }
+        // A master priest with 12 master points: Helis (no scroll) joins its
+        // attacks, the scroll-fed Judgment does not.
+        let mut points = [0u8; 9];
+        points[8] = 12;
+        let kit = kit_of(&real[&112], 72, &points, false, 4);
+        assert!(kit.attacks.iter().any(|s| s.id == 112815));
+        assert!(!kit.attacks.iter().any(|s| s.id == 112802));
+        // The mage's second master skill is opened by 2 master points at 62.
+        let opened = skill_points(3, "fire", 62, 9)[8];
+        assert!(opened >= 2 && spells.spells[&110802].required_points <= u16::from(opened));
+    }
+}

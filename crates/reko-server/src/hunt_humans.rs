@@ -249,7 +249,13 @@ fn spell_for(catalog: &skills::Catalog, b: &Brain, want: Want) -> Option<skills:
         .filter(|s| {
             s.id / 1000 == class
                 && s.required_quest == 0
-                && s.required_points <= u16::from(b.level)
+                && s.required_points
+                    <= if b.natural() && b.job == 4 {
+                        // A natural priest has the buff skills its tree points opened.
+                        u16::from(builds::buff_points(&b.points))
+                    } else {
+                        u16::from(b.level)
+                    }
                 && match want {
                     Want::Summon => s.types == [8, 0] && s.moral == 4,
                     _ => {
@@ -338,6 +344,7 @@ impl Squad {
                 _ => self.humans_favour(hub, lobby, player, kind, now),
             }
         }
+        self.humans_auto(config, hub, lobby, now);
         self.humans_tasks(hub, lobby, db.as_deref(), now);
         self.humans_rejoin(config, hub, now);
         self.humans_window(hub);
@@ -899,6 +906,141 @@ impl Squad {
         });
     }
 
+    /// Natural priests of a party with players look after them like members:
+    /// a hurt player is healed below the priest's own threshold with the
+    /// smallest sufficient opened heal, and the HP, armour and resist buffs
+    /// its buff tree opened are kept up. Each cast is a task, so it goes
+    /// through the same path as a favour (range and death checks, mana,
+    /// saved in a transaction, hub copy and refresh).
+    fn humans_auto(
+        &mut self,
+        config: &Config,
+        hub: &mut Hub,
+        lobby: &crate::lobby::Lobby,
+        now: u64,
+    ) {
+        let Some(catalog) = lobby.skills.as_ref() else {
+            return;
+        };
+        let wall = skills::now_ms();
+        let held: Vec<u32> = self.held.iter().copied().collect();
+        for pid in held {
+            let humans = hub.bot_link.humans_of(pid);
+            let Some(party) = self.parties.get(&pid) else {
+                continue;
+            };
+            let slots: Vec<usize> = party.members.iter().map(|&m| Self::slot(m)).collect();
+            for slot in slots {
+                let b = &self.brains[slot];
+                if !b.natural()
+                    || b.job != 4
+                    || !alive(b)
+                    || b.heal.is_some()
+                    || b.cast.is_some()
+                    || b.supplies.occupied()
+                    || now < b.next_heal
+                    || self.humans.tasks.iter().any(|t| t.bot == b.id)
+                {
+                    continue;
+                }
+                let (bot, bx, bz, zone, seed) = (b.id, b.x, b.z, b.zone, b.seed);
+                let below = builds::heal_threshold(seed, &mut self.brains[slot].rng);
+                // The players it may look after: alive, loaded, in reach, and
+                // with no cast already on the way to them.
+                let near: Vec<u16> = humans
+                    .iter()
+                    .copied()
+                    .filter(|&h| !self.humans.tasks.iter().any(|t| t.player == h))
+                    .filter(|&h| {
+                        hub.players.get(&h).is_some_and(|p| {
+                            p.s.skills.hp > 0
+                                && !p.s.zone_loading
+                                && p.s.position.zone == zone
+                                && (bx - f32::from(p.s.position.x))
+                                    .hypot(bz - f32::from(p.s.position.z))
+                                    <= metres(config.settings.heal_range_m)
+                        })
+                    })
+                    .collect();
+                // The most hurt one below the threshold.
+                let hurt = near
+                    .iter()
+                    .filter_map(|&h| {
+                        let s = &hub.players[&h].s.skills;
+                        let pct = u32::from(s.hp) * 100 / u32::from(s.max_hp.max(1));
+                        (pct < below).then_some((pct, h, s.hp, s.max_hp))
+                    })
+                    .min();
+                let b = &self.brains[slot];
+                let mut task = None;
+                if let Some((_, player, hp, max)) = hurt
+                    && let Some(i) =
+                        builds::choose_heal(&b.heals, now, b.supplies.mana, u32::from(hp), max)
+                {
+                    task = Some((player, b.heals[i].id, Some(i)));
+                }
+                if task.is_none() {
+                    // Keep the buffs up (refreshed when about to expire); the
+                    // mana of the biggest heal stays in reserve.
+                    let reserve = b.heals.iter().map(|h| h.info.mana).max().unwrap_or(0);
+                    'buffs: for want in [Want::Hp, Want::Ac, Want::Resist] {
+                        let category = match want {
+                            Want::Hp => 1u8,
+                            Want::Ac => 2,
+                            _ => 8,
+                        };
+                        let Some(spell) = spell_for(catalog, b, want) else {
+                            continue;
+                        };
+                        if spell.mana.saturating_add(reserve) > b.supplies.mana {
+                            continue;
+                        }
+                        for &h in &near {
+                            let p = &hub.players[&h];
+                            let held =
+                                p.s.skills
+                                    .buffs
+                                    .get(&category)
+                                    // The game refuses a buff while its category is active, so
+                                    // a refresh waits for expiry.
+                                    .is_some_and(|buff| buff.until > wall);
+                            let in_range = (bx - f32::from(p.s.position.x))
+                                .hypot(bz - f32::from(p.s.position.z))
+                                <= metres(f32::from(spell.range.max(1)));
+                            if !held && in_range {
+                                task = Some((h, spell.id, None));
+                                break 'buffs;
+                            }
+                        }
+                    }
+                }
+                let Some((player, id, heal)) = task else {
+                    continue;
+                };
+                let Some(spell) = catalog.spells.get(&id) else {
+                    continue;
+                };
+                let b = &mut self.brains[slot];
+                b.serial = b.serial.wrapping_add(1).max(1);
+                b.next_heal = now + spell.cast_ms + 300;
+                if let Some(i) = heal {
+                    b.heals[i].ready_at = now + spell.cooldown_ms.max(spell.cast_ms);
+                }
+                let serial = b.serial;
+                self.humans.tasks.push(Task {
+                    bot,
+                    player,
+                    spells: VecDeque::from([id]),
+                    at: now,
+                    casting: false,
+                    serial,
+                    summon: false,
+                    party: pid,
+                });
+            }
+        }
+    }
+
     /// Casts the favours: start (mana, cast packet), then finish after the
     /// spell's cast time with the effect on the player.
     fn humans_tasks(
@@ -1083,6 +1225,26 @@ impl Squad {
     }
     pub(crate) fn anchor_for_test(&self, id: u16) -> Option<(f32, f32)> {
         self.brains[Self::slot(id)].anchor
+    }
+    pub(crate) fn task_spells_for_test(&self) -> Vec<Vec<u32>> {
+        self.humans
+            .tasks
+            .iter()
+            .map(|t| t.spells.iter().copied().collect())
+            .collect()
+    }
+    /// Makes a hunter a natural priest of this level with its real kit.
+    pub(crate) fn natural_priest_for_test(&mut self, config: &Config, id: u16, level: u8) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.job = 4;
+        b.level = level;
+        b.nat = Some(Box::default());
+        b.spec = "wrath".into();
+        b.points = builds::skill_points(4, &b.spec, level, b.seed);
+        let class = class_for(b.nation, 4, level);
+        b.refit_kit(config, class, "wrath");
+        b.supplies.max_mana = 3000;
+        b.supplies.mana = 3000;
     }
     pub(crate) fn tasks_for_test(&self) -> Vec<u16> {
         self.humans.tasks.iter().map(|t| t.bot).collect()

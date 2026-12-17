@@ -646,6 +646,31 @@ impl Catalog {
         })
     }
 
+    /// Loads the known 1453 server requirement rows from the tracked rule
+    /// file (the same rows the save's `ITEM_REQUIREMENT` rules hold).
+    #[cfg(test)]
+    pub fn load_requirement_file(&mut self, json: &str) -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            rules: HashMap<String, HashMap<String, i32>>,
+        }
+        let file: File = serde_json::from_str(json)?;
+        for (id, rule) in file.rules {
+            let stat = |name: &str| rule.get(name).copied();
+            self.stat_requirements.insert(
+                id.parse()?,
+                [
+                    stat("str"),
+                    stat("sta"),
+                    stat("dex"),
+                    stat("int"),
+                    stat("cha"),
+                ],
+            );
+        }
+        Ok(())
+    }
+
     pub fn load_level_bounds(&mut self, db: &rusqlite::Connection) -> anyhow::Result<()> {
         let mut q = db.prepare(
             "SELECT rule_id,data FROM world_reference_rules WHERE table_name='ITEM_LEVEL'",
@@ -673,6 +698,27 @@ impl Catalog {
             );
         }
         Ok(())
+    }
+    /// The stats (STR, HP, DEX, INT, MP) an item needs: the table row plus
+    /// its upgrade extension, never above the known server row.
+    pub fn stat_needs(&self, id: u32) -> Option<[i32; 5]> {
+        let (base, Some(ext)) = self.item(id)? else {
+            return None;
+        };
+        let lower = self.stat_requirements.get(&id);
+        let mut needs = [0; 5];
+        for (index, need) in needs.iter_mut().enumerate() {
+            let base_need = integer(base, 30 + index);
+            *need = if base_need == 0 {
+                0
+            } else {
+                base_need + integer(ext, 48 + index)
+            };
+            if let Some(known) = lower.and_then(|rule| rule[index]) {
+                *need = (*need).min(known);
+            }
+        }
+        Some(needs)
     }
     pub fn eligible(&self, id: u32, character: &Character, level: u8) -> anyhow::Result<()> {
         self.eligible_ranked(id, character, level, 0)
@@ -724,19 +770,8 @@ impl Catalog {
         }
         // Owner rule: never stricter than the known 1453 server's own ITEM row.
         // `ITEM_REQUIREMENT` holds that row where it is below the formula (INT only).
-        let lower = self.stat_requirements.get(&id);
-        for (index, ((&stat, column), ext_column)) in
-            character.stats.iter().zip(30..35).zip(48..53).enumerate()
-        {
-            let base_need = integer(base, column);
-            let mut need = if base_need == 0 {
-                0
-            } else {
-                base_need + integer(ext, ext_column)
-            };
-            if let Some(known) = lower.and_then(|rule| rule[index]) {
-                need = need.min(known);
-            }
+        let needs = self.stat_needs(id).unwrap_or_default();
+        for (&stat, need) in character.stats.iter().zip(needs) {
             anyhow::ensure!(i32::from(stat) >= need, "equipment stat requirement");
         }
         // Known 1453 server: rank >= required rank (the king has rank 1, e.g. for the

@@ -17,6 +17,8 @@ use crate::monsters::{NaturalCredit, NaturalLoot};
 use crate::starter::Item;
 use rusqlite::params;
 
+/// Share of a party fight's swings a priest with Malice casts it on instead.
+const MALICE_PERCENT: u64 = 15;
 pub(super) const SQL: &str = include_str!("hunt_natural.sql");
 /// Slots of the inn (8 pages of 24), as the real inn.
 pub(super) const INN_SLOTS: usize = 192;
@@ -105,6 +107,8 @@ pub(crate) struct NatData {
     /// monsters that count or drop for them (not saved; see `quests::refresh`).
     pub keep: Vec<(u32, u32)>,
     pub targets: Vec<u16>,
+    /// Its weapon, shield and bonus preferences (set when the bot is built).
+    pub gear: builds::GearPref,
 }
 
 /// A natural bot's stall: when it ends and, for each listed bag slot, the item
@@ -590,7 +594,13 @@ impl NatData {
         character: &Character,
         level: u8,
     ) -> Option<usize> {
-        if catalog.two_handed(id) || catalog.eligible(id, character, level).is_err() {
+        let pref = self.gear;
+        let two = catalog.two_handed(id);
+        // A bow is taken up by `take_bow`; a two-handed weapon only by a
+        // warrior that chose one.
+        if (two && !(pref.job == 1 && pref.two_handed && !is_bow(catalog, id)))
+            || catalog.eligible(id, character, level).is_err()
+        {
             return None;
         }
         let (attack, armour) = power(catalog, id);
@@ -599,19 +609,50 @@ impl NatData {
             .find(|&slot| {
                 let worn = self.equip[slot];
                 match slot {
-                    // Right hand: the same kind of weapon with more attack.
+                    // Right hand: the same kind of weapon with more attack; a
+                    // two-handed warrior takes a two-handed weapon over any one-handed.
+                    6 if two => {
+                        worn.id == 0
+                            || !catalog.two_handed(worn.id)
+                            || (attack > power(catalog, worn.id).0
+                                && family(catalog, id) == family(catalog, worn.id))
+                    }
                     6 => {
-                        worn.id != 0
-                            && attack > power(catalog, worn.id).0
+                        if pref.job == 1 && pref.two_handed && catalog.two_handed(worn.id) {
+                            return false;
+                        }
+                        if worn.id == 0 {
+                            return pref.job != 0 && attack > 0;
+                        }
+                        attack > power(catalog, worn.id).0
                             && family(catalog, id) == family(catalog, worn.id)
                     }
-                    // Left hand: only a shield (defence, no attack).
+                    // Left hand: only a shield (defence, no attack), and only
+                    // for a build that carries one (never beside a two-hander).
                     8 => {
                         attack == 0
                             && armour > 0
+                            && (pref.job == 0 || pref.shield)
+                            && !catalog.two_handed(self.equip[6].id)
                             && (worn.id == 0 || armour > power(catalog, worn.id).1)
                     }
-                    _ => worn.id == 0 || armour > power(catalog, worn.id).1,
+                    _ if pref.job == 0 => worn.id == 0 || armour > power(catalog, worn.id).1,
+                    // An accessory: what the job values most.
+                    _ if attack == 0 && armour == 0 => {
+                        worn.id == 0
+                            || pref.accessory_score(catalog, id)
+                                > pref.accessory_score(catalog, worn.id)
+                    }
+                    // Armour: the better defence, but within the margin the
+                    // piece with the preferred stat bonus.
+                    _ => {
+                        let have = power(catalog, worn.id).1;
+                        worn.id == 0
+                            || builds::significantly_better(armour, have)
+                            || (builds::about_as_good(armour, have)
+                                && pref.armour_bonus(catalog, id)
+                                    > pref.armour_bonus(catalog, worn.id))
+                    }
                 }
             })
     }
@@ -641,6 +682,17 @@ impl NatData {
             let Some((index, slot)) = swap else {
                 break;
             };
+            if slot == 6 && catalog.two_handed(self.bag[index].id) && self.equip[8].id != 0 {
+                // A two-hander leaves the shield in the bag.
+                let Some(free) = self.bag.iter().position(|i| i.id == 0) else {
+                    break;
+                };
+                self.bag[free] = Item {
+                    count: 1,
+                    ..self.equip[8]
+                };
+                self.equip[8] = Item::default();
+            }
             let worn = self.equip[slot];
             self.equip[slot] = Item {
                 count: 1,
@@ -652,6 +704,33 @@ impl NatData {
                 Item { count: 1, ..worn }
             };
             changed = true;
+        }
+        self.items_dirty |= changed;
+        changed
+    }
+
+    /// Puts what the character can no longer wear (its stats are the real
+    /// ones) into the bag. Returns whether anything moved.
+    pub(super) fn strip_ineligible(
+        &mut self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+    ) -> bool {
+        if self.gear.job == 0 {
+            return false;
+        }
+        let mut changed = false;
+        for slot in 0..14 {
+            let worn = self.equip[slot];
+            if worn.id == 0 || catalog.eligible(worn.id, character, level).is_ok() {
+                continue;
+            }
+            if let Some(free) = self.bag.iter().position(|i| i.id == 0) {
+                self.bag[free] = Item { count: 1, ..worn };
+                self.equip[slot] = Item::default();
+                changed = true;
+            }
         }
         self.items_dirty |= changed;
         changed
@@ -881,6 +960,8 @@ pub(super) fn fit(
     if let Some(book) = config.quests() {
         nat.refresh_quests(book, brain.job, brain.nation);
     }
+    nat.gear = builds::GearPref::for_bot(brain.job, brain.seed).with_base(nat.gear.base);
+    nat.strip_ineligible(catalog, &session.character, brain.level);
     nat.equip_better(
         catalog,
         &session.character,
@@ -896,17 +977,8 @@ pub(super) fn fit(
         // A bow was taken up (or lost): the carried skills follow.
         brain.role = role;
         brain.cast = None;
-        let (skills, heals) = carry_skills(
-            config,
-            brain.job,
-            &fighting,
-            brain.level,
-            brain.nation,
-            &mut brain.rng,
-        );
-        brain.skills = skills;
-        direct_damage_only(&mut brain.skills);
-        brain.heals = heals;
+        let class = class_for(brain.nation, brain.job, brain.level);
+        brain.refit_kit(config, class, &fighting);
     }
     let after: Vec<u32> = session.equipment.iter().map(|i| i.id).collect();
     let stats = catalog.calculate(&session.character, &session.progress, &session.equipment)?;
@@ -1753,8 +1825,8 @@ impl Squad {
             };
             let spec = match look.job {
                 1 => "",
-                2 => *rng.pick(&["archer", "assassin"]).unwrap_or(&"assassin"),
-                3 => *rng.pick(&["fire", "ice", "lightning"]).unwrap_or(&"fire"),
+                2 => builds::roll_spec(2, &mut rng),
+                3 => builds::roll_spec(3, &mut rng),
                 _ => *rng.pick(&["smite", "wrath"]).unwrap_or(&"smite"),
             };
             let a = &config.areas[area];
@@ -1900,9 +1972,67 @@ impl Squad {
     }
 }
 
+impl Brain {
+    /// A natural priest in a party that has opened Malice casts it on its
+    /// target from time to time, by the table's mana, cast time and recast
+    /// time. Returns whether it cast.
+    pub(super) fn cast_malice(
+        &mut self,
+        target: u16,
+        now: u64,
+        distance: f32,
+        acts: &mut Acts,
+    ) -> bool {
+        let Some((skill, (category, percent, seconds))) = self.malice else {
+            return false;
+        };
+        if self.party.is_none()
+            || self.malice_at > now
+            || skill.info.mana > self.supplies.mana
+            || distance > 12.0
+            || self.rng.range(1, 100) > MALICE_PERCENT
+        {
+            return false;
+        }
+        self.supplies.mana -= skill.info.mana;
+        self.malice_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
+        self.next_swing = now + skill.info.cast_ms.max(500);
+        self.serial = self.serial.wrapping_add(1).max(1);
+        for stage in [1u8, 3] {
+            acts.out.push(Out {
+                actor: self.id,
+                target: Some(target),
+                packet: skill_packet(stage, skill.id, self.id, target, 4, self.serial),
+            });
+        }
+        acts.curses.push((
+            self.id,
+            target,
+            crate::monsters::Curse {
+                category,
+                percent,
+                duration_ms: seconds * 1000,
+            },
+            self.pos(),
+        ));
+        true
+    }
+
+    /// Takes the skills the bot has opened (its tree points, class and bow) from
+    /// the skill table, with the table's own mana, cast time and recast time.
+    pub(super) fn refit_kit(&mut self, config: &Config, class: u16, fighting: &str) {
+        let archer = self.job == 2 && fighting == "archer";
+        let kit = builds::kit(config, class, self.level, &self.points, archer, self.job);
+        self.skills = kit.attacks;
+        self.heals = kit.heals;
+        self.malice = kit.malice;
+    }
+}
+
 /// A natural bot's attack skills deal damage at once: a spell with only a
 /// damage-over-time part (no direct damage, whose first hit would roll a
 /// physical blow) is left out. Heals stay.
+#[cfg(test)]
 pub(super) fn direct_damage_only(skills: &mut Vec<Skill>) {
     skills.retain(|s| {
         s.info.kind != 3 || s.info.heal > 0 || s.info.magic.is_some_and(|m| m.first > 0)
@@ -2679,6 +2809,7 @@ mod tests {
             flies: false,
             arrows: 1,
             heal,
+            percent: 0,
             magic: (first != u16::MAX).then_some(crate::monsters::MagicDamage {
                 element: 1,
                 first,

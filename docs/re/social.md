@@ -663,6 +663,64 @@ It shares the movement, combat, party and support code of the seeded hunters
     characters); bots are not characters there.
   - Startup: `natural::load` also requires migration 058 and fails loudly
     otherwise; the clan book is read once per start.
+- Builds (tier 6, `hunt_builds.rs`; natural bots only, seeded hunters keep their weighted
+  allocation and skill rules): a natural bot spends the points a player has, computed
+  from level, spec, race base stats and its persisted seed (so a bot is rebuilt from its
+  level at every login, no column needed, and never loses a point).
+  - Stats: the creation 10 points, 3 per level through 60 and 5 after
+    (`stat_points::stat_budget`). Warrior and rogue: HP 90 by level 45, HP 95 by 60,
+    every other point STR (warrior) or DEX (rogue) until 255, then HP. Mage: INT and
+    MP to wear the +8 Chitin robe, then the +8 Shell robe, then half HP, half MP.
+    Priest: STR 58 first (the starter mace and shield), then STR and INT for the +8 Chitin armour, then the +8 Shell armour, then all HP.
+    The goals are the item table's own requirements (a test checks them against
+    `Catalog::stat_needs`; item bonuses do not count). Owner decision: the milestones
+    stay at the earliest possible levels. The mage Chitin robe needs 144 points (INT 160,
+    MP 104) and the priest Chitin armour 158 (STR 104, INT 174), but level 45 has 142,
+    so they are worn from level 46 (mage) and 51 (priest). The Shell pieces are
+    master-class items, so they are wearable from level 60 (the stat goals are met
+    earlier: mage 51, priest 57). A bot closes a goal in proportion to its deficits,
+    so the lower armour tiers open on the way.
+  - Skill points: 2 per level from 10 (the player rule), spent main tree first (a tree
+    takes at most its level in points, as the player rule), then the second tree;
+    from 61 the master tree takes points first up to `level - 60`. Master skills that
+    need no scroll item (for example the priest's Helis) join the kit when opened; the
+    scroll-fed ones (the mage's second master skill, Absolute power, and the like) are
+    opened but not cast, since a bot carries no master scrolls. Trees: warrior attack/defence; rogue 70 %
+    assassin or 30 % archery, with explore second; mage 80 % fire / 15 % lightning /
+    5 % glacier, glacier or lightning second (master 2 is open at 62; mages fill all
+    20 master points); priest buff main, heal second, and only Malice (3 points) of
+    the debuff tree at a seed-chosen level in 30-40. Other classes cap the master
+    tree at a seed-chosen 5, 10, 15 or 20. Migration `059-natural-builds` re-rolls the
+    spec of existing natural rogues and mages to these odds (stable from the seed);
+    new bots roll them (`roll_spec`).
+  - Skills: `Config.real` holds, per class, the skill table's plain attacks, single-target
+    priest heals and Malice. A natural bot carries only what its level (base tree) or
+    tree points open, with the table's mana, cast time and recast time and, for
+    melee and arrow skills, the table's damage percent (arrows only with a bow, blade
+    skills only without); it uses its strongest ready skill 70 % of the time.
+  - Priests heal below a per-priest 70-80 % (a little different each decision), with the
+    smallest opened heal that brings the member to about 95 % (else the best one) and
+    buff with the buffs their buff-tree points opened (also the tier 5 favours). Priests of a
+    party with players (`humans_auto`) heal and buff the players the same way: a hurt
+    player below the priest's threshold gets the heal, a player missing the HP, armour
+    or resist buff (once it has run out; the game refuses an active category) gets it, each as a favour task (range and
+    death checks, mana, saved in a transaction, hub copy and refresh). A priest
+    in a party with Malice casts it on its target about 15 % of its swings (real mana
+    and recast); the world applies it as the same armour curse a player's Malice puts on a
+    monster. A lone natural priest never grinds: it waits, and `seat_lone_priests` joins
+    it (never held back by the 5-minute party cooldown) to any natural party without players, with room and
+    no priest in its zone and nation within twice the party level spread (it walks to the
+    leader's area like a member), else forms one with the lone natural bots of its area.
+    With no partner at all it waits where it is, idle, until its session ends and its day's
+    budget drains; it logs out like any bot.
+  - Gear (`NatData::gear`, `better_slot`): only items the real stats, class and level allow
+    (a bot strips what it can no longer wear at login). Warriors choose one-handed
+    or two-handed per seed (a two-hander sends a worn shield to the bag), one-handers
+    carry a shield 25 % of the time; priests always do; others never. Armour: a piece
+    more than 5 % better in defence wins; within 5 % the one with more of the job's
+    bonus (STR warrior, DEX rogue, HP mage and priest) wins. Accessories go by bonus
+    score (warrior STR+HP, rogue DEX+HP, mage MP+HP, priest HP). Shops, loot, stalls and
+    quests all use `better_slot`.
 - Chat interactions of natural bots are not implemented: the bench
   identities (`Squad::nat_bench`) are the hook.
 

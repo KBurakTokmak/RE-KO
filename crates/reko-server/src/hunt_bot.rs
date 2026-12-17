@@ -50,6 +50,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "hunt_builds.rs"]
+mod builds;
 #[path = "hunt_clans.rs"]
 mod clanning;
 #[path = "hunt_economy.rs"]
@@ -503,6 +505,8 @@ pub(crate) struct Config {
     pub(crate) rewards: HashMap<u16, u32>,
     /// What the skill table says about every skill a rule can resolve to.
     info: HashMap<u32, SkillInfo>,
+    /// The skill table's attacks, heals and Malice by class (natural bots).
+    real: HashMap<u16, Vec<builds::Real>>,
     support: support::Book,
     /// Walkability of the hunting zones (empty without client files).
     pub(crate) terrain: Terrain,
@@ -546,6 +550,9 @@ struct SkillInfo {
     /// The table damage of a spell (type 3 attack): a natural bot's cast is
     /// rolled with the player magic formula from this and its charisma.
     magic: Option<crate::monsters::MagicDamage>,
+    /// The table's damage share of a melee or arrow skill (0: not set, the
+    /// seeded hunters use the configured multiplier).
+    percent: u16,
 }
 
 /// Highest level the gear tiers are defined for.
@@ -630,6 +637,7 @@ impl Config {
             thresholds: Vec::new(),
             rewards: HashMap::new(),
             info: HashMap::new(),
+            real: builds::real_skills(spells),
             support: support::Book::load(spells),
             terrain: Terrain::empty(),
             routes_cache: Mutex::new(HashMap::new()),
@@ -940,6 +948,7 @@ impl Config {
                                 arrows: 1,
                                 heal: amount as u32,
                                 magic: None,
+                                percent: 0,
                             },
                         );
                         continue;
@@ -972,6 +981,7 @@ impl Config {
                                 1
                             },
                             heal: 0,
+                            percent: 0,
                             magic: (spell.types[0] == 3)
                                 .then(|| spells.effects.get(&(3, id)))
                                 .flatten()
@@ -1378,6 +1388,13 @@ struct Brain {
     leveled: bool,
     /// Natural bots: Noah, bag, worn items and the day's play budget.
     nat: Option<Box<NatData>>,
+    /// A natural priest's Malice (when opened): the skill and its curse
+    /// (category, share of armour left, seconds).
+    malice: Option<(Skill, (u8, u16, u64))>,
+    /// Skill points spent per tree (natural bots; see `builds`).
+    points: [u8; 9],
+    /// When Malice may be cast again.
+    malice_at: u64,
     /// Natural bots: the zone a `Plan::Transfer` leads to (0: the homeland).
     transfer_to: u8,
     /// Natural bots: the zone to go on to after a stay in Moradon.
@@ -1483,6 +1500,9 @@ impl Brain {
             row_dirty: false,
             leveled: false,
             nat: None,
+            malice: None,
+            points: [0; 9],
+            malice_at: 0,
             transfer_to: 0,
             after: None,
             transfer_cd: 0,
@@ -1586,6 +1606,7 @@ impl Squad {
         let mut acts = Acts {
             out: &mut Vec::new(),
             strikes: &mut Vec::new(),
+            curses: &mut Vec::new(),
             skill_hits: &mut HashSet::new(),
             heals: &mut Vec::new(),
             buffs: &mut Vec::new(),
@@ -2133,12 +2154,25 @@ fn realize(
         class,
         face: ident.face,
         hair: ident.hair,
-        stats: allocate(base, weights, points_for(level)),
+        stats: if ident.nat.is_some() {
+            builds::stats(base, job, level)
+        } else {
+            allocate(base, weights, points_for(level))
+        },
     };
+    // A natural bot spends real points and wears only what its stats allow.
+    let mut natural_data = ident.nat.clone();
+    if let Some(nat) = natural_data.as_mut() {
+        nat.gear = builds::GearPref::for_bot(job, ident.seed).with_base(base);
+        nat.strip_ineligible(catalog, &character, level);
+    }
     let mut session = Session::with_id(character, id);
     session.entered = true;
     session.progress.level = level;
-    let spec = match ident.nat.as_deref() {
+    if ident.nat.is_some() {
+        session.progress.points = builds::skill_points(job, &ident.spec, level, ident.seed);
+    }
+    let spec = match natural_data.as_deref() {
         // A natural bot wears and carries what it owns, nothing invented.
         Some(nat) => {
             session.equipment = nat.equip;
@@ -2185,9 +2219,20 @@ fn realize(
     };
     let role = role_of(job, &fighting);
     let gear = gear_key(config, job, &spec, level);
-    let (mut skills, heals) = carry_skills(config, job, &fighting, level, nation, rng);
+    let (mut skills, mut heals) = carry_skills(config, job, &fighting, level, nation, rng);
+    let mut malice = None;
     if ident.nat.is_some() {
-        natural::direct_damage_only(&mut skills);
+        let kit = builds::kit(
+            config,
+            class,
+            level,
+            &session.progress.points,
+            role == Role::Archer,
+            job,
+        );
+        skills = kit.attacks;
+        heals = kit.heals;
+        malice = kit.malice;
     }
     let [lo, hi] = s.area_minutes;
     let brain = Brain {
@@ -2258,7 +2303,10 @@ fn realize(
         gear,
         row_dirty: true,
         leveled: false,
-        nat: ident.nat.clone(),
+        nat: natural_data,
+        malice,
+        points: session.progress.points,
+        malice_at: 0,
         transfer_to: 0,
         after: None,
         transfer_cd: 0,
@@ -2411,6 +2459,8 @@ struct Acts<'a> {
     counters: &'a mut Counters,
     out: &'a mut Vec<Out>,
     strikes: &'a mut Vec<BotStrike>,
+    /// Malice casts of natural priests: (priest, monster, curse, where it stands).
+    curses: &'a mut Vec<(u16, u16, crate::monsters::Curse, Position)>,
     /// Hunters whose strike this tick belongs to a skill.
     skill_hits: &'a mut HashSet<u16>,
     /// Heals that landed: (hunter healed, health restored).
@@ -3176,7 +3226,7 @@ impl Brain {
         self.face(tx, tz, acts.out);
         if self.cast.is_some() {
             self.advance_cast(target, now, acts);
-        } else if now >= self.next_swing {
+        } else if now >= self.next_swing && !self.cast_malice(target.id, now, distance, acts) {
             self.attack(config, target, now, distance, acts);
         }
     }
@@ -3258,7 +3308,16 @@ impl Brain {
                     self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
                 })
                 .collect();
-            self.rng.pick(&ready).copied()
+            if self.natural() && !ready.is_empty() && self.rng.range(1, 100) <= 70 {
+                // A player reaches for its strongest ready skill.
+                let power = |i: usize| {
+                    let info = &self.skills[i].info;
+                    u32::from(info.percent).max(info.magic.map_or(0, |m| u32::from(m.first)))
+                };
+                ready.iter().copied().max_by_key(|&i| power(i))
+            } else {
+                self.rng.pick(&ready).copied()
+            }
         } else {
             None
         };
@@ -3319,7 +3378,11 @@ impl Brain {
         let skill = self.skills[index];
         self.supplies.mana -= skill.info.mana;
         let [m0, m1] = s.skill_multiplier;
-        let factor = m0 + (m1 - m0) * self.rng.range(0, 1000) as f32 / 1000.0;
+        let mut factor = m0 + (m1 - m0) * self.rng.range(0, 1000) as f32 / 1000.0;
+        if self.natural() && skill.info.percent > 0 {
+            // A natural bot's skill hits for the table's damage share.
+            factor = f32::from(skill.info.percent) / 100.0;
+        }
         let amount = ((base as f32 * factor) as u64).clamp(1, u64::from(u32::MAX)) as u32;
         self.skills[index].ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
         self.next_skill = now + s.skill_cooldown_ms;
@@ -3462,6 +3525,11 @@ impl Brain {
             return;
         }
         if self.plan_step(config, now) {
+            return;
+        }
+        if self.natural() && self.job == 4 && self.party.is_none() {
+            // A natural priest never grinds alone: it waits for a party.
+            self.pause_for(now, 3_000);
             return;
         }
         let area = &config.areas[self.area];
@@ -3833,6 +3901,7 @@ pub(crate) fn step(
             }
         }
         let mut strikes = Vec::new();
+        let mut curses = Vec::new();
         let mut skill_hits = HashSet::new();
         // The first searcher changes every tick, so one hunter cannot always use
         // the whole path budget before the others.
@@ -3858,6 +3927,7 @@ pub(crate) fn step(
             let mut acts = Acts {
                 out: &mut out,
                 strikes: &mut strikes,
+                curses: &mut curses,
                 skill_hits: &mut skill_hits,
                 heals: &mut heals,
                 buffs: &mut buffs,
@@ -3875,6 +3945,10 @@ pub(crate) fn step(
             );
         }
         stepped.strikes = strikes.len();
+        for (bot, mob, curse, at) in curses {
+            // Malice is paid (mana, recast) when cast; the world applies the curse.
+            let _ = world.curse(mob, at, 15.0, curse, &format!("#{bot}"), || Ok(()));
+        }
         if !strikes.is_empty() {
             for outcome in world.bot_strikes(&strikes, now) {
                 let Some(brain) = squad
