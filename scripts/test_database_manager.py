@@ -1174,10 +1174,11 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-7:]],
+        self.assertEqual([r for r, _ in self.shipped[-8:]],
                          ["053-merchant-bot-spots", "054-hunt-bots-lives",
                           "055-hunt-bots-natural", "056-natural-economy", "057-natural-quests",
-                          "058-natural-clans", "059-natural-builds"])
+                          "058-natural-clans", "059-natural-builds",
+                          "060-hunt-bots-quick-revive"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1249,7 +1250,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT spec FROM natural_bots WHERE job=1").fetchone()[0], "")
 
     def test_update_applies_the_hunt_bot_migration_once(self):
-        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-5:]):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-6:]):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:

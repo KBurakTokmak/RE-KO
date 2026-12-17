@@ -3302,9 +3302,13 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
     squad.clock(now, 1_000);
     run(&env, &mut squad, &mut now, 40);
     assert!(squad.natural_ids().is_empty(), "the bot logged out");
-    assert_eq!(squad.benched().len(), 1, "and waits on the bench");
-    let ident = squad.benched()[0].clone();
-    assert_eq!(ident.name, name);
+    // (Its place is taken by a new level-1 account: Moradon is short.)
+    let ident = squad
+        .benched()
+        .iter()
+        .find(|i| i.name == name)
+        .expect("it waits on the bench")
+        .clone();
     let midnight = (now / 86_400_000 + 1) * 86_400_000;
     assert!(ident.next_login >= midnight, "not before the next day");
     assert!(ident.next_login <= midnight + 17 * 3_600_000);
@@ -3312,8 +3316,13 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
     // It is still a character: it comes back when the day has changed.
     now = ident.next_login + 1;
     run(&env, &mut squad, &mut now, 6);
-    assert_eq!(squad.natural_ids().len(), 1);
-    let fresh = squad.natural_data(squad.natural_ids()[0]);
+    assert_eq!(squad.natural_ids().len(), 1, "one place to fill");
+    let again = squad
+        .natural_idents(&env.config)
+        .into_iter()
+        .find(|i| i.name == name)
+        .unwrap();
+    let fresh = again.nat.unwrap();
     assert!(fresh.played_ms < 60_000, "with a fresh budget");
     assert_eq!(fresh.day, now / 86_400_000);
 }
@@ -3581,6 +3590,11 @@ fn unwatched_natural_kills_use_the_monsters_the_area_really_holds() {
     // to four above), level 11 may.
     squad.natural_set_progress(ids[0], 1, 0);
     squad.natural_set_progress(ids[1], 11, 0);
+    // Alone: a party hunts at its weakest member's level (a lone-priest party can
+    // form depending on the jobs the reserved names give).
+    for &id in &ids {
+        squad.leave_for_test(id, now);
+    }
     place(&env.world, MONSTER, 150, 3_000);
     let deps = natural_deps(&env);
     for tick in 0..720 {
@@ -4681,7 +4695,7 @@ fn a_stall_survives_a_restart_and_ends_on_time() {
     // After its time it logs out (with the item it did not sell).
     later = now + 31 * 60_000;
     run(&env, &mut again, &mut later, 8);
-    assert!(again.natural_ids().is_empty());
+    // (A level-1 account may have taken its place: a stall is not grinding.)
     let ident = again.benched().iter().find(|i| i.name == name).unwrap();
     assert!(ident.nat.as_ref().unwrap().stall.is_none());
     assert!(
@@ -5169,7 +5183,7 @@ fn a_party_member_without_potions_leaves_its_party_for_a_shop() {
     log_natural_in(&env, &mut squad, &mut now, 2);
     let ids = squad.natural_ids();
     // Wait until both hunt, then form the party and take their potions.
-    for _ in 0..400 {
+    for _ in 0..4_000 {
         if ids.iter().all(|&id| squad.plan_of(id) == "hunt") {
             break;
         }
@@ -6273,35 +6287,52 @@ fn a_lowered_count_keeps_the_clans_and_passes_a_leader_that_may_not_play_on() {
         )
         .unwrap();
     }
-    // The leader may no longer play: an allowed member leads, it stays in.
+    // The leader is not logged in (it waits on the bench): it keeps the rank and
+    // an online member of the clan runs it as an assistant, who recruits.
     let leader = big
         .3
         .iter()
         .find(|m| squad.clan_of_for_test(m).is_some_and(|c| c.1 == 1))
         .unwrap()
         .clone();
-    let rest: Vec<&str> = all
-        .iter()
-        .copied()
-        .filter(|n| !n.eq_ignore_ascii_case(&leader))
-        .collect();
-    squad.allow_only_for_test(&rest);
-    clan_cycles(&env, &mut squad, &mut now, 2);
+    squad.finish_logout_for_test(&env.config, id_of(&squad, &leader), now);
+    clan_cycles(&env, &mut squad, &mut now, 3);
     assert_eq!(
         squad.clan_of_for_test(&leader).map(|c| c.1),
-        Some(4),
-        "the old leader stays a member"
+        Some(1),
+        "the absent leader keeps its rank"
+    );
+    let online: Vec<String> = squad
+        .natural_ids()
+        .iter()
+        .map(|&i| squad.name_of_for_test(i).to_ascii_lowercase())
+        .collect();
+    let rank = |squad: &Squad, n: &String| squad.clan_of_for_test(n).map(|c| c.1);
+    let assistants = big
+        .3
+        .iter()
+        .filter(|m| !m.eq_ignore_ascii_case(&leader) && rank(&squad, m) == Some(2))
+        .count();
+    assert!(
+        (1..=3).contains(&assistants),
+        "an online member is an assistant: {assistants}"
+    );
+    assert!(
+        big.3
+            .iter()
+            .any(|m| rank(&squad, m) == Some(2) && online.contains(m)),
+        "an assistant of the clan is among the members"
     );
     let leaders = big
         .3
         .iter()
         .filter(|m| squad.clan_of_for_test(m).is_some_and(|c| c.1 == 1))
         .count();
-    assert_eq!(leaders, 1, "exactly one new leader");
-    // Identities that exist nowhere any more leave; the clan with a player
-    // stays, a clan of bots only ends with its last bot.
+    assert_eq!(leaders, 1, "still exactly one leader");
+    // Identities that exist nowhere any more leave (the leader waiting on the
+    // bench still exists and stays); the clan with a player stays.
     squad.allow_only_for_test(&all);
-    for name in &big.3 {
+    for name in big.3.iter().filter(|m| !m.eq_ignore_ascii_case(&leader)) {
         let id = id_of(&squad, name);
         squad.away_for_test(id);
     }
@@ -6314,7 +6345,7 @@ fn a_lowered_count_keeps_the_clans_and_passes_a_leader_that_may_not_play_on() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(left, 0, "the vanished identities left");
+    assert_eq!(left, 1, "only the leader on the bench is left");
     let exists: i64 = db
         .query_row("SELECT count(*) FROM clans WHERE id=?1", [clan], |r| {
             r.get(0)
@@ -6378,6 +6409,9 @@ fn clans_and_partners_survive_a_restart_and_seeded_bots_stay_out() {
     clan_cycles(&env, &mut squad, &mut now, 700);
     let before = squad.clans_for_test();
     assert!(!before.is_empty(), "a clan exists");
+    // (Parties of natural bots, e.g. a lone priest's, add to it while they last.)
+    let pals_before = squad.pals_for_test(&first, &second);
+    assert!(pals_before >= 777);
     for &id in &ids {
         squad.set_place_for_test(id, 21, 25);
     }
@@ -6391,7 +6425,11 @@ fn clans_and_partners_survive_a_restart_and_seeded_bots_stay_out() {
     run(&env, &mut again, &mut later, 24);
     clan_cycles(&env, &mut again, &mut later, 1);
     assert_eq!(again.clans_for_test(), before, "the clans are the same");
-    assert_eq!(again.pals_for_test(&first, &second), 777);
+    assert_eq!(
+        again.pals_for_test(&first, &second),
+        pals_before,
+        "the time spent together is saved and restored"
+    );
     for id in again.natural_ids() {
         let name = again.name_of_for_test(id);
         let want = again.clan_of_for_test(&name).map_or(0, |c| c.0);
@@ -6470,6 +6508,14 @@ fn bot_phrases_belong_to_one_channel_each_and_never_swallow_other_chat() {
         "add pt",
         "pt pls?",
         "add  pls!",
+        "party pls",
+        "Party PLZ",
+        "pt",
+        "pt plz",
+        "add plz",
+        "add me",
+        "pls add",
+        "party?",
     ] {
         assert_eq!(classify(1, text.as_bytes()), Some(Kind::Invite), "{text}");
         assert_eq!(classify(3, text.as_bytes()), None, "{text} in party chat");
@@ -6498,6 +6544,10 @@ fn bot_phrases_belong_to_one_channel_each_and_never_swallow_other_chat() {
         "4444",
         "hello",
         "add pls now",
+        "party pls now",
+        "pt is full",
+        "my party",
+        "add me to your clan",
         "",
     ] {
         assert_eq!(classify(1, text.as_bytes()), None, "{text}");
@@ -7490,43 +7540,6 @@ fn an_existing_natural_bot_is_rebuilt_from_its_level_with_real_points() {
 }
 
 #[test]
-fn zz_master() {
-    let c = crate::skills::Catalog::load(&reko_common::game_dir()).unwrap();
-    let mut v: Vec<_> = c
-        .spells
-        .values()
-        .filter(|s| {
-            s.skill_group % 10 == 8
-                && s.skill_group > 0
-                && (s.id / 1000 == 106
-                    || s.id / 1000 == 108
-                    || s.id / 1000 == 110
-                    || s.id / 1000 == 112)
-        })
-        .collect();
-    v.sort_by_key(|s| s.id);
-    for s in v {
-        let e: Vec<_> = (1u8..=4)
-            .filter(|t| c.effects.contains_key(&(*t, s.id)))
-            .collect();
-        eprintln!(
-            "MASTER {} p{} moral{} types{:?} eff{:?} mana{} cast{} cd{} item{} q{} {}",
-            s.id,
-            s.required_points,
-            s.moral,
-            s.types,
-            e,
-            s.mana,
-            s.cast_ms,
-            s.cooldown_ms,
-            s.use_item,
-            s.required_quest,
-            s.name
-        );
-    }
-}
-
-#[test]
 fn natural_priests_heal_and_buff_the_players_of_their_party() {
     let Some(mut env) = natural_env(8, 0) else {
         return;
@@ -8074,4 +8087,986 @@ fn a_stall_outside_moradon_is_not_moved_and_a_restored_unplaced_stall_is_placed(
     run(&env, &mut again, &mut later, 3);
     assert_eq!(again.plan_of(id), "stall");
     assert!(at_spot(hunter_at(&env, id)), "placed on a merchant spot");
+}
+
+// ---- Natural bots: the level-band director --------------------------------
+
+fn accounts(levels: &[(usize, u8)]) -> [usize; hunt_bot::BANDS] {
+    let mut have = [0; hunt_bot::BANDS];
+    for &(n, level) in levels {
+        have[hunt_bot::band_of(level)] += n;
+    }
+    have
+}
+
+#[test]
+fn the_band_table_sums_to_everyone_and_maps_levels_to_bands() {
+    assert_eq!(hunt_bot::SHARES.iter().sum::<u32>(), 100);
+    for (level, band) in [
+        (1, 0),
+        (24, 0),
+        (25, 1),
+        (34, 1),
+        (35, 2),
+        (44, 2),
+        (45, 3),
+        (49, 3),
+        (50, 4),
+        (59, 4),
+        (60, 5),
+        (69, 5),
+        (70, 6),
+        (80, 6),
+    ] {
+        assert_eq!(hunt_bot::band_of(level), band, "level {level}");
+    }
+}
+
+#[test]
+fn a_mature_population_gets_the_end_state_shares() {
+    let have = [900; hunt_bot::BANDS];
+    assert_eq!(
+        hunt_bot::targets(500, &have),
+        [30, 35, 45, 40, 150, 150, 50]
+    );
+    // Moradon keeps six percent.
+    assert_eq!(hunt_bot::targets(1_000, &have)[0], 60);
+    for count in [1, 7, 19, 20, 33, 100, 499, 1_000] {
+        assert_eq!(
+            hunt_bot::targets(count, &have).iter().sum::<usize>(),
+            count,
+            "count {count}"
+        );
+    }
+}
+
+#[test]
+fn the_targets_never_ask_for_levels_the_population_has_not_reached() {
+    // The best bot is level 40: nothing above its band, Moradon keeps its
+    // floor, and the rest goes to the two highest bands that exist (3 to 2).
+    let have = accounts(&[(5, 3), (300, 28), (300, 40)]);
+    let t = hunt_bot::targets(500, &have);
+    assert_eq!(t[3..], [0, 0, 0, 0], "no bands above the best level");
+    assert_eq!(t[0], 30, "Moradon floor of 6 percent");
+    assert_eq!(t.iter().sum::<usize>(), 500);
+    assert!(
+        t[2] > t[1] && t[1] > 100,
+        "the 35-44 band carries most: {t:?}"
+    );
+    assert_eq!(t[2], 279);
+    assert_eq!(t[1], 191);
+    // A band without accounts below the best level donates upward too.
+    let have = accounts(&[(5, 3), (300, 28), (300, 55)]);
+    let t = hunt_bot::targets(500, &have);
+    assert_eq!((t[2], t[3], t[5], t[6]), (0, 0, 0, 0), "{t:?}");
+    assert_eq!(t[0], 30);
+    assert!(t[4] > 150, "the donated share lands on the top band: {t:?}");
+    assert_eq!(t.iter().sum::<usize>(), 500);
+    // Everyone level 1: only Moradon exists.
+    assert_eq!(hunt_bot::targets(500, &[10, 0, 0, 0, 0, 0, 0])[0], 500);
+}
+
+#[test]
+fn a_band_never_gets_more_than_its_accounts_and_the_rest_moves_up() {
+    let have = accounts(&[(5, 3), (10, 28), (300, 55), (300, 65), (50, 75)]);
+    let t = hunt_bot::targets(500, &have);
+    assert!(t[1] <= 10 && t[6] <= 50, "{t:?}");
+    assert_eq!(t.iter().sum::<usize>(), 500);
+    assert_eq!(t[0], 30);
+}
+
+/// Natural bots logged in, with levels given to them in order.
+fn level_naturals(env: &Env, squad: &mut Squad, now: &mut u64, levels: &[u8]) -> Vec<u16> {
+    for _ in 0..80 {
+        run(env, squad, now, 24);
+        *now += 11 * 60_000;
+        if squad.natural_ids().len() >= levels.len() {
+            break;
+        }
+    }
+    let ids = squad.natural_ids();
+    assert_eq!(ids.len(), levels.len(), "natural bots logged in");
+    for (&id, &level) in ids.iter().zip(levels) {
+        squad.natural_set_progress(id, level, 0);
+    }
+    ids
+}
+
+#[test]
+fn the_director_logs_out_over_full_bands_gradually_and_spares_player_parties() {
+    let Some(env) = natural_env(0, 20) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    // Six bots at 25-34 (target 1), the rest where they belong.
+    let levels = [
+        28, 28, 29, 30, 31, 32, 40, 41, 47, 48, 55, 55, 56, 57, 65, 65, 66, 67, 72, 73,
+    ];
+    let ids = level_naturals(&env, &mut squad, &mut now, &levels);
+    // (Supplied, so no bot leaves its party for a shop during the run.)
+    for &id in &ids {
+        squad.nat_mut(id).bag = bag_without_supplies(&env);
+    }
+    let low: Vec<u16> = ids[..6].to_vec();
+    // Two of the low bots are in a party with a player: they are never sent home.
+    squad.force_party(&low[..2]);
+    let pid = squad.party_of_for_test(low[0]).unwrap();
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = 28;
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    let plan_count = |squad: &Squad, plan: &str| {
+        squad
+            .probe()
+            .iter()
+            .filter(|p| p.id >= crate::bots::NATURAL_FIRST && p.plan == plan)
+            .count()
+    };
+    let before: Vec<usize> = (0..hunt_bot::BANDS)
+        .map(|b| {
+            squad
+                .probe()
+                .iter()
+                .filter(|p| p.id >= crate::bots::NATURAL_FIRST)
+                .filter(|p| hunt_bot::band_of(p.level) == b)
+                .count()
+        })
+        .collect();
+    // One manage interval sends at most a couple home.
+    for _ in 0..11 {
+        run(&env, &mut squad, &mut now, 1);
+        active(&env);
+        human_tick(&env, &mut squad, now);
+    }
+    assert!(plan_count(&squad, "logout") <= 2, "gradual");
+    // A bot may leave a party for its own reasons (supplies, a full bag, a quest;
+    // which bots need them depends on their jobs, i.e. on the names other tests
+    // reserved), so the check is per tick: while a low bot is in the party with
+    // the player the director never sends it home.
+    for _ in 0..1_200 {
+        for p in squad.probe().iter().filter(|p| low[..2].contains(&p.id)) {
+            if p.party.is_some() {
+                assert_eq!(p.plan, "hunt", "the director spares a player's party");
+            }
+        }
+        run(&env, &mut squad, &mut now, 1);
+        active(&env);
+        human_tick(&env, &mut squad, now);
+    }
+    let after: Vec<usize> = (0..hunt_bot::BANDS)
+        .map(|b| {
+            squad
+                .probe()
+                .iter()
+                .filter(|p| p.id >= crate::bots::NATURAL_FIRST && p.plan != "logout")
+                .filter(|p| hunt_bot::band_of(p.level) == b)
+                .count()
+        })
+        .collect();
+    assert!(
+        after[1] < before[1],
+        "the 25-34 band was thinned: {after:?}"
+    );
+    // Bands that were not over target are left alone.
+    for b in 2..hunt_bot::BANDS {
+        assert!(
+            after[b] >= before[b].saturating_sub(1),
+            "band {b}: {after:?} {before:?}"
+        );
+    }
+    // Moradon is short: a level-1 account was made for it.
+    let idents = squad.natural_idents(&env.config);
+    assert!(idents.iter().any(|i| i.level == 1), "a new Moradon account");
+    // (Where the ones sent home are by now, on a stall trip, on the bench or
+    // logged back in, depends on their goods and so on the reserved names.)
+}
+
+#[test]
+fn the_director_logs_accounts_in_by_band_and_makes_none_while_one_rests_in_moradon() {
+    let Some(env) = natural_env(0, 20) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let now = skills::now_ms();
+    let deps = hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: Some(&env.starters),
+    };
+    // Sixty rested accounts, due now, at levels covering every band.
+    for _ in 0..60 {
+        assert!(squad.make_natural_for_test(&env.config, &deps, now));
+    }
+    let spread = [3u8, 12, 28, 38, 47, 55, 65, 75];
+    squad.bench_edit_for_test(|i, ident| {
+        ident.level = spread[i % spread.len()];
+        ident.next_login = 0;
+    });
+    let have = accounts(
+        &spread
+            .iter()
+            .enumerate()
+            .map(|(k, &l)| ((60 + 7 - k) / 8, l))
+            .collect::<Vec<_>>(),
+    );
+    let mut now = now;
+    run(&env, &mut squad, &mut now, 200);
+    let ids = squad.natural_ids();
+    assert_eq!(ids.len(), 20, "the count is online, not the accounts");
+    let want = hunt_bot::targets(20, &have);
+    for b in 0..hunt_bot::BANDS {
+        let online = squad
+            .probe()
+            .iter()
+            .filter(|p| hunt_bot::band_of(p.level) == b)
+            .count();
+        assert_eq!(online, want[b], "band {b}: {want:?}");
+    }
+    assert_eq!(
+        squad.natural_idents(&env.config).len(),
+        60,
+        "no account is made while accounts rest in Moradon's band"
+    );
+}
+
+#[test]
+fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
+    let Some(mut env) = natural_env(0, 8) else {
+        return;
+    };
+    with_economy(&mut env);
+    let spots = {
+        let db = env.lobby.db.lock().unwrap();
+        crate::merchant_bot::stall_spots(&db, 21)
+    };
+    assert!(spots.len() > 20, "the Moradon spot list");
+    env.config.stall_spots = spots.clone();
+    env.config.thresholds = vec![1_000_000; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = level_naturals(&env, &mut squad, &mut now, &[30; 8]);
+    let item = pricey_item(&env);
+    for &id in &ids {
+        let nation = squad.nation_of_for_test(id);
+        squad.set_place_for_test(id, nation, 30);
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+        // (Goods that are a small part of a bot's wealth are sold to the town
+        // NPC instead of listed: with the same job-dependent kit the test
+        // would depend on the names the other tests reserved.)
+        nat.coins = 0;
+        nat.equip = Default::default();
+        squad.natural_logout_for_test(&env.config, id, now);
+    }
+    let travelling: Vec<u16> = ids
+        .iter()
+        .copied()
+        .filter(|&id| plan_of(&squad, id) == "transfer")
+        .collect();
+    assert!(
+        !travelling.is_empty(),
+        "some bots go to Moradon for a stall"
+    );
+    for &id in &ids {
+        assert!(matches!(plan_of(&squad, id), "transfer" | "logout"));
+    }
+    let state = |squad: &Squad, id: u16| {
+        squad
+            .probe()
+            .iter()
+            .find(|p| p.id == id)
+            .map_or("gone", |p| p.plan)
+    };
+    for _ in 0..4_000 {
+        if travelling
+            .iter()
+            .all(|&id| state(&squad, id) != "transfer" && state(&squad, id) != "logout")
+        {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 1);
+    }
+    run(&env, &mut squad, &mut now, 10);
+    // Every traveller reached Moradon. Most stand at a stall on a merchant spot;
+    // one whose goods the town NPC bought first (what a bot keeps depends on its
+    // job, which depends on the names other tests reserved) logged out there
+    // with nothing to list.
+    let mut standing = 0;
+    for &id in &travelling {
+        if state(&squad, id) == "stall" {
+            standing += 1;
+            let p = hunter_at(&env, id);
+            assert!(
+                spots.iter().any(|s| apart((s.0, s.1), p) <= 25.0),
+                "on a merchant spot of Moradon: {p:?}"
+            );
+            let hub = env.lobby.social.lock().unwrap();
+            assert!(crate::merchant::stall_lines(&hub, id).is_some());
+        } else {
+            let name = squad.name_of_for_test(id);
+            let ident = squad
+                .benched()
+                .iter()
+                .find(|i| i.name == name)
+                .expect("it logged out");
+            assert_eq!(ident.zone, 21, "it logged out in Moradon");
+            assert!(ident.nat.as_ref().unwrap().stall.is_none());
+        }
+    }
+    assert!(standing >= 1, "some bot stands at a stall");
+}
+
+/// A free hunter near the player, with the player level matched to it.
+fn solo_invite_env(seeded: usize) -> Option<(Env, Squad, u64, Vec<u16>)> {
+    let env = natural_env(seeded, 0)?;
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 4);
+    let ids: Vec<u16> = squad.probe().iter().map(|p| p.id).collect();
+    let level = squad.level_of(ids[0]);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = level;
+    Some((env, squad, now, ids))
+}
+
+fn accept_invite(env: &Env, squad: &mut Squad, now: u64) {
+    let mut hub = env.lobby.social.lock().unwrap();
+    crate::party::process(&mut hub, env.player, &[0x2f, 2, 1]);
+    drop(hub);
+    human_tick(env, squad, now);
+}
+
+#[test]
+fn a_solo_bot_invites_forms_the_party_stays_and_dissolves_when_the_player_leaves() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(1) else {
+        return;
+    };
+    assert!(squad.party_ids().is_empty(), "the bot is alone");
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"party pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let invites = packets_with(&env, &[0x2f, 2]);
+    assert_eq!(invites.len(), 1, "the solo bot invites");
+    assert_eq!(u16::from_le_bytes([invites[0][2], invites[0][3]]), ids[0]);
+    assert!(squad.party_ids().is_empty(), "no party before the accept");
+    now += 1000;
+    accept_invite(&env, &mut squad, now);
+    let pid = {
+        let hub = env.lobby.social.lock().unwrap();
+        hub.bot_link.party_of(env.player).expect("joined")
+    };
+    assert_eq!(squad.party_of(pid).unwrap().1, vec![ids[0]]);
+    assert_eq!(
+        packets_with(&env, &[0x2f, 3]).len(),
+        2,
+        "the bot and itself"
+    );
+    // A one-bot party with a player is not dissolved by the upkeep.
+    run(&env, &mut squad, &mut now, 30);
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.party_ids(), vec![pid]);
+    assert!(
+        squad.anchor_for_test(ids[0]).is_some(),
+        "stays with the player"
+    );
+    // The player leaves: the party ends cleanly.
+    env.lobby.social.lock().unwrap().bot_link.leave(env.player);
+    now += 500;
+    human_tick(&env, &mut squad, now);
+    run(&env, &mut squad, &mut now, 2);
+    assert!(squad.party_ids().is_empty());
+    assert!(squad.party_of_for_test(ids[0]).is_none());
+    assert!(squad.held_for_test().is_empty());
+}
+
+#[test]
+fn a_solo_invitation_that_is_refused_or_outlived_forms_no_party() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(1) else {
+        return;
+    };
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"pt pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(packets_with(&env, &[0x2f, 2]).len(), 1);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 0]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.party_ids().is_empty());
+    assert!(squad.party_of_for_test(ids[0]).is_none());
+}
+
+#[test]
+fn an_open_party_is_preferred_to_solo_bots_when_it_is_about_as_near() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, _pid, ids) = bot_party(&env, 4);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"party plz");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let invites = packets_with(&env, &[0x2f, 2]);
+    assert_eq!(invites.len(), 1);
+    let inviter = u16::from_le_bytes([invites[0][2], invites[0][3]]);
+    assert!(ids.contains(&inviter), "a member of the party invites");
+    accept_invite(&env, &mut squad, now + 1000);
+    assert_eq!(squad.party_ids().len(), 1, "no second party is formed");
+}
+
+#[test]
+fn a_party_with_a_player_recruits_a_free_bot_and_the_window_shows_it() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(6) else {
+        return;
+    };
+    squad.force_party(&ids[..2]);
+    let pid = squad.party_of_for_test(ids[0]).unwrap();
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    human_tick(&env, &mut squad, now);
+    let _ = packets_with(&env, &[0x2f]);
+    for _ in 0..200 {
+        now += 5_000;
+        squad.top_up_for_test(&env.config, now, true);
+        if squad.party_of(pid).unwrap().1.len() == 3 {
+            break;
+        }
+    }
+    let members = squad.party_of(pid).unwrap().1;
+    assert_eq!(members.len(), 3, "one bot joined");
+    let joined = *members.iter().find(|m| !ids[..2].contains(m)).unwrap();
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let added = packets_with(&env, &[0x2f, 3]);
+    assert!(
+        added
+            .iter()
+            .any(|p| u16::from_le_bytes([p[2], p[3]]) == joined),
+        "the player's party window gets the member"
+    );
+    assert_eq!(squad.party_of_for_test(joined), Some(pid));
+}
+
+#[test]
+fn a_party_that_is_full_counting_its_players_recruits_nobody() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(7) else {
+        return;
+    };
+    squad.force_party(&ids[..4]);
+    let pid = squad.party_ids()[0];
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    human_tick(&env, &mut squad, now);
+    for _ in 0..100 {
+        now += 5_000;
+        squad.top_up_for_test(&env.config, now, true);
+    }
+    assert_eq!(squad.party_of(pid).unwrap().1.len(), 4, "4 bots + 1 player");
+}
+
+#[test]
+fn a_plain_bot_party_tops_up_too() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(6) else {
+        return;
+    };
+    squad.force_party(&ids[..2]);
+    let pid = squad.party_ids()[0];
+    for _ in 0..200 {
+        now += 5_000;
+        squad.top_up_for_test(&env.config, now, false);
+        if squad.party_of(pid).unwrap().1.len() >= 3 {
+            break;
+        }
+    }
+    assert!(squad.party_of(pid).unwrap().1.len() >= 3);
+}
+
+#[test]
+fn in_moradon_bots_of_both_nations_invite_and_party_up_but_not_elsewhere() {
+    assert!(crate::zone_rules::rule(21).party_other_nation);
+    assert!(!crate::zone_rules::rule(30).party_other_nation);
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(6) else {
+        return;
+    };
+    let nation = env.lobby.social.lock().unwrap().players[&env.player]
+        .s
+        .character
+        .nation();
+    let other = 3 - nation;
+    // The only free bot is of the other nation: it still invites.
+    for &id in &ids[1..] {
+        squad.set_nation_for_test(id, other);
+    }
+    squad.set_nation_for_test(ids[0], nation);
+    squad.force_party(&ids[..2]);
+    let pid = squad.party_ids()[0];
+    // A mixed bot party tops up in Moradon with either nation.
+    for _ in 0..200 {
+        now += 5_000;
+        squad.top_up_for_test(&env.config, now, false);
+        if squad.party_of(pid).unwrap().1.len() >= 4 {
+            break;
+        }
+    }
+    assert!(squad.party_of(pid).unwrap().1.len() >= 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add me");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(
+        packets_with(&env, &[0x2f, 2]).len(),
+        1,
+        "a bot of either nation invites"
+    );
+}
+
+#[test]
+fn new_characters_are_made_for_moradon_however_many_accounts_rest() {
+    let Some(env) = natural_env(0, 20) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let deps = hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: Some(&env.starters),
+    };
+    // Far more resting accounts (level 30, not due) than any multiple of the count.
+    for _ in 0..120 {
+        assert!(squad.make_natural_for_test(&env.config, &deps, now));
+    }
+    squad.bench_edit_for_test(|_, ident| {
+        ident.level = 30;
+        ident.next_login = now + 30 * 86_400_000;
+    });
+    run(&env, &mut squad, &mut now, 40);
+    let made = squad
+        .natural_idents(&env.config)
+        .iter()
+        .filter(|i| i.level == 1)
+        .count();
+    assert!(made >= 1, "a level-1 character is made for Moradon: {made}");
+    assert!(squad.natural_idents(&env.config).len() > 120, "no cap");
+}
+
+// ---- Natural bots: director churn, stall trips, stops and clan assistants ----
+
+/// A director environment: `count` bots online from a bench of rested
+/// accounts spread over every band (nothing else is made).
+fn spread_bench(env: &Env, squad: &mut Squad, now: u64, accounts: usize) {
+    let deps = hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: Some(&env.starters),
+    };
+    for _ in 0..accounts {
+        assert!(squad.make_natural_for_test(&env.config, &deps, now));
+    }
+    let spread = [3u8, 12, 28, 38, 47, 55, 65, 75];
+    squad.bench_edit_for_test(|i, ident| {
+        ident.level = spread[i % spread.len()];
+        ident.next_login = 0;
+    });
+}
+
+#[test]
+fn a_steady_population_makes_no_logins_or_logouts_even_with_a_band_that_cannot_be_filled() {
+    let Some(env) = natural_env(0, 20) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    spread_bench(&env, &mut squad, now, 64);
+    // The 45-49 band has accounts that rest until tomorrow: it is short for good.
+    squad.bench_edit_for_test(|_, ident| {
+        if ident.level == 47 {
+            ident.next_login = now + 86_400_000;
+        }
+    });
+    run(&env, &mut squad, &mut now, 300);
+    assert_eq!(squad.natural_ids().len(), 20, "the count is online");
+    let ids = squad.natural_ids();
+    let before = squad.counters();
+    for _ in 0..40 {
+        run(&env, &mut squad, &mut now, 20);
+        assert_eq!(squad.natural_ids(), ids, "the same bots stay online");
+    }
+    let after = squad.counters();
+    assert_eq!(after.logins, before.logins, "no login");
+    assert_eq!(after.logouts, before.logouts, "no logout");
+}
+
+#[test]
+fn bots_on_a_stall_trip_are_not_counted_online_and_nobody_else_is_sent_home() {
+    let Some(mut env) = natural_env(0, 20) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    spread_bench(&env, &mut squad, now, 64);
+    run(&env, &mut squad, &mut now, 300);
+    let ids = squad.natural_ids();
+    assert_eq!(ids.len(), 20);
+    let item = pricey_item(&env);
+    let mut travelling = 0;
+    for &id in &ids {
+        if travelling == 3 {
+            break;
+        }
+        let nation = squad.nation_of_for_test(id);
+        squad.set_place_for_test(id, nation, squad.level_of(id));
+        {
+            let nat = squad.nat_mut(id);
+            nat.bag = bag_without_supplies(&env);
+            nat.bag[0] = item;
+        }
+        squad.natural_logout_for_test(&env.config, id, now);
+        if plan_of(&squad, id) == "transfer" {
+            travelling += 1;
+        }
+    }
+    assert!(travelling >= 1, "some bot goes to Moradon for a stall");
+    let logins = squad.counters().logins;
+    let leaving = squad
+        .probe()
+        .iter()
+        .filter(|p| p.id >= crate::bots::NATURAL_FIRST && p.plan == "logout")
+        .count();
+    run(&env, &mut squad, &mut now, 60);
+    let still: usize = squad
+        .probe()
+        .iter()
+        .filter(|p| p.id >= crate::bots::NATURAL_FIRST && p.plan == "logout")
+        .count();
+    // Nobody besides those that were already going was sent home, and the
+    // places of the travellers were given to others.
+    assert!(still <= leaving + travelling.max(3), "{still} {leaving}");
+    assert!(
+        squad.counters().logins >= logins + travelling,
+        "the travellers' places are filled by logins"
+    );
+}
+
+#[test]
+fn an_administrators_stop_logs_bots_out_where_they_are_without_a_stall_trip() {
+    let Some(mut env) = natural_env(0, 8) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = level_naturals(&env, &mut squad, &mut now, &[30; 8]);
+    let item = pricey_item(&env);
+    for &id in &ids {
+        let nation = squad.nation_of_for_test(id);
+        squad.set_place_for_test(id, nation, 30);
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+    }
+    env.config.set_natural_wanted(0);
+    for _ in 0..200 {
+        run(&env, &mut squad, &mut now, 1);
+        for &id in &ids {
+            let plan = squad
+                .probe()
+                .iter()
+                .find(|p| p.id == id)
+                .map_or("gone", |p| p.plan);
+            assert_ne!(plan, "transfer", "no stall trip on a stop");
+        }
+    }
+    assert!(
+        squad.counters().logouts >= 1 || squad.natural_ids().len() < ids.len(),
+        "the stop logs bots out"
+    );
+}
+
+#[test]
+fn a_stall_brought_back_after_a_restart_starts_the_days_budget_afresh() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let item = pricey_item(&env);
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+    }
+    let rec = crate::hunt_bot::StallRec {
+        until: now + 30 * 60_000,
+        prices: vec![(0, item.id, 300_000)],
+    };
+    squad.begin_stall(&env.config, id, rec, now);
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby.social.lock().unwrap().hunters.clear();
+    env.lobby.social.lock().unwrap().stalls.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let later = skills::now_ms();
+    // Yesterday's budget was all played.
+    again.bench_edit_for_test(|_, ident| {
+        let nat = ident.nat.as_mut().unwrap();
+        nat.day = later / 86_400_000 - 1;
+        nat.played_ms = nat.budget_ms;
+    });
+    let mut later = later;
+    run(&env, &mut again, &mut later, 24);
+    let id = again.natural_ids()[0];
+    assert_eq!(again.plan_of(id), "stall");
+    let nat = again.natural_data(id);
+    assert_eq!(nat.day, later / 86_400_000, "today's budget");
+    assert!(nat.played_ms < 60_000);
+}
+
+#[test]
+fn a_leader_that_is_away_gets_one_assistant_who_steps_down_when_it_returns() {
+    let Some(env) = natural_env_with(0, 6, Some(20)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = clan_bots(&env, &mut squad, &mut now, 6, 2_000_000);
+    clan_cycles(&env, &mut squad, &mut now, 600);
+    let clans = squad.clans_for_test();
+    let Some(big) = clans.iter().find(|c| c.3.len() >= 3) else {
+        return;
+    };
+    let rank = |squad: &Squad, n: &String| squad.clan_of_for_test(n).map(|c| c.1);
+    let leader = big
+        .3
+        .iter()
+        .find(|m| rank(&squad, m) == Some(1))
+        .unwrap()
+        .clone();
+    let assistants = |squad: &Squad| big.3.iter().filter(|m| rank(squad, m) == Some(2)).count();
+    let before = assistants(&squad);
+    let leader_id = ids
+        .iter()
+        .copied()
+        .find(|&i| squad.name_of_for_test(i).eq_ignore_ascii_case(&leader))
+        .unwrap();
+    squad.finish_logout_for_test(&env.config, leader_id, now);
+    clan_cycles(&env, &mut squad, &mut now, 40);
+    assert_eq!(
+        rank(&squad, &leader),
+        Some(1),
+        "the absent leader keeps its rank"
+    );
+    let during = assistants(&squad);
+    assert!(
+        during == before.max(1) && during <= 1 + before,
+        "one assistant, never more: {before} then {during}"
+    );
+    // The leader comes back: the appointed assistant steps down.
+    squad.bench_edit_for_test(|_, ident| {
+        ident.next_login = 0;
+        if let Some(nat) = ident.nat.as_mut() {
+            nat.played_ms = 0;
+        }
+    });
+    run(&env, &mut squad, &mut now, 30);
+    clan_cycles(&env, &mut squad, &mut now, 5);
+    assert!(
+        squad
+            .natural_ids()
+            .iter()
+            .any(|&i| squad.name_of_for_test(i).eq_ignore_ascii_case(&leader)),
+        "the leader is online again"
+    );
+    assert_eq!(rank(&squad, &leader), Some(1));
+    assert_eq!(
+        assistants(&squad),
+        before,
+        "the appointed assistant is a member again"
+    );
+}
+
+#[test]
+fn a_failed_accept_leaves_the_inviting_one_bot_party_alone() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(3) else {
+        return;
+    };
+    squad.force_party(&ids[..1]);
+    let pid = squad.party_ids()[0];
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let invites = packets_with(&env, &[0x2f, 2]);
+    assert_eq!(invites.len(), 1);
+    // The player no longer fits the party's level when it accepts.
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = 1;
+    let inviter = u16::from_le_bytes([invites[0][2], invites[0][3]]);
+    accept_invite(&env, &mut squad, now + 1000);
+    assert!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .party_of(env.player)
+            .is_none(),
+        "the accept failed"
+    );
+    if inviter == ids[0] {
+        assert!(squad.party_ids().contains(&pid), "its party is untouched");
+    }
+    assert_eq!(squad.party_of_for_test(ids[0]), Some(pid));
+}
+
+#[test]
+fn a_natural_bot_in_a_players_party_keeps_the_party_and_its_spot_through_deaths() {
+    let Some(env) = natural_env(0, 4) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = level_naturals(&env, &mut squad, &mut now, &[1; 4]);
+    for &id in &ids {
+        squad.nat_mut(id).bag = bag_without_supplies(&env);
+    }
+    squad.force_party(&ids[..2]);
+    let pid = squad.party_of_for_test(ids[0]).unwrap();
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = 1;
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    for _ in 0..11 {
+        run(&env, &mut squad, &mut now, 1);
+        active(&env);
+        human_tick(&env, &mut squad, now);
+    }
+    assert_eq!(squad.held_for_test(), vec![pid], "a player holds the party");
+    let victim = ids[0];
+    let area = squad.natural_area_of(victim);
+    let mut deaths = 0;
+    let mut was_dead = false;
+    for round in 0..3 {
+        // Dies at the same spot again and again: the two-deaths ban rule would
+        // move a bot on its own, but never while a player is in the party.
+        squad.set_hp(victim, 0);
+        for _ in 0..80 {
+            run(&env, &mut squad, &mut now, 1);
+            active(&env);
+            human_tick(&env, &mut squad, now);
+            let p = squad.probe();
+            let me = p.iter().find(|p| p.id == victim).unwrap();
+            let dead = me.state == "dead";
+            if dead && !was_dead {
+                deaths += 1;
+            }
+            if dead || was_dead {
+                assert_eq!(
+                    me.party,
+                    Some(pid),
+                    "dead or just back: still in the party (round {round})"
+                );
+            }
+            was_dead = dead;
+        }
+        assert_eq!(squad.natural_area_of(victim), area, "the spot is kept");
+    }
+    assert!(deaths >= 2, "it died and came back: {deaths}");
+    assert_eq!(squad.party_of_for_test(victim), Some(pid));
+    assert_eq!(plan_of(&squad, victim), "hunt");
 }

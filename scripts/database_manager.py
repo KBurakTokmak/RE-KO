@@ -1120,6 +1120,20 @@ def hunt_bots_natural_builds(db, template):
     db.execute(f"UPDATE natural_bots SET spec=CASE WHEN {roll} < 80 THEN 'fire' WHEN {roll} < 95 THEN 'lightning' ELSE 'ice' END WHERE job=3")
 
 
+
+# Owner request: dead hunting and natural bots get up at once (1 to 2 s) instead of lying 12 to
+# 25 s. Only a settings row that still holds the shipped [12, 25] changes, so edits stay.
+def hunt_bots_quick_revive(db, template):
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                     (HUNT_BOT_BASES["settings"],)).fetchone()
+    if not row:
+        return
+    settings = json.loads(row[0])
+    if settings.get("kind") == "settings" and settings.get("corpse_seconds") == [12, 25]:
+        settings["corpse_seconds"] = [1, 2]
+        db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                   (json.dumps(settings, sort_keys=True), HUNT_BOT_BASES["settings"]))
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1167,7 +1181,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('056-natural-economy', hunt_bots_natural_economy),
               ('057-natural-quests', hunt_bots_natural_quests),
               ('058-natural-clans', hunt_bots_natural_clans),
-              ('059-natural-builds', hunt_bots_natural_builds))
+              ('059-natural-builds', hunt_bots_natural_builds),
+              ('060-hunt-bots-quick-revive', hunt_bots_quick_revive))
 
 
 def migrate_content(db, template=None):

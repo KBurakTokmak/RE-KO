@@ -371,9 +371,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   the world template. Natural bots are not rows of the player tables (those are
   keyed by account and slot across about thirty tables, ranking and online
   counts); their names are reserved like the other bots' (`bots::reserve`).
-  Lowering the count never deletes a character: the newest ones stop logging in,
-  and any of them online over the count walks to town and logs out (the oldest
-  are kept). Rows are written at once when a bot logs out or levels up and every
+  The count is the number of natural bots that should be online and grinding, not
+  the number of characters: rested accounts stay in the table (the login director
+  below). Lowering it never deletes a character. Rows are written at once when a bot logs out or levels up and every
   15 s otherwise (the stopper ends the process without a flush, so at most about
   15 s of progress is lost). `op bots natural` answers with an error, and saves
   nothing, when the starter item catalog is missing. The admin tool does not list
@@ -387,8 +387,77 @@ It shares the movement, combat, party and support code of the seeded hunters
   if it fails), and the names are released. The stored count is kept, so new
   level-1 characters are made up to it. Seeded hunters, merchants, player clans
   and player data are untouched.
-- Stalls: a natural bot stands as a merchant only when it leaves through Moradon
-  (elsewhere it logs out keeping its goods). When it begins to stand it moves to
+- Level bands and the login director (`hunt_balance.rs`): the count is the number
+  of bots online, the accounts (table rows) may outnumber it, and every manage
+  tick (5 s) a director keeps the online levels in a stable shape so every level
+  range has life. Ids belong to a login slot, not to an account, so only the
+  online count is limited to the 1,000 ids. There is no cap on the table: a natural
+  bot is one `natural_bots` row (no lobby account), and a new level-1 character
+  is made whenever the Moradon band is short and no rested or due account fits,
+  so the shape holds however long the server runs (a bot plays only 6 to 8 hours
+  a day, so the table grows over the months).
+
+  | Band | Levels | End-state share |
+  | --- | --- | --- |
+  | Moradon | 1-24 | 6 % |
+  | | 25-34 | 7 % |
+  | | 35-44 | 9 % |
+  | | 45-49 | 8 % |
+  | | 50-59 | 30 % |
+  | | 60-69 | 30 % |
+  | | 70-80 | 10 % |
+
+  Moradon is the levels below the homelands' entry level 25 (seeded hunters leave
+  Moradon at 22, natural bots may stay until their areas run out); the shares rise
+  from the bottom to the 50-70 core like a bell and keep the 70+ bands about as
+  small as the sub-50 ones. Targets are shares of the count, rounded so they add
+  up (largest remainder). The shape adapts to the population: Moradon always
+  keeps its share (new accounts fill it); a band above Moradon with no account at
+  all donates its share, and a band never gets more than the accounts that can play today (online ones and
+  benched ones with budget left; an account that rests until tomorrow does not
+  count, so a band is not left short for good; the surplus moves on). Donated shares go to the two highest existing bands above
+  Moradon, 60 % and 40 %, so a population whose best bot is level 40 puts the
+  leftover on 35-44 and 25-34 and nothing is ever asked of a level nobody has
+  (the 40s are not treated as rare as the 80s will be). With a count of 20 or
+  more every band that has accounts keeps at least one bot. The shape converges
+  to the table as the accounts level up; the start (everyone level 1) is skewed.
+  Each tick the director, in order: stands up accounts whose stall was still open
+  at a restart; makes up to two new level-1 accounts when Moradon is under its
+  target and no Moradon-band account rests or is about to log in; logs in up to
+  three due accounts (budget left, rest over) into bands under target, chosen at
+  random weighted by the shortage (when no short band has a due account, any
+  band below its limit, target plus a fifth, takes the place; never above it); and,
+  once the online count has reached the count, sends bots home: a band above its
+  limit always sends some, a band merely above its target sends only as many as
+  the short bands need, counting only accounts due to log in now (a new Moradon
+  character only once its first login is due), so a steady population has no logins and logouts at all.
+  A few attempts a tick, each with a 35 % chance, in a band chosen by its excess,
+  taking of three random bots of that band the one whose session ends first. Only bots that are hunting, not in a party with a player,
+  and not already leaving are chosen; the usual logout (`start_logout`) then
+  applies (party left, town walk, selling, optional stall). A rested account keeps
+  its level, items and day budget, and logs in on another day or after its rest
+  (20-60 minutes, or the next day when its budget is spent) when its band needs it.
+  Bots at a stall, walking out or travelling to Moradon for a stall do not count
+  as online for the bands. A stall restored after a restart starts the day's
+  budget afresh like any login. `op bots natural 0` makes everyone stop (nothing
+  is created or logged in) and they log out where they are, with no stall trip. The bench and
+  director do a few linear passes over the accounts per 5 s tick (counts per band,
+  due and about-to-log-in accounts; no per-account allocation, and a benched
+  account is never rewritten just because a new day began: its budget starts at
+  login). The names are one lowercase hash set (`names`, `nat_allowed`, the
+  reserved set), grown as characters are made; `nickname` tries two-digit then
+  four-digit suffixes after 200 and 300 plain attempts, so it still finds free
+  names at 50,000 characters (tested with 60,000). Start-up reads every row with
+  its items, quests and inn in point queries; the inn (192 slots) is allocated only
+  for a bot that has used it, so a bench row is about a kilobyte (tens of
+  thousands of rows load in seconds and tens of megabytes).
+- Stalls: a natural bot stands as a merchant in Moradon only. One that logs out
+  elsewhere and carries goods first travels to Moradon with the usual zone change
+  (`natural_logout`: a 60 % roll, then a transfer through its gate with
+  `stall_trip` set); there it walks to town, sells, lists its goods
+  (`town_visit` plans the stall without a second roll) and takes a stall spot
+  as below. Without goods, in a party with a player, after a failed arrival or
+  without the shop rules it logs out where it is, keeping its goods. When it begins to stand it moves to
   a free Moradon stall spot of the seeded merchants (any nation's spot of zone
   21, up to 1.5 m off the exact spot, not within 3 m of a standing merchant or
   another natural stall), or, when every spot is taken, to a random point of the
@@ -677,10 +746,19 @@ It shares the movement, combat, party and support code of the seeded hunters
     or a count that failed to read) and raising it again keeps every clan and
     member. A membership ends only when the identity exists nowhere (not
     logged in, not benched) for three cycles in a row and its `natural_bots`
-    row is gone, so a saved bot the loader skipped this run keeps its clan. A leader that may not
-    play passes the leadership to a member that may (an assistant first, then
-    the highest level) and stays in as a member; a clan whose members may all
-    not play is dormant (no invitations, no founding counted). When the last
+    row is gone, so a saved bot the loader skipped this run keeps its clan. A leader who is not logged in (resting
+    on the bench) keeps the rank and is leader again when it returns; meanwhile,
+    when no leader or assistant of the clan can recruit (online, alive, not leaving or
+    at a stall) the highest-level member that can is made an assistant (rank 2, as
+    a player clan's assistant; the real clan allows three, one bot-appointed
+    assistant per clan is used here, an assistant that can recruit is used first and an
+    appointed one that comes back is reused; one away for ten cycles gives way
+    to another member). When the leader is back the appointed assistant is a
+    member again. The appointments live in memory (after a restart an appointed
+    assistant stays one); rank changes reach nearby players through the clan
+    fame packet of `reconcile`. Invitations go through an online leader or assistant, so the assistant
+    recruits; a clan with nobody online is dormant. Leadership passes on only when
+    the leader's membership ends (`remove_member`). When the last
     bot of a clan goes, the clan is deleted unless a player belongs to it
     (then only the bot rows go). A clan row removed elsewhere drops the bots'
     rows at the next cycle.
@@ -864,7 +942,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   hunters as targets (`World::observe_bots`): aggressive ones attack, passive
   ones fight back, and their damage (times `damage_taken_percent`) can kill a
   hunter. A dead hunter shows `0x11`, then respawns at the town start after
-  `corpse_seconds` and walks back. Rare-boss pool members are never fought.
+  `corpse_seconds` (1-2 s, owner decision: bots get up at once) and walks back. Rare-boss pool members are never fought.
   Guards ignore hunters.
 - Abstract mode: in a zone without a real player, hunters make no `World` call
   and no broadcast; they only move timers and positions along, and the full
@@ -1058,14 +1136,31 @@ Seeded hunters and natural bots react to a few chat lines (not `cmd` commands;
 the chat itself is delivered unchanged and the bots only listen afterwards).
 Phrases are exact, ignoring case, spacing and a trailing `?`, `!` or `.`.
 
-- All chat (range 50 m): `add`, `add pls`, `add party`, `pt pls`, `add pt`,
-  `party please`. One bot party answers, the nearest to the player in its zone and nation that has a
-  living member within 50 m at a level the party rule accepts (2/3 to 3/2 or
-  within 8). With room (under 8 bots and players) its leader sends the native
-  invite packet and the player accepts or declines as usual; a full party makes
-  one of its bots say `party full` in all chat instead. A player is answered
-  once per 15 s and a party once per 6 s. Players already in a party, or
-  invited, are ignored.
+- All chat (range 50 m): `add`, `add pls`, `add plz`, `add please`, `add me`,
+  `add party`, `add pt`, `pls add`, `plz add`, `pt`, `pt pls`, `pt plz`, `party`,
+  `party pls`, `party plz`, `party please`. One answers: the nearest bot party
+  in the player's zone that has a living member within 50 m at a level the
+  party rule accepts (2/3 to 3/2 or within 8), and of the player's nation
+  (either nation where the zone allows mixed parties, as for players: Moradon).
+  With room (under 8 bots and players) its leader sends the native invite
+  packet and the player accepts or declines as usual. When no such party is
+  about as near (a party wins unless a solo bot is more than 15 m nearer), a
+  **solo bot** (free, hunting, alive, same rules) invites instead and forms a
+  new party with the player when accepted; the bot then stays and hunts with
+  the player like any bot of a held party, and the party ends when the player
+  leaves, goes away or disconnects, or the bot logs out or dies for good. A
+  full party makes one of its bots say `party full` in all chat instead. A
+  player is answered once per 15 s and a party (or solo bot) once per 6 s.
+  Players already in a party, or invited, are ignored.
+- Top-up: a bot party with room (bots and players under the party size, at
+  most 8), also one held by players, recruits a free bot of the same kind
+  (natural or seeded) and zone that hunts at its spot (near the leader for a
+  held party, in its area otherwise) within the party level spread, one per
+  party every 5 s by chance. The player's window gets the member through the
+  usual window sync. Natural priests may join parties with players too. Bots
+  of both nations party together only where the zone rules allow it
+  (Moradon); a party of both nations ends when it leaves such a zone, and a
+  player of the other nation is dropped from it.
 - Party chat only (never from all chat): `sw pls` (one random rogue with Swift
   casts it), `444`, `44`, `tp`, `tp pls`, `tptp` (one random mage with the
   summon spell summons the player to itself; a mage without it says `no tp
@@ -1095,8 +1190,13 @@ off when the target leaves the player's range and walk back when more than
 25 m from the player. They never change area, visit town for
 fun, or transfer on their own. Logouts (play budget, retirement, head count,
 leaving the zone's level range) wait while a player is in the party, at most
-2 hours per bot (a bot may overrun its budget by that); then one bot of the
-party leaves per minute and the window is updated. A bot that must go to town
+1 hour per bot (a bot may overrun its budget by that); then one bot of the
+party leaves per minute and the window is updated. Supply runs, a full bag and
+quest turn-ins still take a bot out of the party. Death does not: the bot
+respawns, stays in the party and walks back to the spot. The two-deaths spot
+ban never moves a bot of a party with a player (area changes are skipped while
+a player holds the party). The login director never picks such a bot for an
+eviction. A bot that must go to town
 (supplies, a quest) leaves the party and rejoins within 20 minutes of being
 back (also when it was out when the player joined); a party whose bots all
 left ends. A player that neither moves nor acts for 10 minutes is removed
@@ -1122,12 +1222,21 @@ member (the level sum includes all bots and players, like a real party's);
 each player in range is paid through the usual wallet transaction, a natural
 bot in range is credited by name (`Hub.nat_coins`, applied by the squad also
 to a bot that logged out meanwhile) and a seeded bot's share is dropped.
-For a recent mixed-party drop, an eligible bot within 25 m walks toward the
-corpse and can collect within 3 m while an original player owner remains within
-normal pickup range. Coins and items follow the same split and rotation as
-manual pickup. An obstructed item does not prevent attempts on other entries.
-This applies to mixed-party boxes only. Ordinary natural bot wins still grant
-their own loot through the natural loot queue.
+Bots always autoloot: every bot counts as a party member with `cmd autoloot`
+on. Within a tick of the drop (`Book::collect_bot_party_boxes`, every hunter
+tick) the whole box of a party with bots is distributed with no click: one
+player of the party in autoloot reach (60 m) opens it, the coins are split by
+level over every member in reach (a natural bot is paid by name, a seeded
+bot's share is dropped) and each item goes to the next member of the rotation,
+players and bots alike (the same `bot_party_pickup` routing as a click), with
+no walk to the box. A bot is eligible while alive, out of events and within the
+reach; a player whose bag is full is skipped as for a click, what nobody can
+take stays and is retried, and a party with a player in a trade waits. A box
+of a player without bots keeps the usual rules (a click, or the player's own
+`cmd autoloot`). Boxes are only made for parties with a player: a kill taken
+by a hunter (natural, seeded, bot-only party or solo bot) has no box at all,
+its loot and coins go to the bots at once (`Mob::hunter_won_loot`, the natural
+loot queue).
 
 A player is inactive when its position and its last action did not change for
 10 minutes. Only real actions stamp `Session.last_action` (attack, chat,

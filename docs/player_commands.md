@@ -21,12 +21,20 @@ itself, so use the `cmd` form. Admin commands are in
 | `clancontribution` | `cmd clancontribution [on\|off]` | Show, or (chief only) switch, the automatic NP contribution of members' gains |
 | `bdw` | `cmd bdw` (or `+bdw`) | Join or leave the Border Defence War queue while sign-up is open |
 
-## Bot chat reactions
+## Talking to bots
 
 Not commands: server bots (hunters, natural bots) react to a few plain chat
-lines, and the chat itself is delivered as usual. In all chat, `add pls`,
-`add party`, `pt pls` or `add pt` makes a nearby bot party invite you (or say
-`party full`). Once in a bot party, party chat `sw pls` (Swift from a rogue),
-`444`/`44`/`tp`/`tp pls`/`tptp` (a mage summons you) and `buff ac`/`++ac`/`+++`/`buff pls`
-(a priest buffs HP, defence and resistance) ask the bots for a favour. Details:
-[social](re/social.md).
+lines, and the chat itself is delivered as usual. Phrases are exact (ignoring
+case, spacing and a trailing `?`, `!` or `.`), so ordinary sentences are never
+swallowed.
+
+| Phrase | Channel | Effect |
+| --- | --- | --- |
+| `add`, `add pls`, `add plz`, `add please`, `add me`, `add party`, `add pt`, `pls add`, `plz add`, `pt`, `pt pls`, `pt plz`, `party`, `party pls`, `party plz`, `party please` | All chat | A nearby bot party with room invites you; with none about as near, a nearby solo bot invites you and forms a party with you when you accept; a full party says `party full`. Bots of both nations party together only in Moradon |
+| `sw pls` | Party chat | A rogue of the party casts Swift on you |
+| `444`, `44`, `tp`, `tp pls`, `tptp` | Party chat | A mage of the party summons you |
+| `buff ac`, `++ac`, `+++`, `buff pls` | Party chat | The party's priest buffs your HP, defence and resistance |
+
+Bots in a party with you stay and hunt with you, other free bots join the party
+as they come to your spot, and bots always pick up their own share of the loot
+(no clicking needed). Details: [social](re/social.md).

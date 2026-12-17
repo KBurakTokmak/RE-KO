@@ -186,3 +186,15 @@ fn releasing_a_retired_name_frees_it_unless_a_character_uses_it() {
     release("Qxqrel2");
     assert!(name_reserved("Qxqrel2"), "a character's name stays blocked");
 }
+
+#[test]
+fn nicknames_do_not_run_out_for_a_table_of_fifty_thousand_characters() {
+    let names = generate(21, 60_000);
+    let unique: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    assert_eq!(unique.len(), 60_000);
+    assert!(
+        names
+            .iter()
+            .all(|n| (4..=20).contains(&n.len()) && n.is_ascii())
+    );
+}

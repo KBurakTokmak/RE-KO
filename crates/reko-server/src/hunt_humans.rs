@@ -22,24 +22,38 @@ const PLAYER_COOLDOWN: u64 = 15_000;
 /// A party answers a request this often, and a player's favour this often.
 const PARTY_COOLDOWN: u64 = 6_000;
 const COMMAND_COOLDOWN: u64 = 4_000;
-const FULL: usize = 8;
+pub(super) const FULL: usize = 8;
 /// Bots hunt the monsters within this range (decimetres) of their player.
 const ANCHOR: f32 = 350.0;
 /// A bot that left for supplies may rejoin within this time.
 pub(super) const BACK_MS: u64 = 20 * 60_000;
 /// Logouts of bots in a party with a player wait at most this long (a bot
 /// may overrun its play budget by it); then one bot leaves per minute.
-const HOLD_EXTRA_MS: u64 = 2 * 3_600_000;
+const HOLD_EXTRA_MS: u64 = 3_600_000;
 const LEAVE_GAP_MS: u64 = 60_000;
 /// Players that neither move nor attack for this long lose their party.
 const AFK_MS: u64 = 10 * 60_000;
 /// Farther than this (decimetres) from its player, a bot walks to it.
 const FOLLOW: f32 = 250.0;
 const MAX_ASKS: usize = 64;
+/// Whether members of these nations may share a party in `zone`: as for
+/// players, only where the zone rules allow it (Moradon).
+pub(super) fn nations_ok(zone: u8, a: u8, b: u8) -> bool {
+    a == b || crate::zone_rules::rule(zone).party_other_nation
+}
+
+/// A solo bot's invitation is not tied to a party yet (the party is formed
+/// when the player accepts). A bot's cooldown key is `SOLO_KEY | id`, apart
+/// from the numbers of real parties.
+const SOLO: u32 = u32::MAX;
+const SOLO_KEY: u32 = 0x8000_0000;
+/// A party with room is preferred to a solo bot unless the bot is nearer by
+/// more than this (decimetres).
+const PARTY_PREFERENCE: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// All chat: "add pls" and its variants.
+    /// All chat: "add pls", "party pls" and their variants.
     Invite,
     /// Party chat: a rogue's Swift.
     Swift,
@@ -60,9 +74,12 @@ pub(crate) fn classify(channel: u8, text: &[u8]) -> Option<Kind> {
         .join(" ")
         .to_lowercase();
     match (channel, text.trim_end_matches(['?', '!', '.']).trim_end()) {
-        (1, "add" | "add pls" | "add party" | "pt pls" | "add pt" | "party please") => {
-            Some(Kind::Invite)
-        }
+        (
+            1,
+            "add" | "add pls" | "add plz" | "add please" | "add me" | "add party" | "add pt"
+            | "pls add" | "plz add" | "pt" | "pt pls" | "pt plz" | "party" | "party pls"
+            | "party plz" | "party please",
+        ) => Some(Kind::Invite),
         (3, "sw pls") => Some(Kind::Swift),
         (3, "444" | "44" | "tp" | "tp pls" | "tptp") => Some(Kind::Teleport),
         (3, "buff ac" | "++ac" | "+++" | "buff pls") => Some(Kind::Buff),
@@ -225,6 +242,9 @@ pub(super) struct Favours {
     favour_cd: HashMap<u16, u64>,
     party_cd: HashMap<u32, u64>,
     next_health: u64,
+    next_topup: u64,
+    /// Players in each held party, refreshed every tick.
+    counts: HashMap<u32, usize>,
     /// What each player's party window shows: (leader, bots) by party.
     shown: HashMap<u32, (u16, Vec<u16>)>,
     /// Last time each player moved or attacked: (zone, x, z, next attack, ms).
@@ -346,7 +366,7 @@ impl Squad {
         );
         self.humans_left(hub, left);
         for (player, accept) in answers {
-            self.humans_answer(hub, player, accept, now);
+            self.humans_answer(config, hub, player, accept, now);
         }
         self.humans_sync(hub, now);
         for (player, kind) in asks {
@@ -358,6 +378,10 @@ impl Squad {
         self.humans_auto(config, hub, lobby, now);
         self.humans_tasks(hub, lobby, db.as_deref(), now);
         self.humans_rejoin(config, hub, now);
+        if now >= self.humans.next_topup {
+            self.humans.next_topup = now + 5_000;
+            self.top_up_parties(config, now, true);
+        }
         self.humans_window(hub);
         if now >= self.humans.next_health {
             self.humans.next_health = now + 2_000;
@@ -382,14 +406,39 @@ impl Squad {
     }
 
     /// Joins an invited player when the party still has room.
-    fn humans_answer(&mut self, hub: &mut Hub, player: u16, accept: bool, now: u64) {
+    fn humans_answer(
+        &mut self,
+        config: &Config,
+        hub: &mut Hub,
+        player: u16,
+        accept: bool,
+        now: u64,
+    ) {
         let Some((inviter, pid, until)) = hub.bot_link.invites.remove(&player) else {
             return;
         };
         if !accept {
             return;
         }
-        let joined = (now < until)
+        let mut pid = pid;
+        let mut created = false;
+        if pid == SOLO
+            && now < until
+            && let Some(slot) = inviter
+                .checked_sub(HUNTER_FIRST)
+                .map(usize::from)
+                .filter(|&slot| slot < self.brains.len())
+        {
+            // A solo bot forms the party with the player it invited, if it
+            // is still free and hunting.
+            let b = &self.brains[slot];
+            if b.party.is_none() && alive(b) && b.plan == Plan::Hunt {
+                self.make_party(config, &[slot], now);
+                pid = self.next_party - 1;
+                created = true;
+            }
+        }
+        let joined = (now < until && pid != SOLO)
             .then(|| {
                 // The party that sent the invitation, through a living inviter
                 // that is still in it.
@@ -406,7 +455,7 @@ impl Squad {
                     && p.s.entered
                     && !p.s.zone_loading
                     && p.s.position.zone == zone
-                    && p.s.character.nation() == self.brains[slot].nation
+                    && nations_ok(zone, p.s.character.nation(), self.brains[slot].nation)
                     && hub.party(player).is_none()
                     && !hub.bot_link.in_party(player)
                     && bots + humans < FULL
@@ -415,6 +464,17 @@ impl Squad {
             })
             .flatten();
         let Some(pid) = joined else {
+            // A party formed for this player that cannot take it ends at once.
+            if created
+                && hub.bot_link.humans_of(pid).is_empty()
+                && let Some(p) = self.parties.get(&pid)
+                && p.members.len() == 1
+            {
+                let slot = Self::slot(p.members[0]);
+                self.leave_party(slot, now, false);
+                self.brains[slot].back = None;
+                self.parties.remove(&pid);
+            }
             party::fail(hub, player, -1);
             return;
         };
@@ -459,7 +519,16 @@ impl Squad {
             let zone = bots.first().map(|&m| self.brains[Self::slot(m)].zone);
             for human in hub.bot_link.humans_of(pid) {
                 let here = hub.players.get(&human).is_some_and(|p| {
-                    zone == Some(p.s.position.zone) || p.s.zone_loading || !p.s.entered
+                    (zone == Some(p.s.position.zone)
+                        && bots.iter().all(|&m| {
+                            nations_ok(
+                                p.s.position.zone,
+                                p.s.character.nation(),
+                                self.brains[Self::slot(m)].nation,
+                            )
+                        }))
+                        || p.s.zone_loading
+                        || !p.s.entered
                 });
                 if !here {
                     gone.push(human);
@@ -513,6 +582,10 @@ impl Squad {
         self.humans_left(hub, left);
         let held: HashSet<u32> = hub.bot_link.party_ids().into_iter().collect();
         hub.bot_link.mates.retain(|p, _| held.contains(p));
+        self.humans.counts = held
+            .iter()
+            .map(|&p| (p, hub.bot_link.humans_of(p).len()))
+            .collect();
         self.held = held;
         for b in &mut self.brains {
             b.anchor = None;
@@ -565,6 +638,80 @@ impl Squad {
         }
     }
 
+    /// Players in a held party (none in a plain bot party).
+    pub(super) fn humans_in(&self, party: u32) -> usize {
+        self.humans.counts.get(&party).copied().unwrap_or(0)
+    }
+
+    /// Tops up the parties that have room: a free bot of the same zone,
+    /// nation and kind (natural or seeded) that hunts at the party's spot
+    /// joins, at most one per party and call, by chance. Parties with a
+    /// player (`held_only`) are handled with the players' view in step; the
+    /// rest with the ordinary party formation. Room counts bots and players.
+    pub(super) fn top_up_parties(&mut self, config: &Config, now: u64, held_only: bool) {
+        let s = &config.settings;
+        let room = s.party_size[1].min(FULL);
+        let ids: Vec<u32> = self.parties.keys().copied().collect();
+        for pid in ids {
+            if self.held.contains(&pid) != held_only || self.rng.range(0, 99) >= 35 {
+                continue;
+            }
+            let party = &self.parties[&pid];
+            if !party.members.contains(&party.leader) {
+                continue;
+            }
+            let size = party.members.len() + self.humans_in(pid);
+            let leader = &self.brains[Self::slot(party.leader)];
+            if size >= room || !alive(leader) || (!held_only && party.until <= now) {
+                continue;
+            }
+            let (zone, nation, natural, level, area) = (
+                leader.zone,
+                leader.nation,
+                leader.natural(),
+                leader.level,
+                leader.area,
+            );
+            let at = (leader.x, leader.z);
+            let spot = (!held_only).then_some(area);
+            let recruit = (0..self.brains.len())
+                .filter(|&slot| {
+                    let b = &self.brains[slot];
+                    b.party.is_none()
+                        && b.back.is_none()
+                        && b.party_cd <= now
+                        && b.plan == Plan::Hunt
+                        && alive(b)
+                        && b.zone == zone
+                        && nations_ok(zone, b.nation, nation)
+                        && b.natural() == natural
+                        && b.level.abs_diff(level) <= s.party_level_spread
+                        && spot.map_or_else(
+                            || (b.x - at.0).hypot(b.z - at.1) <= ANCHOR,
+                            |area| b.area == area,
+                        )
+                })
+                .min_by_key(|&slot| (self.brains[slot].level.abs_diff(level), slot));
+            let Some(slot) = recruit else { continue };
+            let (to_area, safe, until) = {
+                let l = &self.brains[Self::slot(self.parties[&pid].leader)];
+                (l.area, l.safe.clone(), l.area_until)
+            };
+            let id = self.brains[slot].id;
+            self.parties.get_mut(&pid).expect("party").members.push(id);
+            let b = &mut self.brains[slot];
+            b.party = Some(pid);
+            b.area = to_area;
+            b.area_until = until;
+            b.row_dirty = true;
+            b.interrupt(now);
+            if b.natural() {
+                b.safe = safe;
+            }
+            self.counters.parties_formed += 1;
+        }
+    }
+
     /// Bots that went for supplies return to the party of their player.
     fn humans_rejoin(&mut self, config: &Config, hub: &mut Hub, now: u64) {
         for slot in 0..self.brains.len() {
@@ -596,7 +743,7 @@ impl Squad {
                 || human_zone != Some(b.zone)
                 || self.brains[leader].zone != b.zone
                 || party.members.len() + humans >= FULL
-                || b.nation != self.brains[leader].nation
+                || !nations_ok(b.zone, b.nation, self.brains[leader].nation)
             {
                 continue;
             }
@@ -731,8 +878,10 @@ impl Squad {
         hub.send_many(&humans, &packet);
     }
 
-    /// "add pls": the nearest bot party with room invites the player; when
-    /// only full parties are near, one of their bots says so.
+    /// "add pls": the nearest bot party with room invites the player. With no
+    /// such party about as near, a solo bot nearby invites instead and forms
+    /// a party with the player when it is accepted. When only full parties
+    /// are near, one of their bots says so.
     fn humans_invite(&mut self, hub: &mut Hub, lobby: &crate::lobby::Lobby, player: u16, now: u64) {
         let Some(p) = hub.players.get(&player) else {
             return;
@@ -768,7 +917,7 @@ impl Squad {
                     let d = (b.x - at.0).hypot(b.z - at.1);
                     (alive(b)
                         && b.zone == zone
-                        && b.nation == nation
+                        && nations_ok(zone, b.nation, nation)
                         && d <= range
                         && level_ok(level, b.level))
                     .then_some((d, m))
@@ -780,15 +929,49 @@ impl Squad {
                 *slot = Some((d, pid, bot));
             }
         }
+        // The nearest free hunter that could lead a new party.
+        let solo = (0..self.brains.len())
+            .filter_map(|slot| {
+                let b = &self.brains[slot];
+                let d = (b.x - at.0).hypot(b.z - at.1);
+                (b.party.is_none()
+                    && b.plan == Plan::Hunt
+                    && alive(b)
+                    && b.zone == zone
+                    && nations_ok(zone, b.nation, nation)
+                    && d <= range
+                    && level_ok(level, b.level)
+                    && !self
+                        .humans
+                        .party_cd
+                        .get(&(SOLO_KEY | u32::from(b.id)))
+                        .is_some_and(|&t| t > now))
+                .then_some((d, b.id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
         self.humans.player_cd.insert(player, now + PLAYER_COOLDOWN);
-        if let Some((_, pid, _)) = open {
-            self.humans.party_cd.insert(pid, now + PARTY_COOLDOWN);
-            let party = &self.parties[&pid];
-            let inviter = if alive(&self.brains[Self::slot(party.leader)]) {
-                party.leader
+        let open = match (open, solo) {
+            (Some(party), Some(bot)) if bot.0 + PARTY_PREFERENCE < party.0 => {
+                Some((bot.0, SOLO, bot.1))
+            }
+            (None, Some(bot)) => Some((bot.0, SOLO, bot.1)),
+            (open, _) => open,
+        };
+        if let Some((_, pid, bot)) = open {
+            let (cooldown, inviter) = if pid == SOLO {
+                (SOLO_KEY | u32::from(bot), bot)
             } else {
-                party.members[0]
+                let party = &self.parties[&pid];
+                let leader = if party.members.contains(&party.leader)
+                    && alive(&self.brains[Self::slot(party.leader)])
+                {
+                    party.leader
+                } else {
+                    party.members[0]
+                };
+                (pid, leader)
             };
+            self.humans.party_cd.insert(cooldown, now + PARTY_COOLDOWN);
             let name = self.brains[Self::slot(inviter)].name.clone();
             let mut packet = vec![0x2f, 2];
             packet.extend(inviter.to_le_bytes());
@@ -1233,6 +1416,12 @@ impl Squad {
         let mut v: Vec<u32> = self.held.iter().copied().collect();
         v.sort_unstable();
         v
+    }
+    pub(crate) fn set_nation_for_test(&mut self, id: u16, nation: u8) {
+        self.brains[Self::slot(id)].nation = nation;
+    }
+    pub(crate) fn top_up_for_test(&mut self, config: &Config, now: u64, held_only: bool) {
+        self.top_up_parties(config, now, held_only);
     }
     pub(crate) fn anchor_for_test(&self, id: u16) -> Option<(f32, f32)> {
         self.brains[Self::slot(id)].anchor

@@ -422,7 +422,7 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
                 config.set_natural_wanted(count);
             }
             format!(
-                "Natural bots set to {count} (max {max}); new level-1 characters are made when the count rises, and they play at most 6 to 8 hours a day."
+                "Natural bots set to {count} (max {max}); this many natural bots stay online (level-1 characters are made for Moradon, higher accounts rest and return), each playing at most 6 to 8 hours a day."
             )
         }
     };

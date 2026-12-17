@@ -50,6 +50,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "hunt_balance.rs"]
+mod balance;
 #[path = "hunt_builds.rs"]
 mod builds;
 #[path = "hunt_clans.rs"]
@@ -108,6 +110,8 @@ impl Config {
 pub(crate) use natural::NatData;
 #[cfg(test)]
 pub(crate) const MAX_NATURAL_LEVEL: u8 = natural::MAX_LEVEL;
+#[cfg(test)]
+pub(crate) use balance::{BANDS, SHARES, band_of, targets};
 #[cfg(test)]
 pub(crate) use natural::{PoolMob, budget_for_day, fighting_build, load_for_test, save_for_test};
 
@@ -1421,6 +1425,8 @@ struct Brain {
     stall_flushed: bool,
     /// ... and it first picks its place among the Moradon stall spots.
     stall_pick: bool,
+    /// Natural bots: logging out through Moradon to stand at a stall there.
+    stall_trip: bool,
     /// Natural bots: when a town visit for quests is next worth it.
     quest_check: u64,
     /// Natural bots: when quests were last looked at for a town trip (ms).
@@ -1522,6 +1528,7 @@ impl Brain {
             stall_open: false,
             stall_flushed: false,
             stall_pick: false,
+            stall_trip: false,
             quest_check: 0,
             quest_eval: 0,
             clan: 0,
@@ -1570,7 +1577,7 @@ pub(crate) struct Squad {
     counters: life::Counters,
     /// Logged-out natural bots (their characters wait here between sessions).
     nat_bench: Vec<Identity>,
-    /// Lowercase names of the natural bots within the administrator's count.
+    /// Lowercase names of the natural bots that may play (every account while the count is above 0).
     nat_allowed: HashSet<String>,
     /// The monsters of an area (prototype, level) simulated kills draw from.
     drift_pools: HashMap<usize, (u64, Vec<(u16, u8)>)>,
@@ -1584,7 +1591,6 @@ pub(crate) struct Squad {
     dt_ms: u64,
     /// Next look of natural bots at the stalls.
     next_trade: u64,
-    next_loot: u64,
     /// Next refresh of the town tariffs the bots pay.
     next_economy: u64,
     /// The natural bots' clans (`hunt_clans.rs`).
@@ -2328,6 +2334,7 @@ fn realize(
         stall_open: false,
         stall_flushed: false,
         stall_pick: false,
+        stall_trip: false,
         quest_check: 0,
         quest_eval: 0,
         clan: 0,
@@ -2429,7 +2436,6 @@ pub(crate) fn spawn(
         nat_exp: 100,
         dt_ms: 0,
         next_trade: 0,
-        next_loot: 0,
         next_economy: 0,
         clans: clanning::Book::default(),
         held: HashSet::new(),
@@ -4267,11 +4273,10 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 step(world, &tick.social, config, &deps, &mut squad, now);
                 squad.clan_tick(config, &tick, now);
                 squad.human_tick(config, &tick, now);
-                if now >= squad.next_loot {
-                    squad.next_loot = now + 1_000;
-                    if let Some(book) = &world.loot {
-                        book.collect_bot_party_boxes(&tick, now);
-                    }
+                // Bots always autoloot: the boxes of their parties are
+                // distributed within a tick of the drop.
+                if let Some(book) = &world.loot {
+                    book.collect_bot_party_boxes(&tick, now);
                 }
                 if now >= squad.next_trade {
                     squad.next_trade = now + 5_000;

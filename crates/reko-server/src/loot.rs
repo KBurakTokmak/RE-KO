@@ -4,7 +4,7 @@ use crate::{
 };
 use rusqlite::{Connection, params};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::Mutex,
 };
@@ -14,6 +14,8 @@ pub(crate) const GOLD: u32 = 900000000;
 const NORMAL_REACH_SQUARED: u64 = 24_200;
 // Coordinates are in tenths of a meter.
 const AUTOLOOT_REACH_SQUARED: u64 = 600 * 600;
+/// The same reach in metres, for a bot's autoloot.
+const AUTOLOOT_REACH_M: u16 = 60;
 
 pub(crate) fn command(s: &mut Session, text: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(text)
@@ -136,50 +138,17 @@ struct Bundle {
     position: Position,
     items: Vec<(u32, u16)>,
 }
+/// A box of a bot party whose bots collect their turns on their own.
 struct PartyBox {
     id: u32,
     party: u32,
-    eligible_bots: Vec<String>,
     until: u64,
+    /// Next try after a pass that took nothing, and the failed passes so far.
+    retry_at: u64,
+    fails: u32,
 }
 
-#[derive(Clone, Copy)]
-struct AutoPartyPickup<'a> {
-    job: &'a PartyBox,
-    collector: u16,
-}
-
-impl AutoPartyPickup<'_> {
-    fn original_bot(self, session: &Session) -> bool {
-        session.skills.hp > 0
-            && session.event_room == 0
-            && self
-                .job
-                .eligible_bots
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&session.character.name))
-    }
-    fn valid(self, hub: &crate::social::Hub, bundle: &Bundle, owner: &Session) -> bool {
-        hub.bot_link.party_of(owner.player_id) == Some(self.job.party)
-            && hub.bot_link.party_of_mate(self.collector) == Some(self.job.party)
-            && hub
-                .bot_link
-                .humans_of(self.job.party)
-                .iter()
-                .all(|id| !crate::trade::busy(hub, *id))
-            && hub.players.get(&owner.player_id).is_some_and(|p| {
-                p.s.character.name == owner.character.name
-                    && !p.s.zone_loading
-                    && p.s.event_room == 0
-                    && allowed(bundle, &p.s)
-            })
-            && hub.hunters.get(&self.collector).is_some_and(|h| {
-                self.original_bot(&h.session)
-                    && crate::social::near(h.session.position, bundle.position, 3)
-            })
-    }
-}
-
+/// A player's bag is closed to pickups while a native service window owns it.
 fn inventory_available(lobby: &Lobby, session: &Session) -> bool {
     !lobby.merchants.iter().any(|m| {
         (session.merchant == Some(m.id) || session.anvil.is_some_and(|(_, id, _)| id == m.id))
@@ -325,25 +294,10 @@ impl Book {
                     let members = match h.bot_link.party_of(id) {
                         // A bot party's players share its box like a party.
                         Some(party) => {
-                            if h.players[&id].s.event_room == 0 {
-                                let names = h
-                                    .bot_link
-                                    .mates_of(party)
-                                    .into_iter()
-                                    .filter_map(|(bot, _)| {
-                                        Some(
-                                            h.hunters
-                                                .get(&bot)?
-                                                .session
-                                                .character
-                                                .name
-                                                .to_ascii_lowercase(),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>();
-                                if !names.is_empty() {
-                                    bot_party = Some((party, names));
-                                }
+                            if h.players[&id].s.event_room == 0
+                                && !h.bot_link.mates_of(party).is_empty()
+                            {
+                                bot_party = Some(party);
                             }
                             h.bot_link.humans_of(party)
                         }
@@ -377,15 +331,16 @@ impl Book {
                 items,
             },
         );
-        if let Some((party, eligible_bots)) = bot_party {
+        if let Some(party) = bot_party {
             if inner.party_boxes.len() >= 256 {
                 inner.party_boxes.pop_front();
             }
             inner.party_boxes.push_back(PartyBox {
                 id,
                 party,
-                eligible_bots,
-                until: skills::now_ms() + 45_000,
+                until: skills::now_ms() + 10 * 60_000,
+                retry_at: 0,
+                fails: 0,
             });
         }
         let mut p = vec![0x23];
@@ -393,143 +348,136 @@ impl Book {
         p.extend(id.to_le_bytes());
         Some(p)
     }
-    /// Mixed parties can send a bot over to collect their recent drops.
-    /// Pickup still runs through the ordinary wallet and loot rotation paths.
+    /// Autoloot of a box of a party with bots: every bot counts as a party
+    /// member with `cmd autoloot` on. Within a tick of the drop the whole box
+    /// is distributed through the ordinary rotation (one item to the next
+    /// member, players and bots alike) and its coins are split by level, as
+    /// when a player's own autoloot opens it, with the autoloot reach. One
+    /// player of the party in reach opens the box. What cannot be taken (a
+    /// full bag) stays and is tried again, and a party with a player in a
+    /// trade waits for the trade to end.
     pub(crate) fn collect_bot_party_boxes(&self, lobby: &Lobby, now: u64) {
-        let batch = {
+        let batch: Vec<PartyBox> = {
             let mut inner = self.inner.lock().unwrap();
             let count = inner.party_boxes.len().min(32);
             (0..count)
                 .filter_map(|_| {
                     let job = inner.party_boxes.pop_front()?;
-                    if now >= job.until {
-                        return None;
-                    }
-                    let bundle = inner.bundles.get(&job.id)?;
-                    Some((
-                        job,
-                        bundle.position,
-                        bundle.owners.clone(),
-                        bundle
-                            .items
-                            .iter()
-                            .map(|&(item, _)| item)
-                            .collect::<Vec<_>>(),
-                    ))
+                    (now < job.until && inner.bundles.contains_key(&job.id)).then_some(job)
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        let mut busy = HashSet::new();
-        for (job, position, owners, items) in batch {
-            let ready = {
-                let mut h = lobby.social.lock().unwrap();
-                let owner = h
-                    .bot_link
-                    .humans_of(job.party)
-                    .into_iter()
-                    .filter_map(|id| {
-                        h.players.get(&id).filter(|p| {
-                            let s = &p.s;
-                            s.entered
-                                && !s.zone_loading
-                                && s.skills.hp > 0
-                                && s.event_room == 0
-                                && owners
-                                    .iter()
-                                    .any(|name| name.eq_ignore_ascii_case(&s.character.name))
-                                && crate::social::near(s.position, position, 15)
-                        })
-                    })
-                    .min_by_key(|p| p.s.player_id)
-                    .cloned();
-                let bot = owner.as_ref().and_then(|_| {
-                    h.bot_link
-                        .mates_of(job.party)
-                        .into_iter()
-                        .filter_map(|(id, _)| {
-                            let s = &h.hunters.get(&id)?.session;
-                            (s.skills.hp > 0
-                                && s.event_room == 0
-                                && !busy.contains(&id)
-                                && crate::social::near(s.position, position, 25)
-                                && job
-                                    .eligible_bots
-                                    .iter()
-                                    .any(|name| name.eq_ignore_ascii_case(&s.character.name)))
-                            .then_some((id, s.position))
-                        })
-                        .min_by_key(|(id, at)| {
-                            let dx = u64::from(at.x.abs_diff(position.x));
-                            let dz = u64::from(at.z.abs_diff(position.z));
-                            (dx * dx + dz * dz, *id)
-                        })
-                });
-                if let (Some(owner), Some((id, at))) = (owner, bot) {
-                    busy.insert(id);
-                    if crate::social::near(at, position, 3) {
-                        Some((owner, id))
-                    } else {
-                        h.hunter_pickups
-                            .entry(id)
-                            .or_insert((position, now + 8_000));
-                        None
-                    }
+        for mut job in batch {
+            // A party without bots anymore leaves an ordinary box.
+            if lobby
+                .social
+                .lock()
+                .unwrap()
+                .bot_link
+                .mates_of(job.party)
+                .is_empty()
+            {
+                continue;
+            }
+            if now >= job.retry_at {
+                let before = self.remaining(job.id);
+                self.autoloot_box(lobby, &job);
+                if self.remaining(job.id) < before {
+                    job.fails = 0;
                 } else {
-                    None
-                }
-            };
-            if let Some((mut owner, collector)) = ready {
-                let peer = SocketAddr::from(([127, 0, 0, 1], 0));
-                let auto = AutoPartyPickup {
-                    job: &job,
-                    collector,
-                };
-                for item in items {
-                    let result = if item == GOLD {
-                        pickup_checked(
-                            self,
-                            lobby,
-                            &owner.account,
-                            &mut owner.s,
-                            (peer, NORMAL_REACH_SQUARED),
-                            (job.id, item, Some(auto)),
-                        )
-                    } else {
-                        bot_party_pickup(
-                            self,
-                            lobby,
-                            &mut owner.s,
-                            (peer, NORMAL_REACH_SQUARED),
-                            job.id,
-                            item,
-                            (job.party, Some(auto)),
-                        )
-                    };
-                    if let Ok((mut response, changed)) = result {
-                        let mut h = lobby.social.lock().unwrap();
-                        let id = owner.s.player_id;
-                        if response.get(1) == Some(&1) {
-                            h.refresh.insert(id);
-                            if crate::trade::busy(&h, id) {
-                                break;
-                            }
-                            if item != GOLD {
-                                response[1] = 5;
-                                response.splice(2..2, job.id.to_le_bytes());
-                            }
-                            h.send(id, response);
-                            if !changed.is_empty() {
-                                h.send(id, inventory::count_packet(&changed));
-                            }
-                            h.refresh.insert(id);
-                        }
-                        break;
-                    }
+                    // Nothing could be taken: wait longer after each failure.
+                    job.retry_at = now + 5_000 * (1 << job.fails.min(4));
+                    job.fails += 1;
                 }
             }
             let mut inner = self.inner.lock().unwrap();
             if inner.bundles.contains_key(&job.id) && inner.party_boxes.len() < 256 {
                 inner.party_boxes.push_back(job);
+            }
+        }
+    }
+
+    /// Entries left in a box (0 when it is gone).
+    fn remaining(&self, id: u32) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .bundles
+            .get(&id)
+            .map_or(0, |b| b.items.len())
+    }
+
+    fn autoloot_box(&self, lobby: &Lobby, job: &PartyBox) {
+        let (owners, position, entries) = {
+            let inner = self.inner.lock().unwrap();
+            let Some(b) = inner.bundles.get(&job.id) else {
+                return;
+            };
+            let mut entries: Vec<u32> = b.items.iter().map(|&(i, _)| i).collect();
+            entries.sort_by_key(|&i| i != GOLD);
+            (b.owners.clone(), b.position, entries)
+        };
+        let coins_wait;
+        let opener = {
+            let h = lobby.social.lock().unwrap();
+            let humans = h.bot_link.humans_of(job.party);
+            // The coin split pays every player's wallet: it waits while any
+            // of them is in a trade.
+            coins_wait = humans.iter().any(|&id| crate::trade::busy(&h, id));
+            humans
+                .into_iter()
+                .filter_map(|id| h.players.get(&id))
+                .filter(|p| {
+                    !p.s.zone_loading
+                        && p.s.event_room == 0
+                        && owners
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&p.s.character.name))
+                        && within(position, &p.s, AUTOLOOT_REACH_SQUARED)
+                })
+                .min_by_key(|p| p.s.player_id)
+                .cloned()
+        };
+        let Some(mut opener) = opener else { return };
+        let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+        let reach = (peer, AUTOLOOT_REACH_SQUARED);
+        for item in entries {
+            if item == GOLD && coins_wait {
+                continue;
+            }
+            let result = if item == GOLD {
+                pickup(
+                    self,
+                    lobby,
+                    &opener.account,
+                    &mut opener.s,
+                    reach,
+                    job.id,
+                    item,
+                )
+            } else {
+                bot_party_pickup(
+                    self,
+                    lobby,
+                    &mut opener.s,
+                    reach,
+                    job.id,
+                    item,
+                    (job.party, true),
+                )
+            };
+            // Only what went to the opener itself is still to be sent; a
+            // bot's or another player's share was delivered on the way.
+            if let Ok((response, changed)) = result
+                && response.get(1) == Some(&1)
+            {
+                let mut h = lobby.social.lock().unwrap();
+                let id = opener.s.player_id;
+                h.refresh.insert(id);
+                h.send(id, response);
+                if !changed.is_empty() {
+                    h.send(id, inventory::count_packet(&changed));
+                }
             }
         }
     }
@@ -648,15 +596,20 @@ fn allowed(bundle: &Bundle, session: &Session) -> bool {
 }
 
 fn allowed_with_range(bundle: &Bundle, session: &Session, limit: u64) -> bool {
+    bundle
+        .owners
+        .iter()
+        .any(|owner| owner.eq_ignore_ascii_case(&session.character.name))
+        && within(bundle.position, session, limit)
+}
+
+/// Whether the player is alive, in the game and within `limit` of `at`.
+fn within(at: Position, session: &Session, limit: u64) -> bool {
     session.entered
         && session.skills.hp > 0
-        && bundle
-            .owners
-            .iter()
-            .any(|owner| owner.eq_ignore_ascii_case(&session.character.name))
-        && bundle.position.zone == session.position.zone
-        && u64::from(bundle.position.x.abs_diff(session.position.x)).pow(2)
-            + u64::from(bundle.position.z.abs_diff(session.position.z)).pow(2)
+        && at.zone == session.position.zone
+        && u64::from(at.x.abs_diff(session.position.x)).pow(2)
+            + u64::from(at.z.abs_diff(session.position.z)).pow(2)
             <= limit
 }
 type Pickup = (Vec<u8>, Vec<(usize, starter::Item)>);
@@ -669,24 +622,6 @@ fn pickup(
     id: u32,
     item: u32,
 ) -> anyhow::Result<Pickup> {
-    pickup_checked(
-        book,
-        lobby,
-        account,
-        session,
-        (peer, reach_squared),
-        (id, item, None),
-    )
-}
-
-fn pickup_checked(
-    book: &Book,
-    lobby: &Lobby,
-    account: &str,
-    session: &mut Session,
-    (peer, reach_squared): (SocketAddr, u64),
-    (id, item, auto): (u32, u32, Option<AutoPartyPickup<'_>>),
-) -> anyhow::Result<Pickup> {
     let coin_rate = lobby.rates.lock().unwrap().coin;
     let king_noah = *lobby.king.lock().unwrap();
     let mut inner = book.inner.lock().unwrap();
@@ -698,16 +633,6 @@ fn pickup_checked(
         allowed_with_range(b, session, reach_squared),
         "loot ownership/range/life mismatch"
     );
-    if let Some(auto) = auto {
-        let hub = lobby.social.lock().unwrap();
-        anyhow::ensure!(auto.valid(&hub, b, session), "bot loot party changed");
-        anyhow::ensure!(
-            item == GOLD
-                || (inventory_available(lobby, &hub.players[&session.player_id].s)
-                    && !crate::trade::busy(&hub, session.player_id)),
-            "player inventory is in use"
-        );
-    }
     let index = b
         .items
         .iter()
@@ -728,9 +653,6 @@ fn pickup_checked(
         // (players and bots); the bots of a bot party are members too.
         let (group, bots) = {
             let h = lobby.social.lock().unwrap();
-            if let Some(auto) = auto {
-                anyhow::ensure!(auto.valid(&h, b, session), "bot loot party changed");
-            }
             if let Some(party) = h.bot_link.party_of(session.player_id) {
                 let humans = h
                     .bot_link
@@ -744,8 +666,7 @@ fn pickup_checked(
                     .into_iter()
                     .filter_map(|(bot, level)| {
                         let session = &h.hunters.get(&bot)?.session;
-                        auto.is_none_or(|auto| auto.original_bot(session))
-                            .then_some((bot, level, session.position))
+                        Some((bot, level, session.position))
                     })
                     .collect::<Vec<_>>();
                 (humans, bots)
@@ -835,9 +756,7 @@ fn pickup_checked(
                     own = Some(packet);
                 } else {
                     hub.refresh.insert(target);
-                    if auto.is_none() || !crate::trade::busy(&hub, target) {
-                        hub.send(target, packet);
-                    }
+                    hub.send(target, packet);
                 }
             }
             return Ok((
@@ -960,7 +879,7 @@ fn pickup_routed(
             (peer, reach_squared),
             id,
             item,
-            (party, None),
+            (party, false),
         );
     }
     let owners = {
@@ -1049,6 +968,56 @@ enum Member {
     Bot(u16),
 }
 
+/// The members of a bot party that may take an item of a box dropped at
+/// `position` for `owners`, in rotation order (with their index there). With
+/// `autoloot` only bots that are alive and out of events count, within the
+/// autoloot reach instead of the click's.
+fn rotation_order(
+    hub: &crate::social::Hub,
+    party: u32,
+    owners: &[String],
+    position: Position,
+    autoloot: bool,
+) -> Vec<(usize, Member)> {
+    let mut members: Vec<(usize, Member)> = hub
+        .bot_link
+        .humans_of(party)
+        .into_iter()
+        .map(Member::Human)
+        .chain(
+            hub.bot_link
+                .mates_of(party)
+                .into_iter()
+                .map(|(bot, _)| Member::Bot(bot)),
+        )
+        .enumerate()
+        .collect();
+    if members.is_empty() {
+        return members;
+    }
+    let offset = hub.bot_link.rotation(party) % members.len();
+    members.rotate_left(offset);
+    members
+        .into_iter()
+        .filter(|(_, member)| match *member {
+            Member::Human(target) => hub.players.get(&target).is_some_and(|p| {
+                owners
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&p.s.character.name))
+            }),
+            Member::Bot(bot) => hub.hunters.get(&bot).is_some_and(|h| {
+                if autoloot {
+                    h.session.skills.hp > 0
+                        && h.session.event_room == 0
+                        && crate::social::near(h.session.position, position, AUTOLOOT_REACH_M)
+                } else {
+                    crate::social::near(h.session.position, position, 50)
+                }
+            }),
+        })
+        .collect()
+}
+
 /// An item of a box that belongs to a party of players and bots: the next
 /// member in the rotation takes it (like a real party). A player gets it in
 /// the bag; a bot takes it away (a natural bot puts it in its bag).
@@ -1059,7 +1028,7 @@ fn bot_party_pickup(
     (peer, reach_squared): (SocketAddr, u64),
     id: u32,
     item: u32,
-    (party, auto): (u32, Option<AutoPartyPickup<'_>>),
+    (party, autoloot): (u32, bool),
 ) -> anyhow::Result<Pickup> {
     let (owners, position) = {
         let inner = book.inner.lock().unwrap();
@@ -1071,148 +1040,146 @@ fn bot_party_pickup(
             allowed_with_range(bundle, s, reach_squared),
             "loot ownership/range/life mismatch"
         );
-        if let Some(auto) = auto {
-            let hub = lobby.social.lock().unwrap();
-            anyhow::ensure!(auto.valid(&hub, bundle, s), "bot loot party changed");
-        }
         (bundle.owners.clone(), bundle.position)
     };
     let order = {
         let h = lobby.social.lock().unwrap();
-        let mut members: Vec<(usize, Member)> = h
-            .bot_link
-            .humans_of(party)
-            .into_iter()
-            .map(Member::Human)
-            .chain(
-                h.bot_link
-                    .mates_of(party)
-                    .into_iter()
-                    .map(|(bot, _)| Member::Bot(bot)),
-            )
-            .enumerate()
-            .collect();
-        anyhow::ensure!(!members.is_empty(), "no party members");
-        let offset = h.bot_link.rotation(party) % members.len();
-        members.rotate_left(offset);
-        members
-            .into_iter()
-            .filter_map(|(index, member)| match member {
-                Member::Human(target) => {
-                    let p = h.players.get(&target)?;
-                    owners
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(&p.s.character.name))
-                        .then(|| (index, member, Some(p.clone())))
-                }
-                Member::Bot(bot) => {
-                    let session = &h.hunters.get(&bot)?.session;
-                    (auto.is_none_or(|auto| auto.original_bot(session))
-                        && crate::social::near(session.position, position, 50))
-                    .then_some((index, member, None))
-                }
-            })
-            .collect::<Vec<_>>()
+        anyhow::ensure!(
+            !h.bot_link.humans_of(party).is_empty() || !h.bot_link.mates_of(party).is_empty(),
+            "no party members"
+        );
+        rotation_order(&h, party, &owners, position, autoloot)
     };
-    for (index, member, player) in order {
-        match (member, player) {
-            (Member::Human(target), Some(mut player)) => match pickup_checked(
-                book,
-                lobby,
-                &player.account,
-                &mut player.s,
-                (peer, reach_squared),
-                (id, item, auto),
-            ) {
-                Ok((mut response, changed)) => {
-                    let mut h = lobby.social.lock().unwrap();
-                    h.bot_link.set_rotation(party, index + 1);
-                    let mut notice = vec![0x26, 3];
-                    notice.extend(id.to_le_bytes());
-                    notice.extend(item.to_le_bytes());
-                    crate::social::string(&mut notice, &player.s.character.name);
-                    let mut ids = h.bot_link.humans_of(party);
-                    ids.retain(|id| auto.is_none() || !crate::trade::busy(&h, *id));
-                    h.send_many(&ids, &notice);
-                    if target == s.player_id {
-                        *s = player.s;
-                        return Ok((response, changed));
-                    }
-                    h.refresh.insert(target);
-                    if auto.is_some() && crate::trade::busy(&h, target) {
+    for (index, member) in order {
+        match member {
+            Member::Human(target) => {
+                let Some(mut player) = lobby.social.lock().unwrap().players.get(&target).cloned()
+                else {
+                    continue;
+                };
+                // Bot autoloot never writes into a bag that a trade or a
+                // shop or anvil window owns: the next member gets the item.
+                if autoloot
+                    && (crate::trade::busy(&lobby.social.lock().unwrap(), target)
+                        || !inventory_available(lobby, &player.s))
+                {
+                    continue;
+                }
+                match pickup(
+                    book,
+                    lobby,
+                    &player.account,
+                    &mut player.s,
+                    (peer, reach_squared),
+                    id,
+                    item,
+                ) {
+                    Ok((mut response, changed)) => {
+                        let mut h = lobby.social.lock().unwrap();
+                        h.bot_link.set_rotation(party, index + 1);
+                        let mut notice = vec![0x26, 3];
+                        notice.extend(id.to_le_bytes());
+                        notice.extend(item.to_le_bytes());
+                        crate::social::string(&mut notice, &player.s.character.name);
+                        let mut ids = h.bot_link.humans_of(party);
+                        ids.retain(|id| !autoloot || !crate::trade::busy(&h, *id));
+                        h.send_many(&ids, &notice);
+                        if target == s.player_id {
+                            *s = player.s;
+                            return Ok((response, changed));
+                        }
+                        h.refresh.insert(target);
+                        response[1] = 5;
+                        response.splice(2..2, id.to_le_bytes());
+                        h.send(target, response);
+                        if !changed.is_empty() {
+                            h.send(target, inventory::count_packet(&changed));
+                        }
+                        if let Some(catalog) = &lobby.combat {
+                            crate::durability::refresh(
+                                &mut player.s,
+                                catalog,
+                                lobby.skills.as_ref(),
+                            );
+                            h.send(target, inventory::attributes(&player.s.combat, 2));
+                        }
                         return Ok((vec![0x26, 4], Vec::new()));
                     }
-                    response[1] = 5;
-                    response.splice(2..2, id.to_le_bytes());
-                    h.send(target, response);
-                    if !changed.is_empty() {
-                        h.send(target, inventory::count_packet(&changed));
+                    Err(error) => {
+                        tracing::debug!(%error,target,"bot party loot recipient unavailable");
                     }
-                    if let Some(catalog) = &lobby.combat {
-                        crate::durability::refresh(&mut player.s, catalog, lobby.skills.as_ref());
-                        h.send(target, inventory::attributes(&player.s.combat, 2));
-                    }
-                    return Ok((vec![0x26, 4], Vec::new()));
                 }
-                Err(error) => tracing::debug!(%error,target,"bot party loot recipient unavailable"),
-            },
-            (Member::Bot(bot), _) => {
-                let count = {
-                    let mut inner = book.inner.lock().unwrap();
-                    let Some(bundle) = inner.bundles.get_mut(&id) else {
-                        anyhow::bail!("unknown bundle");
-                    };
-                    if let Some(auto) = auto {
-                        let hub = lobby.social.lock().unwrap();
-                        anyhow::ensure!(auto.valid(&hub, bundle, s), "bot loot party changed");
-                        anyhow::ensure!(
-                            hub.bot_link.party_of_mate(bot) == Some(party)
-                                && hub.hunters.get(&bot).is_some_and(|h| auto
-                                    .original_bot(&h.session)
-                                    && crate::social::near(
-                                        h.session.position,
-                                        bundle.position,
-                                        50
-                                    )),
-                            "bot loot recipient left",
-                        );
-                    }
-                    let Some(at) = bundle.items.iter().position(|(i, c)| *i == item && *c > 0)
-                    else {
-                        anyhow::bail!("item no longer in bundle");
-                    };
-                    let (_, count) = bundle.items.remove(at);
-                    if bundle.items.is_empty() {
-                        inner.bundles.remove(&id);
-                    }
-                    count
-                };
-                let mut h = lobby.social.lock().unwrap();
-                h.bot_link.set_rotation(party, index + 1);
-                h.hunter_pickups
-                    .insert(bot, (position, skills::now_ms() + 8_000));
-                let name = h
-                    .hunters
-                    .get(&bot)
-                    .map(|b| b.session.character.name.clone())
-                    .unwrap_or_default();
-                let mut notice = vec![0x26, 3];
-                notice.extend(id.to_le_bytes());
-                notice.extend(item.to_le_bytes());
-                crate::social::string(&mut notice, &name);
-                let mut ids = h.bot_link.humans_of(party);
-                ids.retain(|id| auto.is_none() || !crate::trade::busy(&h, *id));
-                h.send_many(&ids, &notice);
-                drop(h);
-                if let Some(world) = &lobby.monsters {
-                    world.give_natural_loot(bot, vec![(item, count)]);
-                }
+            }
+            Member::Bot(bot) => {
+                bot_takes(book, lobby, (party, index), bot, (id, item), autoloot)?;
                 return Ok((vec![0x26, 4], Vec::new()));
             }
-            _ => {}
         }
     }
     anyhow::bail!("no eligible party item recipient")
+}
+
+/// A bot of `party` takes `item` of the box `id` away: a natural bot puts it
+/// in its bag. `autoloot` is the bot's own pick-up, which does not disturb a
+/// player in the middle of a trade and needs no visual walk to the box.
+fn bot_takes(
+    book: &Book,
+    lobby: &Lobby,
+    (party, index): (u32, usize),
+    bot: u16,
+    (id, item): (u32, u32),
+    autoloot: bool,
+) -> anyhow::Result<()> {
+    let (count, position) = {
+        let mut inner = book.inner.lock().unwrap();
+        let Some(bundle) = inner.bundles.get_mut(&id) else {
+            anyhow::bail!("unknown bundle");
+        };
+        let position = bundle.position;
+        if autoloot {
+            let hub = lobby.social.lock().unwrap();
+            anyhow::ensure!(
+                hub.bot_link.party_of_mate(bot) == Some(party)
+                    && hub.hunters.get(&bot).is_some_and(|h| {
+                        h.session.skills.hp > 0
+                            && h.session.event_room == 0
+                            && crate::social::near(h.session.position, position, AUTOLOOT_REACH_M)
+                    }),
+                "bot loot recipient left",
+            );
+        }
+        let Some(at) = bundle.items.iter().position(|(i, c)| *i == item && *c > 0) else {
+            anyhow::bail!("item no longer in bundle");
+        };
+        let (_, count) = bundle.items.remove(at);
+        if bundle.items.is_empty() {
+            inner.bundles.remove(&id);
+        }
+        (count, position)
+    };
+    let mut h = lobby.social.lock().unwrap();
+    h.bot_link.set_rotation(party, index + 1);
+    if !autoloot {
+        h.hunter_pickups
+            .insert(bot, (position, skills::now_ms() + 8_000));
+    }
+    let name = h
+        .hunters
+        .get(&bot)
+        .map(|b| b.session.character.name.clone())
+        .unwrap_or_default();
+    let mut notice = vec![0x26, 3];
+    notice.extend(id.to_le_bytes());
+    notice.extend(item.to_le_bytes());
+    crate::social::string(&mut notice, &name);
+    let mut ids = h.bot_link.humans_of(party);
+    ids.retain(|id| !autoloot || !crate::trade::busy(&h, *id));
+    h.send_many(&ids, &notice);
+    drop(h);
+    if let Some(world) = &lobby.monsters {
+        world.give_natural_loot(bot, vec![(item, count)]);
+    }
+    Ok(())
 }
 
 pub(crate) async fn handle(
@@ -1582,17 +1549,25 @@ mod tests {
             .is_err()
         );
     }
-    #[test]
-    fn mixed_party_collector_walks_then_picks_up_only_its_own_box() {
-        let Some((lobby, mut player)) = crate::world_service_tests::setup() else {
-            return;
-        };
+    /// Items of the test kind in a player's bag.
+    fn held(player: &Session) -> u32 {
+        player
+            .inventory
+            .iter()
+            .filter(|i| i.id == 389014000)
+            .map(|i| u32::from(i.count))
+            .sum()
+    }
+
+    /// A player and a bot of one party, with a box of coins and `extra`
+    /// more items of the same kind, dropped for the player.
+    fn autoloot_scene(bot_distance: u16, extra: usize) -> Option<(Lobby, Session, Book, u32, u16)> {
+        let (lobby, mut player) = crate::world_service_tests::setup()?;
         crate::social::synchronize(&lobby, "test", &mut player);
-        let outsider = crate::social::tests::player(&lobby, "AutoLootOutsider", 1, 80);
         let mut bot_session = crate::social::tests::player(&lobby, "AutoLootBot", 1, 80);
         let at = player.position;
         bot_session.position = Position {
-            x: at.x + 100,
+            x: at.x + bot_distance,
             ..at
         };
         let bot = crate::bots::NATURAL_FIRST;
@@ -1620,71 +1595,124 @@ mod tests {
         let mut book =
             Book::load(&lobby.db.lock().unwrap(), lobby.combat.as_ref().unwrap()).unwrap();
         book.social = Some(lobby.social.clone());
-        let make = |owner: &str| {
-            let packet = book.create(100, 12000, at, owner).unwrap();
-            u32::from_le_bytes(packet[3..7].try_into().unwrap())
-        };
-        let private = make(&outsider.character.name);
-        let shared = make(&player.character.name);
-        let now = skills::now_ms();
-        let before = player.coins;
-        book.collect_bot_party_boxes(&lobby, now);
-        {
-            let hub = lobby.social.lock().unwrap();
-            assert_eq!(hub.hunter_pickups[&bot].0, at);
+        let packet = book.create(100, 12000, at, &player.character.name).unwrap();
+        let id = u32::from_le_bytes(packet[3..7].try_into().unwrap());
+        for _ in 0..extra {
+            book.inner
+                .lock()
+                .unwrap()
+                .bundles
+                .get_mut(&id)
+                .unwrap()
+                .items
+                .push((389014000, 1));
         }
-        crate::social::synchronize(&lobby, "test", &mut player);
-        assert_eq!(player.coins, before, "no pickup from a distance");
+        Some((lobby, player, book, id, bot))
+    }
 
-        lobby
-            .social
-            .lock()
-            .unwrap()
-            .hunters
-            .get_mut(&bot)
-            .unwrap()
-            .session
-            .position = at;
-        {
-            let mut hub = lobby.social.lock().unwrap();
-            let collector = &mut hub.hunters.get_mut(&bot).unwrap().session;
-            collector.character.name = "ReplacementBot".into();
-        }
-        book.collect_bot_party_boxes(&lobby, now + 1_000);
-        assert_eq!(book.inner.lock().unwrap().bundles[&shared].items.len(), 2);
-        lobby
-            .social
-            .lock()
-            .unwrap()
-            .hunters
-            .get_mut(&bot)
-            .unwrap()
-            .session
-            .character
-            .name = "AutoLootBot".into();
+    #[test]
+    fn a_party_with_a_bot_is_looted_at_once_through_the_rotation_and_the_coin_split() {
+        // The bot stands 55 m away, beyond a click's reach but within autoloot.
+        let Some((lobby, mut player, book, id, _bot)) = autoloot_scene(550, 2) else {
+            return;
+        };
+        let coins = player.coins;
+        let bag = held(&player);
+        book.collect_bot_party_boxes(&lobby, skills::now_ms());
+        assert!(
+            !book.inner.lock().unwrap().bundles.contains_key(&id),
+            "no box is left waiting"
+        );
+        crate::social::synchronize(&lobby, "test", &mut player);
+        assert!(player.coins > coins, "the coins are split at once");
+        // Three items rotate player, bot, player: the player holds two.
+        assert_eq!(held(&player), bag + 2);
+        let hub = lobby.social.lock().unwrap();
+        assert_eq!(hub.bot_link.rotation(1), 1, "player, bot, player");
+        assert_eq!(hub.nat_coins.len(), 1, "the natural bot is paid by name");
+        assert!(hub.hunter_pickups.is_empty(), "no walk to the box");
+    }
+
+    #[test]
+    fn a_bot_out_of_autoloot_reach_is_skipped_and_the_player_gets_everything() {
+        let Some((lobby, mut player, book, id, _bot)) = autoloot_scene(700, 1) else {
+            return;
+        };
+        let bag = held(&player);
+        book.collect_bot_party_boxes(&lobby, skills::now_ms());
+        assert!(!book.inner.lock().unwrap().bundles.contains_key(&id));
+        crate::social::synchronize(&lobby, "test", &mut player);
+        assert_eq!(held(&player), bag + 2, "both items to the player");
+        assert!(lobby.social.lock().unwrap().nat_coins.is_empty());
+    }
+
+    #[test]
+    fn a_trading_player_is_skipped_per_item_and_coins_wait_with_a_growing_backoff() {
+        let Some((lobby, mut player, book, id, _bot)) = autoloot_scene(100, 1) else {
+            return;
+        };
+        let outsider = crate::social::tests::player(&lobby, "AutoLootOutsider", 1, 80);
         {
             let mut hub = lobby.social.lock().unwrap();
             crate::trade::start_for_test(&mut hub, outsider.player_id, player.player_id);
         }
-        book.collect_bot_party_boxes(&lobby, now + 2_000);
-        assert_eq!(book.inner.lock().unwrap().bundles[&shared].items.len(), 2);
-        assert!(crate::trade::busy(
-            &lobby.social.lock().unwrap(),
-            player.player_id
-        ));
+        let now = skills::now_ms();
+        book.collect_bot_party_boxes(&lobby, now);
+        {
+            // The bot takes both items, the player's bag and wallet are untouched.
+            let inner = book.inner.lock().unwrap();
+            let items = &inner.bundles[&id].items;
+            assert_eq!(items.len(), 1, "only the coins wait");
+            assert_eq!(items[0].0, GOLD);
+        }
+        // A pass that takes nothing backs the retry off, and grows.
+        let retry = |book: &Book| book.inner.lock().unwrap().party_boxes[0].retry_at;
+        let t1 = now + 1_000;
+        book.collect_bot_party_boxes(&lobby, t1);
+        let first = retry(&book);
+        assert!(first >= t1 + 5_000);
+        book.collect_bot_party_boxes(&lobby, t1 + 1_000);
+        assert_eq!(retry(&book), first, "no retry before the backoff ends");
+        book.collect_bot_party_boxes(&lobby, first);
+        assert!(retry(&book) >= first + 10_000, "the wait doubles");
         lobby.social.lock().unwrap().exchanges.clear();
-        book.collect_bot_party_boxes(&lobby, now + 3_000);
-        book.collect_bot_party_boxes(&lobby, now + 4_000);
+        let later = retry(&book);
+        book.collect_bot_party_boxes(&lobby, later);
+        assert!(
+            !book.inner.lock().unwrap().bundles.contains_key(&id),
+            "the coins are split once the trade ends"
+        );
         crate::social::synchronize(&lobby, "test", &mut player);
-        assert!(player.coins > before);
-        assert!(player.inventory.iter().any(|item| item.id == 389014000));
-        let after = player.coins;
-        book.collect_bot_party_boxes(&lobby, now + 5_000);
+    }
+
+    #[test]
+    fn a_box_whose_bots_left_is_an_ordinary_box_and_other_boxes_are_untouched() {
+        let Some((lobby, mut player, book, id, _bot)) = autoloot_scene(100, 1) else {
+            return;
+        };
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .bot_party_for_test(player.player_id, 1, Vec::new());
+        book.collect_bot_party_boxes(&lobby, skills::now_ms());
+        assert_eq!(book.inner.lock().unwrap().bundles[&id].items.len(), 3);
+        assert!(book.inner.lock().unwrap().party_boxes.is_empty());
+        // A box of a player without a bot party is never touched.
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .leave(player.player_id);
+        let packet = book
+            .create(100, 12000, player.position, &player.character.name)
+            .unwrap();
+        let own = u32::from_le_bytes(packet[3..7].try_into().unwrap());
+        book.collect_bot_party_boxes(&lobby, skills::now_ms());
+        assert!(book.inner.lock().unwrap().bundles.contains_key(&own));
         crate::social::synchronize(&lobby, "test", &mut player);
-        assert_eq!(player.coins, after, "no duplicate pickup");
-        let inner = book.inner.lock().unwrap();
-        assert!(!inner.bundles.contains_key(&shared));
-        assert!(inner.bundles.contains_key(&private));
     }
 
     #[test]

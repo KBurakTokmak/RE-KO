@@ -24,7 +24,7 @@ pub(super) const SQL: &str = include_str!("hunt_natural.sql");
 pub(super) const INN_SLOTS: usize = 192;
 /// Level cap of a natural bot (the level table has 80 rows).
 pub(super) const MAX_LEVEL: u8 = 80;
-const DAY_MS: u64 = 86_400_000;
+pub(super) const DAY_MS: u64 = 86_400_000;
 /// A natural bot plays this many hours a day at most (random per bot and day).
 const BUDGET_HOURS: [u64; 2] = [6, 8];
 /// Minutes of one login session (it ends earlier when the day's budget does).
@@ -331,10 +331,11 @@ pub(super) fn load(
             }) {
                 nat.quests = found.flatten().collect();
             }
-            if let Ok(mut inn) = db.prepare(
+            if let Ok(mut inn) = db.prepare_cached(
                 "SELECT slot,item_id,durability,count,flag FROM natural_bot_inn WHERE name=?1",
             ) {
-                nat.inn = vec![Item::default(); INN_SLOTS];
+                // (The inn of a bot that never used it stays empty: it is
+                // allocated on the first visit, so a large table stays small.)
                 if let Ok(rows) = inn.query_map([&ident.name], |r| {
                     Ok((
                         r.get::<_, usize>(0)?,
@@ -348,6 +349,7 @@ pub(super) fn load(
                 }) {
                     for (slot, item) in rows.flatten() {
                         if slot < INN_SLOTS {
+                            nat.inn.resize(INN_SLOTS, Item::default());
                             nat.inn[slot] = item;
                         }
                     }
@@ -514,7 +516,7 @@ impl NatData {
     }
 
     /// Starts today's budget when the day changed (returns whether it did).
-    fn new_day(&mut self, now: u64, rng: &mut Rng) -> bool {
+    pub(super) fn new_day(&mut self, now: u64, rng: &mut Rng) -> bool {
         let today = now / DAY_MS;
         if self.day == today && self.budget_ms > 0 {
             return false;
@@ -1528,7 +1530,7 @@ impl Squad {
                 (false, None)
             }
         };
-        let (stop, level, zone, wait, follower, area_over, alone, crowded, restock) = {
+        let (stop, halted, level, zone, wait, follower, area_over, alone, crowded, restock) = {
             let b = &self.brains[slot];
             let Some(nat) = b.nat.as_ref() else {
                 return;
@@ -1536,6 +1538,7 @@ impl Squad {
             let allowed = self.nat_allowed.contains(&b.name.to_ascii_lowercase());
             (
                 nat.played_ms >= nat.budget_ms || now >= b.session_end || !allowed,
+                !allowed,
                 b.level,
                 b.zone,
                 now < b.transfer_cd,
@@ -1548,7 +1551,12 @@ impl Squad {
         };
         if stop {
             // (A bot that stops may stand as a merchant: see `economy::town_visit`.)
-            self.start_logout(slot, false, now);
+            // An administrator's stop (count 0) logs out where it is: no stall trip.
+            if halted {
+                self.start_logout(slot, false, now);
+            } else {
+                self.natural_logout(config, slot, now);
+            }
             return;
         }
         // Without potions (or arrows) and with Noah to buy them it leaves its
@@ -1632,6 +1640,7 @@ impl Squad {
         zone: u8,
         now: u64,
     ) -> bool {
+        let walk_out = std::mem::take(&mut self.brains[slot].stall_trip);
         let (nation, level, trip) = {
             let b = &self.brains[slot];
             (b.nation, b.level, b.after.is_some())
@@ -1644,7 +1653,7 @@ impl Squad {
         let mut area = spot
             .map(|c| c.area)
             .or_else(|| self.pick_area(config, zone, nation, (level, level), 1, None, &occ, true));
-        if area.is_none() && trip {
+        if area.is_none() && (trip || walk_out) {
             // In Moradon above its areas: any area will do as a place to stand.
             area = config
                 .areas
@@ -1681,7 +1690,11 @@ impl Squad {
         brain.state = State::Idle {
             until: now + rng.range(1_000, 6_000),
         };
-        brain.plan = if trip {
+        brain.sold_at_exit = false;
+        brain.plan = if walk_out {
+            brain.stall_trip = true;
+            Plan::Logout
+        } else if trip {
             let [lo, hi] = TRIP_MINUTES;
             Plan::Visit(Some(now + rng.range(lo, hi) * 60_000))
         } else {
@@ -1710,6 +1723,7 @@ impl Squad {
         self.brains[slot].retire = false;
         self.brains[slot].parked = false;
         self.brains[slot].nat = None;
+        self.brains[slot].stall_trip = false;
         self.brains[slot].sold_at_exit = false;
         self.counters.logouts += 1;
         let mut rng = Rng::new(self.rng.next());
@@ -1796,6 +1810,7 @@ impl Squad {
             b.retire = false;
             b.parked = false;
             b.nat = None;
+            b.stall_trip = false;
             b.sold_at_exit = false;
             b.stall_open = false;
             b.stall_flushed = false;
@@ -1818,80 +1833,13 @@ impl Squad {
         Ok(names.len().max(saved))
     }
 
-    /// Keeps the natural population at the administrator's count: new level-1
-    /// characters when it is short, logins of those whose time and budget
-    /// allow. Characters over the count stay in the table and simply do not
-    /// log in (the oldest characters are the ones kept).
-    pub(super) fn balance_natural(
+    /// A new level-1 character of the nation that has fewer natural bots.
+    pub(super) fn new_natural(
         &mut self,
         config: &Config,
         deps: &Deps,
         now: u64,
-        added: &mut Vec<(u16, Session)>,
-    ) {
-        let wanted = config.natural_wanted();
-        let mut known: Vec<(u64, String)> = self
-            .brains
-            .iter()
-            .filter(|b| b.natural() && !matches!(b.state, State::Away))
-            .map(|b| (b.born, b.name.to_ascii_lowercase()))
-            .chain(
-                self.nat_bench
-                    .iter()
-                    .map(|i| (i.born, i.name.to_ascii_lowercase())),
-            )
-            .collect();
-        known.sort();
-        // New characters, at most two a tick.
-        let mut made = 0;
-        while known.len() < wanted && made < 2 {
-            let Some(ident) = self.new_natural(config, deps, now) else {
-                break;
-            };
-            known.push((ident.born, ident.name.to_ascii_lowercase()));
-            self.nat_bench.push(ident);
-            made += 1;
-        }
-        known.sort();
-        self.nat_allowed = known
-            .iter()
-            .take(wanted)
-            .map(|(_, name)| name.clone())
-            .collect();
-        let mut budget = 3;
-        let mut index = 0;
-        while index < self.nat_bench.len() && budget > 0 {
-            let ident = &mut self.nat_bench[index];
-            let mut rng = Rng::new(self.rng.next());
-            if let Some(nat) = ident.nat.as_mut()
-                && nat.new_day(now, &mut rng)
-            {
-                ident.dirty = true;
-            }
-            // A bot whose stall is still open (the server restarted) stands at it again.
-            let stalled = ident
-                .nat
-                .as_ref()
-                .and_then(|n| n.stall.as_ref())
-                .is_some_and(|s| s.until > now);
-            let due = (stalled
-                || ident.next_login <= now
-                    && ident
-                        .nat
-                        .as_ref()
-                        .is_some_and(|n| n.left_ms() >= 10 * 60_000))
-                && self.nat_allowed.contains(&ident.name.to_ascii_lowercase());
-            if due && let Some(session) = self.login_natural(config, deps, index, now) {
-                added.push(session);
-                budget -= 1;
-                continue;
-            }
-            index += 1;
-        }
-    }
-
-    /// A new level-1 character of the nation that has fewer natural bots.
-    fn new_natural(&mut self, config: &Config, deps: &Deps, now: u64) -> Option<Identity> {
+    ) -> Option<Identity> {
         let starters = deps.starters?;
         let mut count = [0usize; 2];
         for (nation, _) in self
@@ -1962,7 +1910,7 @@ impl Squad {
 
     /// Logs the bench entry at `index` in: where it logged out, or in the zone
     /// its level belongs in when that one has no room.
-    fn login_natural(
+    pub(super) fn login_natural(
         &mut self,
         config: &Config,
         deps: &Deps,

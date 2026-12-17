@@ -844,13 +844,15 @@ pub(super) fn town_visit(
         if brain.zone == 21 {
             nat.upgrade_gear(econ, catalog, level, brain.zone, &mut brain.rng);
         }
-        // On its way out it may stand as a merchant instead of vanishing, in
-        // Moradon only (it keeps its goods when it logs out elsewhere).
+        // On its way out it may stand as a merchant instead of vanishing. Stalls
+        // stand in Moradon only: a bot that wants one outside Moradon travels
+        // there first (`Squad::natural_logout`, `stall_trip`), so the stall is
+        // planned here, in Moradon, and the others keep their goods.
         if brain.plan == Plan::Logout
             && brain.zone == 21
             && brain.sold_at_exit
             && nat.stall.is_none()
-            && brain.rng.range(1, 100) <= MERCHANT_PERCENT
+            && (brain.stall_trip || brain.rng.range(1, 100) <= MERCHANT_PERCENT)
         {
             nat.stall = nat.plan_stall(econ, catalog, character, level, now, &mut brain.rng);
         }

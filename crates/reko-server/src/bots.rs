@@ -498,8 +498,11 @@ pub(crate) fn nickname(
         if matches!(shape, Shape::Leet) {
             name = leet(&name, rng);
         }
-        // Rare fallback so small word lists cannot run out.
-        if attempt >= 200 {
+        // Rare fallback so small word lists and large tables of names cannot
+        // run out: two digits first, then up to four.
+        if attempt >= 300 {
+            name.push_str(&rng.range(100, 9_999).to_string());
+        } else if attempt >= 200 {
             name.push_str(&rng.range(1, 99).to_string());
         }
         if (4..=20).contains(&name.len())

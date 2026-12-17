@@ -1273,6 +1273,7 @@ impl Squad {
             self.balance(config, deps, now, &mut added);
             self.balance_natural(config, deps, now, &mut added);
             self.form_parties(config, now);
+            self.top_up_parties(config, now, false);
         }
         (added, removed)
     }
@@ -1412,7 +1413,15 @@ impl Squad {
                 })
                 .collect();
             let held = self.held.contains(&id);
-            if (now >= until && !held) || alive.len() < if held { 1 } else { 2 } {
+            // A party of both nations ends where the zone does not allow it.
+            let split = alive.first().is_some_and(|&f| {
+                let first = &self.brains[Self::slot(f)];
+                alive.iter().any(|&m| {
+                    let b = &self.brains[Self::slot(m)];
+                    !humans::nations_ok(first.zone, first.nation, b.nation)
+                })
+            });
+            if split || (now >= until && !held) || alive.len() < if held { 1 } else { 2 } {
                 for m in alive {
                     let slot = Self::slot(m);
                     self.brains[slot].party = None;
@@ -1583,6 +1592,7 @@ impl Squad {
             if let (Some(p), Plan::Visit(_)) = (b.party, b.plan)
                 && let Some(party) = self.parties.get(&p)
                 && party.leader != b.id
+                && party.members.contains(&party.leader)
                 && self.brains[Self::slot(party.leader)].plan == Plan::Hunt
             {
                 self.set_plan(slot, Plan::Hunt, now);
@@ -1892,7 +1902,16 @@ impl Squad {
             let b = &self.brains[i];
             if b.party.is_none() && b.party_cd <= now {
                 groups
-                    .entry((b.zone, b.nation, b.area, b.natural()))
+                    .entry((
+                        b.zone,
+                        if crate::zone_rules::rule(b.zone).party_other_nation {
+                            0
+                        } else {
+                            b.nation
+                        },
+                        b.area,
+                        b.natural(),
+                    ))
                     .or_default()
                     .push(i);
             }
@@ -1960,7 +1979,7 @@ impl Squad {
     }
 
     /// Forms a party of the hunters at `members` (indices).
-    fn make_party(&mut self, config: &Config, members: &[usize], now: u64) {
+    pub(super) fn make_party(&mut self, config: &Config, members: &[usize], now: u64) {
         let id = self.next_party;
         self.next_party += 1;
         let [pa, pz] = config.settings.party_minutes;
@@ -2019,20 +2038,23 @@ impl Squad {
                 (b.zone, b.nation, b.area, b.level)
             };
             // A natural party with room: the nearest in level.
-            let room = s.party_size[1];
+            let room = s.party_size[1].min(humans::FULL);
             let spread = s.party_level_spread.saturating_mul(2);
             let open = self
                 .parties
                 .iter()
-                // Parties with real players are joined only on invitation.
-                .filter(|(id, party)| party.members.len() < room && !self.held.contains(*id))
+                // (A held party whose bots all left keeps no leader.)
+                .filter(|(id, party)| {
+                    party.members.contains(&party.leader)
+                        && party.members.len() + self.humans_in(**id) < room
+                })
                 .filter_map(|(&id, party)| {
                     let leader = &self.brains[Self::slot(party.leader)];
                     let alive = !matches!(leader.state, State::Away | State::Dead { .. });
                     (alive
                         && leader.natural()
                         && leader.zone == zone
-                        && leader.nation == nation
+                        && humans::nations_ok(zone, leader.nation, nation)
                         && leader.level.abs_diff(level) <= spread
                         && !party
                             .members
@@ -2068,7 +2090,7 @@ impl Squad {
                         && free(b, false)
                         && b.job != 4
                         && b.zone == zone
-                        && b.nation == nation
+                        && humans::nations_ok(zone, b.nation, nation)
                         && b.area == area
                         && b.level.abs_diff(level) <= s.party_level_spread
                 })

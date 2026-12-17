@@ -40,6 +40,10 @@ const PALS_LIMIT: usize = 4000;
 /// Real rank values (`clan_members.fame`): leader, assistant, member.
 const LEADER: u8 = 1;
 const ASSISTANT: u8 = 2;
+/// The real clan allows three assistants.
+const MAX_ASSISTANTS: u8 = 3;
+/// Cycles an appointed assistant may stay away before another member takes over.
+const ACTING_AWAY: u8 = 10;
 const MEMBER: u8 = 4;
 
 /// A clan of the natural bots.
@@ -63,6 +67,9 @@ pub(super) struct Book {
     pub clans: BTreeMap<u16, Clan>,
     /// Lowercase bot name to (clan, rank).
     pub members: HashMap<String, (u16, u8)>,
+    /// Per clan, the member made an assistant while the leader is away and the
+    /// cycles it has not been able to recruit (memory only).
+    acting: HashMap<u16, (String, u8)>,
     /// Seconds two bots (lowercase names, sorted) hunted in one party.
     pub pals: HashMap<(String, String), u32>,
     dirty: HashSet<(String, String)>,
@@ -184,28 +191,19 @@ impl Book {
             .fold(0u32, u32::saturating_add)
     }
 
-    /// Hands the leadership to a member; the old leader stays a member.
-    fn change_leader(&mut self, db: &Connection, clan: u16, new: &str) -> rusqlite::Result<()> {
-        let Some(old) = self
-            .members
-            .iter()
-            .find(|(_, m)| m.0 == clan && m.1 == LEADER)
-            .map(|(n, _)| n.clone())
-        else {
-            return Ok(());
-        };
-        let tx = db.unchecked_transaction()?;
-        tx.execute(
+    /// Sets a member's clan rank (assistant 2 or member 4) and saves it.
+    fn set_rank(
+        &mut self,
+        db: &Connection,
+        clan: u16,
+        name: &str,
+        rank: u8,
+    ) -> rusqlite::Result<()> {
+        db.execute(
             "UPDATE natural_bot_clans SET fame=?2 WHERE name=?1",
-            params![old, MEMBER],
+            params![name, rank],
         )?;
-        tx.execute(
-            "UPDATE natural_bot_clans SET fame=?2 WHERE name=?1",
-            params![new, LEADER],
-        )?;
-        tx.commit()?;
-        self.members.insert(old, (clan, MEMBER));
-        self.members.insert(new.to_string(), (clan, LEADER));
+        self.members.insert(name.to_string(), (clan, rank));
         Ok(())
     }
 
@@ -441,12 +439,14 @@ impl Squad {
                 zone: b.zone,
                 ok: b.hp > 0
                     && !matches!(b.state, State::Dead { .. })
-                    && !matches!(b.plan, Plan::Logout),
+                    && !matches!(b.plan, Plan::Logout)
+                    && !matches!(b.plan, Plan::Stall(_))
+                    && !b.stall_trip,
             })
             .collect()
     }
 
-    fn clan_cycle(&mut self, config: &Config, db: &Connection, now: u64) -> rusqlite::Result<()> {
+    fn clan_cycle(&mut self, _config: &Config, db: &Connection, now: u64) -> rusqlite::Result<()> {
         self.clans.refresh(db)?;
         let snaps = self.snapshot();
         let mut levels: HashMap<String, u8> = self
@@ -486,34 +486,74 @@ impl Squad {
                 }
             }
         }
-        // A leader that may not play passes the clan to a member that may
-        // (an assistant first, then the highest level); with none, the clan
-        // stays dormant as it is.
-        let counted = config.natural_wanted() == 0 || !self.nat_allowed.is_empty();
-        if counted {
-            let ids: Vec<u16> = self.clans.clans.keys().copied().collect();
-            for id in ids {
-                let members = self.clans.members_of(id);
-                let Some((leader, _)) = members.iter().find(|(_, f)| *f == LEADER) else {
-                    continue;
-                };
-                if self.nat_allowed.contains(leader) {
+        // A leader who is not logged in keeps the rank (it is back as leader
+        // at its next login). Meanwhile one bot-appointed assistant runs the
+        // clan: when neither the leader nor an assistant of the clan can
+        // recruit (online, alive, not leaving), the highest-level member that
+        // can is made an assistant (rank 2; the real clan allows three, one is
+        // appointed here, an assistant that is online is used first and an
+        // appointed one that comes back is reused). An appointed assistant that
+        // stays away for `ACTING_AWAY` cycles gives way to another member, and
+        // when the leader is back it is made a member again. The leadership
+        // itself passes on only when the leader's membership ends
+        // (`remove_member`). Rank changes reach players through `reconcile`
+        // (the clan fame packet). The appointments are kept in memory only: after
+        // a restart an appointed assistant simply stays an assistant.
+        let able: HashSet<&str> = snaps
+            .iter()
+            .filter(|s| s.ok)
+            .map(|s| s.name.as_str())
+            .collect();
+        let ids: Vec<u16> = self.clans.clans.keys().copied().collect();
+        for id in ids {
+            let members = self.clans.members_of(id);
+            let Some((leader, _)) = members.iter().find(|(_, f)| *f == LEADER) else {
+                self.clans.acting.remove(&id);
+                continue;
+            };
+            let rank_of = |name: &str| members.iter().find(|(n, _)| n == name).map(|m| m.1);
+            // An appointment that no longer holds (rank changed or left).
+            if let Some((name, _)) = self.clans.acting.get(&id)
+                && rank_of(name) != Some(ASSISTANT)
+            {
+                self.clans.acting.remove(&id);
+            }
+            if able.contains(leader.as_str()) {
+                if let Some((name, _)) = self.clans.acting.remove(&id) {
+                    self.clans.set_rank(db, id, &name, MEMBER)?;
+                }
+                continue;
+            }
+            if members
+                .iter()
+                .any(|(n, f)| *f <= ASSISTANT && able.contains(n.as_str()))
+            {
+                if let Some(entry) = self.clans.acting.get_mut(&id) {
+                    entry.1 = 0;
+                }
+                continue;
+            }
+            if let Some(entry) = self.clans.acting.get_mut(&id) {
+                entry.1 += 1;
+                if entry.1 < ACTING_AWAY {
                     continue;
                 }
-                let next = members
-                    .iter()
-                    .filter(|(n, _)| self.nat_allowed.contains(n))
-                    .min_by_key(|(n, f)| {
-                        (
-                            *f != ASSISTANT,
-                            std::cmp::Reverse(levels.get(n).copied().unwrap_or(0)),
-                            n.clone(),
-                        )
-                    })
-                    .map(|(n, _)| n.clone());
-                if let Some(next) = next {
-                    self.clans.change_leader(db, id, &next)?;
-                }
+                let name = entry.0.clone();
+                self.clans.acting.remove(&id);
+                self.clans.set_rank(db, id, &name, MEMBER)?;
+            }
+            let assistants = members.iter().filter(|(_, f)| *f == ASSISTANT).count();
+            if assistants >= usize::from(MAX_ASSISTANTS) {
+                continue;
+            }
+            let next = members
+                .iter()
+                .filter(|(n, f)| *f == MEMBER && able.contains(n.as_str()))
+                .max_by_key(|(n, _)| (levels.get(n).copied().unwrap_or(0), n.clone()))
+                .map(|(n, _)| n.clone());
+            if let Some(name) = next {
+                self.clans.set_rank(db, id, &name, ASSISTANT)?;
+                self.clans.acting.insert(id, (name, 0));
             }
         }
         // Founding: a rich enough bot standing in its homeland town. The cap

@@ -75,6 +75,7 @@ see [player commands](docs/player_commands.md) for usage and details:
 - `cmd donate <NP>`, `cmd donations`, `cmd clancontribution`: Knights clan NP fund
 - `cmd bdw`: join or leave the Border Defence War queue
 - `cmd`: list the commands in game
+- Talking to bots (`party pls`, `add pls`, `sw pls`, ...): see [talking to bots](docs/player_commands.md#talking-to-bots)
 
 ## Run and develop
 
