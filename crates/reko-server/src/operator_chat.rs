@@ -256,13 +256,15 @@ fn rate(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8> {
             tracing::error!(%error, "operator rate save failed");
             return b"The rate could not be saved.".to_vec();
         }
-    }
-    let mut r = lobby.rates.lock().unwrap();
-    for k in kinds {
-        match *k {
-            "exp" => r.exp = percent,
-            "np" => r.np = percent,
-            _ => r.coin = percent,
+        // Keep writers in commit order through publication. Readers copy
+        // rates and release that guard before requesting the database.
+        let mut r = lobby.rates.lock().unwrap();
+        for k in kinds {
+            match *k {
+                "exp" => r.exp = percent,
+                "np" => r.np = percent,
+                _ => r.coin = percent,
+            }
         }
     }
     tracing::info!(operator=%actor.character.name, kind=%kind, percent, "operator rate changed");

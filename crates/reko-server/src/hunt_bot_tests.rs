@@ -7551,3 +7551,135 @@ fn a_lone_natural_priest_joins_an_existing_natural_party_with_room() {
     );
     assert!(squad.party_of_for_test(ids[2]).is_some());
 }
+
+#[test]
+fn live_rate_updates_do_not_block_hunter_ticks_or_party_kill_rewards() {
+    use std::{
+        sync::{Arc, Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let mut mate = crate::social::tests::player(&env.lobby, "RateMate", 1, 80);
+    let position = env.world.inner.lock().unwrap().mobs[&MONSTER].position;
+    env.move_player(position);
+    mate.position = position;
+    let mut book = {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute_batch(r#"INSERT INTO character_privileges VALUES('test',0,1);
+        INSERT INTO world_reference_rules VALUES('MONSTER_REWARD',100,'{"iExp":"1000","iLoyalty":"10"}');
+        INSERT INTO world_reference_rules VALUES('QUEST_MONSTER',101,'{"sNum1a":"100","sCount1":"5"}');
+        INSERT INTO character_quests VALUES('test',0,101,1),('RateMate',0,101,1);
+        INSERT INTO world_monster_loot VALUES(100,1000,0);"#).unwrap();
+        crate::loot::Book::load(&db, env.lobby.combat.as_ref().unwrap()).unwrap()
+    };
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.synchronize("RateMate", &mate);
+        hub.parties
+            .insert(env.player, vec![env.player, mate.player_id]);
+    }
+    book.social = Some(env.lobby.social.clone());
+    env.world.social = Some(env.lobby.social.clone());
+    let world = Arc::new(env.world);
+    env.lobby.monsters = Some(world.clone());
+    let (done, wait) = mpsc::channel();
+    // The timeout lives outside the worker scope. A recursive lock cannot
+    // block the test harness while it waits to join a stalled worker.
+    let worker = thread::spawn(move || {
+        let lobby = &env.lobby;
+        let actor = env.session.clone();
+        let change = |command: &[u8]| {
+            let response = crate::operator_chat::command(lobby, "test", &actor, command).unwrap();
+            assert!(response.windows(6).any(|s| s == b"set to"));
+        };
+        let deps = || hunt_bot::tick_deps(lobby, lobby.combat.as_ref().unwrap());
+        change(b"op rate all 2");
+        let first = deps();
+        assert_eq!((first.exp_percent, first.coin_percent), (200, 200));
+        assert!(lobby.rates.try_lock().is_ok());
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for command in [b"op rate all 2", b"op rate all 3"] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..16 {
+                        change(command);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                start.wait();
+                let now = skills::now_ms();
+                for i in 1..=32 {
+                    let snapshot = deps();
+                    assert!(matches!(
+                        (snapshot.exp_percent, snapshot.coin_percent),
+                        (200, 200) | (300, 300)
+                    ));
+                    hunt_bot::step(
+                        &world,
+                        &lobby.social,
+                        &env.config,
+                        &snapshot,
+                        &mut squad,
+                        now + i * 500,
+                    );
+                }
+            });
+            start.wait();
+            for count in 1..=5 {
+                {
+                    let mut inner = world.inner.lock().unwrap();
+                    let mob = inner.mobs.get_mut(&MONSTER).unwrap();
+                    mob.hp = 1;
+                    mob.damage_by.clear();
+                }
+                assert!(
+                    world
+                        .hit_owned(
+                            MONSTER,
+                            player_attack(position),
+                            Some(&actor.character.name),
+                            || Ok(())
+                        )
+                        .unwrap()
+                        .dead
+                );
+                for (account, s) in [("test", &mut env.session), ("RateMate", &mut mate)] {
+                    let before = s.rewards.experience;
+                    crate::quest_rewards::settle_logout(lobby, account, s);
+                    assert!(s.rewards.experience > before);
+                    assert_eq!(
+                        crate::quests::counts(&lobby.db.lock().unwrap(), account, 0, 101).unwrap()
+                            [0],
+                        count
+                    );
+                }
+                assert!(
+                    book.kill_and_loot(lobby, "test", &mut env.session, 100, crate::loot::GOLD)
+                        .unwrap()
+                );
+            }
+        });
+        let saved = {
+            let db = lobby.db.lock().unwrap();
+            for account in ["test", "RateMate"] {
+                assert!(crate::starter::coins(&db, account, 0).unwrap() > 1_000_000);
+            }
+            crate::rates::load(&db).unwrap()
+        };
+        assert_eq!(saved, *lobby.rates.lock().unwrap());
+        done.send(()).unwrap();
+    });
+    assert_ne!(
+        wait.recv_timeout(Duration::from_secs(20)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "hunter tick or reward worker blocked"
+    );
+    worker.join().unwrap();
+}

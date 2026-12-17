@@ -124,6 +124,9 @@ fn apply_monster(
     {
         return Ok(None);
     }
+    // Do not wait for shared multipliers while holding the save database.
+    let rates = *lobby.rates.lock().unwrap();
+    let king_exp = lobby.king.lock().unwrap().exp(s.character.nation());
     let mut db = lobby.db.lock().unwrap();
     let reward = |table: &str| -> rusqlite::Result<Option<String>> {
         db.query_row(
@@ -153,13 +156,12 @@ fn apply_monster(
         }
     };
     let (xp, np) = amounts(credit, s.progress.level, value("iExp")?, value("iLoyalty")?);
-    let rates = *lobby.rates.lock().unwrap();
     let catalog = lobby.skills.as_ref();
     let xp = crate::rates::gain(
         xp,
         crate::rates::buff_percent(&s.skills, catalog, crate::rates::EXP_BUFF),
         crate::costumes::bonuses(&s.costumes).experience,
-        rates.exp + lobby.king.lock().unwrap().exp(s.character.nation()),
+        rates.exp + king_exp,
     );
     let np = crate::rates::np_gain(
         np,

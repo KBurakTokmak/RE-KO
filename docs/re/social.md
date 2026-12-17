@@ -742,6 +742,10 @@ and the region list `0x15` as players cross its region; movement, rotation,
 attacks, skill effects and death `0x11` go through `broadcast_visual`, never
 `World.events`.
 
+- Each tick takes one snapshot of the XP and Noah rates before doing world
+  or database work. Player rewards and loot similarly release the rate guard
+  before accessing the save. Operator changes publish under the database lock
+  after a successful commit, keeping concurrent writers in commit order.
 - Dress: `bots::dress` gives hunters and merchant bots real `+n` variants
   (`base + plus`: the ext row must be an "Upgrade" row and resolve in the
   catalog). Hunters: +1 to +3 below level 20, +1 to +5 up to 40, +3 to +7 above,

@@ -4138,6 +4138,19 @@ fn save(lobby: &Lobby, squad: &mut Squad, natural_only: bool) {
     }
 }
 
+/// Copy both multipliers under one guard. Separate lock calls inside a
+/// struct literal would keep the first guard alive through the second call.
+pub(crate) fn tick_deps<'a>(lobby: &'a Lobby, catalog: &'a Catalog) -> Deps<'a> {
+    let rates = *lobby.rates.lock().unwrap();
+    Deps {
+        catalog,
+        creation: &lobby.rules,
+        exp_percent: rates.exp,
+        coin_percent: rates.coin,
+        starters: lobby.starters.as_ref(),
+    }
+}
+
 /// Spawns the hunters after startup and steps them until the server stops.
 /// Failure only logs: the server runs without hunters.
 pub(crate) async fn run(lobby: Arc<Lobby>) {
@@ -4199,16 +4212,7 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 tick.monsters.as_ref(),
                 tick.combat.as_ref(),
             ) {
-                // One read: two `rates.lock()` temporaries in one statement
-                // would both live to its end and deadlock this thread.
-                let rates = *tick.rates.lock().unwrap();
-                let deps = Deps {
-                    catalog,
-                    creation: &tick.rules,
-                    exp_percent: rates.exp,
-                    coin_percent: rates.coin,
-                    starters: tick.starters.as_ref(),
-                };
+                let deps = tick_deps(&tick, catalog);
                 let now = skills::now_ms();
                 if config.economy().is_none() {
                     config.load_economy(&tick.db.lock().unwrap(), catalog, Some(&tick.merchants));
