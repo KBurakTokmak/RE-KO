@@ -1037,8 +1037,8 @@ Seeded hunters and natural bots react to a few chat lines (not `cmd` commands;
 the chat itself is delivered unchanged and the bots only listen afterwards).
 Phrases are exact, ignoring case, spacing and a trailing `?`, `!` or `.`.
 
-- All chat (range 50 m): `add pls`, `add party`, `pt pls`, `add pt`. One bot
-  party answers, the nearest to the player in its zone and nation that has a
+- All chat (range 50 m): `add`, `add pls`, `add party`, `pt pls`, `add pt`,
+  `party please`. One bot party answers, the nearest to the player in its zone and nation that has a
   living member within 50 m at a level the party rule accepts (2/3 to 3/2 or
   within 8). With room (under 8 bots and players) its leader sends the native
   invite packet and the player accepts or declines as usual; a full party makes
@@ -1066,10 +1066,12 @@ party does. Party chat reaches the players of the party and the bots listen.
 Players cannot invite or kick in a bot party. Leaving, a disconnect or a zone
 change removes the player (and any summon still pending for it).
 
-While a player is in the party and the zone, the bots follow and guard it:
-they hunt only monsters within 60 m of the player (not limited to their area's
-radius, still inside the zone and from their own safe list) and walk to the
-player when it is more than 40 m away. They never change area, visit town for
+While a player is in the party and the zone, the bots guard its position.
+They hunt ordinary monsters at most two levels above their own within 35 m of
+the player, including low-level monsters outside their solo hunting list.
+Targets within 18 m of the bot take priority over distant fights. Bots break
+off when the target leaves the player's range and walk back when more than
+25 m from the player. They never change area, visit town for
 fun, or transfer on their own. Logouts (play budget, retirement, head count,
 leaving the zone's level range) wait while a player is in the party, at most
 2 hours per bot (a bot may overrun its budget by that); then one bot of the
@@ -1099,6 +1101,12 @@ member (the level sum includes all bots and players, like a real party's);
 each player in range is paid through the usual wallet transaction, a natural
 bot in range is credited by name (`Hub.nat_coins`, applied by the squad also
 to a bot that logged out meanwhile) and a seeded bot's share is dropped.
+For a recent mixed-party drop, an eligible bot within 25 m walks toward the
+corpse and can collect within 3 m while an original player owner remains within
+normal pickup range. Coins and items follow the same split and rotation as
+manual pickup. An obstructed item does not prevent attempts on other entries.
+This applies to mixed-party boxes only. Ordinary natural bot wins still grant
+their own loot through the natural loot queue.
 
 A player is inactive when its position and its last action did not change for
 10 minutes. Only real actions stamp `Session.last_action` (attack, chat,

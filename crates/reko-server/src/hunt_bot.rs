@@ -1573,6 +1573,7 @@ pub(crate) struct Squad {
     dt_ms: u64,
     /// Next look of natural bots at the stalls.
     next_trade: u64,
+    next_loot: u64,
     /// Next refresh of the town tariffs the bots pay.
     next_economy: u64,
     /// The natural bots' clans (`hunt_clans.rs`).
@@ -2416,6 +2417,7 @@ pub(crate) fn spawn(
         nat_exp: 100,
         dt_ms: 0,
         next_trade: 0,
+        next_loot: 0,
         next_economy: 0,
         clans: clanning::Book::default(),
         held: HashSet::new(),
@@ -2885,8 +2887,12 @@ impl Brain {
         mob.zone == self.zone
             && mob.hp > 0
             && mob.respawn_seconds <= s.max_respawn_seconds
-            && area.protos.contains(&mob.prototype)
-            && if self.natural() {
+            && (self.anchor.is_some() || area.protos.contains(&mob.prototype))
+            && if self.anchor.is_some() {
+                // Stay with the player and help on nearby ordinary monsters,
+                // including ones below the bot's solo levelling bracket.
+                mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
+            } else if self.natural() {
                 // Up to two levels above it, and only the monsters its spot
                 // choice judged safe for its strength (the plain window of
                 // five below before the world has been read).
@@ -3185,7 +3191,7 @@ impl Brain {
             self.avoid = Some((mob, now + AVOID_MS));
             self.supplies.pursuit = None;
         }
-        let Some(target) = live.filter(|_| !stalled) else {
+        let Some(target) = live.filter(|target| !stalled && self.near_anchor(target)) else {
             self.supplies.pursuit = None;
             // The monster is gone (dead, despawned): a spell or arrow in the
             // air is cancelled.
@@ -3547,6 +3553,7 @@ impl Brain {
             .filter(|l| l.alive && l.zone == self.zone && l.hunting);
         let mates = info.map_or(1, |i| i.members.len());
         if let Some(info) = info
+            && self.anchor.is_none()
             && info.leader == self.id
             && self.waited < 25_000
             && info.members.iter().any(|m| m.alive && m.resting)
@@ -3566,7 +3573,7 @@ impl Brain {
             return;
         }
         let here = self.at();
-        if let Some(l) = leader {
+        if let Some(l) = leader.filter(|_| self.anchor.is_none()) {
             let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
             if l.resting {
                 self.pause_for(now, 1_000);
@@ -3577,7 +3584,9 @@ impl Brain {
                 self.route_path(config, now);
                 return;
             }
-        } else if (self.x - metres(area.x)).hypot(self.z - metres(area.z)) > metres(area.radius) {
+        } else if self.anchor.is_none()
+            && (self.x - metres(area.x)).hypot(self.z - metres(area.z)) > metres(area.radius)
+        {
             self.route_path(config, now);
             return;
         }
@@ -3586,7 +3595,11 @@ impl Brain {
             .filter(|(_, until)| now < *until)
             .map(|(id, _)| id);
         // A follower looks for monsters around its leader, the leader's own first.
-        let anchor = leader.map_or((self.x, self.z), |l| (l.x, l.z));
+        let anchor = if self.anchor.is_some() {
+            (self.x, self.z)
+        } else {
+            leader.map_or((self.x, self.z), |l| (l.x, l.z))
+        };
         let focus = leader.and_then(|l| l.fighting);
         // Assist another nearby party member when the leader's target is
         // unavailable. Still respect the ordinary area and claim checks.
@@ -3607,7 +3620,8 @@ impl Brain {
             .iter()
             .filter(|m| Some(m.id) != avoided && self.eligible(config, m, claims, limit))
             .filter(|m| {
-                leader.is_none()
+                self.anchor.is_some()
+                    || leader.is_none()
                     || (f32::from(m.x) - anchor.0).hypot(f32::from(m.z) - anchor.1) <= 250.0
             })
             .collect();
@@ -3615,7 +3629,16 @@ impl Brain {
             let first = |m: &MobView| priority(m.id);
             let da = (f32::from(a.x) - anchor.0).hypot(f32::from(a.z) - anchor.1);
             let db = (f32::from(b.x) - anchor.0).hypot(f32::from(b.z) - anchor.1);
-            first(a).cmp(&first(b)).then(da.total_cmp(&db))
+            if self.anchor.is_some() {
+                // Nearby fights take precedence over assisting across the slot.
+                (da > 180.0)
+                    .cmp(&(db > 180.0))
+                    .then(first(a).cmp(&first(b)))
+                    .then(da.total_cmp(&db))
+                    .then(a.id.cmp(&b.id))
+            } else {
+                first(a).cmp(&first(b)).then(da.total_cmp(&db))
+            }
         });
         let best = candidates.into_iter().take(6).find(|m| {
             config.terrain.connected(
@@ -3627,6 +3650,8 @@ impl Brain {
         if let Some(mob) = best {
             *claims.entry(mob.id).or_default() += 1;
             self.engage(s, mob.id, now);
+        } else if self.anchor.is_some() {
+            self.pause_for(now, 750);
         } else if let Some(l) = leader {
             let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
             if apart > s.party_leash_m {
@@ -4229,6 +4254,12 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 step(world, &tick.social, config, &deps, &mut squad, now);
                 squad.clan_tick(config, &tick, now);
                 squad.human_tick(config, &tick, now);
+                if now >= squad.next_loot {
+                    squad.next_loot = now + 1_000;
+                    if let Some(book) = &world.loot {
+                        book.collect_bot_party_boxes(&tick, now);
+                    }
+                }
                 if now >= squad.next_trade {
                     squad.next_trade = now + 5_000;
                     squad.browse_stalls(config, &tick, now);

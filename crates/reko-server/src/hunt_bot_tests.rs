@@ -6458,6 +6458,8 @@ fn bot_phrases_belong_to_one_channel_each_and_never_swallow_other_chat() {
         "add pls",
         "ADD PARTY",
         " pt pls ",
+        "add",
+        "Party please!",
         "add pt",
         "pt pls?",
         "add  pls!",
@@ -6482,7 +6484,7 @@ fn bot_phrases_belong_to_one_channel_each_and_never_swallow_other_chat() {
         assert_eq!(classify(1, text.as_bytes()), None, "{text} in all chat");
     }
     for text in [
-        "add",
+        "add me later",
         "please add pls",
         "tp me",
         "sw",
@@ -7208,6 +7210,50 @@ fn a_player_in_a_bot_party_gets_experience_without_hitting_and_owns_the_box_it_o
     );
     // Bots alone (no player hit): the party still owns it, through a player.
     assert_eq!(hub.bot_party_owner(&HashMap::new(), &hunters), Some(name));
+}
+
+#[test]
+fn bots_guard_the_players_slot_even_when_its_monster_is_outside_their_solo_rules() {
+    let Some(env) = natural_env(8, 0) else { return };
+    let (mut squad, mut now, _, ids) = bot_party(&env, 3);
+    let mut at = POST;
+    at.x += 1_500;
+    squad.wait_together(&ids, at);
+    let party = *squad.party_ids().iter().max().unwrap();
+    for &id in &ids {
+        squad.make_for_test(id, 1, 35);
+    }
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.players.get_mut(&env.player).unwrap().s.position = at;
+        hub.bot_link.join_for_test(env.player, party);
+    }
+    {
+        let mut inner = env.world.inner.lock().unwrap();
+        let mob = inner.mobs.get_mut(&MONSTER).unwrap();
+        mob.position = Position { x: at.x + 30, ..at };
+        mob.level = 3;
+        mob.hp = 100_000;
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    squad.wake();
+    assert!(ids.iter().all(|&id| squad.anchor_for_test(id).is_some()));
+    assert!(
+        env.world
+            .hunt_view(&[at.zone])
+            .iter()
+            .any(|m| m.id == MONSTER)
+    );
+    for _ in 0..10 {
+        now += 500;
+        env.step(&mut squad, now);
+    }
+    assert!(
+        squad.fighting_on(MONSTER) >= 2,
+        "the party attacks the nearby low-level monster: {:?}",
+        squad.probe()
+    );
 }
 
 #[test]

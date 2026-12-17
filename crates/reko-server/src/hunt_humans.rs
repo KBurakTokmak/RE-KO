@@ -24,7 +24,7 @@ const PARTY_COOLDOWN: u64 = 6_000;
 const COMMAND_COOLDOWN: u64 = 4_000;
 const FULL: usize = 8;
 /// Bots hunt the monsters within this range (decimetres) of their player.
-const ANCHOR: f32 = 600.0;
+const ANCHOR: f32 = 350.0;
 /// A bot that left for supplies may rejoin within this time.
 pub(super) const BACK_MS: u64 = 20 * 60_000;
 /// Logouts of bots in a party with a player wait at most this long (a bot
@@ -34,7 +34,7 @@ const LEAVE_GAP_MS: u64 = 60_000;
 /// Players that neither move nor attack for this long lose their party.
 const AFK_MS: u64 = 10 * 60_000;
 /// Farther than this (decimetres) from its player, a bot walks to it.
-const FOLLOW: f32 = 400.0;
+const FOLLOW: f32 = 250.0;
 const MAX_ASKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,9 @@ pub(crate) fn classify(channel: u8, text: &[u8]) -> Option<Kind> {
         .join(" ")
         .to_lowercase();
     match (channel, text.trim_end_matches(['?', '!', '.']).trim_end()) {
-        (1, "add pls" | "add party" | "pt pls" | "add pt") => Some(Kind::Invite),
+        (1, "add" | "add pls" | "add party" | "pt pls" | "add pt" | "party please") => {
+            Some(Kind::Invite)
+        }
         (3, "sw pls") => Some(Kind::Swift),
         (3, "444" | "44" | "tp" | "tp pls" | "tptp") => Some(Kind::Teleport),
         (3, "buff ac" | "++ac" | "+++" | "buff pls") => Some(Kind::Buff),
