@@ -85,6 +85,9 @@ pub(crate) struct Session {
     pub combat: crate::combat::Stats,
     pub base_combat: crate::combat::Stats,
     pub next_attack: u64,
+    /// Last time (ms) the player did something besides moving (cast, attack,
+    /// chat, use an item...); bot parties release an inactive player by it.
+    pub last_action: u64,
     pub pending_cast: Option<crate::magic::Cast>,
     /// Mage projectiles in flight per skill, oldest first (`mage::MAX_FLIGHTS`).
     pub magic_projectiles: std::collections::HashMap<u32, Vec<crate::mage::Flight>>,
@@ -151,6 +154,7 @@ impl Session {
             combat: crate::combat::Stats::default(),
             base_combat: crate::combat::Stats::default(),
             next_attack: 0,
+            last_action: 0,
             pending_cast: None,
             magic_projectiles: std::collections::HashMap::new(),
             arrows: std::collections::HashMap::new(),
@@ -393,6 +397,7 @@ mod tests {
             combat: crate::combat::Stats::default(),
             base_combat: crate::combat::Stats::default(),
             next_attack: 0,
+            last_action: 0,
             pending_cast: None,
             magic_projectiles: std::collections::HashMap::new(),
             arrows: std::collections::HashMap::new(),

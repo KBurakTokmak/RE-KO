@@ -20,3 +20,13 @@ itself, so use the `cmd` form. Admin commands are in
 | `donations` | `cmd donations` | Clan fund, contribution method and each member's donated NP (top 10) |
 | `clancontribution` | `cmd clancontribution [on\|off]` | Show, or (chief only) switch, the automatic NP contribution of members' gains |
 | `bdw` | `cmd bdw` (or `+bdw`) | Join or leave the Border Defence War queue while sign-up is open |
+
+## Bot chat reactions
+
+Not commands: server bots (hunters, natural bots) react to a few plain chat
+lines, and the chat itself is delivered as usual. In all chat, `add pls`,
+`add party`, `pt pls` or `add pt` makes a nearby bot party invite you (or say
+`party full`). Once in a bot party, party chat `sw pls` (Swift from a rogue),
+`444`/`44`/`tp`/`tp pls`/`tptp` (a mage summons you) and `buff ac`/`++ac`/`+++`/`buff pls`
+(a priest buffs HP, defence and resistance) ask the bots for a favour. Details:
+[social](re/social.md).

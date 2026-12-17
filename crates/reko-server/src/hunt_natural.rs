@@ -1497,7 +1497,8 @@ impl Squad {
             }
             return;
         }
-        if wait || follower {
+        // With a player in its party it stays where the player hunts.
+        if wait || follower || self.held_party(self.brains[slot].party) {
             return;
         }
         let best = if now < self.brains[slot].zone_check {

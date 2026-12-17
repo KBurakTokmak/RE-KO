@@ -1,0 +1,1109 @@
+//! Real players meeting the bots: a few chat phrases, bot parties with
+//! players, and the party-chat favours (Swift, summon, buffs).
+//!
+//! Real parties (`Hub::parties`) only hold players, and a hunter in one would
+//! break every code path that reads a player session. So a bot party stays a
+//! server-only `life::Party` and the players that joined it are kept in
+//! `Hub::bot_link` (a `Link`): the hub side only queues requests, the squad
+//! (`human_tick`) validates and answers them from its own thread.
+use super::*;
+use crate::{
+    chat, party,
+    social::{Player, string},
+};
+use std::collections::VecDeque;
+
+/// How long a bot party invitation can be answered.
+const INVITE_MS: u64 = 60_000;
+/// Range (metres) of all chat, and so of a bot hearing a request.
+const HEAR_M: u16 = 50;
+/// The same player may ask for a party this often.
+const PLAYER_COOLDOWN: u64 = 15_000;
+/// A party answers a request this often, and a player's favour this often.
+const PARTY_COOLDOWN: u64 = 6_000;
+const COMMAND_COOLDOWN: u64 = 4_000;
+const FULL: usize = 8;
+/// Bots hunt the monsters within this range (decimetres) of their player.
+const ANCHOR: f32 = 600.0;
+/// A bot that left for supplies may rejoin within this time.
+pub(super) const BACK_MS: u64 = 20 * 60_000;
+/// Logouts of bots in a party with a player wait at most this long (a bot
+/// may overrun its play budget by it); then one bot leaves per minute.
+const HOLD_EXTRA_MS: u64 = 2 * 3_600_000;
+const LEAVE_GAP_MS: u64 = 60_000;
+/// Players that neither move nor attack for this long lose their party.
+const AFK_MS: u64 = 10 * 60_000;
+/// Farther than this (decimetres) from its player, a bot walks to it.
+const FOLLOW: f32 = 400.0;
+const MAX_ASKS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// All chat: "add pls" and its variants.
+    Invite,
+    /// Party chat: a rogue's Swift.
+    Swift,
+    /// Party chat: a mage's summon.
+    Teleport,
+    /// Party chat: a priest's HP, defence and resistance buffs.
+    Buff,
+}
+
+/// What a chat line asks the bots for. Phrases are exact (ignoring case,
+/// spacing and a trailing `?`, `!` or `.`), and each belongs to one channel:
+/// the party favours are never triggered from all chat.
+pub(crate) fn classify(channel: u8, text: &[u8]) -> Option<Kind> {
+    let text = std::str::from_utf8(text).ok()?;
+    let text = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    match (channel, text.trim_end_matches(['?', '!', '.']).trim_end()) {
+        (1, "add pls" | "add party" | "pt pls" | "add pt") => Some(Kind::Invite),
+        (3, "sw pls") => Some(Kind::Swift),
+        (3, "444" | "44" | "tp" | "tp pls" | "tptp") => Some(Kind::Teleport),
+        (3, "buff ac" | "++ac" | "+++" | "buff pls") => Some(Kind::Buff),
+        _ => None,
+    }
+}
+
+/// The hub side: requests of players for the squad, and the players that are
+/// in a bot party.
+#[derive(Default)]
+pub(crate) struct Link {
+    asks: Vec<(u16, Kind)>,
+    /// Invited player -> (inviting hunter, its party, expiry ms).
+    invites: HashMap<u16, (u16, u32, u64)>,
+    answers: Vec<(u16, bool)>,
+    /// Players that left a bot party (with the party) since the last tick.
+    left: Vec<(u16, u32)>,
+    /// Player -> bot party.
+    members: HashMap<u16, u32>,
+    /// Bot party -> (hunter, level) of its bots, refreshed every tick.
+    mates: HashMap<u32, Vec<(u16, u8)>>,
+    /// Bot party -> next member in the loot rotation.
+    rotation: HashMap<u32, usize>,
+}
+
+impl Link {
+    /// Queues a chat line the bots may react to (the chat itself is untouched).
+    pub(crate) fn ask(&mut self, player: u16, channel: u8, text: &[u8]) {
+        if let Some(kind) = classify(channel, text)
+            && self.asks.len() < MAX_ASKS
+        {
+            self.asks.push((player, kind));
+        }
+    }
+    pub(crate) fn invited(&self, id: u16) -> bool {
+        self.invites
+            .get(&id)
+            .is_some_and(|&(_, _, until)| skills::now_ms() < until)
+    }
+    pub(crate) fn answer(&mut self, id: u16, accept: bool) {
+        if self.answers.len() < MAX_ASKS {
+            self.answers.push((id, accept));
+        }
+    }
+    pub(crate) fn in_party(&self, id: u16) -> bool {
+        self.members.contains_key(&id)
+    }
+    pub(crate) fn party_of(&self, id: u16) -> Option<u32> {
+        self.members.get(&id).copied()
+    }
+    /// A player leaves (or disconnects, or changes zone): everything of it goes.
+    pub(crate) fn leave(&mut self, id: u16) {
+        self.invites.remove(&id);
+        self.answers.retain(|a| a.0 != id);
+        self.asks.retain(|a| a.0 != id);
+        if let Some(party) = self.members.remove(&id) {
+            self.left.push((id, party));
+        }
+    }
+    pub(crate) fn forget(&mut self, id: u16) {
+        self.leave(id);
+    }
+    pub(crate) fn humans_of(&self, party: u32) -> Vec<u16> {
+        let mut ids: Vec<u16> = self
+            .members
+            .iter()
+            .filter(|&(_, &p)| p == party)
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+    /// The players of the bot party `id` is in, `id` included.
+    pub(crate) fn humans_with(&self, id: u16) -> Option<Vec<u16>> {
+        self.party_of(id).map(|party| self.humans_of(party))
+    }
+    fn party_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.members.values().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+    /// The bot party with a player in it that a hunter belongs to.
+    pub(crate) fn party_of_mate(&self, hunter: u16) -> Option<u32> {
+        self.mates
+            .iter()
+            .find(|(party, mates)| {
+                mates.iter().any(|m| m.0 == hunter) && self.members.values().any(|p| p == *party)
+            })
+            .map(|(&party, _)| party)
+    }
+    pub(crate) fn mates_of(&self, party: u32) -> Vec<(u16, u8)> {
+        self.mates.get(&party).cloned().unwrap_or_default()
+    }
+    /// Next member (index into players then bots) in the loot rotation.
+    pub(crate) fn rotation(&self, party: u32) -> usize {
+        self.rotation.get(&party).copied().unwrap_or(0)
+    }
+    pub(crate) fn set_rotation(&mut self, party: u32, index: usize) {
+        self.rotation.insert(party, index);
+    }
+    /// Members and the sum of their levels, for the experience share.
+    pub(crate) fn size_of(&self, party: u32, players: &HashMap<u16, Player>) -> (u32, u32) {
+        let mut members = 0;
+        let mut levels = 0;
+        for id in self.humans_of(party) {
+            if let Some(p) = players.get(&id) {
+                members += 1;
+                levels += u32::from(p.s.progress.level);
+            }
+        }
+        for &(_, level) in self.mates.get(&party).into_iter().flatten() {
+            members += 1;
+            levels += u32::from(level);
+        }
+        (members, levels)
+    }
+    fn busy(&self) -> bool {
+        !(self.asks.is_empty()
+            && self.answers.is_empty()
+            && self.left.is_empty()
+            && self.members.is_empty())
+    }
+    #[cfg(test)]
+    pub(crate) fn invites_for_test(&self, player: u16) -> Option<u16> {
+        self.invites.get(&player).map(|i| i.0)
+    }
+    #[cfg(test)]
+    pub(crate) fn invited_party_for_test(&self, player: u16) -> Option<u32> {
+        self.invites.get(&player).map(|i| i.1)
+    }
+    #[cfg(test)]
+    pub(crate) fn bot_party_for_test(&mut self, player: u16, party: u32, mates: Vec<(u16, u8)>) {
+        self.members.insert(player, party);
+        self.mates.insert(party, mates);
+    }
+    #[cfg(test)]
+    pub(crate) fn join_for_test(&mut self, player: u16, party: u32) {
+        self.members.insert(player, party);
+    }
+}
+
+/// One favour in progress: a bot casts one spell after another.
+struct Task {
+    bot: u16,
+    player: u16,
+    spells: VecDeque<u32>,
+    at: u64,
+    casting: bool,
+    serial: u16,
+    summon: bool,
+    party: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Favours {
+    tasks: Vec<Task>,
+    player_cd: HashMap<u16, u64>,
+    /// Favours have their own limit, so a favour never blocks an invitation.
+    favour_cd: HashMap<u16, u64>,
+    party_cd: HashMap<u32, u64>,
+    next_health: u64,
+    /// What each player's party window shows: (leader, bots) by party.
+    shown: HashMap<u32, (u16, Vec<u16>)>,
+    /// Last time each player moved or attacked: (zone, x, z, next attack, ms).
+    activity: HashMap<u16, (u8, u16, u16, u64, u64)>,
+    /// Last forced logout of a bot by party (one at a time).
+    leaving: HashMap<u32, u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Want {
+    Swift,
+    Summon,
+    Hp,
+    Ac,
+    Resist,
+}
+
+/// The best spell of a bot's class for a favour, by the skill points it needs.
+fn spell_for(catalog: &skills::Catalog, b: &Brain, want: Want) -> Option<skills::Spell> {
+    let class = u32::from(class_for(b.nation, b.job, b.level));
+    catalog
+        .spells
+        .values()
+        .filter(|s| {
+            s.id / 1000 == class
+                && s.required_quest == 0
+                && s.required_points <= u16::from(b.level)
+                && match want {
+                    Want::Summon => s.types == [8, 0] && s.moral == 4,
+                    _ => {
+                        let category = catalog
+                            .effects
+                            .get(&(4, s.id))
+                            .map_or(0, |row| crate::combat::integer(row, 1));
+                        s.types == [4, 0]
+                            && match want {
+                                Want::Swift => s.moral == 2 && category == 6 && s.id % 1000 == 10,
+                                Want::Hp => s.moral == 4 && category == 1,
+                                Want::Ac => s.moral == 2 && category == 2,
+                                _ => s.moral == 2 && category == 8,
+                            }
+                    }
+                }
+        })
+        .max_by_key(|s| (s.required_points, s.id))
+        .cloned()
+}
+
+fn alive(b: &Brain) -> bool {
+    !matches!(b.state, State::Away | State::Dead { .. }) && b.hp > 0
+}
+
+/// The native party-member packet of a bot.
+fn member_packet(b: &Brain) -> Vec<u8> {
+    let mut p = vec![0x2f, 3];
+    p.extend(b.id.to_le_bytes());
+    p.push(1);
+    string(&mut p, &b.name);
+    p.extend(b.max_hp.to_le_bytes());
+    p.extend(b.hp.to_le_bytes());
+    p.push(b.level);
+    p.extend(class_for(b.nation, b.job, b.level).to_le_bytes());
+    p.extend(b.supplies.max_mana.to_le_bytes());
+    p.extend(b.supplies.mana.to_le_bytes());
+    p.push(b.nation);
+    p
+}
+
+fn health_packet(b: &Brain) -> Vec<u8> {
+    let mut p = vec![0x2f, 6];
+    p.extend(b.id.to_le_bytes());
+    for n in [b.max_hp, b.hp, b.supplies.max_mana, b.supplies.mana] {
+        p.extend(n.to_le_bytes());
+    }
+    p
+}
+
+/// The same level rule as an invitation between players.
+fn level_ok(a: u8, b: u8) -> bool {
+    let (a, b) = (u32::from(a), u32::from(b));
+    (b <= a * 3 / 2 && b >= a * 2 / 3) || a.abs_diff(b) <= 8
+}
+
+impl Squad {
+    /// Whether a bot party has a player in it (its bots then stay put).
+    pub(super) fn held_party(&self, party: Option<u32>) -> bool {
+        party.is_some_and(|p| self.held.contains(&p))
+    }
+
+    /// Runs after each step with the lobby: answers the players' requests.
+    pub(crate) fn human_tick(&mut self, config: &Config, lobby: &crate::lobby::Lobby, now: u64) {
+        let busy = lobby.social.lock().unwrap().bot_link.busy();
+        if !busy && self.held.is_empty() && self.humans.tasks.is_empty() {
+            return;
+        }
+        // Lock order: db, then social.
+        let db = (!self.humans.tasks.is_empty()).then(|| lobby.db.lock().unwrap());
+        let mut hub = lobby.social.lock().unwrap();
+        let hub = &mut *hub;
+        let (asks, answers, left) = (
+            std::mem::take(&mut hub.bot_link.asks),
+            std::mem::take(&mut hub.bot_link.answers),
+            std::mem::take(&mut hub.bot_link.left),
+        );
+        self.humans_left(hub, left);
+        for (player, accept) in answers {
+            self.humans_answer(hub, player, accept, now);
+        }
+        self.humans_sync(hub, now);
+        for (player, kind) in asks {
+            match kind {
+                Kind::Invite => self.humans_invite(hub, lobby, player, now),
+                _ => self.humans_favour(hub, lobby, player, kind, now),
+            }
+        }
+        self.humans_tasks(hub, lobby, db.as_deref(), now);
+        self.humans_rejoin(config, hub, now);
+        self.humans_window(hub);
+        if now >= self.humans.next_health {
+            self.humans.next_health = now + 2_000;
+            self.humans_health(hub);
+        }
+        self.humans.player_cd.retain(|_, until| *until > now);
+        self.humans.favour_cd.retain(|_, until| *until > now);
+        self.humans.party_cd.retain(|_, until| *until > now);
+    }
+
+    fn humans_left(&mut self, hub: &mut Hub, left: Vec<(u16, u32)>) {
+        for (player, party) in left {
+            self.humans.tasks.retain(|t| t.player != player);
+            if hub.players.contains_key(&player) {
+                hub.send(player, vec![0x2f, 5]);
+            }
+            let mut p = vec![0x2f, 4];
+            p.extend(player.to_le_bytes());
+            let rest = hub.bot_link.humans_of(party);
+            hub.send_many(&rest, &p);
+        }
+    }
+
+    /// Joins an invited player when the party still has room.
+    fn humans_answer(&mut self, hub: &mut Hub, player: u16, accept: bool, now: u64) {
+        let Some((inviter, pid, until)) = hub.bot_link.invites.remove(&player) else {
+            return;
+        };
+        if !accept {
+            return;
+        }
+        let joined = (now < until)
+            .then(|| {
+                // The party that sent the invitation, through a living inviter
+                // that is still in it.
+                let slot = usize::from(inviter.checked_sub(HUNTER_FIRST)?);
+                let inviter = self.brains.get(slot)?;
+                if inviter.party != Some(pid) || !alive(inviter) {
+                    return None;
+                }
+                let p = hub.players.get(&player)?;
+                let zone = self.brains[slot].zone;
+                let bots = self.parties.get(&pid)?.members.len();
+                let humans = hub.bot_link.humans_of(pid).len();
+                (p.s.skills.hp > 0
+                    && p.s.entered
+                    && !p.s.zone_loading
+                    && p.s.position.zone == zone
+                    && p.s.character.nation() == self.brains[slot].nation
+                    && hub.party(player).is_none()
+                    && !hub.bot_link.in_party(player)
+                    && bots + humans < FULL
+                    && level_ok(p.s.progress.level, self.brains[slot].level))
+                .then_some(pid)
+            })
+            .flatten();
+        let Some(pid) = joined else {
+            party::fail(hub, player, -1);
+            return;
+        };
+        let party = &self.parties[&pid];
+        let mut order = party.members.clone();
+        order.sort_by_key(|&m| m != party.leader);
+        let others = hub.bot_link.humans_of(pid);
+        hub.bot_link.members.insert(player, pid);
+        for &bot in &order {
+            hub.send(player, member_packet(&self.brains[Self::slot(bot)]));
+        }
+        for &other in &others {
+            if let Some(p) = hub.players.get(&other) {
+                let packet = party::member(&p.s);
+                hub.send(player, packet);
+            }
+        }
+        let mut everyone = others;
+        everyone.push(player);
+        if let Some(p) = hub.players.get(&player) {
+            let packet = party::member(&p.s);
+            hub.send_many(&everyone, &packet);
+        }
+    }
+
+    /// Drops players that are gone, keeps the mirrors of the bots, and sets
+    /// where each bot of a party with a player hunts.
+    fn humans_sync(&mut self, hub: &mut Hub, now: u64) {
+        let mut gone = Vec::new();
+        for pid in hub.bot_link.party_ids() {
+            let bots: Vec<u16> = self
+                .parties
+                .get(&pid)
+                .map(|p| {
+                    p.members
+                        .iter()
+                        .copied()
+                        .filter(|&m| !matches!(self.brains[Self::slot(m)].state, State::Away))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let zone = bots.first().map(|&m| self.brains[Self::slot(m)].zone);
+            for human in hub.bot_link.humans_of(pid) {
+                let here = hub.players.get(&human).is_some_and(|p| {
+                    zone == Some(p.s.position.zone) || p.s.zone_loading || !p.s.entered
+                });
+                if !here {
+                    gone.push(human);
+                }
+            }
+            let levels = bots
+                .iter()
+                .map(|&m| (m, self.brains[Self::slot(m)].level))
+                .collect();
+            hub.bot_link.mates.insert(pid, levels);
+        }
+        // Players that stand still without fighting stop holding the bots.
+        let mut seen = HashSet::new();
+        for pid in hub.bot_link.party_ids() {
+            for human in hub.bot_link.humans_of(pid) {
+                let Some(p) = hub.players.get(&human) else {
+                    continue;
+                };
+                let sig = (
+                    p.s.position.zone,
+                    p.s.position.x,
+                    p.s.position.z,
+                    p.s.last_action.max(p.s.next_attack),
+                );
+                seen.insert(human);
+                let entry = self
+                    .humans
+                    .activity
+                    .entry(human)
+                    .or_insert((sig.0, sig.1, sig.2, sig.3, now));
+                if (entry.0, entry.1, entry.2, entry.3) != sig {
+                    *entry = (sig.0, sig.1, sig.2, sig.3, now);
+                } else if now.saturating_sub(entry.4) >= AFK_MS {
+                    let notice = chat::packet(
+                        7,
+                        p.s.character.nation(),
+                        u16::MAX,
+                        "",
+                        b"You were removed from the bot party: inactive.",
+                    );
+                    hub.send(human, notice);
+                    gone.push(human);
+                }
+            }
+        }
+        self.humans.activity.retain(|id, _| seen.contains(id));
+        for human in gone {
+            hub.bot_link.leave(human);
+        }
+        let left = std::mem::take(&mut hub.bot_link.left);
+        self.humans_left(hub, left);
+        let held: HashSet<u32> = hub.bot_link.party_ids().into_iter().collect();
+        hub.bot_link.mates.retain(|p, _| held.contains(p));
+        self.held = held;
+        for b in &mut self.brains {
+            b.anchor = None;
+            if b.back.is_some_and(|(p, until)| {
+                now >= until || !self.parties.contains_key(&p) || matches!(b.state, State::Away)
+            }) {
+                b.back = None;
+            }
+            if !b.party.is_some_and(|p| self.held.contains(&p)) {
+                b.hold_since = None;
+            }
+        }
+        for &pid in &self.held {
+            let Some(party) = self.parties.get(&pid) else {
+                continue;
+            };
+            let spot = hub
+                .bot_link
+                .humans_of(pid)
+                .into_iter()
+                .filter_map(|h| hub.players.get(&h))
+                .find(|p| p.s.skills.hp > 0 && !p.s.zone_loading)
+                .map(|p| {
+                    (
+                        p.s.position.zone,
+                        f32::from(p.s.position.x),
+                        f32::from(p.s.position.z),
+                    )
+                });
+            let Some((zone, x, z)) = spot else {
+                continue;
+            };
+            for &m in &party.members {
+                let b = &mut self.brains[Self::slot(m)];
+                if b.zone == zone {
+                    b.anchor = Some((x, z));
+                }
+            }
+        }
+        // A member that goes to town (supplies, a closed zone) leaves the
+        // party and comes back: see `humans_rejoin`.
+        let leaving: Vec<usize> = (0..self.brains.len())
+            .filter(|&slot| {
+                let b = &self.brains[slot];
+                self.held.contains(&b.party.unwrap_or(u32::MAX)) && b.plan != Plan::Hunt
+            })
+            .collect();
+        for slot in leaving {
+            self.leave_party(slot, now, false);
+        }
+    }
+
+    /// Bots that went for supplies return to the party of their player.
+    fn humans_rejoin(&mut self, config: &Config, hub: &mut Hub, now: u64) {
+        for slot in 0..self.brains.len() {
+            let Some((pid, _)) = self.brains[slot].back else {
+                continue;
+            };
+            let b = &self.brains[slot];
+            let Some(party) = self.parties.get(&pid).filter(|_| self.held.contains(&pid)) else {
+                continue;
+            };
+            let Some(leader) = party
+                .members
+                .contains(&party.leader)
+                .then(|| Self::slot(party.leader))
+            else {
+                continue;
+            };
+            let humans = hub.bot_link.humans_of(pid).len();
+            let human_zone = hub
+                .bot_link
+                .humans_of(pid)
+                .into_iter()
+                .filter_map(|h| hub.players.get(&h))
+                .map(|p| p.s.position.zone)
+                .next();
+            if b.party.is_some()
+                || b.plan != Plan::Hunt
+                || !alive(b)
+                || human_zone != Some(b.zone)
+                || self.brains[leader].zone != b.zone
+                || party.members.len() + humans >= FULL
+                || b.nation != self.brains[leader].nation
+            {
+                continue;
+            }
+            let (area, safe, until) = (
+                self.brains[leader].area,
+                self.brains[leader].safe.clone(),
+                self.brains[leader].area_until,
+            );
+            let id = self.brains[slot].id;
+            self.parties.get_mut(&pid).unwrap().members.push(id);
+            let b = &mut self.brains[slot];
+            b.party = Some(pid);
+            b.back = None;
+            b.area = area;
+            b.area_until = until;
+            b.row_dirty = true;
+            b.interrupt(now);
+            if b.natural() {
+                b.safe = safe;
+            }
+            let _ = config;
+        }
+    }
+
+    /// Keeps the party window of the players in step with the bots: leavers,
+    /// newcomers and a new leader (the window is rebuilt, as a real party
+    /// does when it changes its leader).
+    fn humans_window(&mut self, hub: &mut Hub) {
+        self.humans.shown.retain(|p, _| self.held.contains(p));
+        for &pid in &self.held {
+            let Some(party) = self.parties.get(&pid) else {
+                continue;
+            };
+            let bots: Vec<u16> = party
+                .members
+                .iter()
+                .copied()
+                .filter(|&m| !matches!(self.brains[Self::slot(m)].state, State::Away))
+                .collect();
+            let humans = hub.bot_link.humans_of(pid);
+            let leader = party.leader;
+            let shown = self
+                .humans
+                .shown
+                .entry(pid)
+                .or_insert_with(|| (leader, bots.clone()));
+            if shown.0 != leader && bots.contains(&leader) {
+                hub.send_many(&humans, &[0x2f, 5]);
+                let mut order = bots.clone();
+                order.sort_by_key(|&m| m != leader);
+                for &bot in &order {
+                    hub.send_many(&humans, &member_packet(&self.brains[Self::slot(bot)]));
+                }
+                for &h in &humans {
+                    if let Some(p) = hub.players.get(&h) {
+                        let packet = party::member(&p.s);
+                        hub.send_many(&humans, &packet);
+                    }
+                }
+            } else {
+                for &gone in shown.1.iter().filter(|b| !bots.contains(b)) {
+                    let mut p = vec![0x2f, 4];
+                    p.extend(gone.to_le_bytes());
+                    hub.send_many(&humans, &p);
+                }
+                for &bot in bots.iter().filter(|b| !shown.1.contains(b)) {
+                    hub.send_many(&humans, &member_packet(&self.brains[Self::slot(bot)]));
+                }
+            }
+            *shown = (leader, bots);
+        }
+    }
+
+    /// Whether a bot's logout waits because a player is in its party.
+    pub(super) fn holds_logout(&mut self, slot: usize, now: u64) -> bool {
+        let Some(pid) = self.brains[slot].party.filter(|p| self.held.contains(p)) else {
+            return false;
+        };
+        let since = *self.brains[slot].hold_since.get_or_insert(now);
+        if now.saturating_sub(since) < HOLD_EXTRA_MS {
+            return true;
+        }
+        // Past the cap the bots leave one at a time.
+        if self
+            .humans
+            .leaving
+            .get(&pid)
+            .is_some_and(|&t| now < t + LEAVE_GAP_MS)
+        {
+            return true;
+        }
+        self.humans.leaving.insert(pid, now);
+        false
+    }
+
+    fn humans_health(&mut self, hub: &mut Hub) {
+        for &pid in &self.held {
+            let humans = hub.bot_link.humans_of(pid);
+            if let Some(party) = self.parties.get(&pid) {
+                for &m in &party.members {
+                    hub.send_many(&humans, &health_packet(&self.brains[Self::slot(m)]));
+                }
+            }
+            for &h in &humans {
+                if let Some(p) = hub.players.get(&h) {
+                    let packet = party::health(&p.s);
+                    let rest: Vec<u16> = humans.iter().copied().filter(|&o| o != h).collect();
+                    hub.send_many(&rest, &packet);
+                }
+            }
+        }
+    }
+
+    fn say_all(&self, lobby: &crate::lobby::Lobby, bot: u16, text: &str) {
+        let b = &self.brains[Self::slot(bot)];
+        let _ = lobby.chat.send(chat::Message {
+            channel: 1,
+            position: Position {
+                zone: b.zone,
+                x: b.x as u16,
+                z: b.z as u16,
+                y: b.y,
+            },
+            packet: chat::packet(1, b.nation, b.id, &b.name, text.as_bytes()),
+        });
+    }
+
+    fn say_party(&self, hub: &mut Hub, party: u32, bot: u16, text: &str) {
+        let b = &self.brains[Self::slot(bot)];
+        let packet = chat::packet(3, b.nation, b.id, &b.name, text.as_bytes());
+        let humans = hub.bot_link.humans_of(party);
+        hub.send_many(&humans, &packet);
+    }
+
+    /// "add pls": the nearest bot party with room invites the player; when
+    /// only full parties are near, one of their bots says so.
+    fn humans_invite(&mut self, hub: &mut Hub, lobby: &crate::lobby::Lobby, player: u16, now: u64) {
+        let Some(p) = hub.players.get(&player) else {
+            return;
+        };
+        let s = &p.s;
+        if !s.entered
+            || s.zone_loading
+            || s.skills.hp == 0
+            || hub.party(player).is_some()
+            || hub.bot_link.in_party(player)
+            || hub.bot_link.invited(player)
+            || hub.party_invites.contains_key(&player)
+            || self.humans.player_cd.get(&player).is_some_and(|&t| t > now)
+        {
+            return;
+        }
+        let (zone, nation, level) = (s.position.zone, s.character.nation(), s.progress.level);
+        let at = (f32::from(s.position.x), f32::from(s.position.z));
+        let range = f32::from(HEAR_M) * 10.0;
+        // (distance, party, the near bot): one with room, one full.
+        let mut open: Option<(f32, u32, u16)> = None;
+        let mut full: Option<(f32, u32, u16)> = None;
+        for (&pid, party) in &self.parties {
+            if self.humans.party_cd.get(&pid).is_some_and(|&t| t > now) {
+                continue;
+            }
+            let size = party.members.len() + hub.bot_link.humans_of(pid).len();
+            let near = party
+                .members
+                .iter()
+                .filter_map(|&m| {
+                    let b = &self.brains[Self::slot(m)];
+                    let d = (b.x - at.0).hypot(b.z - at.1);
+                    (alive(b)
+                        && b.zone == zone
+                        && b.nation == nation
+                        && d <= range
+                        && level_ok(level, b.level))
+                    .then_some((d, m))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((d, bot)) = near else { continue };
+            let slot = if size < FULL { &mut open } else { &mut full };
+            if slot.is_none_or(|(best, ..)| d < best) {
+                *slot = Some((d, pid, bot));
+            }
+        }
+        self.humans.player_cd.insert(player, now + PLAYER_COOLDOWN);
+        if let Some((_, pid, _)) = open {
+            self.humans.party_cd.insert(pid, now + PARTY_COOLDOWN);
+            let party = &self.parties[&pid];
+            let inviter = if alive(&self.brains[Self::slot(party.leader)]) {
+                party.leader
+            } else {
+                party.members[0]
+            };
+            let name = self.brains[Self::slot(inviter)].name.clone();
+            let mut packet = vec![0x2f, 2];
+            packet.extend(inviter.to_le_bytes());
+            string(&mut packet, &name);
+            hub.bot_link.invites.insert(
+                player,
+                (inviter, pid, now.max(skills::now_ms()) + INVITE_MS),
+            );
+            hub.send(player, packet);
+        } else if let Some((_, pid, bot)) = full {
+            self.humans.party_cd.insert(pid, now + PARTY_COOLDOWN);
+            self.say_all(lobby, bot, "party full");
+        }
+    }
+
+    /// Party-chat favours: Swift, a summon, or the three priest buffs.
+    fn humans_favour(
+        &mut self,
+        hub: &mut Hub,
+        lobby: &crate::lobby::Lobby,
+        player: u16,
+        kind: Kind,
+        now: u64,
+    ) {
+        let Some(pid) = hub.bot_link.party_of(player) else {
+            return;
+        };
+        let (Some(catalog), Some(party)) = (lobby.skills.as_ref(), self.parties.get(&pid)) else {
+            return;
+        };
+        if self.humans.favour_cd.get(&player).is_some_and(|&t| t > now) {
+            return;
+        }
+        let slots: Vec<usize> = party
+            .members
+            .iter()
+            .map(|&m| Self::slot(m))
+            .filter(|&s| {
+                alive(&self.brains[s])
+                    && !self.humans.tasks.iter().any(|t| t.bot == self.brains[s].id)
+            })
+            .collect();
+        let job = match kind {
+            Kind::Swift => 2,
+            Kind::Teleport => 3,
+            _ => 4,
+        };
+        let classmates: Vec<usize> = slots
+            .into_iter()
+            .filter(|&s| self.brains[s].job == job)
+            .collect();
+        if classmates.is_empty() {
+            return;
+        }
+        // (bot, spells in the order they are cast)
+        let mut able: Vec<(usize, Vec<skills::Spell>)> = Vec::new();
+        for &s in &classmates {
+            let b = &self.brains[s];
+            let wanted: &[Want] = match kind {
+                Kind::Swift => &[Want::Swift],
+                Kind::Teleport => &[Want::Summon],
+                _ => &[Want::Hp, Want::Ac, Want::Resist],
+            };
+            let mut mana = b.supplies.mana;
+            let mut list = Vec::new();
+            for &want in wanted {
+                if let Some(spell) = spell_for(catalog, b, want)
+                    && spell.mana <= mana
+                {
+                    mana -= spell.mana;
+                    list.push(spell);
+                }
+            }
+            if !list.is_empty() {
+                able.push((s, list));
+            }
+        }
+        self.humans.favour_cd.insert(player, now + COMMAND_COOLDOWN);
+        if able.is_empty() {
+            if kind == Kind::Teleport {
+                let pick = classmates[self.rng.range(0, classmates.len() as u64 - 1) as usize];
+                self.say_party(hub, pid, self.brains[pick].id, "no tp skill");
+            }
+            return;
+        }
+        // One bot answers: a random one, but the priest with the most skill
+        // points (the highest level) for the buffs.
+        let pick = if kind == Kind::Buff {
+            let top = able
+                .iter()
+                .map(|a| self.brains[a.0].level)
+                .max()
+                .unwrap_or(0);
+            able.retain(|a| self.brains[a.0].level == top);
+            self.rng.range(0, able.len() as u64 - 1) as usize
+        } else {
+            self.rng.range(0, able.len() as u64 - 1) as usize
+        };
+        let (slot, spells) = able.swap_remove(pick);
+        let bot = self.brains[slot].id;
+        let Some(p) = hub.players.get(&player) else {
+            return;
+        };
+        let b = &self.brains[slot];
+        if p.s.skills.hp == 0 {
+            self.say_party(hub, pid, bot, "you are dead");
+            return;
+        }
+        let distance = (b.x - f32::from(p.s.position.x)).hypot(b.z - f32::from(p.s.position.z));
+        if p.s.position.zone != b.zone
+            || kind != Kind::Teleport && distance > metres(f32::from(spells[0].range))
+        {
+            self.say_party(hub, pid, bot, "too far");
+            return;
+        }
+        self.brains[slot].serial = self.brains[slot].serial.wrapping_add(1).max(1);
+        self.humans.tasks.push(Task {
+            bot,
+            player,
+            spells: spells.iter().map(|s| s.id).collect(),
+            at: now,
+            casting: false,
+            serial: self.brains[slot].serial,
+            summon: kind == Kind::Teleport,
+            party: pid,
+        });
+    }
+
+    /// Casts the favours: start (mana, cast packet), then finish after the
+    /// spell's cast time with the effect on the player.
+    fn humans_tasks(
+        &mut self,
+        hub: &mut Hub,
+        lobby: &crate::lobby::Lobby,
+        db: Option<&rusqlite::Connection>,
+        now: u64,
+    ) {
+        let Some(catalog) = lobby.skills.as_ref() else {
+            self.humans.tasks.clear();
+            return;
+        };
+        let tasks = std::mem::take(&mut self.humans.tasks);
+        for mut task in tasks {
+            if now < task.at {
+                self.humans.tasks.push(task);
+                continue;
+            }
+            let slot = Self::slot(task.bot);
+            let Some(&id) = task.spells.front() else {
+                continue;
+            };
+            let Some(spell) = catalog.spells.get(&id) else {
+                continue;
+            };
+            let party = self.brains[slot].party;
+            let player_ok = hub.bot_link.party_of(task.player) == Some(task.party)
+                && hub
+                    .players
+                    .get(&task.player)
+                    .is_some_and(|p| p.s.skills.hp > 0 && !p.s.zone_loading);
+            let b = &mut self.brains[slot];
+            let near = hub.players.get(&task.player).is_some_and(|p| {
+                p.s.position.zone == b.zone
+                    && (task.summon
+                        || (b.x - f32::from(p.s.position.x)).hypot(b.z - f32::from(p.s.position.z))
+                            <= metres(f32::from(spell.range)) + 30.0)
+            });
+            if !alive(b) || !player_ok || !near {
+                if task.casting {
+                    b.supplies.refund(spell.mana);
+                    let end = skill_end_packet(id, task.bot, task.player, -100, task.serial);
+                    hub.broadcast_visual(task.bot, Some(task.player), None, &end);
+                }
+                continue;
+            }
+            if !task.casting {
+                if b.supplies.mana < spell.mana {
+                    continue;
+                }
+                b.supplies.mana -= spell.mana;
+                let start = skill_packet(1, id, task.bot, task.player, 4, task.serial);
+                hub.broadcast_visual(task.bot, Some(task.player), None, &start);
+                task.casting = true;
+                task.at = now + spell.cast_ms.max(200);
+                self.humans.tasks.push(task);
+                continue;
+            }
+            let caster_name = b.name.clone();
+            let position = hub.hunters.get(&task.bot).map(|h| h.session.position);
+            let done = if task.summon {
+                if let (Some(position), Some(p)) = (position, hub.players.get(&task.player)) {
+                    let name = p.s.character.name.to_ascii_lowercase();
+                    hub.bot_summons.insert(name, (position, caster_name));
+                    let effect = skill_packet(3, id, task.bot, task.player, 4, task.serial);
+                    hub.send(task.player, effect.clone());
+                    hub.broadcast_visual(task.bot, Some(task.player), Some(task.player), &effect);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                db.is_some_and(|db| give(hub, db, lobby, spell, task.bot, task.player).is_ok())
+            };
+            if !done {
+                self.brains[slot].supplies.refund(spell.mana);
+            }
+            task.spells.pop_front();
+            if !task.spells.is_empty() {
+                task.casting = false;
+                task.at = now + 300;
+                self.humans.tasks.push(task);
+            } else if let Some(party) = party {
+                let _ = party;
+            }
+        }
+    }
+}
+
+/// Applies a friendly buff of a bot to a real player the way a player's own
+/// friendly skill does: saved in a transaction, the hub copy and the player's
+/// task refreshed, then the packets.
+fn give(
+    hub: &mut Hub,
+    db: &rusqlite::Connection,
+    lobby: &crate::lobby::Lobby,
+    spell: &skills::Spell,
+    caster: u16,
+    target: u16,
+) -> Result<(), &'static str> {
+    let catalog = lobby.skills.as_ref().ok_or("Skill data unavailable.")?;
+    let row = catalog
+        .effects
+        .get(&(spell.types[0], spell.id))
+        .ok_or("Effect data unavailable.")?;
+    let mut player = hub.players.get(&target).ok_or("The target left.")?.clone();
+    let tx = db
+        .unchecked_transaction()
+        .map_err(|_| "Unable to start the buff.")?;
+    let mut state = skills::load(&tx, &player.account, player.s.character.slot)
+        .map_err(|_| "Unable to load the target.")?;
+    if state.hp == 0 {
+        return Err("The target is dead.");
+    }
+    crate::utility::apply_friendly(lobby, &player.s, spell, &mut state)?;
+    skills::save_in(&tx, &player.account, player.s.character.slot, &state)
+        .map_err(|_| "Unable to save the target.")?;
+    tx.commit().map_err(|_| "Unable to commit the buff.")?;
+    player.s.skills = state.clone();
+    crate::utility::refresh(&mut player.s, Some(catalog), lobby.combat.as_ref());
+    let mut effect = skills::effect(spell.id, caster);
+    effect[8..10].copy_from_slice(&target.to_le_bytes());
+    effect[12..14].copy_from_slice(&1u16.to_le_bytes());
+    effect[16..18]
+        .copy_from_slice(&(crate::combat::integer(row, 3).clamp(0, 32767) as u16).to_le_bytes());
+    effect[20..22]
+        .copy_from_slice(&(crate::combat::integer(row, 5).clamp(0, 200) as u16).to_le_bytes());
+    hub.synchronize(&player.account, &player.s);
+    hub.skill_refresh.insert(target);
+    hub.send(target, state.hp_packet(0));
+    hub.send(target, state.mana_packet());
+    hub.send(target, crate::inventory::attributes(&player.s.combat, 2));
+    hub.send(target, effect.clone());
+    hub.broadcast_visual(caster, Some(target), Some(target), &effect);
+    Ok(())
+}
+
+impl Brain {
+    /// A bot far from its player walks to it (inside the zone, over the
+    /// terrain). Returns whether it started walking.
+    pub(super) fn follow_player(&mut self, config: &Config, now: u64) -> bool {
+        let Some((x, z)) = self.anchor else {
+            return false;
+        };
+        if (self.x - x).hypot(self.z - z) <= FOLLOW {
+            return false;
+        }
+        let target = (x / 10.0, z / 10.0);
+        let here = self.at();
+        match config.find_path(self.zone, here, target, 4_000) {
+            Found::Path(leg) => self.set_path(&leg),
+            Found::Later => {
+                self.pause_for(now, config.settings.tick_ms);
+                return true;
+            }
+            Found::Missing if config.terrain.has_zone(self.zone) => {
+                self.pause(config, now, false);
+                return true;
+            }
+            Found::Missing => self.set_path(&[target]),
+        }
+        self.state = State::Walk;
+        self.packet_due = true;
+        true
+    }
+
+    /// Whether a monster is close enough to the player of the party (a bot
+    /// with a player in its party hunts around that player).
+    pub(super) fn near_anchor(&self, mob: &MobView) -> bool {
+        self.anchor
+            .is_none_or(|(x, z)| (f32::from(mob.x) - x).hypot(f32::from(mob.z) - z) <= ANCHOR)
+    }
+}
+
+#[cfg(test)]
+impl Squad {
+    pub(crate) fn held_for_test(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.held.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+    pub(crate) fn anchor_for_test(&self, id: u16) -> Option<(f32, f32)> {
+        self.brains[Self::slot(id)].anchor
+    }
+    pub(crate) fn tasks_for_test(&self) -> Vec<u16> {
+        self.humans.tasks.iter().map(|t| t.bot).collect()
+    }
+    pub(crate) fn make_for_test(&mut self, id: u16, job: u8, level: u8) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.job = job;
+        b.level = level;
+        b.supplies.max_mana = 3000;
+        b.supplies.mana = 3000;
+    }
+    pub(crate) fn leave_for_test(&mut self, id: u16, now: u64) {
+        self.leave_party(Self::slot(id), now, false);
+    }
+    pub(crate) fn back_for_test(&self, id: u16) -> bool {
+        self.brains[Self::slot(id)].back.is_some()
+    }
+    pub(crate) fn holds_for_test(&mut self, id: u16, now: u64) -> bool {
+        self.holds_logout(Self::slot(id), now)
+    }
+    pub(crate) fn mana_for_test(&self, id: u16) -> u16 {
+        self.brains[Self::slot(id)].supplies.mana
+    }
+}

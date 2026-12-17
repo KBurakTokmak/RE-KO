@@ -6392,3 +6392,928 @@ fn clans_and_partners_survive_a_restart_and_seeded_bots_stay_out() {
         }
     }
 }
+
+// ---- Real players meeting the bots (`hunt_humans.rs`) -----------------------
+
+fn human_tick(env: &Env, squad: &mut Squad, now: u64) {
+    squad.human_tick(&env.config, &env.lobby, now);
+}
+
+/// Bots in one forced party next to the player (who is level matched).
+fn bot_party(env: &Env, count: usize) -> (Squad, u64, u32, Vec<u16>) {
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(env, &mut squad, &mut now, 4);
+    let ids: Vec<u16> = squad.probe().iter().map(|p| p.id).take(count).collect();
+    assert_eq!(ids.len(), count, "enough hunters");
+    squad.force_party(&ids);
+    let pid = squad.party_ids()[0];
+    let level = squad.level_of(ids[0]);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = level;
+    (squad, now, pid, ids)
+}
+
+fn packets_with(env: &Env, prefix: &[u8]) -> Vec<Vec<u8>> {
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .take_queue(env.player)
+        .into_iter()
+        .filter(|p| p.starts_with(prefix))
+        .collect()
+}
+
+fn chat_text(packet: &[u8]) -> String {
+    let name = usize::from(packet[5]);
+    let at = 6 + name;
+    let len = usize::from(u16::from_le_bytes([packet[at], packet[at + 1]]));
+    String::from_utf8_lossy(&packet[at + 2..at + 2 + len]).into_owned()
+}
+
+#[test]
+fn bot_phrases_belong_to_one_channel_each_and_never_swallow_other_chat() {
+    use crate::hunt_bot::{Kind, classify};
+    for text in [
+        "add pls",
+        "ADD PARTY",
+        " pt pls ",
+        "add pt",
+        "pt pls?",
+        "add  pls!",
+    ] {
+        assert_eq!(classify(1, text.as_bytes()), Some(Kind::Invite), "{text}");
+        assert_eq!(classify(3, text.as_bytes()), None, "{text} in party chat");
+        assert_eq!(classify(5, text.as_bytes()), None, "{text} shouted");
+    }
+    for (text, kind) in [
+        ("sw pls", Kind::Swift),
+        ("444", Kind::Teleport),
+        ("44", Kind::Teleport),
+        ("tp", Kind::Teleport),
+        ("TP pls", Kind::Teleport),
+        ("tptp", Kind::Teleport),
+        ("buff ac", Kind::Buff),
+        ("++ac", Kind::Buff),
+        ("+++", Kind::Buff),
+        ("Buff pls", Kind::Buff),
+    ] {
+        assert_eq!(classify(3, text.as_bytes()), Some(kind), "{text}");
+        assert_eq!(classify(1, text.as_bytes()), None, "{text} in all chat");
+    }
+    for text in [
+        "add",
+        "please add pls",
+        "tp me",
+        "sw",
+        "4444",
+        "hello",
+        "add pls now",
+        "",
+    ] {
+        assert_eq!(classify(1, text.as_bytes()), None, "{text}");
+        assert_eq!(classify(3, text.as_bytes()), None, "{text}");
+    }
+}
+
+#[test]
+fn add_pls_invites_once_and_the_real_accept_flow_joins_the_player() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 4);
+    {
+        // Party phrases in all chat and "add pls" in party chat do nothing.
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.bot_link.ask(env.player, 1, b"sw pls");
+        hub.bot_link.ask(env.player, 3, b"add pls");
+    }
+    human_tick(&env, &mut squad, now);
+    assert!(packets_with(&env, &[0x2f]).is_empty());
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"Add PLS?");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let invites = packets_with(&env, &[0x2f, 2]);
+    assert_eq!(invites.len(), 1, "one party answers");
+    let leader = u16::from_le_bytes([invites[0][2], invites[0][3]]);
+    assert!(ids.contains(&leader));
+    // Asking again at once (spam) changes nothing.
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(packets_with(&env, &[0x2f, 2]).is_empty());
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        assert!(hub.bot_link.invited(env.player));
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 1]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let hub = env.lobby.social.lock().unwrap();
+    assert_eq!(hub.bot_link.party_of(env.player), Some(pid));
+    assert!(hub.party(env.player).is_none(), "not a real party");
+    assert!(!hub.bot_link.invited(env.player));
+    drop(hub);
+    assert_eq!(
+        packets_with(&env, &[0x2f, 3]).len(),
+        5,
+        "four bots and itself"
+    );
+    assert_eq!(squad.held_for_test(), vec![pid]);
+    assert!(squad.anchor_for_test(ids[0]).is_some());
+    hub_has_no_hunter_party(&env);
+}
+
+#[test]
+fn a_full_bot_party_answers_party_full_once_in_all_chat() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, _pid, ids) = bot_party(&env, 8);
+    let mut rx = env.lobby.chat.subscribe();
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"pt pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let said = rx.try_recv().expect("one bot answers");
+    assert_eq!(said.channel, 1);
+    assert_eq!(chat_text(&said.packet), "party full");
+    assert!(ids.contains(&u16::from_le_bytes([said.packet[3], said.packet[4]])));
+    assert!(packets_with(&env, &[0x2f, 2]).is_empty(), "no invitation");
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add party");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(rx.try_recv().is_err(), "rate limited");
+}
+
+#[test]
+fn a_player_too_far_or_of_another_level_is_not_invited() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, _pid, _ids) = bot_party(&env, 4);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.position.x = p.s.position.x.saturating_add(2000);
+        hub.bot_link.ask(env.player, 1, b"add pls");
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(packets_with(&env, &[0x2f, 2]).is_empty(), "out of range");
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.position.x -= 2000;
+        p.s.progress.level = 1;
+    }
+    squad.make_for_test(squad.probe()[0].id, 1, 70);
+    for p in squad.probe() {
+        squad.set_level(p.id, 70);
+    }
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    now += 20_000;
+    human_tick(&env, &mut squad, now);
+    assert!(packets_with(&env, &[0x2f, 2]).is_empty(), "level rule");
+}
+
+fn favours(env: &mut Env) -> Option<(Squad, u64, u32, Vec<u16>)> {
+    env.lobby.skills = Some(skills::Catalog::load(&reko_common::game_dir()).ok()?);
+    let (mut squad, now, pid, ids) = bot_party(env, 5);
+    // rogue 40, rogue 5 (no Swift), mage 40, priest 50, priest 30
+    for (id, job, level) in [
+        (ids[0], 2, 40),
+        (ids[1], 2, 5),
+        (ids[2], 3, 40),
+        (ids[3], 4, 50),
+        (ids[4], 4, 30),
+    ] {
+        squad.make_for_test(id, job, level);
+    }
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    Some((squad, now, pid, ids))
+}
+
+fn finish(env: &Env, squad: &mut Squad, now: &mut u64) {
+    for _ in 0..40 {
+        *now += 1000;
+        human_tick(env, squad, *now);
+        if squad.tasks_for_test().is_empty() {
+            return;
+        }
+    }
+    panic!("favour did not finish");
+}
+
+fn player_buffs(env: &Env) -> Vec<u8> {
+    let hub = env.lobby.social.lock().unwrap();
+    let mut v: Vec<u8> = hub.players[&env.player]
+        .s
+        .skills
+        .buffs
+        .keys()
+        .copied()
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn party_chat_swift_is_cast_by_the_one_rogue_that_has_it() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, _pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    assert!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .chat(env.player, 3, b"sw pls"),
+        "party chat of a bot-party player is accepted"
+    );
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(
+        squad.tasks_for_test(),
+        vec![ids[0]],
+        "only the level 40 rogue"
+    );
+    let mana = squad.mana_for_test(ids[0]);
+    finish(&env, &mut squad, &mut now);
+    assert!(
+        squad.mana_for_test(ids[0]) < 3000 || mana < 3000,
+        "it paid mana"
+    );
+    assert!(
+        player_buffs(&env).contains(&6),
+        "Swift: {:?}",
+        player_buffs(&env)
+    );
+}
+
+#[test]
+fn party_chat_summon_is_cast_by_a_mage_and_without_the_skill_says_so() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 3, b"tptp");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.tasks_for_test(), vec![ids[2]]);
+    finish(&env, &mut squad, &mut now);
+    {
+        let hub = env.lobby.social.lock().unwrap();
+        let name = hub.players[&env.player]
+            .s
+            .character
+            .name
+            .to_ascii_lowercase();
+        let (position, by) = hub.bot_summons.get(&name).expect("summon queued").clone();
+        assert_eq!(position.zone, 21);
+        assert_eq!(by, squad.name_of_for_test(ids[2]));
+    }
+    // A mage too weak for the spell answers "no tp skill".
+    squad.make_for_test(ids[2], 3, 1);
+    packets_with(&env, &[0x10]);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 3, b"444");
+    now += 10_000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.tasks_for_test().is_empty());
+    let said = packets_with(&env, &[0x10, 3]);
+    assert_eq!(said.len(), 1);
+    assert_eq!(chat_text(&said[0]), "no tp skill");
+    let _ = pid;
+}
+
+#[test]
+fn party_chat_buffs_come_from_the_strongest_priest_with_hp_defence_and_resistance() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, _pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 3, b"++ac");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.tasks_for_test(), vec![ids[3]], "the level 50 priest");
+    finish(&env, &mut squad, &mut now);
+    let buffs = player_buffs(&env);
+    for category in [1u8, 2, 8] {
+        assert!(buffs.contains(&category), "category {category}: {buffs:?}");
+    }
+    assert!(squad.mana_for_test(ids[3]) < 3000, "mana was paid");
+    // The skill state was written, not only the hub copy.
+    let hub = env.lobby.social.lock().unwrap();
+    assert!(hub.skill_refresh.contains(&env.player));
+    let db = env.lobby.db.lock().unwrap();
+    let saved = skills::load(&db, "test", hub.players[&env.player].s.character.slot).unwrap();
+    assert!(saved.buffs.contains_key(&2));
+}
+
+#[test]
+fn favours_wait_for_nobody_dead_or_out_of_range() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, _pid, _ids)) = favours(&mut env) else {
+        return;
+    };
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.position.x = p.s.position.x.saturating_add(2000);
+        hub.bot_link.ask(env.player, 3, b"sw pls");
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.tasks_for_test().is_empty());
+    let said = packets_with(&env, &[0x10, 3]);
+    assert_eq!(said.len(), 1);
+    assert_eq!(chat_text(&said[0]), "too far");
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.position.x -= 2000;
+        p.s.skills.hp = 0;
+        hub.bot_link.ask(env.player, 3, b"+++");
+    }
+    now += 10_000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.tasks_for_test().is_empty());
+    let said = packets_with(&env, &[0x10, 3]);
+    assert_eq!(said.len(), 1);
+    assert_eq!(chat_text(&said[0]), "you are dead");
+    // Outside a bot party the phrase is ordinary party chat.
+    let mut hub = env.lobby.social.lock().unwrap();
+    hub.bot_link.leave(env.player);
+    assert!(!hub.chat(env.player, 3, b"sw pls"));
+}
+
+#[test]
+fn bots_stay_with_a_player_member_and_are_free_again_when_it_leaves_or_disconnects() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 4);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    human_tick(&env, &mut squad, now);
+    for &id in &ids {
+        squad.expire_area(id);
+    }
+    squad.expire_party(pid);
+    for _ in 0..20 {
+        run(&env, &mut squad, &mut now, 2);
+        human_tick(&env, &mut squad, now);
+    }
+    assert_eq!(
+        squad.party_ids(),
+        vec![pid],
+        "the party lasts while a player is in it"
+    );
+    assert!(ids.iter().all(|&id| squad.anchor_for_test(id).is_some()));
+    // The player leaves through the real leave request.
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::party::process(&mut hub, env.player, &{
+            let mut p = vec![0x2f, 4];
+            p.extend(env.player.to_le_bytes());
+            p
+        });
+    }
+    run(&env, &mut squad, &mut now, 2);
+    human_tick(&env, &mut squad, now);
+    assert!(squad.held_for_test().is_empty());
+    assert!(ids.iter().all(|&id| squad.anchor_for_test(id).is_none()));
+    assert_eq!(packets_with(&env, &[0x2f, 5]).len(), 1, "told it left");
+    run(&env, &mut squad, &mut now, 2);
+    assert!(squad.party_ids().is_empty(), "the expired party ends now");
+}
+
+#[test]
+fn a_disconnect_or_zone_change_removes_the_player_from_the_bot_party() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, _ids) = bot_party(&env, 4);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.held_for_test(), vec![pid]);
+    crate::party::zone_leave(&mut env.lobby.social.lock().unwrap(), env.player);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.held_for_test().is_empty(), "zone change");
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    env.lobby.social.lock().unwrap().disconnect(env.player);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let hub = env.lobby.social.lock().unwrap();
+    assert!(!hub.bot_link.in_party(env.player));
+    assert!(squad.held_for_test().is_empty(), "disconnect");
+}
+
+#[test]
+fn a_player_in_a_bot_party_shares_experience_and_loot_with_its_bots() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let hub = env.lobby.social.lock().unwrap();
+    let name = hub.players[&env.player].s.character.name.clone();
+    let position = hub.players[&env.player].s.position;
+    let damage: HashMap<String, u32> = [(name.clone(), 100)].into();
+    // The bots did 200 and 50 more; another hunter outside the party 500.
+    let hunters = [(ids[0], 200), (ids[1], 50), (ids[0] + 100, 500)];
+    let (credits, kills) = hub.death_with_bots(100, 40, position, &damage, 750, &hunters);
+    assert_eq!(kills, vec![name.clone()]);
+    let mine: Vec<_> = credits.iter().filter(|(n, _)| *n == name).collect();
+    assert_eq!(mine.len(), 1);
+    let credit = &mine[0].1;
+    let (members, _) = credit.party.expect("shared as a party");
+    assert_eq!(members, 4, "the player and three bots");
+    assert_eq!(credit.damage, 350, "its own damage plus its bots'");
+    assert_eq!(credit.total_damage, 850, "everyone's damage");
+    // A hunter of another party with more damage than the player alone does
+    // not out-damage the player and its bots together.
+    let best = hub.top_candidate_damage_with_bots(&damage, &hunters);
+    assert_eq!(best, 350);
+    assert_eq!(hub.top_candidate_damage(&damage), 100);
+}
+
+/// A player that keeps moving and fighting is not away from the keyboard.
+fn active(env: &Env) {
+    let mut hub = env.lobby.social.lock().unwrap();
+    hub.players.get_mut(&env.player).unwrap().s.last_action += 1;
+}
+
+fn plan_of(squad: &Squad, id: u16) -> &'static str {
+    squad.probe().iter().find(|p| p.id == id).unwrap().plan
+}
+
+#[test]
+fn logouts_wait_while_a_player_is_in_the_party_and_then_go_one_at_a_time() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    human_tick(&env, &mut squad, now);
+    for &id in &ids {
+        squad.expire_session(id);
+    }
+    for _ in 0..20 {
+        run(&env, &mut squad, &mut now, 1);
+        active(&env);
+        human_tick(&env, &mut squad, now);
+    }
+    for &id in &ids {
+        assert_eq!(plan_of(&squad, id), "hunt", "no logout while held");
+    }
+    assert_eq!(squad.party_ids(), vec![pid]);
+    // Past the deferral cap one bot leaves, the next only after a minute.
+    now += 2 * 3_600_000 + 1;
+    active(&env);
+    human_tick(&env, &mut squad, now);
+    assert!(!squad.holds_for_test(ids[0], now), "the first may go");
+    assert!(squad.holds_for_test(ids[1], now), "not the second at once");
+    assert!(
+        !squad.holds_for_test(ids[1], now + 61_000),
+        "a minute later"
+    );
+    // Without a player nothing is held.
+    env.lobby.social.lock().unwrap().bot_link.leave(env.player);
+    human_tick(&env, &mut squad, now + 2000);
+    assert!(!squad.holds_for_test(ids[2], now + 2000));
+}
+
+#[test]
+fn the_party_window_follows_leavers_returners_and_a_new_leader() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    packets_with(&env, &[0x2f]);
+    // A bot goes away (here: cannot come back yet): everyone sees it leave.
+    squad.set_hp(ids[2], 0);
+    squad.leave_for_test(ids[2], now);
+    assert!(squad.back_for_test(ids[2]), "it may come back");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let left = packets_with(&env, &[0x2f, 4]);
+    assert_eq!(left.len(), 1);
+    assert_eq!(u16::from_le_bytes([left[0][2], left[0][3]]), ids[2]);
+    // It returns and appears in the window again.
+    squad.set_hp(ids[2], 1);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let back = packets_with(&env, &[0x2f, 3]);
+    assert_eq!(back.len(), 1);
+    assert_eq!(u16::from_le_bytes([back[0][2], back[0][3]]), ids[2]);
+    assert!(squad.party_of(pid).unwrap().1.contains(&ids[2]));
+    // A new leader rebuilds the window: disband, then every member.
+    squad.set_hp(ids[0], 0);
+    squad.leave_for_test(ids[0], now);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let all = packets_with(&env, &[0x2f]);
+    assert!(all.iter().any(|p| p == &vec![0x2f, 5]), "window reset");
+    assert!(all.iter().filter(|p| p[1] == 3).count() >= 3, "rebuilt");
+}
+
+#[test]
+fn an_invitation_joins_the_party_that_sent_it_and_favours_have_their_own_limit() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    env.lobby.skills = skills::Catalog::load(&reko_common::game_dir()).ok();
+    let (mut squad, mut now, _pid, ids) = bot_party(&env, 4);
+    squad.make_for_test(ids[0], 2, 40);
+    for id in &ids {
+        squad.set_level(*id, 40);
+    }
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = 40;
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(packets_with(&env, &[0x2f, 2]).len(), 1);
+    // The inviting bot leaves the party before the answer: no joining.
+    let inviter = {
+        let hub = env.lobby.social.lock().unwrap();
+        hub.bot_link.invites_for_test(env.player).unwrap()
+    };
+    squad.leave_for_test(inviter, now);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 1]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(
+        !env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .in_party(env.player)
+    );
+    // A second invitation, accepted, joins the party that sent it.
+    squad.force_party(&ids);
+    let pid = *squad.party_ids().iter().max().unwrap();
+    squad.make_for_test(ids[0], 2, 40);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    now += 20_000;
+    human_tick(&env, &mut squad, now);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        assert_eq!(
+            hub.bot_link.invited_party_for_test(env.player),
+            Some(pid),
+            "the invitation names its party"
+        );
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 1]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .party_of(env.player),
+        Some(pid)
+    );
+    // The invitation's limit (15 s) does not stop a favour a second later.
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 3, b"sw pls");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.tasks_for_test(), vec![ids[0]]);
+}
+
+#[test]
+fn a_pending_summon_dies_with_the_party_membership() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, _pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 3, b"tp");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.tasks_for_test(), vec![ids[2]]);
+    // The player leaves while the mage casts: nothing is summoned.
+    env.lobby.social.lock().unwrap().bot_link.leave(env.player);
+    for _ in 0..5 {
+        now += 1000;
+        human_tick(&env, &mut squad, now);
+    }
+    assert!(env.lobby.social.lock().unwrap().bot_summons.is_empty());
+    // A summon already queued is dropped by the zone change.
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let name = hub.players[&env.player]
+            .s
+            .character
+            .name
+            .to_ascii_lowercase();
+        let position = hub.players[&env.player].s.position;
+        hub.bot_summons.insert(name, (position, "Mage".into()));
+        crate::party::zone_leave(&mut hub, env.player);
+        assert!(hub.bot_summons.is_empty());
+    }
+}
+
+#[test]
+fn a_player_in_a_bot_party_gets_experience_without_hitting_and_owns_the_box_it_out_damaged() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let hub = env.lobby.social.lock().unwrap();
+    let name = hub.players[&env.player].s.character.name.clone();
+    let position = hub.players[&env.player].s.position;
+    // Only its bots hit: the player still shares.
+    let (credits, kills) =
+        hub.death_with_bots(100, 40, position, &HashMap::new(), 300, &[(ids[0], 300)]);
+    assert_eq!(
+        kills,
+        vec![name.clone()],
+        "the quest kill goes to the player too"
+    );
+    let mine: Vec<_> = credits.iter().filter(|(n, _)| *n == name).collect();
+    assert_eq!(mine.len(), 1, "a share without a hit");
+    assert_eq!(mine[0].1.damage, 300);
+    assert_eq!(mine[0].1.party.unwrap().0, 4);
+    // The box: a bot party that out-damaged a solo outsider owns it.
+    let outsider = "Outsider".to_string();
+    let hunters = [(ids[0], 200)];
+    let damage: HashMap<String, u32> = [(name.clone(), 10), (outsider.clone(), 100)].into();
+    assert_eq!(hub.bot_party_owner(&damage, &hunters), Some(name.clone()));
+    let damage: HashMap<String, u32> = [(name.clone(), 10), (outsider, 500)].into();
+    assert_eq!(
+        hub.bot_party_owner(&damage, &hunters),
+        None,
+        "the outsider won"
+    );
+    // Bots alone (no player hit): the party still owns it, through a player.
+    assert_eq!(hub.bot_party_owner(&HashMap::new(), &hunters), Some(name));
+}
+
+#[test]
+fn bots_walk_to_a_far_player_and_hunt_around_it_and_an_afk_player_frees_them() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    // The player stands 150 m away, outside the area: the anchor follows it.
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.position.x = p.s.position.x.saturating_add(1500);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let ax = squad.anchor_for_test(ids[0]).unwrap().0 / 10.0;
+    let before = squad.probe().iter().find(|p| p.id == ids[0]).unwrap().x;
+    for _ in 0..30 {
+        run(&env, &mut squad, &mut now, 2);
+        active(&env);
+        human_tick(&env, &mut squad, now);
+    }
+    let after = squad.probe().iter().find(|p| p.id == ids[0]).unwrap().x;
+    assert!(
+        (after - ax).abs() < (before - ax).abs(),
+        "it came closer to the player ({before} -> {after}, player {ax})"
+    );
+    // A player that only casts (position and melee timers unchanged) for
+    // ten minutes stays: every cast stamps its last action.
+    for _ in 0..4 {
+        now += 4 * 60_000;
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .players
+            .get_mut(&env.player)
+            .unwrap()
+            .s
+            .last_action = now;
+        human_tick(&env, &mut squad, now);
+    }
+    assert_eq!(squad.held_for_test(), vec![pid], "casting is activity");
+    // Standing still for ten minutes frees the bots.
+    for _ in 0..3 {
+        now += 5 * 60_000;
+        human_tick(&env, &mut squad, now);
+    }
+    assert!(squad.held_for_test().is_empty(), "inactive player released");
+    assert!(
+        !env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .in_party(env.player)
+    );
+    assert!(!packets_with(&env, &[0x2f, 5]).is_empty());
+}
+
+#[tokio::test]
+async fn actions_stamp_the_last_action_but_movement_and_heartbeats_do_not() {
+    let Some((lobby, mut s)) = world_service_tests::setup() else {
+        return;
+    };
+    s.entered = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut sock, peer) = listener.accept().await.unwrap();
+    let mut world = Some(s);
+    let account = Some("test");
+    crate::handle_game_payload(&mut sock, peer, &[0x41], &lobby, account, &mut world).await;
+    assert_eq!(world.as_ref().unwrap().last_action, 0, "heartbeat");
+    crate::handle_game_payload(
+        &mut sock,
+        peer,
+        b"\x10\x01\x02\x00hi",
+        &lobby,
+        account,
+        &mut world,
+    )
+    .await;
+    assert!(world.as_ref().unwrap().last_action > 0, "chat");
+    world.as_mut().unwrap().last_action = 0;
+    // A spell request (even a refused one) is an action too.
+    let cast = [
+        0x31, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    crate::handle_game_payload(&mut sock, peer, &cast, &lobby, account, &mut world).await;
+    assert!(world.as_ref().unwrap().last_action > 0, "magic");
+}
+
+#[test]
+fn natural_coins_of_a_party_box_reach_the_bot_by_name() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.name_of_for_test(id);
+    let before = squad.coins_of(id);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .nat_coins
+        .push((name.to_ascii_uppercase(), 123));
+    squad.apply_sales_for_test(&env.lobby);
+    assert_eq!(squad.coins_of(id), before + 123);
+    assert!(env.lobby.social.lock().unwrap().nat_coins.is_empty());
+}

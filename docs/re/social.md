@@ -778,8 +778,8 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
 - Abstract mode: in a zone without a real player, hunters make no `World` call
   and no broadcast; they only move timers and positions along, and the full
   simulation resumes on the next tick a player is in the zone.
-- Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; no player
-  joins or sees a party window): every 5 s, hunters hunting alone in one area
+- Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; a player can
+  join one, see "Players in bot parties" below): every 5 s, hunters hunting alone in one area
   are grouped until about `party_percent` (40) of the hunters are in a party of
   `party_size` (2 to 5): same zone, nation and area, levels within
   `party_level_spread`, a priest first and distinct jobs before repeats. The
@@ -960,6 +960,84 @@ skill morals and table radii; see [skills and combat](skills-combat.md).
 Caster payment and recipient saves are atomic, with party vitals refreshed after
 commit. Resurrection remains unimplemented; core membership/rewards do not imply
 every retail social feature.
+
+#### Players in bot parties (`hunt_humans.rs`)
+
+Seeded hunters and natural bots react to a few chat lines (not `cmd` commands;
+the chat itself is delivered unchanged and the bots only listen afterwards).
+Phrases are exact, ignoring case, spacing and a trailing `?`, `!` or `.`.
+
+- All chat (range 50 m): `add pls`, `add party`, `pt pls`, `add pt`. One bot
+  party answers, the nearest to the player in its zone and nation that has a
+  living member within 50 m at a level the party rule accepts (2/3 to 3/2 or
+  within 8). With room (under 8 bots and players) its leader sends the native
+  invite packet and the player accepts or declines as usual; a full party makes
+  one of its bots say `party full` in all chat instead. A player is answered
+  once per 15 s and a party once per 6 s. Players already in a party, or
+  invited, are ignored.
+- Party chat only (never from all chat): `sw pls` (one random rogue with Swift
+  casts it), `444`, `44`, `tp`, `tp pls`, `tptp` (one random mage with the
+  summon spell summons the player to itself; a mage without it says `no tp
+  skill`), `buff ac`, `++ac`, `+++`, `buff pls` (the priest of the highest
+  level, a random one among equals, casts its best HP buff, defence buff and
+  resistance buff). Casts spend the bot's mana and take the spell's cast time;
+  the effect is saved and shown like a friendly skill of a player. A dead,
+  out-of-zone or out-of-range (the spell's range) player gets a short reply
+  (`you are dead`, `too far`) instead. The bots do not walk closer.
+
+A player in a bot party is kept in `Hub.bot_link` (`Link`), never in
+`Hub.parties`: the hub only queues requests and the squad (`human_tick`)
+validates and applies them. Accepting an invitation joins the party that sent
+it, through a living inviter still in it (the invitation stores its party).
+The player's party window shows the bots and the other players and is kept in
+step every tick: a bot that leaves (supplies, logout) is removed, a bot that
+returns or joins is added, and a new leader rebuilds the window as a real
+party does. Party chat reaches the players of the party and the bots listen.
+Players cannot invite or kick in a bot party. Leaving, a disconnect or a zone
+change removes the player (and any summon still pending for it).
+
+While a player is in the party and the zone, the bots follow and guard it:
+they hunt only monsters within 60 m of the player (not limited to their area's
+radius, still inside the zone and from their own safe list) and walk to the
+player when it is more than 40 m away. They never change area, visit town for
+fun, or transfer on their own. Logouts (play budget, retirement, head count,
+leaving the zone's level range) wait while a player is in the party, at most
+2 hours per bot (a bot may overrun its budget by that); then one bot of the
+party leaves per minute and the window is updated. A bot that must go to town
+(supplies, a quest) leaves the party and rejoins within 20 minutes of being
+back (also when it was out when the player joined); a party whose bots all
+left ends. A player that neither moves nor acts for 10 minutes is removed
+from the party (with a notice) so the bots are free again. When the last
+player goes, the normal area rules resume.
+
+Experience, quest kills and loot treat the bot party exactly like a real
+party with the same number of players. The party formula is the real one: every
+member (players and bots alike) counts in the member count and the level sum
+wherever it stands, and only members within 50 m of the kill, alive and
+loaded, receive a share; a player gets its share without hitting as long as
+someone in the party did, bots included (`Hub::death_with_bots`). When only
+bots hit, the players of the top hitter's party in range get the quest kill,
+as a real party's members near the top hitter do. The party counts as one
+candidate with its players' and its bots' damage together: a solo outsider
+that did less never gets the box, and a hunter outside the party needs more
+than the whole party to take the loot. A box belongs to all players of the
+party. Each item goes to the next member in a rotation over players and bots
+(`Link.rotation`): a player gets it in its bag (the others see the notice), a
+bot takes it (a natural bot puts it in its bag through the natural loot
+queue; a seeded bot only shows the pickup). Coins are split by level over every
+member (the level sum includes all bots and players, like a real party's);
+each player in range is paid through the usual wallet transaction, a natural
+bot in range is credited by name (`Hub.nat_coins`, applied by the squad also
+to a bot that logged out meanwhile) and a seeded bot's share is dropped.
+
+A player is inactive when its position and its last action did not change for
+10 minutes. Only real actions stamp `Session.last_action` (attack, chat,
+opening or looting a box, magic and potions), not the view, rotation and
+keep-alive requests the client sends on its own, so a player that only casts
+or heals stays in the party and an idle one is released.
+
+Favours (party chat) and invitations have separate rate limits (4 s and
+15 s), so one never blocks the other.
 
 ### Party board (party finder)
 

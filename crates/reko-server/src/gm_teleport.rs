@@ -215,14 +215,27 @@ pub(crate) async fn summoned(
     let name = s.character.name.to_ascii_lowercase();
     if s.skills.hp == 0 {
         // Dying before the summon applied cancels it.
-        lobby.social.lock().unwrap().summons.remove(&name);
+        let mut hub = lobby.social.lock().unwrap();
+        hub.summons.remove(&name);
+        hub.bot_summons.remove(&name);
         return;
     }
-    let Some(position) = lobby.social.lock().unwrap().summons.remove(&name) else {
-        return;
+    let (position, by) = {
+        let mut hub = lobby.social.lock().unwrap();
+        if let Some((position, by)) = hub.bot_summons.remove(&name) {
+            // Only inside the zone and while the player is still in the party.
+            if position.zone != s.position.zone || !hub.bot_link.in_party(s.player_id) {
+                return;
+            }
+            (position, Some(by))
+        } else if let Some(position) = hub.summons.remove(&name) {
+            (position, None)
+        } else {
+            return;
+        }
     };
     let same_zone = position.zone == s.position.zone;
-    let message: &[u8] = match move_to(sock, peer, lobby, account, s, position).await {
+    let message: String = match move_to(sock, peer, lobby, account, s, position).await {
         // A zone change shows the loading screen; no chat notice meanwhile.
         Ok(()) if !same_zone => {
             tracing::info!(account, character = %s.character.name, zone = position.zone, "admin summon committed");
@@ -230,14 +243,17 @@ pub(crate) async fn summoned(
         }
         Ok(()) => {
             tracing::info!(account, character = %s.character.name, zone = position.zone, "admin summon committed");
-            b"An administrator summoned you."
+            by.map_or_else(
+                || "An administrator summoned you.".into(),
+                |by| format!("{by} summoned you."),
+            )
         }
         Err(error) => {
             tracing::error!(%error, "admin summon failed");
-            b"An administrator summon failed."
+            "The summon failed.".into()
         }
     };
-    let packet = chat::packet(7, s.character.nation(), u16::MAX, "", message);
+    let packet = chat::packet(7, s.character.nation(), u16::MAX, "", message.as_bytes());
     super::send_response(sock, peer, &None, &packet, "ADMIN_SUMMONED").await;
 }
 

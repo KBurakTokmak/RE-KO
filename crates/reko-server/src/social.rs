@@ -30,6 +30,9 @@ pub(crate) struct Hub {
     /// Sales by natural bots' stalls the bot squad has not applied yet,
     /// by the seller's name (never by id: a slot can be reused).
     pub nat_sales: Vec<NatSale>,
+    /// Coins a party box paid to natural bots, by name (applied by the squad
+    /// like `nat_sales`, also to a bot that logged out meanwhile).
+    pub nat_coins: Vec<(String, u32)>,
     pub merchant_views: HashMap<u16, u16>,
     /// Server-only merchant bots (no socket, never in `players`, so they are
     /// not online players for counts, parties, trades, whispers or combat).
@@ -44,6 +47,8 @@ pub(crate) struct Hub {
     pub parties: HashMap<u16, Vec<u16>>,
     pub party_invites: HashMap<u16, (u16, u64)>,
     pub party_board: crate::party_board::Board,
+    /// Real players in server-only bot parties (see `hunt_humans.rs`).
+    pub bot_link: crate::hunt_bot::Link,
     pub clan_invites: HashMap<u16, (u16, u16, u64)>,
     /// Invited chief -> (inviting chief, alliance id, expiry ms).
     pub alliance_invites: HashMap<u16, (u16, u16, u64)>,
@@ -65,6 +70,8 @@ pub(crate) struct Hub {
     /// Admin `summon`: lowercase character name -> destination, applied by
     /// that player's own task (`gm_teleport::summoned`); dropped at login.
     pub summons: HashMap<String, Position>,
+    /// Like `summons`, by a bot mage: lowercase name -> (destination, mage name).
+    pub bot_summons: HashMap<String, (Position, String)>,
     pub skill_refresh: HashSet<u16>,
     /// Players whose level/experience another task changed in the save.
     pub progress_refresh: HashSet<u16>,
@@ -395,6 +402,7 @@ impl Hub {
         if let Some(p) = self.players.get(&id) {
             let name = p.s.character.name.to_ascii_lowercase();
             self.events.captains.remove(&name);
+            self.bot_summons.remove(&name);
             if self.events.bdw_rooms.contains_key(&name) {
                 // A disconnect leaves the Border Defence War match for good.
                 self.events.bdw_rooms.remove(&name);
@@ -419,6 +427,7 @@ impl Hub {
         self.progress_refresh.remove(&id);
         self.skill_notice.remove(&id);
         self.take_transfer(id);
+        self.bot_link.forget(id);
         party::leave(self, id, id);
         crate::party_board::remove(self, id, false);
         self.party_invites
@@ -906,7 +915,15 @@ impl Hub {
                 .collect()
         } else if channel == 3 {
             let Some(key) = self.party(id) else {
-                return false;
+                // A player in a bot party: the other players of it hear it,
+                // and the bots may react (`hunt_humans.rs`).
+                let Some(mates) = self.bot_link.humans_with(id) else {
+                    return false;
+                };
+                let p = crate::chat::packet(3, s.character.nation(), id, &s.character.name, text);
+                self.send_many(&mates, &p);
+                self.bot_link.ask(id, 3, text);
+                return true;
             };
             self.parties[&key].clone()
         } else {
@@ -1274,10 +1291,40 @@ impl Drop for Guard {
 
 impl Hub {
     /// The best single candidate's damage: a player, or a party counted as one.
+    #[cfg(test)]
     pub fn top_candidate_damage(&self, damage: &HashMap<String, u32>) -> u64 {
+        self.top_candidate_damage_with_bots(damage, &[])
+    }
+
+    /// Like `top_candidate_damage`; the players of one bot party count
+    /// together with the damage of that party's bots.
+    pub fn top_candidate_damage_with_bots(
+        &self,
+        damage: &HashMap<String, u32>,
+        hunters: &[(u16, u32)],
+    ) -> u64 {
+        let (others, bot) = self.candidates(damage, hunters);
+        others.max(bot.map_or(0, |b| b.1))
+    }
+
+    /// The best damage of the candidates that are not a bot party, and the
+    /// best bot party (with a player in it) as (party, damage): its players'
+    /// and its bots' damage together.
+    fn candidates(
+        &self,
+        damage: &HashMap<String, u32>,
+        hunters: &[(u16, u32)],
+    ) -> (u64, Option<(u32, u64)>) {
         let mut groups: HashMap<u16, u64> = HashMap::new();
         let mut best = 0u64;
+        let bot_groups = self.bot_groups(damage, hunters);
         for (owner, &amount) in damage {
+            if self
+                .named(owner)
+                .is_some_and(|id| self.bot_link.in_party(id))
+            {
+                continue;
+            }
             match self
                 .named(owner)
                 .and_then(|id| self.party(id))
@@ -1287,9 +1334,64 @@ impl Hub {
                 None => best = best.max(u64::from(amount)),
             }
         }
-        best.max(groups.values().copied().max().unwrap_or(0))
+        let bot = bot_groups
+            .into_iter()
+            .max_by_key(|&(party, sum)| (sum, std::cmp::Reverse(party)));
+        (best.max(groups.values().copied().max().unwrap_or(0)), bot)
     }
 
+    /// Damage of each bot party with a player in it: the party's players'
+    /// and its bots' (a bot party shares like a real party, so its bots'
+    /// damage alone already makes the group).
+    fn bot_groups(
+        &self,
+        damage: &HashMap<String, u32>,
+        hunters: &[(u16, u32)],
+    ) -> HashMap<u32, u64> {
+        let mut groups: HashMap<u32, u64> = HashMap::new();
+        for (owner, &amount) in damage {
+            if let Some(party) = self.named(owner).and_then(|id| self.bot_link.party_of(id)) {
+                *groups.entry(party).or_default() += u64::from(amount);
+            }
+        }
+        for &(hunter, amount) in hunters {
+            if let Some(party) = self.bot_link.party_of_mate(hunter) {
+                *groups.entry(party).or_default() += u64::from(amount);
+            }
+        }
+        groups
+    }
+
+    /// The player a box belongs to when a bot party out-damaged every other
+    /// candidate: its top hitter, else its first living player.
+    pub fn bot_party_owner(
+        &self,
+        damage: &HashMap<String, u32>,
+        hunters: &[(u16, u32)],
+    ) -> Option<String> {
+        let (others, (party, sum)) = {
+            let (others, bot) = self.candidates(damage, hunters);
+            (others, bot?)
+        };
+        if sum <= others {
+            return None;
+        }
+        let humans = self.bot_link.humans_of(party);
+        damage
+            .iter()
+            .filter(|(name, _)| self.named(name).is_some_and(|id| humans.contains(&id)))
+            .max_by_key(|(_, d)| **d)
+            .map(|(name, _)| name.clone())
+            .or_else(|| {
+                humans
+                    .iter()
+                    .filter_map(|id| self.players.get(id))
+                    .find(|p| p.s.skills.hp > 0)
+                    .map(|p| p.s.character.name.clone())
+            })
+    }
+
+    #[cfg(test)]
     pub fn death(
         &self,
         prototype: u16,
@@ -1301,13 +1403,36 @@ impl Hub {
         Vec<(String, crate::monsters::ExperienceCredit)>,
         Vec<String>,
     ) {
+        self.death_with_bots(prototype, level, position, damage, hunter_damage, &[])
+    }
+
+    /// Experience credits and quest kills of one dead monster. `hunters` is
+    /// each hunter's damage: the players of a bot party share with its bots.
+    pub fn death_with_bots(
+        &self,
+        prototype: u16,
+        level: u8,
+        position: Position,
+        damage: &HashMap<String, u32>,
+        hunter_damage: u64,
+        hunters: &[(u16, u32)],
+    ) -> (
+        Vec<(String, crate::monsters::ExperienceCredit)>,
+        Vec<String>,
+    ) {
         // Hunting bots share the damage but are never credited: their part of
         // the total is simply lost to everyone.
         let total_damage = damage.values().map(|&n| u64::from(n)).sum::<u64>() + hunter_damage;
         let mut credits = Vec::new();
         let mut groups: HashMap<u16, u64> = HashMap::new();
+        let bot_groups = self.bot_groups(damage, hunters);
         for (owner, &amount) in damage {
-            if let Some(leader) = self
+            if self
+                .named(owner)
+                .is_some_and(|id| self.bot_link.in_party(id))
+            {
+                continue;
+            } else if let Some(leader) = self
                 .named(owner)
                 .and_then(|id| self.party(id))
                 .filter(|key| self.parties[key].len() > 1)
@@ -1353,23 +1478,84 @@ impl Hub {
                 }
             }
         }
-        let kills = damage
-            .iter()
-            .max_by_key(|(_, n)| *n)
-            .map_or_else(Vec::new, |(owner, _)| {
-                if let Some(id) = self.named(owner).filter(|id| self.party(*id).is_some()) {
-                    self.group(id)
-                        .into_iter()
-                        .filter_map(|id| {
-                            let s = &self.players[&id].s;
-                            (s.skills.hp > 0 && !s.zone_loading && near(s.position, position, 50))
-                                .then(|| s.character.name.clone())
-                        })
-                        .collect()
-                } else {
-                    vec![owner.clone()]
+        for (party, amount) in bot_groups {
+            let (members, total_level) = self.bot_link.size_of(party, &self.players);
+            for id in self.bot_link.humans_of(party) {
+                let Some(p) = self.players.get(&id) else {
+                    continue;
+                };
+                let s = &p.s;
+                if s.skills.hp > 0 && !s.zone_loading && near(s.position, position, 50) {
+                    credits.push((
+                        s.character.name.clone(),
+                        crate::monsters::ExperienceCredit {
+                            party: Some((members, total_level)),
+                            prototype,
+                            level,
+                            position,
+                            damage: amount.min(u64::from(u32::MAX)) as u32,
+                            total_damage,
+                            npc: false,
+                        },
+                    ));
                 }
-            });
+            }
+        }
+        let mut kills =
+            damage
+                .iter()
+                .max_by_key(|(_, n)| *n)
+                .map_or_else(Vec::new, |(owner, _)| {
+                    if let Some(party) = self.named(owner).and_then(|id| self.bot_link.party_of(id))
+                    {
+                        self.bot_link
+                            .humans_of(party)
+                            .into_iter()
+                            .filter_map(|id| {
+                                let s = &self.players.get(&id)?.s;
+                                (s.skills.hp > 0
+                                    && !s.zone_loading
+                                    && near(s.position, position, 50))
+                                .then(|| s.character.name.clone())
+                            })
+                            .collect()
+                    } else if let Some(id) =
+                        self.named(owner).filter(|id| self.party(*id).is_some())
+                    {
+                        self.group(id)
+                            .into_iter()
+                            .filter_map(|id| {
+                                let s = &self.players[&id].s;
+                                (s.skills.hp > 0
+                                    && !s.zone_loading
+                                    && near(s.position, position, 50))
+                                .then(|| s.character.name.clone())
+                            })
+                            .collect()
+                    } else {
+                        vec![owner.clone()]
+                    }
+                });
+        if damage.is_empty()
+            && let Some(party) = hunters
+                .iter()
+                .max_by_key(|&&(id, d)| (d, std::cmp::Reverse(id)))
+                .and_then(|&(id, _)| self.bot_link.party_of_mate(id))
+        {
+            // Only bots hit: the quest kill goes to the players of the top
+            // hitter's bot party in range, as a real party's members near
+            // the top hitter get it.
+            kills = self
+                .bot_link
+                .humans_of(party)
+                .into_iter()
+                .filter_map(|id| {
+                    let s = &self.players.get(&id)?.s;
+                    (s.skills.hp > 0 && !s.zone_loading && near(s.position, position, 50))
+                        .then(|| s.character.name.clone())
+                })
+                .collect();
+        }
         (credits, kills)
     }
 }

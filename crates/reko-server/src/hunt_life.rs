@@ -1109,6 +1109,10 @@ impl Squad {
             return;
         };
         let hunter = self.brains[slot].id;
+        if !cooldown {
+            // Out for supplies (or a trip): back to a party with a player.
+            self.brains[slot].back = Some((id, now + humans::BACK_MS));
+        }
         if cooldown {
             self.brains[slot].party_cd = now + 5 * 60_000;
         }
@@ -1134,6 +1138,9 @@ impl Squad {
 
     /// Starts a logout: walk to town, vanish there.
     pub(super) fn start_logout(&mut self, slot: usize, retire: bool, now: u64) {
+        if self.holds_logout(slot, now) {
+            return;
+        }
         self.leave_party(slot, now, false);
         self.brains[slot].retire = retire;
         self.set_plan(slot, Plan::Logout, now);
@@ -1205,6 +1212,9 @@ impl Squad {
                 self.start_logout(slot, true, now);
             } else if config.outgrown(zone, nation, level) {
                 if zone == 21 {
+                    if self.holds_logout(slot, now) {
+                        continue;
+                    }
                     self.leave_party(slot, now, false);
                     self.set_plan(slot, Plan::Transfer, now);
                 } else {
@@ -1330,9 +1340,9 @@ impl Squad {
     pub(super) fn sync_leaders(&self, hub: &mut Hub) {
         let leaders = self
             .parties
-            .values()
-            .filter(|p| p.members.len() >= 2)
-            .map(|p| p.leader)
+            .iter()
+            .filter(|(id, p)| p.members.len() >= 2 || self.held.contains(id))
+            .map(|(_, p)| p.leader)
             .collect::<HashSet<_>>();
         let previous = std::mem::replace(&mut hub.hunter_leaders, leaders);
         for id in previous
@@ -1360,7 +1370,8 @@ impl Squad {
                     !matches!(b.state, State::Away) && b.party == Some(id)
                 })
                 .collect();
-            if now >= until || alive.len() < 2 {
+            let held = self.held.contains(&id);
+            if (now >= until && !held) || alive.len() < if held { 1 } else { 2 } {
                 for m in alive {
                     let slot = Self::slot(m);
                     self.brains[slot].party = None;
@@ -1409,6 +1420,7 @@ impl Squad {
                 || b.plan != Plan::Hunt
                 || (now < b.area_until && self.stay_ok(config, slot))
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
+                || self.held_party(b.party)
             {
                 continue;
             }
@@ -1581,7 +1593,7 @@ impl Squad {
                 picks.sort_by_key(|&i| (self.brains[i].level, self.brains[i].born));
                 for slot in picks.into_iter().rev().take(have - want) {
                     self.start_logout(slot, false, now);
-                    self.brains[slot].parked = true;
+                    self.brains[slot].parked = self.brains[slot].plan == Plan::Logout;
                 }
             }
         }

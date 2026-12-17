@@ -24,7 +24,7 @@ pub(crate) fn status(id: u16, kind: u8, on: bool) -> Vec<u8> {
     p.extend([kind, u8::from(on)]);
     p
 }
-fn member(s: &Session) -> Vec<u8> {
+pub(crate) fn member(s: &Session) -> Vec<u8> {
     let mut p = vec![0x2f, 3];
     p.extend(s.player_id.to_le_bytes());
     p.push(1);
@@ -118,6 +118,15 @@ pub(crate) fn zone_leave(h: &mut Hub, id: u16) {
         process(h, id, &promote);
     }
     leave(h, id, id);
+    h.bot_link.forget(id);
+    if let Some(name) = h
+        .players
+        .get(&id)
+        .map(|p| p.s.character.name.to_ascii_lowercase())
+    {
+        // A summon by a bot mage is void once the player leaves its party.
+        h.bot_summons.remove(&name);
+    }
     crate::party_board::remove(h, id, true);
     h.party_invites
         .retain(|target, (owner, _)| *target != id && *owner != id);
@@ -128,6 +137,9 @@ pub(crate) fn invite(h: &mut Hub, id: u16, target: u16, sub: u8, now: u64, board
         || !h.players.contains_key(&target)
         || h.party(target).is_some()
         || h.party_invites.contains_key(&target)
+        || h.bot_link.in_party(target)
+        || h.bot_link.in_party(id)
+        || h.bot_link.invited(target)
     {
         fail(h, id, -1);
         return;
@@ -209,6 +221,16 @@ pub(crate) fn process(h: &mut Hub, id: u16, p: &[u8]) {
                 return;
             };
             invite(h, id, target, sub, now, false);
+        }
+        2 if args.len() == 1 && h.bot_link.invited(id) => {
+            // An invitation of a bot party: the bot squad joins the player.
+            h.bot_link.answer(id, args[0] == 1);
+        }
+        4 | 5 if h.bot_link.in_party(id) => {
+            // A player leaves a bot party (the leave request names the player).
+            if sub == 5 || args.len() == 2 && args == id.to_le_bytes() {
+                h.bot_link.leave(id);
+            }
         }
         2 if args.len() == 1 => {
             let Some((leader, _)) = h.party_invites.remove(&id) else {

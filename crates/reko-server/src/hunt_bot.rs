@@ -54,6 +54,8 @@ use std::{
 mod clanning;
 #[path = "hunt_economy.rs"]
 mod economy;
+#[path = "hunt_humans.rs"]
+mod humans;
 #[path = "hunt_life.rs"]
 mod life;
 #[path = "hunt_natural.rs"]
@@ -112,6 +114,10 @@ pub(crate) fn initialize_roster(db: &Connection) -> rusqlite::Result<()> {
     life::initialize(db)?;
     natural::initialize(db)
 }
+
+pub(crate) use humans::Link;
+#[cfg(test)]
+pub(crate) use humans::{Kind, classify};
 
 /// The mirror of a hunter in `Hub::hunters`.
 pub(crate) struct Hunter {
@@ -1272,6 +1278,12 @@ struct Cast {
 }
 
 struct Brain {
+    /// A real player is in its party: it hunts around this point (decimetres).
+    anchor: Option<(f32, f32)>,
+    /// Left its party for supplies: the party (of a player) it rejoins, until.
+    back: Option<(u32, u64)>,
+    /// Since when a logout of it waits for the player of its party.
+    hold_since: Option<u64>,
     supplies: support::Supplies,
     id: u16,
     area: usize,
@@ -1459,6 +1471,9 @@ impl Brain {
             session_end: 0,
             party: None,
             party_cd: 0,
+            anchor: None,
+            back: None,
+            hold_since: None,
             follow_at: None,
             waited: 0,
             heals: Vec::new(),
@@ -1542,6 +1557,9 @@ pub(crate) struct Squad {
     next_economy: u64,
     /// The natural bots' clans (`hunt_clans.rs`).
     clans: clanning::Book,
+    /// Bot parties with a real player in them (`hunt_humans.rs`).
+    held: HashSet<u32>,
+    humans: humans::Favours,
 }
 
 impl Squad {
@@ -2229,6 +2247,9 @@ fn realize(
         session_end: ident.session_end.max(now + 60_000),
         party: None,
         party_cd: 0,
+        anchor: None,
+        back: None,
+        hold_since: None,
         follow_at: None,
         waited: 0,
         heals,
@@ -2349,6 +2370,8 @@ pub(crate) fn spawn(
         next_trade: 0,
         next_economy: 0,
         clans: clanning::Book::default(),
+        held: HashSet::new(),
+        humans: humans::Favours::default(),
     };
     let deps = Deps {
         catalog,
@@ -2829,8 +2852,12 @@ impl Brain {
                     && mob.level <= self.level.saturating_add(s.level_above)
             }
             && claims.get(&mob.id).copied().unwrap_or(0) <= limit
-            && (f32::from(mob.x) - metres(area.x)).hypot(f32::from(mob.z) - metres(area.z))
-                <= metres(area.radius)
+            && self.near_anchor(mob)
+            // (With a player in the party the bot hunts around the player,
+            // not only inside its area.)
+            && (self.anchor.is_some()
+                || (f32::from(mob.x) - metres(area.x)).hypot(f32::from(mob.z) - metres(area.z))
+                    <= metres(area.radius))
             && config
                 .terrain
                 .walkable(self.zone, f32::from(mob.x) / 10.0, f32::from(mob.z) / 10.0)
@@ -3018,6 +3045,10 @@ impl Brain {
         let Some(info) = info else {
             return false;
         };
+        if self.anchor.is_some() {
+            // Every bot walks to its player by itself.
+            return false;
+        }
         if info.leader == self.id {
             let behind = info.members.iter().any(|m| {
                 m.id != self.id
@@ -3463,6 +3494,9 @@ impl Brain {
         } else {
             s.max_bots_per_mob
         };
+        if self.follow_player(config, now) {
+            return;
+        }
         let here = self.at();
         if let Some(l) = leader {
             let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
@@ -4113,6 +4147,7 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 squad.refresh_profiles(world, config, now);
                 step(world, &tick.social, config, &deps, &mut squad, now);
                 squad.clan_tick(config, &tick, now);
+                squad.human_tick(config, &tick, now);
                 if now >= squad.next_trade {
                     squad.next_trade = now + 5_000;
                     squad.browse_stalls(config, &tick, now);

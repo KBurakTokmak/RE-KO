@@ -1047,6 +1047,29 @@ impl Squad {
     /// logged out meanwhile), never to another bot that took its slot. The
     /// rows already hold the sale (written as deltas by the purchase).
     pub(super) fn apply_sales(&mut self, hub: &mut Hub) {
+        for (name, coins) in std::mem::take(&mut hub.nat_coins) {
+            let online = self.brains.iter_mut().find(|b| {
+                !matches!(b.state, State::Away)
+                    && b.nat.is_some()
+                    && b.name.eq_ignore_ascii_case(&name)
+            });
+            let slot = match online {
+                Some(b) => {
+                    b.row_dirty = true;
+                    b.nat.as_mut()
+                }
+                None => self
+                    .nat_bench
+                    .iter_mut()
+                    .find(|i| i.name.eq_ignore_ascii_case(&name))
+                    .and_then(|i| i.nat.as_mut()),
+            };
+            if let Some(nat) = slot {
+                nat.coins = u32::try_from(u64::from(nat.coins) + u64::from(coins))
+                    .unwrap_or(MAX_COINS)
+                    .min(MAX_COINS);
+            }
+        }
         for sale in std::mem::take(&mut hub.nat_sales) {
             let online = self.brains.iter_mut().find(|b| {
                 !matches!(b.state, State::Away)

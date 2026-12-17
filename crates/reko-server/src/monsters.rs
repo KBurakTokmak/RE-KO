@@ -1303,6 +1303,16 @@ impl Mob {
             })
             .collect()
     }
+    /// Each hunter's damage (ids from the `#<id>` keys), for the share a
+    /// player of a bot party gets with its bots.
+    fn hunters(&self) -> Vec<(u16, u32)> {
+        self.damage_by
+            .iter()
+            .filter_map(|(owner, &damage)| {
+                Some((owner.strip_prefix('#')?.parse::<u16>().ok()?, damage))
+            })
+            .collect()
+    }
     /// The most damage one hunter did.
     fn top_hunter_damage(&self) -> u32 {
         self.damage_by
@@ -3132,18 +3142,27 @@ impl World {
         if !npc {
             self.queue_natural_credits(mob, &rewarded);
         }
-        if rewarded.is_empty() {
+        if rewarded.is_empty()
+            && !self.social.as_ref().is_some_and(|hub| {
+                // The bots of a party with a player share with it.
+                let hub = hub.lock().unwrap();
+                mob.hunters()
+                    .iter()
+                    .any(|&(id, _)| hub.bot_link.party_of_mate(id).is_some())
+            })
+        {
             // Only hunting bots (or nobody) damaged it: no credit for anyone.
             return;
         }
         if let (Some(hub), Some(definition)) = (&self.social, &mob.definition) {
             let hub = hub.lock().unwrap();
-            let (credits, kills) = hub.death(
+            let (credits, kills) = hub.death_with_bots(
                 definition.prototype,
                 mob.level,
                 mob.position,
                 &rewarded,
                 mob.hunter_damage(),
+                &mob.hunters(),
             );
             let mut pending = self.experience.lock().unwrap();
             for (owner, mut credit) in credits {
@@ -3232,14 +3251,26 @@ impl World {
         if hunter == 0 {
             return false;
         }
-        u64::from(hunter) > self.best_candidate(rewarded)
+        u64::from(hunter) > self.best_candidate(mob, rewarded)
     }
-    /// The best player or party damage (a party counts as one candidate).
-    fn best_candidate(&self, rewarded: &HashMap<String, u32>) -> u64 {
+    /// The best player or party damage (a party counts as one candidate; the
+    /// bots of a player's bot party count for that player).
+    fn best_candidate(&self, mob: &Mob, rewarded: &HashMap<String, u32>) -> u64 {
         match &self.social {
-            Some(hub) => hub.lock().unwrap().top_candidate_damage(rewarded),
+            Some(hub) => hub
+                .lock()
+                .unwrap()
+                .top_candidate_damage_with_bots(rewarded, &mob.hunters()),
             None => rewarded.values().copied().map(u64::from).max().unwrap_or(0),
         }
+    }
+    /// A natural bot of a party with a player takes an item of its box (the
+    /// squad puts it in its bag like any loot it won).
+    pub(crate) fn give_natural_loot(&self, bot: u16, items: Vec<(u32, u16)>) {
+        let mut queue = self.natural.lock().unwrap();
+        queue.loot.push(NaturalLoot { bot, items });
+        let extra = queue.loot.len().saturating_sub(MAX_NATURAL_QUEUE);
+        queue.loot.drain(..extra);
     }
     /// Queues every natural bot's damage share of a dead monster.
     fn queue_natural_credits(&self, mob: &Mob, rewarded: &HashMap<String, u32>) {
@@ -3251,7 +3282,8 @@ impl World {
             return;
         }
         let total = rewarded.values().map(|&n| u64::from(n)).sum::<u64>() + mob.hunter_damage();
-        let (hunter_top, players_top) = (mob.top_hunter_damage(), self.best_candidate(rewarded));
+        let (hunter_top, players_top) =
+            (mob.top_hunter_damage(), self.best_candidate(mob, rewarded));
         // One bot is the top dealer (a tie goes to the lowest id).
         let top_bot = bots
             .iter()
@@ -3361,7 +3393,7 @@ impl World {
         let Some(definition) = &mob.definition else {
             return false;
         };
-        if u64::from(damage) <= self.best_candidate(rewarded) {
+        if u64::from(damage) <= self.best_candidate(mob, rewarded) {
             return false;
         }
         let nation = match &self.social {
@@ -3413,7 +3445,17 @@ impl World {
             }
             return None;
         }
-        let owner = rewarded.iter().max_by_key(|(_, damage)| **damage)?.0;
+        // A bot party with a player that out-damaged the rest owns the box
+        // (as a real party would); else the top hitter, and so its party.
+        let bots_owner = self.social.as_ref().and_then(|hub| {
+            hub.lock()
+                .unwrap()
+                .bot_party_owner(&rewarded, &mob.hunters())
+        });
+        let owner = match &bots_owner {
+            Some(owner) => owner,
+            None => rewarded.iter().max_by_key(|(_, damage)| **damage)?.0,
+        };
         self.loot.as_ref()?.create(
             mob.definition.as_ref()?.prototype,
             mob.id,

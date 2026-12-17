@@ -454,6 +454,14 @@ async fn handle_game_payload_inner(
         return;
     }
     let opcode = payload[0];
+    if let Some(s) = world.as_mut().filter(|s| s.entered)
+        && matches!(opcode, 0x08 | 0x10 | 0x24 | 0x26 | 0x31)
+    {
+        // Only real actions count (attack, chat, opening a box, picking up
+        // loot, magic and potions): the client sends view, rotation and
+        // keep-alive requests on its own.
+        s.last_action = skills::now_ms();
+    }
     if let Some(s) = world.as_ref() {
         let mut hub = lobby.social.lock().unwrap();
         trade::before_action(&mut hub, s.player_id, opcode);
@@ -1665,6 +1673,16 @@ async fn handle_game_payload_inner(
                     ),
                 };
                 let _ = lobby.chat.send(message);
+                if channel == 1 {
+                    // After the normal broadcast: the bots may react to a few
+                    // phrases (`hunt_humans.rs`); the chat itself is untouched.
+                    lobby
+                        .social
+                        .lock()
+                        .unwrap()
+                        .bot_link
+                        .ask(session.player_id, 1, text);
+                }
             }
         }
         // Opcode 0x0C: WIZ_ALLCHAR_INFO_REQ
