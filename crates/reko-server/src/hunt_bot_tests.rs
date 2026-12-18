@@ -6001,6 +6001,25 @@ fn only_the_needed_count_of_a_quest_item_is_protected_and_the_focus_ends_with_th
 }
 
 #[test]
+fn a_safe_list_judged_for_another_area_falls_back_to_the_level_window() {
+    let Some(env) = spots_env(&["Here", "There"]) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_area(id, 0);
+    squad.set_safe_for_test(id, &[901]);
+    assert_eq!(squad.safe_here_for_test(id), Some(vec![901]));
+    // Moved without a new spot choice (an arrival or a fallback area): the
+    // old list would keep it off every monster of the new area.
+    squad.natural_set_area(id, 1);
+    assert_eq!(squad.safe_here_for_test(id), None);
+}
+
+#[test]
 fn quests_need_their_npc_in_the_world_and_big_or_capped_rewards_are_handled() {
     let Some(mut env) = natural_env(0, 1) else {
         return;

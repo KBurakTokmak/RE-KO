@@ -5,6 +5,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// Seconds a natural bot stands in town on a supply or quest stop.
+const NATURAL_TOWN_SECONDS: [u64; 2] = [20, 50];
+
 // ---- Roster table --------------------------------------------------------
 
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -827,8 +830,17 @@ impl Brain {
             Plan::Visit(None) => {
                 self.sell_requested |= self.nat.is_some();
                 self.refit |= self.nat.is_some();
-                let [lo, hi] = config.settings.town_minutes;
-                let until = now + self.rng.range(lo, hi) * 60_000;
+                // Natural bots shop and hand in at once: a short stop. The
+                // seeded hunters keep the configured `town_minutes`.
+                let until = if self.nat.is_some() {
+                    now + self
+                        .rng
+                        .range(NATURAL_TOWN_SECONDS[0], NATURAL_TOWN_SECONDS[1])
+                        * 1000
+                } else {
+                    let [lo, hi] = config.settings.town_minutes;
+                    now + self.rng.range(lo, hi) * 60_000
+                };
                 self.plan = Plan::Visit(Some(until));
             }
             Plan::Visit(Some(_)) | Plan::Shelter | Plan::Stall(_) => {}
@@ -1564,7 +1576,7 @@ impl Squad {
             };
             occ[area] += members.len();
             if let Some(safe) = &safe {
-                self.settle(&members, safe);
+                self.settle(&members, safe, area);
             }
             let visit =
                 area != current && self.rng.range(1, 100) <= u64::from(s.town_visit_percent);

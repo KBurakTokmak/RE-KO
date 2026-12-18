@@ -36,7 +36,7 @@ const NEXT_DAY_DELAY_HOURS: u64 = 16;
 /// Share of the area changes of a homeland bot that go to Moradon through the gate first.
 const TRIP_PERCENT: u64 = 6;
 /// Minutes such a bot stays in Moradon.
-const TRIP_MINUTES: [u64; 2] = [3, 8];
+const TRIP_MINUTES: [u64; 2] = [1, 2];
 /// Level a bot may take a Moradon trip from (a homeland needs 25).
 const TRIP_FROM_LEVEL: u8 = 25;
 /// Used bag slots from which a bot walks to a town to sell.
@@ -1407,13 +1407,17 @@ impl Squad {
         });
         let area = self.brains[slot].area;
         let s = &config.settings;
-        let safe = self.brains[slot].safe.clone();
+        // A list judged for another area does not apply here.
+        let safe = self.brains[slot]
+            .safe_here()
+            .map(<[u16]>::to_vec)
+            .unwrap_or_default();
         let focus: Option<Vec<u16>> = if members.len() == 1 {
             self.brains[slot].focus().map(<[u16]>::to_vec)
         } else {
             None
         };
-        let pool: Vec<(u16, u8)> = self
+        let mut pool: Vec<(u16, u8)> = self
             .drift_pool(world, config, area, now)
             .into_iter()
             .filter(|&(proto, level)| {
@@ -1421,10 +1425,17 @@ impl Squad {
                     && if safe.is_empty() {
                         level.saturating_add(s.level_below) >= high
                     } else {
-                        safe.contains(&proto) && focus.as_ref().is_none_or(|f| f.contains(&proto))
+                        safe.contains(&proto)
                     }
             })
             .collect();
+        // Quest monsters first, as when it is watched; the others when none
+        // of them is up.
+        if let Some(focus) = &focus
+            && pool.iter().any(|(proto, _)| focus.contains(proto))
+        {
+            pool.retain(|(proto, _)| focus.contains(proto));
+        }
         if pool.is_empty() {
             return;
         }
@@ -1651,7 +1662,7 @@ impl Squad {
         let occ = self.occupancy_of(config, true);
         let spot = self.best_spot(config, nation, &[zone], &[slot], &occ);
         if let Some(spot) = &spot {
-            self.settle(&[slot], &spot.safe);
+            self.settle(&[slot], &spot.safe, spot.area);
         }
         let mut area = spot
             .map(|c| c.area)
@@ -2521,10 +2532,11 @@ impl Squad {
         }
     }
 
-    /// Sets the safe monsters of the spot a group was sent to.
-    pub(super) fn settle(&mut self, members: &[usize], safe: &[u16]) {
+    /// Sets the safe monsters of the spot (area) a group was sent to.
+    pub(super) fn settle(&mut self, members: &[usize], safe: &[u16], area: usize) {
         for &m in members {
             self.brains[m].safe = safe.to_vec();
+            self.brains[m].safe_area = area;
         }
     }
 }

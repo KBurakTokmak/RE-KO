@@ -1441,6 +1441,9 @@ struct Brain {
     /// Monsters (prototypes) of its area a natural bot judged safe for its
     /// strength when it chose the spot; empty means the plain level window.
     safe: Vec<u16>,
+    /// The area `safe` was judged for: in any other area (a move without a
+    /// new spot choice) the plain level window applies instead.
+    safe_area: usize,
     /// Earliest time a natural bot weighs the zones again.
     zone_check: u64,
     /// Natural bots: fraction of a simulated kill (nobody watching).
@@ -1536,6 +1539,7 @@ impl Brain {
             supply_check: 0,
             charisma: 0,
             safe: Vec::new(),
+            safe_area: 0,
             zone_check: 0,
             drift_kills: 0.0,
         }
@@ -2342,6 +2346,7 @@ fn realize(
         supply_check: 0,
         charisma: u16::from(session.character.stats[4]),
         safe: Vec::new(),
+        safe_area: 0,
         zone_check: 0,
         drift_kills: 0.0,
     };
@@ -2913,13 +2918,12 @@ impl Brain {
             } else if self.natural() {
                 // Up to two levels above it, and only the monsters its spot
                 // choice judged safe for its strength (the plain window of
-                // five below before the world has been read).
+                // five below before the world has been read). Quest monsters
+                // come first (`Brain::choose`) but never keep it off the others.
                 mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
-                    && if self.safe.is_empty() {
-                        mob.level.saturating_add(s.level_below) >= self.level
-                    } else {
-                        self.safe.contains(&mob.prototype)
-                            && self.focus().is_none_or(|f| f.contains(&mob.prototype))
+                    && match self.safe_here() {
+                        None => mob.level.saturating_add(s.level_below) >= self.level,
+                        Some(safe) => safe.contains(&mob.prototype),
                     }
             } else {
                 mob.level.saturating_add(s.level_below) >= self.level
@@ -2935,6 +2939,12 @@ impl Brain {
             && config
                 .terrain
                 .walkable(self.zone, f32::from(mob.x) / 10.0, f32::from(mob.z) / 10.0)
+    }
+
+    /// The safe monsters of its spot, if they were judged for the area it is
+    /// in (else the plain level window applies).
+    pub(super) fn safe_here(&self) -> Option<&[u16]> {
+        (!self.safe.is_empty() && self.safe_area == self.area).then_some(self.safe.as_slice())
     }
 
     /// Without a real player in the zone: timers and position only.
@@ -3634,6 +3644,7 @@ impl Brain {
                 2
             }
         };
+        let quest = self.focus();
         let mut candidates: Vec<&&MobView> = view
             .iter()
             .filter(|m| Some(m.id) != avoided && self.eligible(config, m, claims, limit))
@@ -3655,7 +3666,12 @@ impl Brain {
                     .then(da.total_cmp(&db))
                     .then(a.id.cmp(&b.id))
             } else {
-                first(a).cmp(&first(b)).then(da.total_cmp(&db))
+                // A solo bot's quest monsters first (`Brain::focus`).
+                let quest = |m: &MobView| quest.is_some_and(|q| !q.contains(&m.prototype));
+                first(a)
+                    .cmp(&first(b))
+                    .then(quest(a).cmp(&quest(b)))
+                    .then(da.total_cmp(&db))
             }
         });
         let best = candidates.into_iter().take(6).find(|m| {
@@ -4244,11 +4260,13 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
     tracing::info!(count = squad.present(), "hunting bots standing");
     let mut interval = tokio::time::interval(Duration::from_millis(config.settings.tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut slow_logged = 0u64;
     loop {
         interval.tick().await;
         // A tick takes tens of milliseconds of locking and path work: keep it
         // off the async workers. The roster save runs there too.
         let tick = lobby.clone();
+        let started = std::time::Instant::now();
         let stepping = tokio::task::spawn_blocking(move || {
             if let (Some(config), Some(world), Some(catalog)) = (
                 tick.hunt_bots.as_ref(),
@@ -4306,6 +4324,17 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
                 tracing::error!(%error, "hunting bots stopped");
                 return;
             }
+        }
+        // A tick longer than its interval slows every bot down: say so (at
+        // most once a minute) so it shows in the log.
+        let took = started.elapsed();
+        let now = skills::now_ms();
+        if took.as_millis() > u128::from(config.settings.tick_ms) && now >= slow_logged {
+            slow_logged = now + 60_000;
+            tracing::warn!(
+                ms = took.as_millis() as u64,
+                "hunting bot tick ran over its interval"
+            );
         }
     }
 }

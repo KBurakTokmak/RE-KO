@@ -539,7 +539,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   worth only that share, so crowds spread instead of waiting for respawns;
   bots already there move at their next area change, and a crowded home zone
   can send a bot to its other zone)
-  and attacks only those safe kinds (`Brain::safe`). Weak gear therefore goes to
+  and attacks only those safe kinds (`Brain::safe`, kept with the area it was
+  judged for: a bot moved without a new spot choice uses the plain level
+  window). Weak gear therefore goes to
   a much lower spot, strong gear to monsters of its own level or the better paying
   lower ones, and both change as gear and level improve (re-weighed when the area
   time ends, 15 to 60 minutes). A zone is left only for a spot worth 1.25 times
@@ -551,7 +553,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   the bot retries in 10 minutes. A bot that changes zone walks to the exit of its
   zone's route (where no gate is mapped, as in Eslant, the arrival point) and
   appears at the start of the destination; a failed arrival waits 10 minutes. 6 %
-  of area changes of homeland bots from level 25 are a visit to Moradon (3 to 8
+  of area changes of homeland bots from level 25 are a visit to Moradon (1 to 2
   minutes) and back. Natural-only areas have `"natural":true` and no seeded quota
   (`Area::open`).
 - Capacity: natural bots are counted apart from the seeded hunters and hold up
@@ -698,8 +700,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Spots: a spot whose safe monsters include one of the bot's quest targets
     (`NatData::targets`: kill targets not yet done and droppers of items not
     yet collected) scores 35 % higher, and a bot hunting alone there then
-    attacks only those monsters, until the targets are done (then every safe
-    monster again). Only the monsters the danger limit already
+    attacks those monsters first, and any other safe monster when none of
+    them is free (so a crowd never stands idle next to live monsters). Only the monsters the danger limit already
     calls safe count, so a quest never moves a bot onto a monster it cannot
     handle.
   - Visits: besides crowded bags and supplies, a bot goes to its town when a
@@ -1047,7 +1049,8 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   reachable, weighted to bands close to its level, and walks there: back along
   the cached way of the area it stands in to the town start, then along the way
   of the new area (cached routes keep searches short); `town_visit_percent`
-  (12) of the changes stop in town for `town_minutes` (1 to 5) first.
+  (12) of the changes stop in town for `town_minutes` (1 to 5) first; a natural
+  bot's town stop (supplies, quests, an area change) lasts 20 to 50 s.
 - Closed zones: during an invasion (`op invade`, guard invasion), a war lockout
   or any closed gate of the zone (`events::Gates`) the hunters of that zone and
   nation leave their party, walk to the town start and stand there; they resume

@@ -710,7 +710,11 @@ impl Squad {
             let Some(slot) = recruit else { continue };
             let (to_area, safe, until) = {
                 let l = &self.brains[Self::slot(self.parties[&pid].leader)];
-                (l.area, l.safe.clone(), l.area_until)
+                (
+                    l.area,
+                    l.safe_here().map(<[u16]>::to_vec).unwrap_or_default(),
+                    l.area_until,
+                )
             };
             let id = self.brains[slot].id;
             self.parties.get_mut(&pid).expect("party").members.push(id);
@@ -722,6 +726,7 @@ impl Squad {
             b.interrupt(now);
             if b.natural() {
                 b.safe = safe;
+                b.safe_area = to_area;
             }
             self.counters.parties_formed += 1;
         }
@@ -764,7 +769,10 @@ impl Squad {
             }
             let (area, safe, until) = (
                 self.brains[leader].area,
-                self.brains[leader].safe.clone(),
+                self.brains[leader]
+                    .safe_here()
+                    .map(<[u16]>::to_vec)
+                    .unwrap_or_default(),
                 self.brains[leader].area_until,
             );
             let id = self.brains[slot].id;
@@ -778,6 +786,7 @@ impl Squad {
             b.interrupt(now);
             if b.natural() {
                 b.safe = safe;
+                b.safe_area = area;
             }
             let _ = config;
         }

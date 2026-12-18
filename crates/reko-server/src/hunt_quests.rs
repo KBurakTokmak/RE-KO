@@ -722,10 +722,9 @@ impl Brain {
     /// once they are done it hunts everything safe again).
     pub(super) fn focus(&self) -> Option<&[u16]> {
         let nat = self.nat.as_ref()?;
-        (self.party.is_none()
-            && !self.safe.is_empty()
-            && nat.targets.iter().any(|t| self.safe.contains(t)))
-        .then_some(nat.targets.as_slice())
+        let safe = self.safe_here()?;
+        (self.party.is_none() && nat.targets.iter().any(|t| safe.contains(t)))
+            .then_some(nat.targets.as_slice())
     }
 
     /// The town it should go to for a finished quest (the one it is in, if
@@ -918,9 +917,16 @@ impl Squad {
         self.brains[Self::slot(id)].focus().map(<[u16]>::to_vec)
     }
 
+    /// The safe monsters that apply where the bot is (tests).
+    pub(crate) fn safe_here_for_test(&self, id: u16) -> Option<Vec<u16>> {
+        self.brains[Self::slot(id)].safe_here().map(<[u16]>::to_vec)
+    }
+
     /// Sets the monsters a bot's spot calls safe (tests).
     pub(crate) fn set_safe_for_test(&mut self, id: u16, safe: &[u16]) {
-        self.brains[Self::slot(id)].safe = safe.to_vec();
+        let b = &mut self.brains[Self::slot(id)];
+        b.safe = safe.to_vec();
+        b.safe_area = b.area;
     }
 
     /// Credits a kill (tests).
