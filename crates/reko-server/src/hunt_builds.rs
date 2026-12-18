@@ -303,6 +303,9 @@ pub(crate) struct GearPref {
     pub two_handed: bool,
     /// Wears a shield (priests always, one-handed warriors by chance).
     pub shield: bool,
+    /// A mage's main element (0 fire, 1 glacier, 2 lightning): its weapon
+    /// scores that element's damage with the attack (see `weapon_score`).
+    pub element: u8,
     /// The race's base stats, to see which stats it will have in a few levels.
     pub base: [u8; 5],
 }
@@ -314,12 +317,37 @@ impl GearPref {
             job,
             two_handed,
             base: [0; 5],
+            element: 0,
             shield: match job {
                 4 => true,
                 1 => !two_handed && hash(seed, 2) % 100 < WARRIOR_SHIELD_PERCENT,
                 _ => false,
             },
         }
+    }
+
+    /// The same choices with the main element of the build's spec.
+    pub(super) fn with_spec(self, spec: &str) -> Self {
+        let element = match spec {
+            "ice" => 1,
+            "lightning" => 2,
+            _ => 0,
+        };
+        Self { element, ..self }
+    }
+
+    /// What a weapon is worth to the build: its attack, and for a mage also the
+    /// damage of its main element (Item_Ext columns 21 fire, 22 glacier, 23
+    /// lightning; the other elements do not count).
+    pub(super) fn weapon_score(&self, catalog: &Catalog, id: u32) -> i32 {
+        let attack = super::natural::power(catalog, id).0;
+        if self.job != 3 {
+            return attack;
+        }
+        let element = catalog.item(id).map_or(0, |(_, ext)| {
+            ext.map_or(0, |row| integer(row, 21 + usize::from(self.element)).max(0))
+        });
+        attack + element
     }
 
     /// The same choices with the race's base stats.
@@ -1305,6 +1333,100 @@ mod tests {
         assert!(nat.equip_better(&combat, &ch, 60, false));
         assert_eq!((nat.equip[6].id, nat.equip[8].id), (both, 0));
         assert!(nat.bag.iter().any(|i| i.id == shield) && nat.bag.iter().any(|i| i.id == one));
+    }
+
+    /// Staffs a level-80 mage may wield: (id, attack, [fire, glacier, lightning]).
+    fn mage_staffs(combat: &crate::combat::Catalog, ch: &Character) -> Vec<(u32, i32, [i32; 3])> {
+        let mut out: Vec<(u32, i32, [i32; 3])> = Vec::new();
+        for base in combat.base_ids().filter(|id| id % 1000 == 0) {
+            for id in base..base + 300 {
+                let Some((_, Some(ext))) = combat.item(id) else {
+                    continue;
+                };
+                if !combat.two_handed(id)
+                    || !combat.equip_slot(id, 6)
+                    || is_bow(combat, id)
+                    || combat.eligible(id, ch, 80).is_err()
+                {
+                    continue;
+                }
+                let entry = (
+                    id,
+                    super::natural::power(combat, id).0,
+                    [21, 22, 23].map(|c| integer(ext, c).max(0)),
+                );
+                if !out.iter().any(|o| (o.1, o.2) == (entry.1, entry.2)) {
+                    out.push(entry);
+                }
+            }
+        }
+        out
+    }
+
+    /// A staff the fire-main mage scores above another one that the
+    /// glacier-main mage scores below it: (fire pick, glacier pick).
+    fn fire_and_ice_picks(staffs: &[(u32, i32, [i32; 3])]) -> Option<(u32, u32)> {
+        for a in staffs {
+            for b in staffs {
+                if a.1 + a.2[0] > b.1 + b.2[0] && a.1 + a.2[1] < b.1 + b.2[1] {
+                    return Some((a.0, b.0));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_mage_takes_the_staff_with_the_most_attack_plus_main_element_damage() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let ch = character(3, 109, [60, 60, 255, 255, 60]);
+        let staffs = mage_staffs(&combat, &ch);
+        assert!(
+            !staffs.is_empty(),
+            "the catalog has staffs a mage may wield"
+        );
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        // Nothing in hand: any staff is taken, with no shield beside it.
+        let mut bare = NatData {
+            gear: GearPref::for_bot(3, 1).with_spec("fire"),
+            ..NatData::default()
+        };
+        assert_eq!(bare.better_slot(&combat, staffs[0].0, &ch, 80), Some(6));
+        bare.bag[0] = item(staffs[0].0);
+        assert!(bare.equip_better(&combat, &ch, 80, false));
+        assert_eq!(bare.equip[6].id, staffs[0].0);
+        assert_eq!(bare.equip[8].id, 0);
+        // Fire main: a staff counts attack and fire damage, never the others.
+        let (fire_pick, ice_pick) = fire_and_ice_picks(&staffs).expect("a fire/glacier trade-off");
+        let wear = |spec: &str, worn: u32, offer: u32| {
+            let nat = NatData {
+                gear: GearPref::for_bot(3, 1).with_spec(spec),
+                equip: {
+                    let mut e = [Item::default(); 14];
+                    e[6] = item(worn);
+                    e
+                },
+                ..NatData::default()
+            };
+            nat.better_slot(&combat, offer, &ch, 80)
+        };
+        assert_eq!(wear("fire", ice_pick, fire_pick), Some(6));
+        assert_eq!(wear("fire", fire_pick, ice_pick), None);
+        assert_eq!(wear("ice", fire_pick, ice_pick), Some(6));
+        assert_eq!(wear("ice", ice_pick, fire_pick), None);
+        // Other jobs keep refusing a two-hander they did not choose.
+        let priest = NatData {
+            gear: GearPref::for_bot(4, 1),
+            ..NatData::default()
+        };
+        assert_eq!(priest.better_slot(&combat, fire_pick, &ch, 80), None);
     }
 
     #[test]

@@ -492,7 +492,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   drop tables, no drop box) ahead of seeded hunters; coins follow the Noah rate.
   It wears an item it may wear when it beats the worn one (armour by defence,
   a weapon of the same kind by attack, a shield in the left hand; no two-handed
-  or sealed items) and sells what it will not need within five levels at the real
+  or sealed items except a warrior's chosen two-hander and a mage's staff) and sells what it will not need within five levels at the real
   NPC price only in a town: on arriving through a gate, on a town visit and on the
   walk to log out. A bag with 24 or more used slots sends a bot hunting alone to
   the town of its zone (Moradon from Eslant) and back. Party coins are split by
@@ -833,7 +833,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     more than 5 % better in defence wins; within 5 % the one with more of the job's
     bonus (STR warrior, DEX rogue, HP mage and priest) wins. Accessories go by bonus
     score (warrior STR+HP, rogue DEX+HP, mage MP+HP, priest HP). Shops, loot, stalls and
-    quests all use `better_slot`.
+    quests all use `better_slot`. A mage's weapon (usually a staff, any kind it may wield)
+    scores attack plus the damage of its main element only (fire, glacier or lightning by
+    spec; Item_Ext columns 21 to 23), and the shop buys the best score it can afford, not
+    the dearest.
 - Chat interactions of natural bots are not implemented: the bench
   identities (`Squad::nat_bench`) are the hook.
 

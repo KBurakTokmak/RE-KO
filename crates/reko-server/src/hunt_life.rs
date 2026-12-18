@@ -515,7 +515,9 @@ pub(super) fn relevel(
     if brain.nat.is_some() {
         // A natural bot keeps what it owns; a new level may open an item it carries.
         if let Some(nat) = brain.nat.as_mut() {
-            nat.gear = builds::GearPref::for_bot(brain.job, brain.seed).with_base(base);
+            nat.gear = builds::GearPref::for_bot(brain.job, brain.seed)
+                .with_spec(&brain.spec)
+                .with_base(base);
             nat.strip_ineligible(deps.catalog, &session.character, level);
             nat.equip_better(
                 deps.catalog,

@@ -2185,7 +2185,9 @@ fn realize(
     // A natural bot spends real points and wears only what its stats allow.
     let mut natural_data = ident.nat.clone();
     if let Some(nat) = natural_data.as_mut() {
-        nat.gear = builds::GearPref::for_bot(job, ident.seed).with_base(base);
+        nat.gear = builds::GearPref::for_bot(job, ident.seed)
+            .with_spec(&ident.spec)
+            .with_base(base);
         nat.strip_ineligible(catalog, &character, level);
     }
     let mut session = Session::with_id(character, id);

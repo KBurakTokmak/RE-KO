@@ -483,7 +483,7 @@ pub(super) fn effective_spec(catalog: &Catalog, nat: &NatData, job: u8, spec: &s
     spec.to_owned()
 }
 
-fn power(catalog: &Catalog, id: u32) -> (i32, i32) {
+pub(super) fn power(catalog: &Catalog, id: u32) -> (i32, i32) {
     let Some((base, ext)) = catalog.item(id) else {
         return (0, 0);
     };
@@ -590,8 +590,9 @@ impl NatData {
     }
 
     /// The worn slot an item would take: one it may wear and that beats what
-    /// is there (armour by defence, a weapon of the same family by attack, an
-    /// empty slot by anything fitting).
+    /// is there (armour by defence, a weapon of the same family by attack, a
+    /// mage's weapon by attack plus main element damage, an empty slot by
+    /// anything fitting).
     pub(super) fn better_slot(
         &self,
         catalog: &Catalog,
@@ -602,13 +603,15 @@ impl NatData {
         let pref = self.gear;
         let two = catalog.two_handed(id);
         // A bow is taken up by `take_bow`; a two-handed weapon only by a
-        // warrior that chose one.
-        if (two && !(pref.job == 1 && pref.two_handed && !is_bow(catalog, id)))
+        // warrior that chose one, or by a mage (its staff).
+        let mage = pref.job == 3;
+        if (two && !((pref.job == 1 && pref.two_handed || mage) && !is_bow(catalog, id)))
             || catalog.eligible(id, character, level).is_err()
         {
             return None;
         }
         let (attack, armour) = power(catalog, id);
+        let score = pref.weapon_score(catalog, id);
         (0..14)
             .filter(|&s| catalog.equip_slot(id, s))
             .find(|&slot| {
@@ -616,6 +619,9 @@ impl NatData {
                 match slot {
                     // Right hand: the same kind of weapon with more attack; a
                     // two-handed warrior takes a two-handed weapon over any one-handed.
+                    // A mage's weapon is the one with the most attack plus main
+                    // element damage, of any kind it may wield.
+                    6 if mage => worn.id == 0 || score > pref.weapon_score(catalog, worn.id),
                     6 if two => {
                         worn.id == 0
                             || !catalog.two_handed(worn.id)
@@ -965,7 +971,9 @@ pub(super) fn fit(
     if let Some(book) = config.quests() {
         nat.refresh_quests(book, brain.job, brain.nation);
     }
-    nat.gear = builds::GearPref::for_bot(brain.job, brain.seed).with_base(nat.gear.base);
+    nat.gear = builds::GearPref::for_bot(brain.job, brain.seed)
+        .with_spec(&brain.spec)
+        .with_base(nat.gear.base);
     nat.strip_ineligible(catalog, &session.character, brain.level);
     nat.equip_better(
         catalog,

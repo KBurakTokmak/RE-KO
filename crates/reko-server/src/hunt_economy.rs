@@ -574,23 +574,30 @@ impl NatData {
     ) -> bool {
         let limit = u64::from(self.coins) * GEAR_PERCENT / 100;
         // The better the item, the higher its price: the dearest one it can
-        // afford is the best one.
-        let mut best: Option<(u64, u64, &Offer)> = None;
+        // afford is the best one. A mage's weapon is ranked by its score
+        // (attack plus main element damage) first, then by price.
+        let mage = self.gear.job == 3;
+        let mut best: Option<(i32, u64, u64, &Offer)> = None;
         for offer in econ.gear.iter().filter(|o| o.low <= level) {
             let Some((price, tax)) = econ.quote(catalog, zone, offer.id) else {
                 continue;
             };
+            let score = if mage && catalog.equip_slot(offer.id, 6) {
+                self.gear.weapon_score(catalog, offer.id)
+            } else {
+                0
+            };
             if price > limit
-                || best.is_some_and(|(top, _, _)| price <= top)
+                || best.is_some_and(|(top, cost, _, _)| (score, price) <= (top, cost))
                 || self
                     .better_slot(catalog, offer.id, character, level)
                     .is_none()
             {
                 continue;
             }
-            best = Some((price, tax, offer));
+            best = Some((score, price, tax, offer));
         }
-        let Some((price, tax, offer)) = best else {
+        let Some((_, price, tax, offer)) = best else {
             return false;
         };
         let item = Item {
@@ -1524,6 +1531,72 @@ mod tests {
         carried.bag[0] = sword(110110001);
         assert!(!carried.upgrade_gear(&econ, catalog, 10, 21, &mut rng));
         assert_eq!(carried.coins, 100_000);
+    }
+
+    #[test]
+    fn a_mage_buys_the_staff_with_the_best_attack_plus_main_element_not_the_dearest() {
+        let Some((lobby, mut econ)) = setup(10_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            slot: 0,
+            name: "Mage".into(),
+            race: 3,
+            class: 109,
+            face: 0,
+            hair: 0,
+            stats: [60, 60, 255, 255, 60],
+        };
+        // Staffs a level-80 mage may wield with their attack and element damage.
+        let mut staffs: Vec<(u32, i32, [i32; 3])> = Vec::new();
+        for base in catalog.base_ids().filter(|id| id % 1000 == 0) {
+            for id in base..base + 300 {
+                let Some((_, Some(ext))) = catalog.item(id) else {
+                    continue;
+                };
+                if catalog.two_handed(id)
+                    && catalog.equip_slot(id, 6)
+                    && catalog.eligible(id, &ch, 80).is_ok()
+                {
+                    staffs.push((
+                        id,
+                        super::super::natural::power(catalog, id).0,
+                        [21, 22, 23].map(|c| integer(ext, c).max(0)),
+                    ));
+                }
+            }
+        }
+        let pick = staffs.iter().find_map(|a| {
+            staffs
+                .iter()
+                .find(|b| a.1 + a.2[0] > b.1 + b.2[0] && a.1 + a.2[1] < b.1 + b.2[1])
+                .map(|b| (a.0, b.0))
+        });
+        let Some((fire_pick, ice_pick)) = pick else {
+            panic!("the catalog has a fire/glacier trade-off");
+        };
+        // The glacier staff is the dearer one: price alone would choose it.
+        econ.shops.entry(21).or_default().insert(fire_pick, 1_000);
+        econ.shops.entry(21).or_default().insert(ice_pick, 2_000);
+        econ.gear = [fire_pick, ice_pick]
+            .map(|id| Offer {
+                id,
+                low: 1,
+                durability: 100,
+            })
+            .into();
+        let bought = |spec: &str| {
+            let mut bot = NatData {
+                coins: 10_000_000,
+                gear: super::super::builds::GearPref::for_bot(3, 1).with_spec(spec),
+                ..NatData::default()
+            };
+            assert!(bot.shop_gear(&econ, catalog, &ch, 80, 21));
+            bot.bag.iter().find(|i| i.id != 0).map(|i| i.id)
+        };
+        assert_eq!(bought("fire"), Some(fire_pick));
+        assert_eq!(bought("ice"), Some(ice_pick));
     }
 
     #[test]
