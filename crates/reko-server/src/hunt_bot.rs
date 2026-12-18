@@ -109,9 +109,17 @@ impl Config {
 }
 pub(crate) use natural::NatData;
 #[cfg(test)]
+pub(crate) use quests::STATS as QUEST_STATS;
+#[cfg(test)]
 pub(crate) const MAX_NATURAL_LEVEL: u8 = natural::MAX_LEVEL;
 #[cfg(test)]
 pub(crate) use balance::{BANDS, SHARES, band_of, targets};
+#[cfg(test)]
+pub(crate) use builds::GearPref;
+#[cfg(test)]
+pub(crate) use natural::hand_conflicts;
+#[cfg(test)]
+pub(crate) use natural::power as item_power;
 #[cfg(test)]
 pub(crate) use natural::{PoolMob, budget_for_day, fighting_build, load_for_test, save_for_test};
 
@@ -1059,6 +1067,12 @@ impl Config {
         Ok(path.len())
     }
 
+    /// The town start of a zone's route (tests).
+    #[cfg(test)]
+    pub(crate) fn town_start_for_test(&self, zone: u8, nation: u8) -> Option<(f32, f32)> {
+        self.route(zone, nation).map(|r| self.start_of(r))
+    }
+
     /// The route start, moved to the nearest big walkable region.
     fn start_of(&self, route: &Route) -> (f32, f32) {
         let start = (route.start[0], route.start[1]);
@@ -1431,6 +1445,18 @@ struct Brain {
     quest_check: u64,
     /// Natural bots: when quests were last looked at for a town trip (ms).
     quest_eval: u64,
+    /// Natural bots: the monsters (prototypes) some spot of the zones it may
+    /// hunt in holds safe for it, refreshed every few minutes (`None` before
+    /// the world has been read): what a quest may ask of it.
+    huntable: Option<Vec<u16>>,
+    huntable_at: u64,
+    /// What the party of a natural bot hunts for its members' quests.
+    party_focus: Vec<u16>,
+    /// Natural bots: the town (1, 2 or 21) whose shops sell something it would
+    /// wear and can pay for (set when its gear is refitted), and when that
+    /// was last looked at.
+    gear_due: Option<u8>,
+    gear_check: u64,
     /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
     clan: u16,
     /// Natural bots: next look at the stalls (ms) and the earliest next supply trip.
@@ -1534,6 +1560,11 @@ impl Brain {
             stall_trip: false,
             quest_check: 0,
             quest_eval: 0,
+            huntable: None,
+            huntable_at: 0,
+            party_focus: Vec::new(),
+            gear_due: None,
+            gear_check: 0,
             clan: 0,
             trade_at: 0,
             supply_check: 0,
@@ -1804,6 +1835,11 @@ fn weighted_look<'a>(looks: &[&'a Look], rng: &mut Rng) -> Option<&'a Look> {
         roll = roll.saturating_sub(l.weight);
         hit.then_some(l)
     })
+}
+
+#[cfg(test)]
+pub(crate) fn is_bow_for_test(catalog: &Catalog, id: u32) -> bool {
+    is_bow(catalog, id)
 }
 
 fn is_bow(catalog: &Catalog, id: u32) -> bool {
@@ -2343,6 +2379,11 @@ fn realize(
         stall_trip: false,
         quest_check: 0,
         quest_eval: 0,
+        huntable: None,
+        huntable_at: 0,
+        party_focus: Vec::new(),
+        gear_due: None,
+        gear_check: 0,
         clan: 0,
         trade_at: 0,
         supply_check: 0,
@@ -3662,9 +3703,11 @@ impl Brain {
             let db = (f32::from(b.x) - anchor.0).hypot(f32::from(b.z) - anchor.1);
             if self.anchor.is_some() {
                 // Nearby fights take precedence over assisting across the slot.
+                let quest = |m: &MobView| quest.is_some_and(|q| !q.contains(&m.prototype));
                 (da > 180.0)
                     .cmp(&(db > 180.0))
                     .then(first(a).cmp(&first(b)))
+                    .then(quest(a).cmp(&quest(b)))
                     .then(da.total_cmp(&db))
                     .then(a.id.cmp(&b.id))
             } else {
@@ -4117,10 +4160,10 @@ pub(crate) fn step(
             brain.refit = false;
             let result = if level_up {
                 life::relevel(config, deps, brain, &mut session).and_then(|look| {
-                    Ok(natural::fit(config, deps.catalog, brain, &mut session)? || look)
+                    Ok(natural::fit(config, deps.catalog, brain, &mut session, now)? || look)
                 })
             } else {
-                natural::fit(config, deps.catalog, brain, &mut session)
+                natural::fit(config, deps.catalog, brain, &mut session, now)
             };
             match result {
                 Ok(look) => {
@@ -4212,6 +4255,57 @@ pub(crate) fn tick_deps<'a>(lobby: &'a Lobby, catalog: &'a Catalog) -> Deps<'a> 
     }
 }
 
+/// One step of the hunting bots as the server's loop runs it (economy and
+/// quest tables, profiles, the squad, clans, favours, boxes, stalls, saves).
+pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
+    if let (Some(config), Some(world), Some(catalog)) = (
+        lobby.hunt_bots.as_ref(),
+        lobby.monsters.as_ref(),
+        lobby.combat.as_ref(),
+    ) {
+        let deps = tick_deps(lobby, catalog);
+        if config.economy().is_none() {
+            config.load_economy(&lobby.db.lock().unwrap(), catalog, Some(&lobby.merchants));
+        }
+        if config.quests().is_none() {
+            config.load_quests(&lobby.db.lock().unwrap(), catalog);
+        }
+        if now >= squad.next_economy {
+            squad.next_economy = now + 30_000;
+            config.refresh_economy(&lobby.db.lock().unwrap());
+        }
+        squad.nat_exp = deps.exp_percent;
+        squad.run_reset(config, lobby, now);
+        squad.refresh_profiles(world, config, now);
+        step(world, &lobby.social, config, &deps, squad, now);
+        squad.clan_tick(config, lobby, now);
+        squad.human_tick(config, lobby, now);
+        // Bots always autoloot: the boxes of their parties are
+        // distributed within a tick of the drop.
+        if let Some(book) = &world.loot {
+            book.collect_bot_party_boxes(lobby, now);
+        }
+        if now >= squad.next_trade {
+            squad.next_trade = now + 5_000;
+            squad.browse_stalls(config, lobby, now);
+        }
+        // Natural bots' rows are written soon after a logout or level
+        // and every 15 s otherwise (the stopper ends the process
+        // without a chance to flush); the seeded rows are written on
+        // the slow `save_seconds` cadence, which writes every dirty row.
+        let natural_due = std::mem::take(&mut squad.urgent) || now >= squad.next_nat_save;
+        if natural_due {
+            squad.next_nat_save = now + 15_000;
+        }
+        if now >= squad.next_save {
+            squad.next_save = now + config.settings.save_seconds * 1000;
+            save(lobby, squad, false);
+        } else if natural_due {
+            save(lobby, squad, true);
+        }
+    }
+}
+
 /// Spawns the hunters after startup and steps them until the server stops.
 /// Failure only logs: the server runs without hunters.
 pub(crate) async fn run(lobby: Arc<Lobby>) {
@@ -4275,58 +4369,7 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
             // A bug in one tick must not stop every bot for good: the panic
             // is logged and the next tick goes on with the same squad.
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let (Some(config), Some(world), Some(catalog)) = (
-                    tick.hunt_bots.as_ref(),
-                    tick.monsters.as_ref(),
-                    tick.combat.as_ref(),
-                ) {
-                    let deps = tick_deps(&tick, catalog);
-                    let now = skills::now_ms();
-                    if config.economy().is_none() {
-                        config.load_economy(
-                            &tick.db.lock().unwrap(),
-                            catalog,
-                            Some(&tick.merchants),
-                        );
-                    }
-                    if config.quests().is_none() {
-                        config.load_quests(&tick.db.lock().unwrap(), catalog);
-                    }
-                    if now >= squad.next_economy {
-                        squad.next_economy = now + 30_000;
-                        config.refresh_economy(&tick.db.lock().unwrap());
-                    }
-                    squad.nat_exp = deps.exp_percent;
-                    squad.run_reset(config, &tick, now);
-                    squad.refresh_profiles(world, config, now);
-                    step(world, &tick.social, config, &deps, &mut squad, now);
-                    squad.clan_tick(config, &tick, now);
-                    squad.human_tick(config, &tick, now);
-                    // Bots always autoloot: the boxes of their parties are
-                    // distributed within a tick of the drop.
-                    if let Some(book) = &world.loot {
-                        book.collect_bot_party_boxes(&tick, now);
-                    }
-                    if now >= squad.next_trade {
-                        squad.next_trade = now + 5_000;
-                        squad.browse_stalls(config, &tick, now);
-                    }
-                    // Natural bots' rows are written soon after a logout or level
-                    // and every 15 s otherwise (the stopper ends the process
-                    // without a chance to flush); the seeded rows are written on
-                    // the slow `save_seconds` cadence, which writes every dirty row.
-                    let natural_due =
-                        std::mem::take(&mut squad.urgent) || now >= squad.next_nat_save;
-                    if natural_due {
-                        squad.next_nat_save = now + 15_000;
-                    }
-                    if now >= squad.next_save {
-                        squad.next_save = now + config.settings.save_seconds * 1000;
-                        save(&tick, &mut squad, false);
-                    } else if natural_due {
-                        save(&tick, &mut squad, true);
-                    }
-                }
+                tick_once(&tick, &mut squad, skills::now_ms());
             }));
             let failed = caught.err().map(|panic| {
                 panic

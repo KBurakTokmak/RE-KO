@@ -736,6 +736,11 @@ impl Brain {
     pub(super) fn go_town(&mut self, config: &Config, now: u64) -> bool {
         let area = &config.areas[self.area];
         let Some(route) = config.route(area.zone, self.nation) else {
+            if self.natural() {
+                // No way out of the area to route: the visit is done where it stands.
+                self.arrive(config, now);
+                return true;
+            }
             return false;
         };
         let start = config.start_of(route);
@@ -783,8 +788,14 @@ impl Brain {
                         true
                     }
                     Found::Missing => {
-                        // No way found: do not search again at once.
-                        self.pause_for(now, 10_000);
+                        // No way found: a natural bot in its own town does its
+                        // visit where it stands (it never stalls on a walk
+                        // that cannot be routed); the others look again later.
+                        if self.natural() {
+                            self.arrive(config, now);
+                        } else {
+                            self.pause_for(now, 10_000);
+                        }
                         true
                     }
                 },
@@ -796,6 +807,10 @@ impl Brain {
     pub(super) fn go_exit(&mut self, config: &Config, now: u64) -> bool {
         let area = &config.areas[self.area];
         let Some(route) = config.route(area.zone, self.nation) else {
+            if self.natural() {
+                self.arrive(config, now);
+                return true;
+            }
             return false;
         };
         let exit = config.reference_of(route);
@@ -817,7 +832,42 @@ impl Brain {
                 self.packet_due = true;
                 true
             }
-            Found::Missing => false,
+            Found::Missing => {
+                // Moradon's way out is only walkable along the route's trusted
+                // waypoints from the town start (the walls and the moat cut
+                // the rest off): go to the start, then follow them.
+                let start = config.start_of(route);
+                if (here.0 - start.0).hypot(here.1 - start.1) <= 12.0 {
+                    let legs = route.legs();
+                    if legs.is_empty() {
+                        return false;
+                    }
+                    self.set_legs(&legs);
+                    self.state = State::Walk;
+                    self.packet_due = true;
+                    return true;
+                }
+                match config.find_path(self.zone, here, start, 80_000) {
+                    Found::Path(leg) => {
+                        self.set_path(&leg);
+                        self.state = State::Walk;
+                        self.packet_due = true;
+                        true
+                    }
+                    Found::Later => {
+                        self.pause_for(now, config.settings.tick_ms);
+                        true
+                    }
+                    Found::Missing if self.natural() => {
+                        // Cut off from the way out (a closed corner of the
+                        // town): the zone change is only a packet, so the
+                        // bot leaves from where it stands instead of stalling.
+                        self.arrive(config, now);
+                        true
+                    }
+                    Found::Missing => false,
+                }
+            }
             Found::Later => {
                 self.pause_for(now, config.settings.tick_ms);
                 true

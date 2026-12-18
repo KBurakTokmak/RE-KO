@@ -24,13 +24,18 @@ use rusqlite::Connection;
 
 /// A quest stops being worth taking when the bot is this many levels above it.
 pub(super) const OUTLEVELED_BY: u8 = 4;
+/// A quest the bot has made progress on is kept this many levels longer.
+const KEPT_EXTRA_LEVELS: u8 = 4;
+/// A quest is only taken when the bot has at least this many levels left
+/// before it counts as outgrown (it would race past it otherwise).
+const MIN_HEADROOM: u8 = 2;
 /// Quests a bot holds at once.
 pub(super) const MAX_ACTIVE: usize = 3;
 /// How much a spot holding the monsters of its quests adds to a spot's score
 /// (a share of its experience per hour; only among the safe kinds).
-pub(super) const SPOT_BONUS: f64 = 0.35;
+pub(super) const SPOT_BONUS: f64 = 2.0;
 /// Minutes between two town visits made only to look for quests.
-pub(super) const QUEST_CHECK_MINUTES: u64 = 60;
+pub(super) const QUEST_CHECK_MINUTES: u64 = 15;
 /// A quest's experience reward counts for this share of its Noah value
 /// when quests are compared (one in `XP_WEIGHT`).
 const XP_WEIGHT: u64 = 10;
@@ -44,6 +49,18 @@ const POINTS: [u32; 2] = [900_002_000, 900_003_000];
 const KILL_OBJECTIVE: u32 = 900_005_000;
 /// Marker pseudo-items (skill unlocks, job changes, player kills ...).
 const MARKERS: std::ops::RangeInclusive<u32> = 900_004_000..=900_011_000;
+
+/// Quests taken, handed in and given up since the process began (the long
+/// simulation reports them), then why they were given up: NPC out of reach,
+/// far outgrown, outgrown and not started, no spot holds their monsters.
+#[cfg(test)]
+pub(crate) static STATS: [std::sync::atomic::AtomicU32; 7] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 7];
+
+#[cfg(test)]
+fn count_stat(which: usize) {
+    STATS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// A bot's state of one quest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +106,16 @@ impl Def {
     /// Whether the bot is too far above it for it to be worth taking.
     pub(crate) fn outleveled(&self, level: u8) -> bool {
         level > self.level.saturating_add(OUTLEVELED_BY)
+    }
+
+    /// Whether the bot has levels to spare before it outgrows the quest (one
+    /// it would outgrow within a level or two is not worth taking).
+    fn has_headroom(&self, level: u8) -> bool {
+        self.level
+            .saturating_add(OUTLEVELED_BY)
+            .saturating_add(1)
+            .saturating_sub(level)
+            >= MIN_HEADROOM
     }
 
     /// The monsters that matter for it: kill targets and item droppers.
@@ -379,8 +406,20 @@ impl Book {
     /// Whether an area a bot of this nation and level may hunt in holds a
     /// monster the quest wants (whether it is safe to fight is the spot
     /// choice's business, never the quest's).
-    fn reachable(&self, config: &Config, def: &Def, nation: u8, level: u8) -> bool {
+    fn reachable(
+        &self,
+        config: &Config,
+        def: &Def,
+        nation: u8,
+        level: u8,
+        huntable: Option<&[u16]>,
+    ) -> bool {
         let wanted = def.protos();
+        // Once the world has been read: a monster some spot holds that is safe
+        // for this bot (a quest it cannot fight for is never taken).
+        if let Some(huntable) = huntable {
+            return wanted.iter().any(|p| huntable.contains(p));
+        }
         let zones = Squad::natural_zones(nation, level);
         config.areas.iter().any(|a| {
             zones.contains(&a.zone)
@@ -392,6 +431,7 @@ impl Book {
     /// The quests a bot standing in a town of `zone` may take now, best first
     /// (the Noah and the gear upgrades they reward, then the level closest to
     /// its own).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn offers<'a>(
         &'a self,
         config: &Config,
@@ -400,6 +440,7 @@ impl Book {
         character: &Character,
         who: &Who,
         nat: &NatData,
+        huntable: Option<&[u16]>,
     ) -> Vec<&'a Def> {
         let mut out: Vec<(u64, &Def)> = self
             .defs
@@ -409,11 +450,12 @@ impl Book {
                     && d.fits(who.job, who.nation)
                     && (d.level < who.level || (d.level == who.level && u64::from(d.exp) <= who.xp))
                     && !d.outleveled(who.level)
+                    && d.has_headroom(who.level)
                     && nat.quest(d.flag).is_none_or(|q| matches!(q.state, 0 | 4))
                     && self
                         .find(d.flag, who.job, who.nation)
                         .is_some_and(|f| std::ptr::eq(f, *d))
-                    && self.reachable(config, d, who.nation, who.level)
+                    && self.reachable(config, d, who.nation, who.level, huntable)
             })
             .map(|d| (nat.reward_score(econ, catalog, character, who.level, d), d))
             .collect();
@@ -481,6 +523,61 @@ impl NatData {
         targets.dedup();
         self.keep = keep;
         self.targets = targets;
+    }
+
+    /// Whether the bot has done part of an accepted quest (a kill counted or
+    /// a wanted item in the bag).
+    fn quest_started(&self, d: &Def, q: &BotQuest) -> bool {
+        q.counts.iter().any(|&c| c > 0) || d.items.iter().any(|(i, _, _)| self.count_of(*i) > 0)
+    }
+
+    /// The accepted quests that are not worth carrying on: the NPC is out of
+    /// reach, or (when not finished) the bot has outgrown them, far enough
+    /// that even a started one is dropped, or it has not started one that is
+    /// outgrown or that no spot it can hunt holds the monsters of.
+    pub(super) fn stale_quests(
+        &self,
+        book: &Book,
+        job: u8,
+        nation: u8,
+        level: u8,
+        zones: &[u8],
+        huntable: Option<&[u16]>,
+    ) -> Vec<u16> {
+        self.quests
+            .iter()
+            .filter(|q| q.state == 1)
+            .filter(|q| {
+                let Some(d) = book.find(q.flag, job, nation) else {
+                    return true;
+                };
+                if !zones.contains(&d.zone) {
+                    #[cfg(test)]
+                    count_stat(3);
+                    return true;
+                }
+                if self.quest_ready(d, q) {
+                    return false;
+                }
+                let started = self.quest_started(d, q);
+                let unhuntable =
+                    huntable.is_some_and(|h| !d.protos().iter().any(|p| h.contains(p)));
+                let reason = if level > d.level.saturating_add(OUTLEVELED_BY + KEPT_EXTRA_LEVELS) {
+                    4
+                } else if d.outleveled(level) && (!started || unhuntable) {
+                    5
+                } else if !started && unhuntable {
+                    6
+                } else {
+                    return false;
+                };
+                #[cfg(test)]
+                count_stat(reason);
+                let _ = reason;
+                true
+            })
+            .map(|q| q.flag)
+            .collect()
     }
 
     /// Counts a kill of `prototype` for the accepted quests (capped like a
@@ -697,7 +794,7 @@ impl NatData {
     }
 
     /// Gives a quest up (state 4, counters cleared), as a player's cancel does.
-    fn abandon_quest(&mut self, flag: u16) {
+    pub(super) fn abandon_quest(&mut self, flag: u16) {
         if let Some(q) = self.quests.iter_mut().find(|q| q.flag == flag) {
             q.state = 4;
             q.counts = [0; 4];
@@ -723,8 +820,45 @@ impl Brain {
     pub(super) fn focus(&self) -> Option<&[u16]> {
         let nat = self.nat.as_ref()?;
         let safe = self.safe_here()?;
-        (self.party.is_none() && nat.targets.iter().any(|t| safe.contains(t)))
+        if self.party.is_some() {
+            return (!self.party_focus.is_empty()).then_some(self.party_focus.as_slice());
+        }
+        nat.targets
+            .iter()
+            .any(|t| safe.contains(t))
             .then_some(nat.targets.as_slice())
+    }
+
+    /// Gives up the quests that are not worth carrying on (see
+    /// `NatData::stale_quests`) and lets it look for new ones at once.
+    pub(super) fn drop_stale_quests(&mut self, config: &Config) {
+        let Some(book) = config.quests() else {
+            return;
+        };
+        let zones = Squad::natural_zones(self.nation, self.level);
+        let (job, nation, level) = (self.job, self.nation, self.level);
+        let Some(nat) = self.nat.as_mut() else {
+            return;
+        };
+        // A party hunts what its members' quests want (`party_focus`), so
+        // what one member could hunt alone does not decide a quest's fate.
+        let huntable = if self.party.is_some() {
+            None
+        } else {
+            self.huntable.as_deref()
+        };
+        let stale = nat.stale_quests(book, job, nation, level, &zones, huntable);
+        if stale.is_empty() {
+            return;
+        }
+        for flag in stale {
+            #[cfg(test)]
+            count_stat(2);
+            nat.abandon_quest(flag);
+        }
+        nat.refresh_quests(book, job, nation);
+        self.quest_check = 0;
+        self.row_dirty = true;
     }
 
     /// The town it should go to for a finished quest (the one it is in, if
@@ -771,11 +905,12 @@ impl Brain {
                     && (d.level < self.level
                         || (d.level == self.level && u64::from(d.exp) <= self.xp))
                     && !d.outleveled(self.level)
+                    && d.has_headroom(self.level)
                     && nat.quest(d.flag).is_none_or(|q| q.state == 4)
                     && book
                         .find(d.flag, self.job, self.nation)
                         .is_some_and(|f| std::ptr::eq(f, d))
-                    && book.reachable(config, d, self.nation, self.level)
+                    && book.reachable(config, d, self.nation, self.level, self.huntable.as_deref())
             })
     }
 }
@@ -798,19 +933,22 @@ pub(super) fn visit(
     let econ = config.economy();
     let (job, nation) = (brain.job, brain.nation);
     brain.quest_check = now + QUEST_CHECK_MINUTES * 60_000;
-    // Quests it has outgrown (and not finished) are given up.
-    let stale: Vec<u16> = nat
-        .quests
-        .iter()
-        .filter(|q| q.state == 1)
-        .filter(|q| {
-            book.find(q.flag, job, nation).is_none_or(|d| {
-                !zones.contains(&d.zone) || (d.outleveled(brain.level) && !nat.quest_ready(d, q))
-            })
-        })
-        .map(|q| q.flag)
-        .collect();
+    // Quests it has outgrown or cannot hunt for (and not finished) are given up.
+    let stale = nat.stale_quests(
+        book,
+        job,
+        nation,
+        brain.level,
+        &zones,
+        if brain.party.is_some() {
+            None
+        } else {
+            brain.huntable.as_deref()
+        },
+    );
     for flag in stale {
+        #[cfg(test)]
+        count_stat(2);
         nat.abandon_quest(flag);
     }
     // Hand in what is finished at this town's NPCs.
@@ -842,6 +980,8 @@ pub(super) fn visit(
             &mut brain.rng,
         ) {
             brain.refit = true;
+            #[cfg(test)]
+            count_stat(1);
             experience += f64::from(xp);
         }
     }
@@ -850,7 +990,19 @@ pub(super) fn visit(
     if room > 0 {
         let who = brain.who();
         let picks: Vec<(u16, u16, u32)> = book
-            .offers(config, econ, catalog, character, &who, nat)
+            .offers(
+                config,
+                econ,
+                catalog,
+                character,
+                &who,
+                nat,
+                if brain.party.is_some() {
+                    None
+                } else {
+                    brain.huntable.as_deref()
+                },
+            )
             .into_iter()
             .take(room)
             .map(|d| (d.flag, d.npc, d.exchange))
@@ -863,10 +1015,17 @@ pub(super) fn visit(
                 exchange,
                 "natural bot took a quest"
             );
+            #[cfg(test)]
+            count_stat(0);
             nat.accept_quest(flag);
         }
     }
     nat.refresh_quests(book, job, nation);
+    // New quests whose monsters are not at the spot it stands on: it looks
+    // for another one as soon as it is back from town.
+    if !nat.targets.is_empty() && !nat.targets.iter().any(|t| brain.safe.contains(t)) {
+        brain.area_until = now;
+    }
     brain.row_dirty = true;
     // (The experience is applied once the bot has its data back: the level
     // cap of a natural bot depends on it.)
@@ -910,6 +1069,36 @@ impl Squad {
     /// The town a finished quest sends the bot to (tests).
     pub(crate) fn quest_trip_for_test(&self, config: &Config, id: u16, now: u64) -> Option<u8> {
         self.brains[Self::slot(id)].quest_trip(config, now)
+    }
+
+    /// When the bot next looks for another spot (tests).
+    pub(crate) fn area_until_for_test(&self, id: u16) -> u64 {
+        self.brains[Self::slot(id)].area_until
+    }
+
+    /// Sets when the bot next looks for another spot (tests).
+    pub(crate) fn set_area_until_for_test(&mut self, id: u16, until: u64) {
+        self.brains[Self::slot(id)].area_until = until;
+    }
+
+    /// Sets the monsters some spot holds safe for the bot (tests).
+    pub(crate) fn set_huntable_for_test(&mut self, id: u16, huntable: Option<Vec<u16>>) {
+        self.brains[Self::slot(id)].huntable = huntable;
+    }
+
+    /// Gives up the quests that are not worth carrying on (tests).
+    pub(crate) fn drop_stale_for_test(&mut self, config: &Config, id: u16) {
+        self.brains[Self::slot(id)].drop_stale_quests(config);
+    }
+
+    /// Lets the next refit look at the shops at once (tests).
+    pub(crate) fn reset_gear_check_for_test(&mut self, id: u16) {
+        self.brains[Self::slot(id)].gear_check = 0;
+    }
+
+    /// The town whose shops sell gear the bot would wear (tests).
+    pub(crate) fn gear_due_for_test(&self, id: u16) -> Option<u8> {
+        self.brains[Self::slot(id)].gear_due
     }
 
     /// What the bot hunts for its quests (tests).

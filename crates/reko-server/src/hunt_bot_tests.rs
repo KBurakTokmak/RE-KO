@@ -4365,6 +4365,69 @@ fn with_economy(env: &mut Env) {
         .load_economy(&db, env.lobby.combat.as_ref().unwrap(), None);
 }
 
+#[test]
+fn moradon_merchants_sell_wearable_gear_for_every_armour_slot() {
+    let Some(env) = natural_env(0, 0) else {
+        return;
+    };
+    // Moradon's real merchants: groups that end in 001/002, never in 000.
+    let merchants: Vec<crate::shops::Merchant> = [201_001u32, 202_001, 203_002]
+        .into_iter()
+        .enumerate()
+        .map(|(n, group)| {
+            crate::shops::merchant(crate::population::Spawn {
+                id: 100 + n as u16,
+                monster: false,
+                position: Position {
+                    zone: 21,
+                    x: 0,
+                    z: 0,
+                    y: 0,
+                },
+                prototype: 1,
+                appearance: 0,
+                name: "Merchant".into(),
+                kind: 21,
+                group,
+                nation: 0,
+                level: 1,
+                size: 100,
+                weapons: [0, 0],
+                direction: 0,
+                bounds: [0; 4],
+                hp: 1,
+                armor: 0,
+                resistance: [0; 6],
+                respawn_ms: 0,
+                regen_type: 0,
+                move_type: 0,
+                route: None,
+            })
+        })
+        .collect();
+    {
+        let db = env.lobby.db.lock().unwrap();
+        let rules: Value = serde_json::from_str(MERCHANT_RULES).unwrap();
+        for (index, rule) in rules["rules"].as_array().unwrap().iter().enumerate() {
+            db.execute(
+                "INSERT INTO world_reference_rules VALUES('MERCHANT_BOT',?1,?2)",
+                rusqlite::params![index, rule.to_string()],
+            )
+            .unwrap();
+        }
+        env.config
+            .load_economy(&db, env.lobby.combat.as_ref().unwrap(), Some(&merchants));
+    }
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let slots = env.config.shop_slots_for_test(catalog, 21, 10);
+    for slot in [1usize, 4, 10, 12, 13, 6, 8] {
+        assert!(
+            slots[slot],
+            "Moradon sells nothing for slot {slot}: {slots:?}"
+        );
+    }
+}
+
 fn item_of(id: u32, count: u16) -> crate::starter::Item {
     crate::starter::Item {
         id,
@@ -5477,29 +5540,29 @@ fn bots_take_eligible_quests_and_give_up_outleveled_ones() {
     let other_class = (ident.job % 4) + 1;
     let other_nation = if ident.nation == 1 { 2 } else { 1 };
     let quests = [
-        TestQuest::kills(9201, 1, proto, 5, &[(QUEST_XP, 1_000)]),
-        TestQuest::kills(9202, 2, proto, 5, &[(QUEST_XP, 1_000)]),
+        TestQuest::kills(9201, 2, proto, 5, &[(QUEST_XP, 1_000)]),
+        TestQuest::kills(9202, 3, proto, 5, &[(QUEST_XP, 1_000)]),
         // Too high for a level 5 bot, another class, another nation.
         TestQuest::kills(9203, 20, proto, 5, &[(QUEST_XP, 1_000)]),
         TestQuest {
             class: other_class,
-            ..TestQuest::kills(9204, 1, proto, 5, &[(QUEST_XP, 1_000)])
+            ..TestQuest::kills(9204, 2, proto, 5, &[(QUEST_XP, 1_000)])
         },
         TestQuest {
             nation: other_nation,
-            ..TestQuest::kills(9205, 1, proto, 5, &[(QUEST_XP, 1_000)])
+            ..TestQuest::kills(9205, 2, proto, 5, &[(QUEST_XP, 1_000)])
         },
     ];
     with_quests(&mut env, proto, &quests);
     visit_town(&env, &mut squad, &mut now, id, 5);
     assert_eq!(quest_flags(&squad, id, 1), vec![9201, 9202]);
-    // Level 6: quest 9201 (level 1) is more than four levels below it and is
-    // given up; 9202 (level 2) is still worth it.
-    visit_town(&env, &mut squad, &mut now, id, 6);
+    // Level 7: quest 9201 (level 2) is more than four levels below it and is
+    // given up unstarted; 9202 (level 3) is still worth it.
+    visit_town(&env, &mut squad, &mut now, id, 7);
     assert_eq!(quest_flags(&squad, id, 1), vec![9202]);
     assert_eq!(quest_flags(&squad, id, 4), vec![9201]);
-    // Level 7: 9202 goes too, and nothing outleveled is taken again.
-    visit_town(&env, &mut squad, &mut now, id, 7);
+    // Level 8: 9202 goes too, and nothing outleveled is taken again.
+    visit_town(&env, &mut squad, &mut now, id, 8);
     assert!(quest_flags(&squad, id, 1).is_empty());
     assert_eq!(quest_flags(&squad, id, 4), vec![9201, 9202]);
 }
@@ -5525,13 +5588,13 @@ fn bots_prefer_quests_that_pay_noah_or_gear_they_would_wear() {
             .find(|&i| probe.would_wear(catalog, &character, 5, i))
     };
     let mut quests = vec![
-        TestQuest::kills(9301, 1, proto, 5, &[(QUEST_COINS, 100_000)]),
-        TestQuest::kills(9302, 1, proto, 5, &[(QUEST_XP, 5_000)]),
-        TestQuest::kills(9303, 1, proto, 5, &[(QUEST_XP, 1_000)]),
-        TestQuest::kills(9304, 1, proto, 5, &[(SCROLL, 1)]),
+        TestQuest::kills(9301, 3, proto, 5, &[(QUEST_COINS, 100_000)]),
+        TestQuest::kills(9302, 3, proto, 5, &[(QUEST_XP, 5_000)]),
+        TestQuest::kills(9303, 3, proto, 5, &[(QUEST_XP, 1_000)]),
+        TestQuest::kills(9304, 3, proto, 5, &[(SCROLL, 1)]),
     ];
     if let Some(wear) = wear {
-        quests.push(TestQuest::kills(9305, 1, proto, 5, &[(wear, 1)]));
+        quests.push(TestQuest::kills(9305, 3, proto, 5, &[(wear, 1)]));
     }
     with_quests(&mut env, proto, &quests);
     visit_town(&env, &mut squad, &mut now, id, 5);
@@ -5826,7 +5889,7 @@ fn a_quest_spot_gets_a_bonus_but_never_an_unsafe_monster() {
     squad.natural_edit(id, |nat| nat.targets = vec![902]);
     let wanted = squad.solo_candidates_for_test(&env.config, id, &[21]);
     assert!(
-        (score(&wanted, 1) / score(&plain, 1) - 1.35).abs() < 1e-9,
+        (score(&wanted, 1) / score(&plain, 1) - 3.0).abs() < 1e-9,
         "a bonus"
     );
     assert_eq!(score(&wanted, 0), score(&plain, 0), "others are unchanged");
@@ -5855,6 +5918,490 @@ fn a_quest_spot_gets_a_bonus_but_never_an_unsafe_monster() {
             "no bonus, no unsafe kind"
         );
     }
+}
+
+#[test]
+fn a_bot_with_a_quest_goes_to_the_spot_holding_its_monsters_even_if_it_pays_less() {
+    let Some(mut env) = spots_env(&["Low", "Mid", "High"]) else {
+        return;
+    };
+    for (area, (proto, level)) in [(901u16, 30u8), (902, 40), (903, 50)]
+        .into_iter()
+        .enumerate()
+    {
+        env.config.rewards.insert(proto, u32::from(level) * 40);
+        env.config.areas[area].protos = vec![proto];
+    }
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 50, 0);
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![mob(901, 30)]),
+        (1, vec![mob(902, 40)]),
+        (2, vec![mob(903, 50)]),
+    ]));
+    squad.natural_strength(id, 3000, 1500, 6000);
+    let (plain, _) = squad.natural_spot(&env.config, id, 21).unwrap();
+    assert_eq!(plain, 2, "without quests the best paying spot");
+    // The monsters of the quest live in the poorest spot: it goes there
+    // (levelling past the quests is what left most of them undone).
+    squad.natural_edit(id, |nat| nat.targets = vec![901]);
+    let (quest, safe) = squad.natural_spot(&env.config, id, 21).unwrap();
+    assert_eq!(quest, 0);
+    assert!(safe.contains(&901));
+    // Crowding does not send it off to a spot without the monsters.
+    let (crowded, _) = squad
+        .natural_spot_with(&env.config, id, 21, &[3, 0, 0])
+        .unwrap();
+    assert_eq!(crowded, 0);
+    // A quest spot crowded out (a share of its monsters under a third of
+    // what a bot needs) does not hold the bot: the crowd rule applies again.
+    let (full, _) = squad
+        .natural_spot_with(&env.config, id, 21, &[40, 0, 0])
+        .unwrap();
+    assert_ne!(full, 0, "a crowded quest spot is left");
+    // A quest for a monster it cannot fight safely changes nothing.
+    squad.natural_edit(id, |nat| nat.targets = vec![999]);
+    assert_eq!(squad.natural_spot(&env.config, id, 21).unwrap().0, 2);
+}
+
+#[test]
+fn a_party_hunts_what_any_member_wants_for_its_quests() {
+    let Some(env) = natural_env(0, 2) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    squad.natural_edit(ids[0], |nat| nat.targets = vec![901, 777]);
+    squad.natural_edit(ids[1], |nat| nat.targets = vec![902]);
+    assert_eq!(
+        squad.group_focus_for_test(&ids, &[901, 902, 903]),
+        Some(vec![901, 902]),
+        "the safe monsters of every member's quests"
+    );
+    assert_eq!(squad.group_focus_for_test(&ids, &[903]), None);
+}
+
+#[test]
+fn quests_are_kept_while_started_and_dropped_when_unstarted_unreachable_or_far_outgrown() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[
+            TestQuest::kills(9701, 10, proto, 5, &[(QUEST_COINS, 1_000)]),
+            TestQuest::kills(9702, 10, proto, 5, &[(QUEST_COINS, 1_000)]),
+        ],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 12, 0);
+    squad.set_place_for_test(id, 21, 12);
+    squad.set_huntable_for_test(id, Some(vec![proto]));
+    squad.natural_edit(id, |nat| {
+        nat.accept_quest(9701);
+        nat.accept_quest(9702);
+    });
+    squad.quest_kill_for_test(&env.config, id, proto);
+    assert_eq!(quest_counts(&squad, id, 9701)[0], 1);
+    // The monsters leave every spot it can hunt: the unstarted one goes, the
+    // started one stays while it is not outgrown.
+    squad.set_huntable_for_test(id, Some(Vec::new()));
+    squad.natural_edit(id, |nat| {
+        nat.quests.iter_mut().for_each(|q| q.counts = [0; 4])
+    });
+    squad.natural_edit(id, |nat| nat.quests[0].counts[0] = 2);
+    squad.drop_stale_for_test(&env.config, id);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9701]);
+    assert_eq!(quest_flags(&squad, id, 4), vec![9702]);
+    // Outgrown (level 15 on a level 10 quest) but started and still
+    // huntable: it is kept; unstarted it would go.
+    squad.set_huntable_for_test(id, Some(vec![proto]));
+    squad.set_place_for_test(id, 21, 15);
+    squad.drop_stale_for_test(&env.config, id);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9701], "started: kept");
+    // Far outgrown (more than 8 levels above): dropped whatever its progress.
+    squad.set_place_for_test(id, 21, 19);
+    squad.drop_stale_for_test(&env.config, id);
+    assert!(quest_flags(&squad, id, 1).is_empty());
+}
+
+#[test]
+fn a_quest_it_would_outgrow_at_once_or_cannot_hunt_is_not_taken() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::kills(
+            9711,
+            10,
+            proto,
+            5,
+            &[(QUEST_COINS, 1_000)],
+        )],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    // Level 14 on a level 10 quest: one more level and it is outgrown.
+    squad.set_huntable_for_test(id, Some(vec![proto]));
+    visit_town(&env, &mut squad, &mut now, id, 14);
+    assert!(quest_flags(&squad, id, 1).is_empty(), "no headroom");
+    // Level 13: worth taking, but only when some spot holds the monster.
+    squad.set_huntable_for_test(id, Some(vec![proto + 100]));
+    visit_town(&env, &mut squad, &mut now, id, 13);
+    assert!(quest_flags(&squad, id, 1).is_empty(), "nowhere to hunt it");
+    squad.set_huntable_for_test(id, Some(vec![proto]));
+    visit_town(&env, &mut squad, &mut now, id, 13);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9711]);
+}
+
+#[test]
+fn a_bot_that_took_a_quest_leaves_a_spot_without_its_monsters() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::kills(9721, 3, proto, 5, &[(QUEST_COINS, 1_000)])],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.set_safe_for_test(id, &[proto + 100]);
+    squad.set_area_until_for_test(id, now + 3_600_000);
+    visit_town(&env, &mut squad, &mut now, id, 5);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9721]);
+    assert!(
+        squad.area_until_for_test(id) <= now,
+        "it looks for another spot at once"
+    );
+}
+
+/// An item of the catalog that fits the slot, the character may wear at
+/// `level`, and the market values at `min_value` or more; the weakest and the
+/// strongest by defence.
+fn armour_pair(
+    env: &Env,
+    character: &crate::characters::Character,
+    level: u8,
+    slot: usize,
+    min_value: u64,
+) -> Option<(u32, u32)> {
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let mut found: Vec<(i32, u32)> = catalog
+        .item_ids()
+        .filter(|&id| {
+            catalog.equip_slot(id, slot)
+                && catalog.eligible(id, character, level).is_ok()
+                && env
+                    .config
+                    .economy_value(catalog, id)
+                    .is_some_and(|v| v >= min_value)
+        })
+        .map(|id| {
+            let (_, defence) = hunt_bot::item_power(catalog, id);
+            (defence, id)
+        })
+        .collect();
+    found.sort_unstable();
+    let (low, high) = (found.first()?, found.last()?);
+    (high.0 > low.0 * 2 && high.0 > low.0 + 20).then_some((low.1, high.1))
+}
+
+#[test]
+fn a_quest_reward_piece_is_worn_and_the_replaced_one_goes_to_the_inn() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    env.config.thresholds = vec![1_000_000; 100];
+    let proto = area_proto(&env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    let character = character_of(&env, &squad, id);
+    let probe = squad.natural_data(id);
+    let (old, better) = [4usize, 10, 1, 12, 13]
+        .into_iter()
+        .find_map(|slot| {
+            let (low, high) = armour_pair(&env, &character, 30, slot, 5_000)?;
+            let mut bare = probe.clone();
+            bare.equip = Default::default();
+            bare.equip[slot] = item_of(low, 1);
+            bare.would_wear(env.lobby.combat.as_ref().unwrap(), &character, 30, high)
+                .then_some((low, high))
+        })
+        .expect("the catalog has a worn piece and a better one for some armour slot");
+    let slot = (0..14)
+        .find(|&s| env.lobby.combat.as_ref().unwrap().equip_slot(old, s))
+        .unwrap();
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::kills(9731, 28, proto, 1, &[(better, 1)])],
+    );
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.equip[slot] = item_of(old, 1);
+        nat.coins = 1_000;
+        nat.inn = Vec::new();
+    });
+    squad.set_huntable_for_test(id, Some(vec![proto]));
+    visit_town(&env, &mut squad, &mut now, id, 30);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9731]);
+    squad.quest_kill_for_test(&env.config, id, proto);
+    visit_town(&env, &mut squad, &mut now, id, 30);
+    assert_eq!(quest_flags(&squad, id, 2), vec![9731], "handed in");
+    let nat = squad.nat_mut(id).clone();
+    assert_eq!(nat.equip[slot].id, better, "the reward piece is worn");
+    assert!(
+        nat.inn.iter().any(|i| i.id == old),
+        "the replaced piece is in the inn"
+    );
+    assert!(nat.bag.iter().all(|i| i.id != old), "not left in the bag");
+}
+
+#[test]
+fn a_gear_trip_is_only_planned_when_the_purchase_would_happen() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let character = character_of(&env, &squad, id);
+    let mut agree = 0;
+    let mut bought_any = false;
+    for coins in [
+        0u32, 50, 500, 3_000, 10_000, 40_000, 150_000, 600_000, 3_000_000,
+    ] {
+        let mut nat = squad.natural_data(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.coins = coins;
+        let (wanted, bought) = env
+            .config
+            .gear_trip_and_purchase_for_test(catalog, &nat, &character, 30, 21)
+            .unwrap();
+        assert_eq!(
+            wanted, bought,
+            "{coins} Noah: trip {wanted}, purchase {bought}"
+        );
+        agree += 1;
+        bought_any |= bought;
+    }
+    assert!(agree > 0 && bought_any);
+}
+
+#[test]
+fn a_bot_with_noah_fills_its_empty_armour_slots_and_spends_at_most_its_share() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.coins = 2_000_000;
+    }
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    let nat = squad.nat_mut(id).clone();
+    let armour = [1usize, 4, 10, 12, 13]
+        .iter()
+        .filter(|&&s| nat.equip[s].id != 0)
+        .count();
+    assert!(nat.equip[6].id != 0, "a weapon: {:?}", nat.equip);
+    assert!(
+        armour >= 4,
+        "armour slots filled: {armour} of {:?}",
+        nat.equip
+    );
+    // Gear took at most 60 % of the Noah (supplies and upgrades take theirs).
+    assert!(nat.coins >= 2_000_000 * 5 / 100, "{}", nat.coins);
+    let spent = 2_000_000 - nat.coins;
+    assert!(
+        (2_000_000 / 10..=2_000_000 * 60 / 100).contains(&spent),
+        "gear spending {spent} of 2000000"
+    );
+}
+
+#[test]
+fn a_bot_with_noah_and_bare_slots_goes_to_town_for_gear_by_itself() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.coins = 2_000_000;
+    });
+    // The refit notices that a shop sells something it would wear.
+    squad.reset_gear_check_for_test(id);
+    run(&env, &mut squad, &mut now, 4);
+    assert!(
+        squad.gear_due_for_test(id).is_some()
+            || squad.natural_data(id).equip.iter().any(|i| i.id != 0),
+        "a gear trip is due"
+    );
+    for _ in 0..400 {
+        run(&env, &mut squad, &mut now, 1);
+        if squad
+            .natural_data(id)
+            .equip
+            .iter()
+            .filter(|i| i.id != 0)
+            .count()
+            >= 4
+        {
+            break;
+        }
+    }
+    let worn = squad
+        .natural_data(id)
+        .equip
+        .iter()
+        .filter(|i| i.id != 0)
+        .count();
+    assert!(worn >= 4, "it went and dressed: {worn}");
+    let spent = 2_000_000 - squad.natural_data(id).coins;
+    assert!(
+        (2_000_000 / 20..=2_000_000 * 60 / 100).contains(&spent),
+        "gear spending {spent} of 2000000"
+    );
+}
+
+#[test]
+fn a_bot_out_in_the_fields_walks_to_town_before_it_shops() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    let nation = squad.probe().iter().find(|p| p.id == id).unwrap().nation;
+    let (sx, sz) = env.config.town_start_for_test(21, nation).unwrap();
+    squad.move_for_test(id, sx + 150.0, sz);
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.coins = 2_000_000;
+    });
+    squad.reset_gear_check_for_test(id);
+    let mut dressed = false;
+    for _ in 0..600 {
+        run(&env, &mut squad, &mut now, 1);
+        let p = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+        let worn = squad.natural_data(id).equip.iter().any(|i| i.id != 0);
+        if worn && !dressed {
+            dressed = true;
+            assert!(
+                (p.x - sx).hypot(p.z - sz) <= 80.0 + 1.0,
+                "it shopped out in the field at {},{}",
+                p.x,
+                p.z
+            );
+        }
+    }
+    assert!(dressed, "it reached town and dressed");
+}
+
+#[test]
+fn a_bot_logged_in_at_the_market_with_noah_dresses_and_no_plan_stalls() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    // Where saved bots often stand: the market, about 55 m from the town
+    // start, as Moradon's (330, 405) lies from (307, 353).
+    let nation = squad.probe().iter().find(|p| p.id == id).unwrap().nation;
+    let (sx, sz) = env.config.town_start_for_test(21, nation).unwrap();
+    squad.move_for_test(id, sx + 23.0, sz + 52.0);
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.coins = 2_000_000;
+    });
+    squad.reset_gear_check_for_test(id);
+    let mut idle_visit = 0;
+    for _ in 0..600 {
+        run(&env, &mut squad, &mut now, 1);
+        // No visit or transfer plan may hold on without progress.
+        if matches!(squad.plan_of(id), "visit" | "transfer") {
+            idle_visit += 1;
+        } else {
+            idle_visit = 0;
+        }
+        assert!(idle_visit < 300, "stuck in {}", squad.plan_of(id));
+    }
+    let worn = squad
+        .natural_data(id)
+        .equip
+        .iter()
+        .filter(|i| i.id != 0)
+        .count();
+    assert!(worn >= 4, "it dressed from the market: {worn}");
 }
 
 #[test]
@@ -9227,4 +9774,466 @@ fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
     first.dedup();
     assert_eq!(first.len(), 3, "each party in turn: {seen:?}");
     assert_eq!(seen[3], seen[0], "then the first again");
+}
+
+// ---- Natural bots on a copy of a real save -------------------------------
+
+/// Runs the natural bots of a COPY of a save (`SIM_DB`) in the real world for
+/// `SIM_HOURS` simulated hours and reports quest and gear statistics per level
+/// band: the loop of the server (economy, quests, profiles, step, stalls,
+/// saves) without clans and player favours. `SIM_NATURAL` is the head count,
+/// `SIM_PLAYERS=1` puts three players in the towns so bots near them are
+/// simulated in detail. Never point it at the live save: it writes the copy.
+#[test]
+#[ignore = "long simulation on a save copy: run with --ignored --nocapture"]
+fn natural_quests_and_gear_simulation_on_a_save_copy() {
+    let Ok(path) = std::env::var("SIM_DB") else {
+        return;
+    };
+    let hours: f64 = std::env::var("SIM_HOURS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3.0);
+    let natural: usize = std::env::var("SIM_NATURAL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150);
+    let players = std::env::var("SIM_PLAYERS").is_ok_and(|v| v == "1");
+    let game = reko_common::game_dir();
+    let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
+    if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
+        return;
+    }
+    let bootstrap = crate::world_entry::Bootstrap::load(&game).unwrap();
+    let mut lobby = Lobby::new(
+        Connection::open(&path).unwrap(),
+        CreationRules::load(&game).unwrap(),
+        bootstrap,
+    )
+    .unwrap();
+    lobby.starters = Some(crate::starter::Catalog::load(&game).unwrap());
+    let mut spells = skills::Catalog::load(&game).unwrap();
+    spells
+        .load_type1_add_damage(&lobby.db.lock().unwrap())
+        .unwrap();
+    lobby.merchants = crate::shops::load(&lobby.db.lock().unwrap(), &game).unwrap();
+    lobby
+        .merchants
+        .extend(crate::shops::load_population(&lobby.db.lock().unwrap(), &game).unwrap());
+    lobby
+        .merchants
+        .extend(crate::shops::load_objects(&lobby.db.lock().unwrap()).unwrap());
+    let mut catalog = crate::combat::Catalog::load(&game, rules).unwrap();
+    catalog
+        .load_level_bounds(&lobby.db.lock().unwrap())
+        .unwrap();
+    catalog
+        .load_item_economy(&lobby.db.lock().unwrap())
+        .unwrap();
+    catalog.load_set_items(&lobby.db.lock().unwrap()).unwrap();
+    lobby.combat = Some(catalog);
+    let config = Config::load(
+        &lobby.db.lock().unwrap(),
+        lobby.combat.as_ref().unwrap(),
+        &lobby.rules,
+        &spells,
+    )
+    .unwrap()
+    .unwrap();
+    config.set_wanted(0);
+    config.set_natural_wanted(natural);
+    let mut world = World::load(&game).unwrap();
+    world.social = Some(lobby.social.clone());
+    {
+        let mut book =
+            crate::loot::Book::load(&lobby.db.lock().unwrap(), lobby.combat.as_ref().unwrap())
+                .unwrap();
+        book.social = Some(lobby.social.clone());
+        world.loot = Some(std::sync::Arc::new(book));
+    }
+    world
+        .load_population(&lobby.db.lock().unwrap(), &game)
+        .unwrap();
+    world
+        .load_ai(&lobby.db.lock().unwrap(), Some(&spells))
+        .unwrap();
+    config.warm_routes();
+    lobby.hunt_bots = Some(config);
+    lobby.monsters = Some(std::sync::Arc::new(world));
+    let config = lobby.hunt_bots.as_ref().unwrap();
+    let world = lobby.monsters.as_ref().unwrap();
+    let start = skills::now_ms();
+    let mut squad = hunt_bot::spawn(
+        &mut lobby.social.lock().unwrap(),
+        &lobby.db.lock().unwrap(),
+        config,
+        lobby.combat.as_ref().unwrap(),
+        &lobby.rules,
+        start,
+        11,
+    )
+    .unwrap();
+    squad.wake();
+    if players {
+        let mut session = world_service_tests::setup().unwrap().1;
+        for (n, (zone, x, z)) in [(21u8, 3000u16, 2000u16), (1, 5000, 16000), (2, 15000, 4000)]
+            .into_iter()
+            .enumerate()
+        {
+            session.player_id = crate::bots::FIRST_ID - 3 + n as u16;
+            session.position = Position { zone, x, z, y: 0 };
+            lobby
+                .social
+                .lock()
+                .unwrap()
+                .synchronize(&format!("probe{n}"), &session);
+        }
+    }
+    let report = |squad: &Squad, label: &str| {
+        let mut bands: std::collections::BTreeMap<u8, [f64; 9]> = Default::default();
+        for ident in squad.natural_idents(config) {
+            let Some(nat) = ident.nat.as_deref() else {
+                continue;
+            };
+            let band = match ident.level {
+                1..=9 => 1,
+                10..=19 => 10,
+                20..=24 => 20,
+                25..=29 => 25,
+                _ => 30,
+            };
+            let b = bands.entry(band).or_default();
+            let worn = nat.equip.iter().filter(|i| i.id != 0).count();
+            let armour = [1usize, 4, 10, 12, 13]
+                .iter()
+                .filter(|&&s| nat.equip[s].id != 0)
+                .count();
+            let active: Vec<_> = nat.quests.iter().filter(|q| q.state == 1).collect();
+            b[0] += 1.0;
+            b[1] += worn as f64;
+            b[2] += armour as f64;
+            b[3] += active.len() as f64;
+            b[4] += active
+                .iter()
+                .filter(|q| q.counts.iter().any(|&c| c > 0))
+                .count() as f64;
+            b[5] += nat.quests.iter().filter(|q| q.state == 2).count() as f64;
+            b[6] += nat.inn.iter().filter(|i| i.id != 0).count() as f64;
+            b[7] += nat.bag.iter().filter(|i| i.id != 0).count() as f64;
+            b[8] += f64::from(nat.coins);
+        }
+        println!("== {label}");
+        for (band, v) in bands {
+            let n = v[0];
+            println!(
+                "level {band}+: {n} bots, worn {:.1}, armour slots {:.1}/5, active quests {:.2} (with progress {:.2}), one-time done {:.2}, inn {:.1}, bag {:.1}, noah {:.0}",
+                v[1] / n,
+                v[2] / n,
+                v[3] / n,
+                v[4] / n,
+                v[5] / n,
+                v[6] / n,
+                v[7] / n,
+                v[8] / n
+            );
+        }
+        let s = &hunt_bot::QUEST_STATS;
+        println!(
+            "quests taken {}, handed in {}, given up {} (NPC out of reach {}, far outgrown {}, \
+             outgrown unstarted {}, no spot with the monsters {})",
+            s[0].load(std::sync::atomic::Ordering::Relaxed),
+            s[1].load(std::sync::atomic::Ordering::Relaxed),
+            s[2].load(std::sync::atomic::Ordering::Relaxed),
+            s[3].load(std::sync::atomic::Ordering::Relaxed),
+            s[4].load(std::sync::atomic::Ordering::Relaxed),
+            s[5].load(std::sync::atomic::Ordering::Relaxed),
+            s[6].load(std::sync::atomic::Ordering::Relaxed)
+        );
+    };
+    report(&squad, "before");
+    let mut now = start;
+    let ticks = (hours * 7200.0) as u64;
+    let wall = std::time::Instant::now();
+    // Bots found in a visit or transfer at each hourly sample: one that stays so for
+    // two samples in a row is stuck.
+    let mut trips: std::collections::HashMap<u16, (&'static str, u32)> = Default::default();
+    let mut stuck_max = 0usize;
+    for tick in 0..ticks {
+        now += 500;
+        if players {
+            world.tick(now);
+        }
+        hunt_bot::tick_once(&lobby, &mut squad, now);
+        if tick % 7200 == 7199 {
+            let (mut low, mut holding, mut moving) = (0, 0, 0);
+            for ident in squad.natural_idents(config) {
+                let Some(nat) = ident
+                    .nat
+                    .as_deref()
+                    .filter(|_| (5..=28).contains(&ident.level))
+                else {
+                    continue;
+                };
+                low += 1;
+                let active: Vec<_> = nat.quests.iter().filter(|q| q.state == 1).collect();
+                holding += usize::from(!active.is_empty());
+                moving += usize::from(active.iter().any(|q| q.counts.iter().any(|&c| c > 0)));
+            }
+            let mut seen = std::collections::HashMap::new();
+            for id in squad.natural_ids() {
+                let plan = squad.plan_of(id);
+                if matches!(plan, "visit" | "transfer") {
+                    let n = trips
+                        .get(&id)
+                        .filter(|t| t.0 == plan)
+                        .map_or(1, |t| t.1 + 1);
+                    seen.insert(id, (plan, n));
+                }
+            }
+            trips = seen;
+            let stuck = trips.values().filter(|t| t.1 >= 2).count();
+            stuck_max = stuck_max.max(stuck);
+            println!("stuck in a visit or transfer for 2 h: {stuck}");
+            for (id, t) in &trips {
+                if t.1 >= 2 {
+                    println!("STUCK {}", squad.where_for_test(*id));
+                }
+            }
+            println!(
+                "[{:?} wall] {:.1} h, online {}; levels 5-28: {low} bots, {holding} hold a quest, {moving} with progress",
+                wall.elapsed(),
+                (tick + 1) as f64 / 7200.0,
+                squad.natural_ids().len()
+            );
+        }
+    }
+    report(&squad, &format!("after {hours} h"));
+    println!("stuck plans (most at one sample): {stuck_max}");
+    assert_eq!(stuck_max, 0, "bots stuck in a visit or transfer");
+    if std::env::var("SIM_GEAR").is_ok() {
+        let hub = lobby.social.lock().unwrap();
+        for id in squad.natural_ids() {
+            let Some(h) = hub.hunters.get(&id) else {
+                continue;
+            };
+            let line = squad.gear_diag_for_test(
+                config,
+                lobby.combat.as_ref().unwrap(),
+                id,
+                &h.session.character,
+            );
+            if line.contains("lvl 2") {
+                println!("GEAR {line}");
+            }
+        }
+    }
+}
+
+// ---- Hands: a bow or two-hander leaves the other hand empty -------------
+
+const SOLACE_DAGGER: u32 = 110110004;
+const SOLACE_BOW: u32 = 160100002;
+const SHIELD: u32 = 170150001;
+
+fn rogue() -> crate::characters::Character {
+    crate::characters::Character {
+        slot: 0,
+        name: "Solace".into(),
+        race: 1,
+        class: 107,
+        face: 0,
+        hair: 0,
+        stats: [90, 90, 90, 90, 90],
+    }
+}
+
+/// Every item a bot owns, sorted: nothing may be lost or made.
+fn owned(nat: &hunt_bot::NatData) -> Vec<u32> {
+    let mut all: Vec<u32> = nat
+        .equip
+        .iter()
+        .chain(nat.bag.iter())
+        .chain(nat.inn.iter())
+        .map(|i| i.id)
+        .filter(|&i| i != 0)
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+fn archer_nat() -> hunt_bot::NatData {
+    hunt_bot::NatData {
+        gear: hunt_bot::GearPref {
+            job: 2,
+            archer: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// A two-handed melee weapon the character table knows (not a bow).
+fn two_hander(catalog: &crate::combat::Catalog) -> u32 {
+    let mut ids: Vec<u32> = catalog.item_ids().collect();
+    ids.sort_unstable();
+    ids.into_iter()
+        .find(|&id| {
+            catalog.two_handed(id)
+                && catalog.equip_slot(id, 6)
+                && !hunt_bot::is_bow_for_test(catalog, id)
+                && catalog.item(id).is_some_and(|(_, e)| e.is_some())
+        })
+        .expect("a two-handed weapon")
+}
+
+#[test]
+fn a_bow_or_two_hander_leaves_the_other_hand_empty_on_every_wearing_path() {
+    let Some(env) = natural_env(0, 0) else {
+        return;
+    };
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let ch = rogue();
+    // The item table: a bow is two-handed and only fits the left hand.
+    assert!(catalog.two_handed(SOLACE_BOW) && hunt_bot::is_bow_for_test(catalog, SOLACE_BOW));
+    assert!(catalog.equip_slot(SOLACE_BOW, 8) && !catalog.equip_slot(SOLACE_BOW, 6));
+    // Solace as she was saved: the dagger and the bow at once. A refit
+    // (which also runs at every login) repairs it, losing nothing.
+    let mut solace = archer_nat();
+    solace.equip[6] = item_of(SOLACE_DAGGER, 1);
+    solace.equip[8] = item_of(SOLACE_BOW, 1);
+    let before = owned(&solace);
+    assert!(solace.equip_better(catalog, &ch, 26, true));
+    assert_eq!(
+        (solace.equip[6].id, solace.equip[8].id),
+        (0, SOLACE_BOW),
+        "the bow and nothing else"
+    );
+    assert!(
+        solace.bag.iter().any(|i| i.id == SOLACE_DAGGER),
+        "dagger kept"
+    );
+    assert_eq!(owned(&solace), before, "nothing lost or made");
+    // It stays repaired: the dagger is not put back beside the bow.
+    assert!(!solace.equip_better(catalog, &ch, 26, true));
+    assert!(!solace.would_wear(catalog, &ch, 26, SOLACE_DAGGER));
+    // Taking a bow up from the bag (an archer holding a dagger).
+    let mut taking = archer_nat();
+    taking.equip[6] = item_of(SOLACE_DAGGER, 1);
+    taking.bag[0] = item_of(SOLACE_BOW, 1);
+    taking.equip_better(catalog, &ch, 26, true);
+    assert_eq!((taking.equip[6].id, taking.equip[8].id), (0, SOLACE_BOW));
+    assert!(taking.bag.iter().any(|i| i.id == SOLACE_DAGGER));
+    // A weapon that arrives (loot, a quest, the shop, the inn) while a bow is
+    // worn stays in the bag.
+    let mut loot = archer_nat();
+    loot.equip[8] = item_of(SOLACE_BOW, 1);
+    loot.bag[3] = item_of(SOLACE_DAGGER, 1);
+    loot.equip_better(catalog, &ch, 26, true);
+    assert_eq!((loot.equip[6].id, loot.equip[8].id), (0, SOLACE_BOW));
+    assert_eq!(loot.bag[3].id, SOLACE_DAGGER);
+    // A shield never sits beside a bow or a two-hander.
+    let mut shield = archer_nat();
+    shield.equip[8] = item_of(SOLACE_BOW, 1);
+    shield.equip[6] = item_of(SHIELD, 1);
+    let before = owned(&shield);
+    shield.equip_better(catalog, &ch, 26, true);
+    assert_eq!(shield.equip[6].id, 0);
+    assert_eq!(owned(&shield), before);
+    let two = two_hander(catalog);
+    let mut warrior = hunt_bot::NatData {
+        gear: hunt_bot::GearPref {
+            job: 1,
+            two_handed: true,
+            shield: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    warrior.equip[6] = item_of(two, 1);
+    warrior.equip[8] = item_of(SHIELD, 1);
+    let before = owned(&warrior);
+    warrior.equip_better(catalog, &ch, 60, false);
+    assert_eq!((warrior.equip[6].id, warrior.equip[8].id), (two, 0));
+    assert_eq!(owned(&warrior), before);
+    // Two two-handers: one is left.
+    let mut pair = warrior.clone();
+    pair.equip[6] = item_of(two, 1);
+    pair.equip[8] = item_of(SOLACE_BOW, 1);
+    let before = owned(&pair);
+    pair.equip_better(catalog, &ch, 60, false);
+    assert!(pair.equip[6].id == 0 || pair.equip[8].id == 0);
+    assert_eq!(owned(&pair), before);
+    // A bow in the hands of a build that is not the archer's is taken off.
+    let mut assassin = hunt_bot::NatData {
+        gear: hunt_bot::GearPref {
+            job: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assassin.equip[8] = item_of(SOLACE_BOW, 1);
+    assassin.equip[6] = item_of(SOLACE_DAGGER, 1);
+    assassin.enforce_hands(catalog, false);
+    assert_eq!(
+        (assassin.equip[6].id, assassin.equip[8].id),
+        (SOLACE_DAGGER, 0)
+    );
+    // A full bag sends the displaced item to the inn.
+    let mut full = archer_nat();
+    full.equip[6] = item_of(SOLACE_DAGGER, 1);
+    full.equip[8] = item_of(SOLACE_BOW, 1);
+    for slot in full.bag.iter_mut() {
+        *slot = item_of(389_010_000, 5);
+    }
+    let before = owned(&full);
+    full.equip_better(catalog, &ch, 26, true);
+    assert_eq!((full.equip[6].id, full.equip[8].id), (0, SOLACE_BOW));
+    assert!(full.inn.iter().any(|i| i.id == SOLACE_DAGGER));
+    assert_eq!(owned(&full), before);
+}
+
+#[test]
+fn a_saved_invalid_hand_combination_is_repaired_at_login_and_every_hunter_set_is_valid() {
+    let Some(env2) = natural_env(0, 1) else {
+        return;
+    };
+    let catalog = env2.lobby.combat.as_ref().unwrap();
+    let mut squad2 = env2.spawn();
+    squad2.wake();
+    let mut now2 = skills::now_ms();
+    log_natural_in(&env2, &mut squad2, &mut now2, 1);
+    let id = squad2.natural_ids()[0];
+    // Solace's saved items (a dagger and a bow in the hands) on a refit.
+    squad2.natural_edit(id, |nat| {
+        nat.equip[6] = item_of(SOLACE_DAGGER, 1);
+        nat.equip[8] = item_of(SOLACE_BOW, 1);
+    });
+    run(&env2, &mut squad2, &mut now2, 6);
+    let nat = squad2.natural_data(id);
+    let archer = hunt_bot::is_bow_for_test(catalog, nat.equip[6].id)
+        || hunt_bot::is_bow_for_test(catalog, nat.equip[8].id);
+    let bad = hunt_bot::hand_conflicts(catalog, &nat.equip, nat.gear.job, archer);
+    assert!(bad.is_empty(), "hands after refit: {:?}", nat.equip);
+    assert!(
+        nat.equip[6].id == 0 || nat.equip[8].id == 0 || !(archer),
+        "no weapon beside a bow"
+    );
+    // The seeded hunters are dressed from tables: no set breaks the rules.
+    let Some(shipped_env) = shipped(1) else {
+        return;
+    };
+    shipped_env.config.set_wanted(210);
+    let _seeded = shipped_env.spawn();
+    let hub = shipped_env.lobby.social.lock().unwrap();
+    assert!(!hub.hunters.is_empty());
+    for (id, hunter) in &hub.hunters {
+        let equip: [crate::starter::Item; 14] = hunter.session.equipment;
+        let archer = hunt_bot::is_bow_for_test(catalog, equip[6].id)
+            || hunt_bot::is_bow_for_test(catalog, equip[8].id);
+        assert!(
+            hunt_bot::hand_conflicts(catalog, &equip, 0, archer).is_empty(),
+            "hunter {id}: {:?}",
+            equip.iter().map(|i| i.id).collect::<Vec<_>>()
+        );
+    }
 }

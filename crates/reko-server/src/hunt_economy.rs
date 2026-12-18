@@ -32,8 +32,12 @@ pub(super) const TRADE_NET_WORTH_PERCENT: u64 = 1;
 pub(super) const TRADE_MIN_VALUE: u64 = 20_000;
 /// Largest share of its Noah a visit may spend on potions and arrows.
 const SUPPLY_PERCENT: u64 = 35;
-/// Largest share of its Noah a visit may spend on one piece of gear.
+/// Largest share of its Noah a visit may spend on gear (all slots together).
 const GEAR_PERCENT: u64 = 60;
+/// Market value from which a replaced piece of gear goes to the inn, and the
+/// inn slots always left free.
+const INN_KEEP_VALUE: u64 = 5_000;
+const INN_SPARE: usize = 16;
 /// Largest share of its Noah one upgrade attempt sequence may spend.
 pub(super) const UPGRADE_PERCENT: u64 = 45;
 /// Upgrades only at or above this success chance (of 10,000) ...
@@ -99,6 +103,15 @@ pub(crate) struct Economy {
 /// Zones of the towns bots shop in.
 const TOWNS: [u8; 3] = [1, 2, 21];
 
+/// A shop piece the bot would wear: the slot it takes and what it costs.
+struct GearOffer<'a> {
+    offer: &'a Offer,
+    slot: usize,
+    price: u64,
+    tax: u64,
+    score: i32,
+}
+
 impl Economy {
     /// `merchants`: the loaded NPCs (those that sell, kinds 21 and 22). `None`
     /// makes every town sell every item that has a selling group (tests).
@@ -116,7 +129,15 @@ impl Economy {
         }
         let mut shops: HashMap<u8, HashMap<u32, u64>> = HashMap::new();
         let mut gear = Vec::new();
-        for id in catalog.base_ids() {
+        // Real merchants sell by the item's own id (their group ends like it,
+        // e.g. 201001), so every extension row is a candidate; the test path
+        // without merchants keeps the base ids.
+        let ids: Vec<u32> = if merchants.is_some() {
+            catalog.item_ids().collect()
+        } else {
+            catalog.base_ids().collect()
+        };
+        for id in ids {
             let Some((row, Some(ext))) = catalog.item(id) else {
                 continue;
             };
@@ -400,7 +421,9 @@ impl NatData {
             {
                 continue;
             }
-            if self.worth_trading(econ, catalog, &item, worth) {
+            if self.worth_trading(econ, catalog, &item, worth)
+                || self.worth_keeping(econ, catalog, &item)
+            {
                 if self.store(catalog, index) {
                     continue;
                 }
@@ -415,7 +438,19 @@ impl NatData {
             self.items_dirty = true;
             sold = true;
         }
+        self.replaced.clear();
         sold
+    }
+
+    /// A piece an upgrade replaced goes to the inn rather than to an NPC when
+    /// it is worth that much and the inn has room to spare.
+    fn worth_keeping(&self, econ: Option<&Economy>, catalog: &Catalog, item: &Item) -> bool {
+        self.replaced.contains(&item.id)
+            && stack_value(econ, catalog, item) >= INN_KEEP_VALUE
+            && crate::trade::tradable(catalog, item.id).is_ok()
+            && self.inn.iter().filter(|i| i.id == 0).count()
+                + INN_SLOTS.saturating_sub(self.inn.len())
+                > INN_SPARE
     }
 
     /// Moves a bag slot into the inn (merging stacks). False when the inn is full.
@@ -562,10 +597,49 @@ impl NatData {
         }
     }
 
-    /// Buys the best wearable upgrade the shops of the town sell, if it costs
-    /// at most a share of the Noah it has.
-    pub(super) fn shop_gear(
-        &mut self,
+    /// The pieces the shops of the town sell that the bot would wear (each
+    /// with the slot it would take) and can pay for within `limit`.
+    fn gear_offers<'a>(
+        &self,
+        econ: &'a Economy,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        zone: u8,
+        limit: u64,
+    ) -> Vec<GearOffer<'a>> {
+        // A mage's weapon is ranked by its score (attack plus main element
+        // damage) first, then by price.
+        let mage = self.gear.job == 3;
+        econ.gear
+            .iter()
+            .filter(|o| o.low <= level)
+            .filter_map(|offer| {
+                let (price, tax) = econ.quote(catalog, zone, offer.id)?;
+                if price > limit {
+                    return None;
+                }
+                let slot = self.better_slot(catalog, offer.id, character, level)?;
+                let score = if mage && catalog.equip_slot(offer.id, 6) {
+                    self.gear.weapon_score(catalog, offer.id)
+                } else {
+                    0
+                };
+                Some(GearOffer {
+                    offer,
+                    slot,
+                    price,
+                    tax,
+                    score,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a shop of the town sells a piece the bot would wear and can
+    /// pay for (the town trip of a bot with Noah and bare slots).
+    pub(super) fn gear_wanted(
+        &self,
         econ: &Economy,
         catalog: &Catalog,
         character: &Character,
@@ -573,45 +647,95 @@ impl NatData {
         zone: u8,
     ) -> bool {
         let limit = u64::from(self.coins) * GEAR_PERCENT / 100;
-        // The better the item, the higher its price: the dearest one it can
-        // afford is the best one. A mage's weapon is ranked by its score
-        // (attack plus main element damage) first, then by price.
-        let mage = self.gear.job == 3;
-        let mut best: Option<(i32, u64, u64, &Offer)> = None;
-        for offer in econ.gear.iter().filter(|o| o.low <= level) {
-            let Some((price, tax)) = econ.quote(catalog, zone, offer.id) else {
-                continue;
-            };
-            let score = if mage && catalog.equip_slot(offer.id, 6) {
-                self.gear.weapon_score(catalog, offer.id)
-            } else {
-                0
-            };
-            if price > limit
-                || best.is_some_and(|(top, cost, _, _)| (score, price) <= (top, cost))
-                || self
-                    .better_slot(catalog, offer.id, character, level)
-                    .is_none()
-            {
-                continue;
+        let offers = self.gear_offers(econ, catalog, character, level, zone, limit);
+        self.pick_gear(&offers, limit).is_some()
+    }
+
+    /// The piece `shop_gear` buys next (and so the proof a trip is worth
+    /// it): the best piece of each slot within the slot's share of `left`
+    /// (the weapon counts twice), the empty slot (the weapon first) before a
+    /// worn one. When no piece fits its share, any piece within `left` is
+    /// taken, the dearest of an empty slot first.
+    fn pick_gear<'a, 'b>(
+        &self,
+        offers: &'b [GearOffer<'a>],
+        left: u64,
+    ) -> Option<&'b GearOffer<'a>> {
+        let weight = |slot: usize| if slot == 6 { 2 } else { 1 };
+        let mut slots: Vec<usize> = offers.iter().map(|o| o.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let total: u64 = slots.iter().map(|&s| weight(s)).sum();
+        let rank = |o: &GearOffer| {
+            (
+                self.equip[o.slot].id == 0,
+                o.slot == 6,
+                std::cmp::Reverse(o.slot),
+            )
+        };
+        slots
+            .iter()
+            .filter_map(|&slot| {
+                let share = left * weight(slot) / total.max(1);
+                offers
+                    .iter()
+                    .filter(|o| o.slot == slot && o.price <= share)
+                    .max_by_key(|o| (o.score, o.price))
+            })
+            .max_by_key(|o| rank(o))
+            .or_else(|| {
+                offers
+                    .iter()
+                    .filter(|o| o.price <= left)
+                    .max_by_key(|o| (rank(o), o.price))
+            })
+    }
+
+    /// Buys the wearable upgrades the shops of the town sell for every slot
+    /// that has one, and wears them. At most a share of its Noah is spent
+    /// (`GEAR_PERCENT`), split between the slots by weight (the weapon counts
+    /// twice) so one dear piece does not leave the other slots bare; an empty
+    /// slot is filled before a worn piece is replaced, and within a slot the
+    /// dearest affordable piece is the best one. Returns whether it bought.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shop_gear(
+        &mut self,
+        econ: &Economy,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        zone: u8,
+        archer: bool,
+    ) -> bool {
+        let mut left = u64::from(self.coins) * GEAR_PERCENT / 100;
+        let mut bought = false;
+        for _ in 0..16 {
+            let offers = self.gear_offers(econ, catalog, character, level, zone, left);
+            if offers.is_empty() {
+                break;
             }
-            best = Some((score, price, tax, offer));
-        }
-        let Some((_, price, tax, offer)) = best else {
-            return false;
-        };
-        let item = Item {
-            id: offer.id,
-            durability: offer.durability,
-            count: 1,
-            flag: 0,
-        };
-        if self.give(catalog, item) {
+            let pick = self.pick_gear(&offers, left);
+            let Some(pick) = pick else {
+                break;
+            };
+            let (price, tax, id, durability) =
+                (pick.price, pick.tax, pick.offer.id, pick.offer.durability);
+            let item = Item {
+                id,
+                durability,
+                count: 1,
+                flag: 0,
+            };
+            if !self.give(catalog, item) {
+                break;
+            }
             self.pay(econ, zone, price, tax);
-            true
-        } else {
-            false
+            left = left.saturating_sub(price);
+            bought = true;
+            // Worn at once, so the next round sees what is still missing.
+            self.equip_better(catalog, character, level, archer);
         }
+        bought
     }
 
     /// Spends Noah on upgrade scrolls (bought in `zone`) for the worn items it
@@ -844,10 +968,10 @@ pub(super) fn town_visit(
     nat.dispose(econ, catalog, character, level);
     if let Some(econ) = econ {
         nat.shop_supplies(econ, catalog, &config.support, brain);
-        if nat.shop_gear(econ, catalog, character, level, brain.zone) {
-            nat.equip_better(catalog, character, level, archer);
+        if nat.shop_gear(econ, catalog, character, level, brain.zone, archer) {
             nat.dispose(Some(econ), catalog, character, level);
         }
+        brain.gear_due = None;
         if brain.zone == 21 {
             nat.upgrade_gear(econ, catalog, level, brain.zone, &mut brain.rng);
         }
@@ -1303,6 +1427,38 @@ impl NatData {
 /// Test access to the economy (see `hunt_bot_tests`).
 #[cfg(test)]
 impl Config {
+    /// Whether a gear trip looks worth it for the bot, and whether buying
+    /// there really buys something (tests: the two must agree).
+    pub(crate) fn gear_trip_and_purchase_for_test(
+        &self,
+        catalog: &Catalog,
+        nat: &NatData,
+        character: &Character,
+        level: u8,
+        zone: u8,
+    ) -> Option<(bool, bool)> {
+        let econ = self.economy()?;
+        let wanted = nat.gear_wanted(econ, catalog, character, level, zone);
+        let mut copy = nat.clone();
+        let bought = copy.shop_gear(econ, catalog, character, level, zone, false);
+        Some((wanted, bought))
+    }
+
+    /// The slots the shops of a town have a piece for at a level (tests).
+    pub(crate) fn shop_slots_for_test(&self, catalog: &Catalog, zone: u8, level: u8) -> [bool; 14] {
+        let mut slots = [false; 14];
+        if let Some(econ) = self.economy() {
+            for offer in econ.gear.iter().filter(|o| o.low <= level) {
+                if econ.sells(zone, offer.id) {
+                    for (slot, has) in slots.iter_mut().enumerate() {
+                        *has |= catalog.equip_slot(offer.id, slot);
+                    }
+                }
+            }
+        }
+        slots
+    }
+
     /// Market value of one unit of an item.
     pub(crate) fn economy_value(&self, catalog: &Catalog, id: u32) -> Option<u64> {
         self.economy().map(|e| e.unit_value(catalog, id))
@@ -1316,6 +1472,91 @@ impl Config {
 
 #[cfg(test)]
 impl Squad {
+    /// What the shops of its town offer a bot and why it does not wear it
+    /// (the simulation's diagnostics).
+    pub(crate) fn gear_diag_for_test(
+        &self,
+        config: &Config,
+        catalog: &Catalog,
+        id: u16,
+        character: &Character,
+    ) -> String {
+        let b = &self.brains[Self::slot(id)];
+        let (Some(nat), Some(econ)) = (b.nat.as_ref(), config.economy()) else {
+            return String::new();
+        };
+        let town = if matches!(b.zone, 11 | 12) {
+            21
+        } else {
+            b.zone
+        };
+        let (mut low, mut sold, mut dear, mut fits, mut better) = (0, 0, 0, 0, 0);
+        let limit = u64::from(nat.coins) * GEAR_PERCENT / 100;
+        for o in econ.gear.iter().filter(|o| o.low <= b.level) {
+            low += 1;
+            let Some((price, _)) = econ.quote(catalog, town, o.id) else {
+                continue;
+            };
+            sold += 1;
+            if price > limit {
+                dear += 1;
+                continue;
+            }
+            if catalog.eligible(o.id, character, b.level).is_ok() {
+                fits += 1;
+            }
+            if nat.better_slot(catalog, o.id, character, b.level).is_some() {
+                better += 1;
+            }
+        }
+        let sells21: Vec<String> = econ
+            .shops
+            .get(&town)
+            .into_iter()
+            .flat_map(|m| m.keys().copied())
+            .filter(|&i| (0..14).any(|s| catalog.equip_slot(i, s)))
+            .map(|i| {
+                format!(
+                    "{i}[{:?}|{}]",
+                    catalog.level_bound(i),
+                    catalog.eligible(i, character, b.level).is_ok()
+                )
+            })
+            .collect();
+        let bag: Vec<String> = nat
+            .bag
+            .iter()
+            .chain(nat.inn.iter())
+            .filter(|i| i.id != 0 && (0..14).any(|s| catalog.equip_slot(i.id, s)))
+            .map(|i| {
+                format!(
+                    "{}[{:?}|{}|{:?}]",
+                    i.id,
+                    catalog.level_bound(i.id),
+                    catalog
+                        .eligible(i.id, character, b.level)
+                        .map_or_else(|e| e.to_string(), |()| "ok".into()),
+                    nat.better_slot(catalog, i.id, character, b.level)
+                )
+            })
+            .collect();
+        let per_zone: Vec<(u8, usize)> = econ.shops.iter().map(|(z, m)| (*z, m.len())).collect();
+        let worn: Vec<String> = (0..14)
+            .filter(|&s| nat.equip[s].id != 0)
+            .map(|s| format!("{s}:{}", nat.equip[s].id))
+            .collect();
+        format!(
+            "job {} lvl {} class {} noah {} zone {} offers {} low_ok {low} sold {sold} too_dear {dear} eligible {fits} better {better} worn {worn:?} due {:?} shop-equip {sells21:?} shops {per_zone:?} carried {bag:?}",
+            b.job,
+            b.level,
+            character.class,
+            nat.coins,
+            b.zone,
+            econ.gear.len(),
+            b.gear_due
+        )
+    }
+
     pub(crate) fn nat_mut(&mut self, id: u16) -> &mut NatData {
         self.brains[Self::slot(id)]
             .nat
@@ -1324,6 +1565,35 @@ impl Squad {
     }
 
     /// Moves a bot (metres) and marks it standing in town on a visit.
+    /// Where a bot is and what it is doing (the simulation's diagnostics).
+    pub(crate) fn where_for_test(&self, id: u16) -> String {
+        let b = &self.brains[Self::slot(id)];
+        format!(
+            "lvl {} zone {} at ({:.0}, {:.0}) plan {:?} state {} transfer_to {} party {:?}",
+            b.level,
+            b.zone,
+            b.x / 10.0,
+            b.z / 10.0,
+            b.plan,
+            match b.state {
+                State::Idle { .. } => "idle",
+                State::Walk => "walk",
+                State::Rest => "rest",
+                State::Fight { .. } => "fight",
+                _ => "other",
+            },
+            b.transfer_to,
+            b.party
+        )
+    }
+
+    /// Moves a bot to a spot (metres) without changing its plan (tests).
+    pub(crate) fn move_for_test(&mut self, id: u16, x: f32, z: f32) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.x = x * 10.0;
+        b.z = z * 10.0;
+    }
+
     pub(crate) fn stand_in_town(&mut self, id: u16, x: f32, z: f32, now: u64) {
         let b = &mut self.brains[Self::slot(id)];
         b.x = x * 10.0;
@@ -1592,8 +1862,9 @@ mod tests {
                 gear: super::super::builds::GearPref::for_bot(3, 1).with_spec(spec),
                 ..NatData::default()
             };
-            assert!(bot.shop_gear(&econ, catalog, &ch, 80, 21));
-            bot.bag.iter().find(|i| i.id != 0).map(|i| i.id)
+            assert!(bot.shop_gear(&econ, catalog, &ch, 80, 21, false));
+            // (Bought and worn at once.)
+            Some(bot.equip[6].id).filter(|&id| id != 0)
         };
         assert_eq!(bought("fire"), Some(fire_pick));
         assert_eq!(bought("ice"), Some(ice_pick));

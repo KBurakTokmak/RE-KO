@@ -41,6 +41,8 @@ const TRIP_MINUTES: [u64; 2] = [1, 2];
 const TRIP_FROM_LEVEL: u8 = 25;
 /// Used bag slots from which a bot walks to a town to sell.
 const CROWDED: usize = 24;
+/// Minutes between two looks at whether a shop sells gear it would wear.
+const GEAR_CHECK_MINUTES: u64 = 15;
 /// Deaths an hour of unwatched hunting costs a bot, at the monsters' own
 /// level, per level the monsters stand above it, and at most.
 const DEATHS_PER_HOUR: f64 = 0.1;
@@ -112,6 +114,9 @@ pub(crate) struct NatData {
     pub targets: Vec<u16>,
     /// Its weapon, shield and bonus preferences (set when the bot is built).
     pub gear: builds::GearPref,
+    /// Pieces an upgrade took off since the last town visit (not saved): the
+    /// visit puts the valuable ones in the inn instead of selling them.
+    pub replaced: Vec<u32>,
 }
 
 /// A natural bot's stall: when it ends and, for each listed bag slot, the item
@@ -483,7 +488,7 @@ pub(super) fn effective_spec(catalog: &Catalog, nat: &NatData, job: u8, spec: &s
     spec.to_owned()
 }
 
-pub(super) fn power(catalog: &Catalog, id: u32) -> (i32, i32) {
+pub(crate) fn power(catalog: &Catalog, id: u32) -> (i32, i32) {
     let Some((base, ext)) = catalog.item(id) else {
         return (0, 0);
     };
@@ -499,6 +504,55 @@ fn family(catalog: &Catalog, id: u32) -> i32 {
     catalog
         .item(id)
         .map_or(-1, |(base, _)| integer(base, 10) / 10)
+}
+
+/// The least share of its monsters a quest spot must offer to hold a bot.
+const QUEST_SPOT_SHARE: f64 = 0.3;
+
+/// The worn slots that break the rules of the worn set, in the order they
+/// should be taken off (one at a time: ask again after each):
+/// - an item in a slot the item table does not allow for it;
+/// - a bow in anything but the archer build's hands;
+/// - a bow or two-handed weapon with anything in the other hand (the bow wins
+///   for an archer, else the stronger of two two-handers; a shield or one-hander
+///   never sits beside one);
+/// - a weapon in the left hand of a mage or priest.
+///
+/// `job` is the build's job (0: unknown, no job rules).
+pub(crate) fn hand_conflicts(
+    catalog: &Catalog,
+    equip: &[Item; 14],
+    job: u8,
+    archer: bool,
+) -> Vec<usize> {
+    let known = |id: u32| id != 0 && catalog.item(id).is_some_and(|(_, ext)| ext.is_some());
+    for (slot, item) in equip.iter().enumerate() {
+        let id = item.id;
+        if known(id) && !catalog.equip_slot(id, slot) {
+            return vec![slot];
+        }
+    }
+    let (main, off) = (equip[6].id, equip[8].id);
+    for slot in [6usize, 8] {
+        let id = equip[slot].id;
+        if known(id) && is_bow(catalog, id) && !archer {
+            return vec![slot];
+        }
+    }
+    let big = |id: u32| known(id) && catalog.two_handed(id);
+    if known(main) && known(off) && (big(main) || big(off)) {
+        let keep_main = match (big(main), big(off)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ if is_bow(catalog, main) != is_bow(catalog, off) => is_bow(catalog, main),
+            _ => power(catalog, main).0 >= power(catalog, off).0,
+        };
+        return vec![if keep_main { 8 } else { 6 }];
+    }
+    if matches!(job, 3 | 4) && known(off) && power(catalog, off).0 > 0 {
+        return vec![8];
+    }
+    Vec::new()
 }
 
 impl NatData {
@@ -629,7 +683,9 @@ impl NatData {
                                 && family(catalog, id) == family(catalog, worn.id))
                     }
                     6 => {
-                        if pref.job == 1 && pref.two_handed && catalog.two_handed(worn.id) {
+                        if (pref.job == 1 && pref.two_handed && catalog.two_handed(worn.id))
+                            || catalog.two_handed(self.equip[8].id)
+                        {
                             return false;
                         }
                         if worn.id == 0 {
@@ -689,14 +745,15 @@ impl NatData {
     /// Wears every item of the bag that the character may wear and that beats
     /// what it wears: armour by defence, a weapon of the same family by
     /// attack, an empty slot by anything fitting. Returns whether anything changed.
-    pub(super) fn equip_better(
+    pub(crate) fn equip_better(
         &mut self,
         catalog: &Catalog,
         character: &Character,
         level: u8,
         archer: bool,
     ) -> bool {
-        let mut changed = self.take_bow(catalog, character, level, archer);
+        let mut changed = self.enforce_hands(catalog, archer);
+        changed |= self.take_bow(catalog, character, level, archer);
         for _ in 0..40 {
             let mut swap: Option<(usize, usize)> = None;
             for (index, item) in self.bag.iter().enumerate() {
@@ -730,6 +787,7 @@ impl NatData {
             self.bag[index] = if worn.id == 0 {
                 Item::default()
             } else {
+                self.replaced.push(worn.id);
                 Item { count: 1, ..worn }
             };
             changed = true;
@@ -746,6 +804,48 @@ impl NatData {
             && self.gear.weapon_score(catalog, off.id) > self.gear.weapon_score(catalog, main.id)
         {
             self.equip.swap(6, 8);
+            changed = true;
+        }
+        // The one place every wearing path ends: whatever was put on, the
+        // hands stay valid.
+        changed |= self.enforce_hands(catalog, archer);
+        self.items_dirty |= changed;
+        changed
+    }
+
+    /// Puts a displaced item in the bag, else the inn. False when neither has room.
+    fn put_away(&mut self, item: Item) -> bool {
+        if let Some(free) = self.bag.iter().position(|i| i.id == 0) {
+            self.bag[free] = Item { count: 1, ..item };
+            return true;
+        }
+        if self.inn.len() < INN_SLOTS {
+            self.inn.resize(INN_SLOTS, Item::default());
+        }
+        let Some(free) = self.inn.iter().position(|i| i.id == 0) else {
+            return false;
+        };
+        self.inn[free] = Item { count: 1, ..item };
+        self.inn_dirty = true;
+        true
+    }
+
+    /// The hand rules every worn set obeys (see `hand_conflicts`): the items
+    /// that break them go to the bag, or the inn when the bag is full, never
+    /// lost or duplicated (an item with nowhere to go stays and is tried
+    /// again at the next refit). Returns whether anything moved.
+    pub(crate) fn enforce_hands(&mut self, catalog: &Catalog, archer: bool) -> bool {
+        let mut changed = false;
+        for _ in 0..14 {
+            let Some(&slot) = hand_conflicts(catalog, &self.equip, self.gear.job, archer).first()
+            else {
+                break;
+            };
+            let item = self.equip[slot];
+            if !self.put_away(item) {
+                break;
+            }
+            self.equip[slot] = Item::default();
             changed = true;
         }
         self.items_dirty |= changed;
@@ -986,6 +1086,7 @@ pub(super) fn fit(
     catalog: &Catalog,
     brain: &mut Brain,
     session: &mut Session,
+    now: u64,
 ) -> anyhow::Result<bool> {
     if brain.nat.is_none() {
         return Ok(false);
@@ -994,7 +1095,7 @@ pub(super) fn fit(
     // The shops, the inn and the anvil are in towns: a visit on arrival (or
     // the walk to log out), never out in the field.
     if std::mem::take(&mut brain.sell_requested) {
-        economy::town_visit(config, catalog, brain, &session.character, skills::now_ms());
+        economy::town_visit(config, catalog, brain, &session.character, now);
     }
     let Some(nat) = brain.nat.as_mut() else {
         return Ok(false);
@@ -1013,6 +1114,28 @@ pub(super) fn fit(
         brain.level,
         brain.job == 2 && brain.spec == "archer",
     );
+    // A shop of a town it may be in sells a piece it would wear and it can
+    // pay for: a town trip is due (looked at every 15 minutes at most; Eslant
+    // has no shops).
+    if now >= brain.gear_check
+        && let Some(econ) = config.economy()
+    {
+        brain.gear_check = now + GEAR_CHECK_MINUTES * 60_000;
+        let here = if matches!(brain.zone, 11 | 12) {
+            21
+        } else {
+            brain.zone
+        };
+        let mut towns = vec![here];
+        towns.extend(
+            Squad::natural_zones(brain.nation, brain.level)
+                .into_iter()
+                .filter(|z| matches!(z, 1 | 2 | 21) && *z != here),
+        );
+        brain.gear_due = towns
+            .into_iter()
+            .find(|&town| nat.gear_wanted(econ, catalog, &session.character, brain.level, town));
+    }
     session.equipment = nat.equip;
     session.inventory = nat.bag;
     session.coins = nat.coins;
@@ -1165,6 +1288,10 @@ struct Group {
     /// One of its bots did the most damage: the kill counts for quests.
     top: bool,
 }
+
+/// How far from its zone's town start a natural bot still counts as in town
+/// (Moradon's market lies about 55 m from it) and may shop where it stands.
+const TOWN_SHOP_RADIUS_M: f32 = 80.0;
 
 impl Squad {
     /// Turns the damage shares of dead monsters into experience with the
@@ -1457,7 +1584,7 @@ impl Squad {
         let focus: Option<Vec<u16>> = if members.len() == 1 {
             self.brains[slot].focus().map(<[u16]>::to_vec)
         } else {
-            None
+            self.group_focus(&members, &safe)
         };
         let mut pool: Vec<(u16, u8)> = self
             .drift_pool(world, config, area, now)
@@ -1577,6 +1704,25 @@ impl Squad {
     pub(super) fn decide_natural(&mut self, config: &Config, slot: usize, now: u64) {
         // Quests are looked at every 20 s at most: a town trip for a finished
         // one (whatever town its NPC is in) and a visit to take new ones.
+        if now >= self.brains[slot].quest_eval {
+            self.refresh_huntable(config, slot, now);
+            self.brains[slot].drop_stale_quests(config);
+            // The gear check is periodic, not only at a refit.
+            if now >= self.brains[slot].gear_check && config.economy().is_some() {
+                self.brains[slot].refit = true;
+            }
+            // A party hunts what any of its members' quests ask for.
+            let members = self.party_slots(slot);
+            let safe = self.brains[slot]
+                .safe_here()
+                .map(<[u16]>::to_vec)
+                .unwrap_or_default();
+            self.brains[slot].party_focus = if members.len() > 1 {
+                self.group_focus(&members, &safe).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        }
         let (offer_due, trip) = {
             let b = &mut self.brains[slot];
             if now >= b.quest_eval {
@@ -1629,6 +1775,41 @@ impl Squad {
                 self.set_plan(slot, Plan::Transfer, now);
                 let b = &mut self.brains[slot];
                 b.transfer_to = target;
+                b.after = Some(zone);
+            }
+            return;
+        }
+        // A shop sells gear it would wear and it has the Noah: to that town
+        // (its homeland's, once it may enter), alone only.
+        if let Some(town) = self.brains[slot].gear_due
+            && !wait
+            && alone
+            && matches!(self.brains[slot].plan, Plan::Hunt)
+            && zone != 11
+            && zone != 12
+        {
+            self.brains[slot].gear_due = None;
+            let b = &self.brains[slot];
+            let in_town = config.route(zone, b.nation).is_none_or(|route| {
+                let (sx, sz) = config.start_of(route);
+                let (x, z) = b.at();
+                (x - sx).hypot(z - sz) <= TOWN_SHOP_RADIUS_M
+            });
+            if town == zone && in_town {
+                // In that town (the market included): the shops are visited
+                // where it stands (the next refit runs the visit).
+                let b = &mut self.brains[slot];
+                b.sell_requested = true;
+                b.refit = true;
+            } else if town == zone {
+                // Out in the fields of that zone: to the town first, never
+                // shopping in the field (`go_town` visits in place when no
+                // way leads there, so the plan cannot stall).
+                self.set_plan(slot, Plan::Visit(None), now);
+            } else {
+                self.set_plan(slot, Plan::Transfer, now);
+                let b = &mut self.brains[slot];
+                b.transfer_to = town;
                 b.after = Some(zone);
             }
             return;
@@ -2079,6 +2260,8 @@ impl Squad {
                     // Weigh its spot with its real strength at once.
                     brain.area_until = now;
                 }
+                // A saved set is looked at again at every login (hands, fit).
+                brain.refit = true;
                 self.brains[slot] = brain;
                 self.counters.logins += 1;
                 Some((id, session))
@@ -2284,6 +2467,8 @@ pub(crate) struct Candidate {
     pub safe: Vec<u16>,
     /// Spawns of the safe kinds in the area (0 before the world is read).
     pub mobs: u32,
+    /// Members whose active quests want a safe monster of the area.
+    pub wanted: usize,
 }
 
 impl Squad {
@@ -2412,6 +2597,7 @@ impl Squad {
                         score: f64::from(a.level[0]),
                         safe: Vec::new(),
                         mobs: 0,
+                        wanted: 0,
                     });
                 }
                 continue;
@@ -2454,6 +2640,7 @@ impl Squad {
                     score,
                     safe,
                     mobs,
+                    wanted: wanting,
                 });
             }
         }
@@ -2497,6 +2684,7 @@ impl Squad {
                             score: 0.0,
                             safe: vec![k.proto],
                             mobs: k.count,
+                            wanted: 0,
                         },
                     ));
                 }
@@ -2524,25 +2712,36 @@ impl Squad {
         occ: &[usize],
     ) -> Option<Candidate> {
         let cap = config.area_cap(true) as f64;
-        self.candidates(config, nation, zones, members, occ)
-            .into_iter()
-            .max_by(|a, b| {
-                let w = |c: &Candidate| {
-                    let here = occ.get(c.area).map_or(0.0, |&o| o as f64);
-                    // Bots share the monsters: a spot with fewer of its safe
-                    // monsters than `MOBS_PER_BOT` a bot (with this group) is
-                    // worth that share of its XP, so crowds spread to the
-                    // next spots instead of waiting for respawns.
-                    let share = if c.mobs == 0 {
-                        1.0
-                    } else {
-                        let bots = here + members.len() as f64;
-                        (f64::from(c.mobs) / (bots * MOBS_PER_BOT)).min(1.0)
-                    };
-                    c.score * share * (1.0 - 0.3 * here / cap)
-                };
-                w(a).total_cmp(&w(b))
-            })
+        let mut spots = self.candidates(config, nation, zones, members, occ);
+        // Bots share the monsters: a spot with fewer of its safe monsters than
+        // `MOBS_PER_BOT` a bot (with this group) is worth that share of its XP,
+        // so crowds spread to the next spots instead of waiting for respawns.
+        let share = |c: &Candidate| {
+            if c.mobs == 0 {
+                return 1.0;
+            }
+            let here = occ.get(c.area).map_or(0.0, |&o| o as f64);
+            let bots = here + members.len() as f64;
+            (f64::from(c.mobs) / (bots * MOBS_PER_BOT)).min(1.0)
+        };
+        // A bot with quests goes where the monsters they want are, whatever
+        // the other spots would pay: levelling past its quests is what left
+        // most of them undone. A quest spot already crowded out (under
+        // `QUEST_SPOT_SHARE`) does not hold it: the crowd rule keeps applying
+        // and the score bonus alone favours such a spot.
+        if spots
+            .iter()
+            .any(|c| c.wanted > 0 && share(c) >= QUEST_SPOT_SHARE)
+        {
+            spots.retain(|c| c.wanted > 0 && share(c) >= QUEST_SPOT_SHARE);
+        }
+        spots.into_iter().max_by(|a, b| {
+            let w = |c: &Candidate| {
+                let here = occ.get(c.area).map_or(0.0, |&o| o as f64);
+                c.score * share(c) * (1.0 - 0.3 * here / cap)
+            };
+            w(a).total_cmp(&w(b))
+        })
     }
 
     /// The zone a natural bot belongs in: the one holding the best spot for
@@ -2572,6 +2771,46 @@ impl Squad {
             (None, Some(t)) => Some(config.areas[t.area].zone),
             (None, None) => config.best_zone(nation, level, zone),
         }
+    }
+
+    /// Every few minutes: the monsters some spot of its zones holds that are
+    /// safe for the bot (`Brain::huntable`), ignoring how crowded the spots are.
+    pub(super) fn refresh_huntable(&mut self, config: &Config, slot: usize, now: u64) {
+        if now < self.brains[slot].huntable_at {
+            return;
+        }
+        self.brains[slot].huntable_at = now + 5 * 60_000;
+        if self.profiles.is_empty() {
+            self.brains[slot].huntable = None;
+            return;
+        }
+        let (nation, level) = (self.brains[slot].nation, self.brains[slot].level);
+        let zones = Self::natural_zones(nation, level);
+        let occ = vec![0; config.areas.len()];
+        // What it can hunt alone (a quest is not dropped as unhuntable
+        // while it is in a party: see `Brain::drop_stale_quests`).
+        let mut all: Vec<u16> = self
+            .candidates(config, nation, &zones, &[slot], &occ)
+            .into_iter()
+            .flat_map(|c| c.safe)
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        self.brains[slot].huntable = Some(all);
+    }
+
+    /// What a party hunts for its members' quests: the safe monsters any of
+    /// them wants (the party kills together and every member counts the kill).
+    pub(super) fn group_focus(&self, members: &[usize], safe: &[u16]) -> Option<Vec<u16>> {
+        let mut wanted: Vec<u16> = members
+            .iter()
+            .filter_map(|&m| self.brains[m].nat.as_ref())
+            .flat_map(|n| n.targets.iter().copied())
+            .filter(|t| safe.contains(t))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        (!wanted.is_empty()).then_some(wanted)
     }
 
     /// Sets the safe monsters of the spot (area) a group was sent to.
@@ -2697,6 +2936,12 @@ impl Squad {
         b.nat.as_mut().unwrap().quests_dirty = true;
         b.refit = true;
         b.row_dirty = true;
+    }
+
+    /// What a party hunts for its members' quests (tests).
+    pub(crate) fn group_focus_for_test(&self, ids: &[u16], safe: &[u16]) -> Option<Vec<u16>> {
+        let slots: Vec<usize> = ids.iter().map(|&i| Self::slot(i)).collect();
+        self.group_focus(&slots, safe)
     }
 
     /// Sets what the world shows of each area (tests).

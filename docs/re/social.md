@@ -602,7 +602,21 @@ It shares the movement, combat, party and support code of the seeded hunters
     afford them) and judges spots by 60 % of the usual danger limit
     until it has restocked; its unwatched hunting uses potions (5 HP, 3 MP and
     150 arrows an hour) and its death risk is 1.6 times higher without them.
-  - Gear: at most 60 % of its Noah on the dearest wearable upgrade of a shop.
+  - Gear: a visit spends at most 60 % of its Noah on wearable upgrades of the
+    shops, for every slot that has one: the weapon's share counts twice, an
+    empty slot is filled before a worn piece is replaced, within a slot the
+    dearest affordable piece wins, and each piece is worn before the next
+    round. A trip happens only when that same pick would buy something
+    (`gear_wanted` is a dry run of `shop_gear`). Moradon's merchants sell
+    gear too (the shop list is built from the item ids the merchants' groups
+    match, not the base ids); the homelands' shops need level 25. A bot that could buy something at a
+    town it may enter (`Brain::gear_due`, looked at on refit every 15 minutes)
+    goes there alone, shops and returns (within 80 m of its own zone's town start, the
+    market included, it shops where it stands; out in the fields it walks to town
+    first; a visit whose walk cannot be routed is done in place, so no plan
+    stalls; the check also runs every 15 minutes, not only at a refit). A piece an upgrade replaced is
+    stored in the inn when worth 5,000 or more (16 slots stay free) instead of
+    being sold.
     Upgrades use the anvil's recipes and rate roll (`upgrading::Book`,
     `upgrading::succeeds`): only worn items it will keep using (not outgrown
     within five levels), only recipes with one scroll sold by a shop, a success
@@ -679,10 +693,15 @@ It shares the movement, combat, party and support code of the seeded hunters
     not spawned in its town (spawns or merchants) is left out too. The quest
     book is read once per start (an edit of the tables needs a restart).
   - Taking and handing in happen in a town visit (`quests::visit`, before the
-    inn, selling and shopping): quests it has outgrown (more than four levels
-    above the quest and not finished) are given up, finished ones in this
+    inn, selling and shopping): quests that are not worth carrying on are given up (also every 20 s
+    away from town, `NatData::stale_quests`): unstarted ones it has outgrown
+    (more than four levels above) or no safe spot holds the monsters of,
+    started ones once it is more than eight levels above or the monsters are
+    out of reach, finished ones in this
     town are handed in, then new eligible ones are taken, at most three at
-    once, best first: the Noah and the gear it would wear that the rewards
+    once, best first (a quest is only taken when some spot of its zones holds a
+    monster it wants that is safe for the bot, `Brain::huntable`, and when the
+    bot has two or more levels left before it outgrows it): the Noah and the gear it would wear that the rewards
     are worth (gear by what a shop charges, at least 1,000), a tenth of the
     experience, then the level closest to its own. A quest needs an area its
     nation may hunt in that holds one of its monsters (kill targets, or
@@ -704,14 +723,22 @@ It shares the movement, combat, party and support code of the seeded hunters
     arrival like the others, and an arrival does its visit.
   - Spots: a spot whose safe monsters include one of the bot's quest targets
     (`NatData::targets`: kill targets not yet done and droppers of items not
-    yet collected) scores 35 % higher, and a bot hunting alone there then
-    attacks those monsters first, and any other safe monster when none of
+    yet collected) scores three times higher and, while any such spot exists,
+    is the only kind chosen (`best_spot`); taking a quest whose monsters are
+    elsewhere ends the stay in the current spot. A bot hunting alone there then
+    attacks those monsters first (an unwatched party hunts what any member's
+    quest wants), and any other safe monster when none of
     them is free (so a crowd never stands idle next to live monsters). Only the monsters the danger limit already
     calls safe count, so a quest never moves a bot onto a monster it cannot
-    handle.
+    handle. A quest spot that is crowded out (under 30 % of the monsters a bot
+    needs) does not hold the bot; the ordinary crowd rule applies. A watched
+    party hunts the members' quest monsters too, and a bot in a party is
+    not dropped from a quest as unhuntable. The ignored test
+    `natural_quests_and_gear_simulation_on_a_save_copy` (`SIM_DB`, `SIM_HOURS`,
+    `SIM_NATURAL`, `SIM_GEAR`) prints quest and gear statistics per level band.
   - Visits: besides crowded bags and supplies, a bot goes to its town when a
     quest is finished (after the 20-minute cooldown of a visit) or when it
-    could take quests (at most once an hour; an Eslant bot uses Moradon). A
+    could take quests (at most every 15 minutes; an Eslant bot uses Moradon). A
     finished quest sends it, from a party too (it leaves it), to the town of
     its NPC (its homeland town or Moradon, through the gates); a quest whose
     town it may not enter is given up at its next visit.
@@ -839,7 +866,13 @@ It shares the movement, combat, party and support code of the seeded hunters
     in the right, second best in the left, swapped when the left one is stronger; a
     better find pushes the old main hand over;
     never beside a two-hander or bow); a shield build takes a weapon until it finds a
-    shield, which replaces it. Armour: a piece
+    shield, which replaces it. One rule holds for every way an item gets
+    worn (`hand_conflicts`/`enforce_hands`, run at every refit and login, so a
+    saved set is repaired too): a bow or two-handed weapon (the item table's
+    two-handed flag) leaves the other hand empty, a shield never sits beside
+    one, a bow is worn only by the archer build, and a mage or priest holds no
+    left-hand weapon; the displaced item goes to the bag, or the inn when the
+    bag is full, never lost. Armour: a piece
     more than 5 % better in defence wins; within 5 % the one with more of the job's
     bonus (STR warrior, DEX rogue, HP mage and priest) wins. Accessories go by bonus
     score (warrior STR+HP, rogue DEX+HP, mage MP+HP, priest HP). Shops, loot, stalls and
