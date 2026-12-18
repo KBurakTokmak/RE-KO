@@ -21,14 +21,24 @@ fn guide_row<'a>(
     s: &Session,
     id: u16,
 ) -> Option<&'a [CellValue]> {
-    let job = match s.character.class % 100 {
+    guide_row_for(guide, helpers, s.character.class, s.character.nation(), id)
+}
+
+pub(crate) fn guide_row_for<'a>(
+    guide: &'a [Vec<CellValue>],
+    helpers: &[Vec<CellValue>],
+    class: u16,
+    nation: u8,
+    id: u16,
+) -> Option<&'a [CellValue]> {
+    let job = match class % 100 {
         1 | 5 | 6 => 1,
         2 | 7 | 8 => 2,
         3 | 9 | 10 => 3,
         4 | 11 | 12 => 4,
         _ => 0,
     };
-    let nation = i32::from(s.character.nation());
+    let nation = i32::from(nation);
     let mut ids: Vec<(bool, i32)> = helpers
         .iter()
         .filter(|r| combat::integer(r, 9) == i32::from(id) && combat::integer(r, 16) > 0)

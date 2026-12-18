@@ -20,6 +20,7 @@ pub struct App {
     /// Item numbers loot may hand out (the server's own valid set).
     loot_ids: std::collections::HashSet<u32>,
     thresholds: BTreeMap<u8, u32>,
+    quest_titles: reko_server::admin_api::QuestTitles,
     bases: Mutex<Vec<BaseInfo>>,
     save: Mutex<Option<Save>>,
     rules: Option<Rules>,
@@ -115,6 +116,7 @@ impl App {
             loot_ids: catalog.loot_item_ids(),
             catalog: Mutex::new(catalog),
             thresholds,
+            quest_titles: reko_server::admin_api::QuestTitles::load(game_dir),
             bases: Mutex::new(bases),
             save: Mutex::new(None),
             rules: Rules::load(game_dir).ok(),
@@ -135,6 +137,22 @@ impl App {
         let running = probe(self.probe_port);
         *probed = Some((std::time::Instant::now(), running));
         running
+    }
+
+    fn bot_status(&self, save: &Save, running: bool) -> crate::bots::Status {
+        let active = save
+            .path
+            .canonicalize()
+            .ok()
+            .zip(self.repo.join("reko.db").canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+        if !active {
+            crate::bots::Status::Snapshot
+        } else if running {
+            crate::bots::Status::Running
+        } else {
+            crate::bots::Status::Stopped
+        }
     }
 
     fn backup_dir(&self) -> PathBuf {
@@ -245,6 +263,25 @@ impl App {
             ("POST", "/api/search") => {
                 let f: Filters = parse(json_body()?)?;
                 self.with_save(|s| ops::search_characters(&s.conn, &f))?
+            }
+            ("POST", "/api/bots/search") => {
+                let filters: crate::bots::Filters = parse(json_body()?)?;
+                self.with_save(|s| {
+                    crate::bots::search(&s.conn, &filters, self.bot_status(s, running))
+                })?
+            }
+            ("GET", "/api/bots/detail") => {
+                let catalog = catalog.lock().unwrap();
+                self.with_save(|s| {
+                    crate::bots::detail(
+                        &s.conn,
+                        &catalog,
+                        &self.quest_titles,
+                        &param("kind"),
+                        &param("name"),
+                        self.bot_status(s, running),
+                    )
+                })?
             }
             ("GET", "/api/character") => {
                 let slot: u8 = param("slot").parse().map_err(|_| anyhow!("Bad slot"))?;

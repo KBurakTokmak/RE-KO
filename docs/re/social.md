@@ -381,8 +381,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   below). Lowering it never deletes a character. Rows are written at once when a bot logs out or levels up and every
   15 s otherwise (the stopper ends the process without a flush, so at most about
   15 s of progress is lost). `op bots natural` answers with an error, and saves
-  nothing, when the starter item catalog is missing. The admin tool does not list
-  them yet (the tables are readable).
+  nothing, when the starter item catalog is missing. The admin tool's read-only Bots tab lists their saved progression,
+  equipment, inventory, inn, quests and last recorded online state.
 - Reset: `op bots natural reset` wipes every natural bot as if their accounts
   were deleted. The chat task only sets a flag on the shared config; the hunting
   loop executes it on its next tick: online bots leave at once (stall closed,

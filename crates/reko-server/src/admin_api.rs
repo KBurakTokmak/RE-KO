@@ -14,6 +14,34 @@ use std::{
     path::Path,
 };
 
+/// Native quest titles, resolved by flag, class and nation like the journal.
+pub struct QuestTitles {
+    guide: Vec<Vec<CellValue>>,
+    helpers: Vec<Vec<CellValue>>,
+}
+
+impl QuestTitles {
+    pub fn load(game_dir: &Path) -> Self {
+        let read = |file| {
+            std::fs::read(game_dir.join("Data").join(file))
+                .ok()
+                .and_then(|bytes| Table::from_encrypted_bytes(&bytes).ok())
+                .map_or_else(Vec::new, |table| table.rows)
+        };
+        Self {
+            guide: read("Quest_guide_us.tbl"),
+            helpers: read("Quest_Helper_us.tbl"),
+        }
+    }
+
+    pub fn title(&self, class: u16, nation: u8, id: u16) -> String {
+        crate::quest_journal::guide_row_for(&self.guide, &self.helpers, class, nation, id)
+            .map(|row| string(row, 3).trim().to_owned())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| format!("Quest {id}"))
+    }
+}
+
 /// Largest Noah amount the server stores (wallet, inn bank, mail).
 pub const COIN_MAX: u32 = 2_100_000_000;
 /// Largest stack in a bag or inn slot (database `count` check).

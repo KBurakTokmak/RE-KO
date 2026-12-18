@@ -43,6 +43,19 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   with it at once), reset the seal password, set the inn Noah, ban/unban, list the account's characters and
   search other accounts.
 
+- **Bots** (header button): read-only bot roster with name, population, nation, level
+  and online filters, sortable columns and 100-row pages. Select a natural bot to
+  view its level, XP, Noah, position, equipment, inventory, bank and quest journal.
+  Item names and quest titles come from the client tables. Active quest entries
+  include saved kill counters and current bag counts for exchange requirements.
+  Refresh manually or every 15 seconds. Online state reflects the last server
+  save (natural bots save roughly every 15 seconds, seeded hunters on their
+  longer save interval). With the server stopped, bots in the main save are shown
+  offline. Backups show their recorded online state. Seeded hunters have saved
+  identities and progression, with generated gear and no saved bag, bank or
+  wallet. Merchant bots have only a configured count; their individual stalls
+  are runtime-only. Older saves without bot tables display an empty roster.
+
 - **Monster drops** (header button): search monsters by name or id, see coins, drop table and which
   other monsters share it, and edit the base coins (with the resulting 70-100% range, capped at 32,000)
   and the five loot slots. Slots 0-1 are a generated item (grade code) or an item group; slots 2-4 hold one

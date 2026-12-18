@@ -663,7 +663,7 @@ pub fn slot_op(conn: &Connection, catalog: &ItemCatalog, req: &SlotRequest) -> R
 
 // ------------------------------------------------------------------ details
 
-fn slot_json(catalog: &ItemCatalog, item: &Option<Slot>) -> Value {
+pub(crate) fn slot_json(catalog: &ItemCatalog, item: &Option<Slot>) -> Value {
     let Some(item) = item else {
         return Value::Null;
     };

@@ -59,6 +59,12 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
 #toast .e { border-color:var(--bad); } #toast .g { border-color:var(--good); }
 .picker { display:grid; grid-template-columns:1.2fr 1fr; gap:12px; }
 .picker .tablewrap { max-height:46vh; border:1px solid var(--line); }
+@media (max-width:900px) {
+  #botsMain { flex-direction:column; }
+  #botsMain > section:first-child { width:100% !important; min-width:0 !important; flex:0 0 45%; border-right:0 !important; border-bottom:1px solid var(--line); }
+  #botEditor .slots.eq { grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); }
+  #botTabs { flex-wrap:wrap; }
+}
 .banner { padding:6px 12px; background:#3a2d12; color:var(--warn); border-bottom:1px solid var(--line); }
 </style>
 </head>
@@ -71,7 +77,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <button id="dbBrowse" title="Choose a .db file with the system file dialog">Browse…</button>
   <button class="primary" id="dbLoad">Load</button>
   <span id="dbInfo" class="dim"></span>
-  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeDrops">Monster drops</button></span>
+  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button></span>
 </header>
 <div id="banner" class="banner" style="display:none"></div>
 <main id="charMain">
@@ -83,6 +89,31 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <section id="right">
     <div class="tabs" id="tabs"></div>
     <div id="editor"><p class="dim">Load a database, then pick a character from the list.</p></div>
+  </section>
+</main>
+<main id="botsMain" style="display:none">
+  <section style="width:46%;min-width:420px;display:flex;flex-direction:column;border-right:1px solid var(--line);min-height:0">
+    <div class="filters">
+      <div class="span">
+        <input id="botQ" placeholder="Search bot name" style="flex:1">
+        <button id="botSearch" class="primary">Search</button>
+        <button id="botRefresh">Refresh</button>
+      </div>
+      <label>Population<select id="botKind"><option value="">All saved bots</option><option value="natural" selected>Natural</option><option value="hunter">Seeded hunter</option></select></label>
+      <label>Status<select id="botStatus"><option value="">Any</option><option value="online">Online</option><option value="offline">Offline</option></select></label>
+      <label>Nation<select id="botNation"><option value="">Any</option><option value="1">Karus</option><option value="2">El Morad</option></select></label>
+      <label>Min level<input id="botMin" type="number" min="1" max="80" placeholder="1"></label>
+      <label>Max level<input id="botMax" type="number" min="1" max="80" placeholder="80"></label>
+      <label>Auto-refresh<select id="botAuto"><option value="on">Every 15 s</option><option value="off">Off</option></select></label>
+    </div>
+    <div id="botSummary" class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)"></div>
+    <div class="tablewrap"><table><thead><tr id="botHead"></tr></thead><tbody id="botRows"></tbody></table></div>
+    <div class="row" style="padding:4px 12px"><button id="botPrev">Previous</button><span id="botCount" class="dim"></span><button id="botNext">Next</button></div>
+  </section>
+  <section style="flex:1;display:flex;flex-direction:column;min-width:0;min-height:0">
+    <div id="botTitle" style="padding:10px 12px;border-bottom:1px solid var(--line)"><span class="dim">Select a bot to view its saved details.</span></div>
+    <div id="botTabs" class="tabs"></div>
+    <div id="botEditor" style="flex:1;overflow:auto;padding:12px"></div>
   </section>
 </main>
 <main id="dropsMain" style="display:none">
@@ -151,8 +182,9 @@ async function loadDb() {
   const r = await act(() => api('POST', '/api/open', { path }), null);
   if (!r) return;
   toast('Loaded ' + r.path + ' (' + r.characters + ' characters)');
-  resetDrops(); current = null; detail = null; $('#editor').replaceChildren(el('p', { class: 'dim' }, 'Pick a character from the list.'));
+  resetDrops(); resetBots(); current = null; detail = null; $('#editor').replaceChildren(el('p', { class: 'dim' }, 'Pick a character from the list.'));
   renderTabs(); await refreshState(); await buildFilters(); await search();
+  if (mode === 'bots') await botSearch();
 }
 $('#dbLoad').onclick = loadDb;
 $('#dbBrowse').onclick = async () => {
@@ -563,13 +595,20 @@ function resetDrops() {
   closeModal();
   if ($('#dropsMain').style.display !== 'none') dropSearch();
 }
+let mode = 'chars';
 function setMode(m) {
+  mode = m;
   $('#charMain').style.display = m === 'chars' ? '' : 'none';
   $('#dropsMain').style.display = m === 'drops' ? '' : 'none';
-  $('#modeChars').classList.toggle('primary', m === 'chars'); $('#modeDrops').classList.toggle('primary', m === 'drops');
+  $('#botsMain').style.display = m === 'bots' ? '' : 'none';
+  $('#modeChars').classList.toggle('primary', m === 'chars');
+  $('#modeDrops').classList.toggle('primary', m === 'drops');
+  $('#modeBots').classList.toggle('primary', m === 'bots');
   if (m === 'drops' && !$('#dropRes').children.length) dropSearch();
+  if (m === 'bots') botSearch();
 }
 $('#modeChars').onclick = () => setMode('chars'); $('#modeDrops').onclick = () => setMode('drops');
+$('#modeBots').onclick = () => setMode('bots');
 $('#dropQ').onkeydown = (e) => { if (e.key === 'Enter') dropSearch(); };
 $('#dropGo').onclick = () => dropSearch();
 async function dropSearch() {
@@ -792,6 +831,160 @@ async function groupEditor(slotIndex) {
   }
   view();
 }
+
+// -------------------------------------------------------------- bot monitor
+let botSelected = null, botDetail = null, botTab = 'overview', botPage = 1, botPages = 1;
+let botSort = { key: 'level', desc: true }, botListRequest = 0, botDetailRequest = 0;
+let botLoading = false;
+const BOT_TABS = [['overview','Overview'],['equip','Equipment'],['bag','Inventory'],['inn','Bank'],['quests','Quests']];
+const botKindName = (kind) => kind === 'natural' ? 'Natural' : 'Hunter';
+const botTime = (stamp) => stamp > 0 ? new Date(stamp * 1000).toLocaleString() : 'Unknown';
+function botBadge(bot, source) {
+  return el('span', { class: 'badge ' + (bot.online ? 'on' : 'off') },
+    (source === 'snapshot' ? 'Saved ' : '') + (bot.online ? 'Online' : 'Offline'));
+}
+function resetBots() {
+  botListRequest++; botDetailRequest++;
+  botLoading = false; botSelected = null; botDetail = null; botTab = 'overview'; botPage = 1; botPages = 1;
+  $('#botRows').replaceChildren(); $('#botCount').textContent = ''; $('#botSummary').textContent = '';
+  renderBotDetail();
+}
+function renderBotHead() {
+  $('#botHead').replaceChildren(...[['name','Name'],[null,'Type'],['level','Lv'],[null,'Class'],['coins','Noah'],[null,'Zone'],['online','Status']].map(([key,label]) =>
+    el('th', key ? { onclick: () => {
+      botSort = { key, desc: botSort.key === key ? !botSort.desc : key !== 'name' };
+      botPage = 1; botSearch();
+    }} : {}, label + (key === botSort.key ? (botSort.desc ? ' ↓' : ' ↑') : ''))));
+}
+async function botSearch() {
+  const request = ++botListRequest;
+  botLoading = true;
+  const filters = {
+    name: $('#botQ').value, kind: $('#botKind').value, status: $('#botStatus').value,
+    nation: num($('#botNation').value), level_min: num($('#botMin').value), level_max: num($('#botMax').value),
+    sort: botSort.key, desc: botSort.desc, page: botPage
+  };
+  try {
+    const r = await api('POST','/api/bots/search', filters);
+    if (request !== botListRequest) return;
+    botPage = r.page; botPages = r.pages;
+    const counts = r.counts;
+    const summary = ['natural','hunter'].map(k => {
+      const c = counts[k]; return botKindName(k) + ': ' + (c.online === null ? '—' : fmt(c.online)) +
+        ' online / ' + (c.saved === null ? '—' : fmt(c.saved)) + ' saved (target ' + fmt(c.target) + ')';
+    });
+    summary.push('Merchant target: ' + fmt(counts.merchant.target));
+    $('#botSummary').replaceChildren(el('div', {}, summary.join(' · ')), el('div', {},
+      r.status_source === 'running' ? 'Online and details reflect the last server save. Merchant rosters are runtime-only.'
+      : r.status_source === 'snapshot' ? 'Viewing a saved snapshot. Status shows the recorded online flag.'
+      : 'Server stopped. Merchant rosters are runtime-only.'));
+    renderBotHead();
+    $('#botRows').replaceChildren(...r.bots.map(b => el('tr', {
+      class: botSelected && botSelected.name === b.name && botSelected.kind === b.kind ? 'sel' : '',
+      onclick: () => openBot(b.kind, b.name, true)
+    }, el('td',{},b.name), el('td',{},botKindName(b.kind)), el('td',{},b.level),
+      el('td',{},b.class_label.split(',')[0]), el('td',{},b.coins === null ? '—' : fmt(b.coins)),
+      el('td',{},b.zone), el('td',{},botBadge(b,r.status_source)))));
+    $('#botCount').textContent = `${fmt(r.total)} bots · Page ${r.page} of ${r.pages}`;
+    $('#botPrev').disabled = botPage <= 1; $('#botNext').disabled = botPage >= botPages;
+    if (botSelected) await openBot(botSelected.kind,botSelected.name,false);
+  } catch (e) {
+    if (request === botListRequest) {
+      $('#botRows').replaceChildren();
+      $('#botCount').textContent = e.message;
+      $('#botSummary').textContent = '';
+    }
+  } finally {
+    if (request === botListRequest) botLoading = false;
+  }
+}
+async function openBot(kind,name,select) {
+  const request = ++botDetailRequest;
+  botSelected = {kind,name};
+  if (select) {
+    botDetail = null; botTab = 'overview';
+    renderBotDetail();
+    for (const row of $('#botRows').children) {
+      row.classList.toggle('sel', row.cells[0]?.textContent === name && row.cells[1]?.textContent === botKindName(kind));
+    }
+  }
+  try {
+    const d = await api('GET','/api/bots/detail?kind='+encodeURIComponent(kind)+'&name='+encodeURIComponent(name));
+    if (request !== botDetailRequest) return;
+    botDetail = d; renderBotDetail();
+  } catch(e) {
+    if (request !== botDetailRequest) return;
+    botDetail = null;
+    $('#botTitle').textContent = name;
+    $('#botEditor').replaceChildren(el('p',{class:'err'},e.message));
+  }
+}
+function readOnlyBotSlot(item,label) {
+  const c = el('div',{class:'slot'+(item?'':' empty'),style:'cursor:default'},
+    el('div',{class:'lbl'},label));
+  if (!item) { c.append('(empty)'); return c; }
+  c.append(el('div',{class:'nm'},item.name,item.sealed?' (sealed)':''),
+    el('div',{class:'meta'},`ID ${item.id} · ×${item.count} · Dur ${item.durability}`+
+      (item.max_durability?'/'+item.max_durability:'')+(item.level?' · +'+item.level:'')));
+  return c;
+}
+function renderBotDetail() {
+  const title = $('#botTitle'), tabs = $('#botTabs'), ed = $('#botEditor'), d = botDetail;
+  if (!d) {
+    title.textContent = botSelected ? botSelected.name : 'Select a bot to view its saved details.';
+    tabs.replaceChildren(); ed.replaceChildren();
+    return;
+  }
+  title.replaceChildren(el('div',{class:'row'},el('strong',{style:'font-size:16px'},d.name),botBadge(d,d.status_source),
+    el('span',{class:'dim'},`Lv ${d.level} · ${d.class_label}`)),
+    el('span',{class:'dim'},'Last saved: '+botTime(d.updated_at)));
+  const tabList = d.kind === 'natural' ? BOT_TABS : BOT_TABS.slice(0,1);
+  if (!tabList.some(([key])=>key===botTab)) botTab='overview';
+  tabs.replaceChildren(...tabList.map(([key,label])=>el('button',{class:'tab'+(botTab===key?' active':''),
+    onclick:()=>{botTab=key;renderBotDetail();}},label)));
+  ed.replaceChildren();
+  if (botTab === 'overview') {
+    const fields = [['Population',botKindName(d.kind)],['Nation',NATION[d.nation]],['Class',d.class_label],['Specialisation',d.spec||'—'],
+      ['Level',d.level],['Experience',fmt(d.xp)],['Noah',d.coins===null?'Not saved':fmt(d.coins)],['Zone',d.zone],
+      ['Hunting area',d.area||'—'],['Position',d.x.toFixed(1)+', '+d.z.toFixed(1)]];
+    ed.append(section('Overview',el('div',{class:'grid'},fields.map(([label,value])=>
+      el('div',{},el('div',{class:'dim'},label),el('strong',{},value??'—'))))));
+    if (d.kind === 'hunter') ed.append(el('p',{class:'dim'},'Seeded hunters save level, experience, appearance and location. Their equipment is generated by the server and is not stored as a persistent inventory, bank or wallet.'));
+    else ed.append(section('Saved progress',el('div',{class:'grid'},
+      [['Equipped',d.equip],['Inventory',d.bag],['Bank',d.inn],['Quest records',d.quests]].map(([label,rows])=>
+      el('div',{},el('div',{class:'dim'},label),el('strong',{},rows?rows.filter(Boolean).length:'Unavailable'))))));
+  } else if (botTab === 'quests') {
+    if (d.quests===null) { ed.append(el('p',{class:'dim'},'Quest records are unavailable in this save.')); return; }
+    if (!d.quests.length) { ed.append(el('p',{class:'dim'},'No quests recorded.')); return; }
+    ed.append(el('table',{},el('thead',{},el('tr',{},...['Quest','State','Progress'].map(s=>el('th',{},s)))),
+      el('tbody',{},...d.quests.map(q=>el('tr',{style:'cursor:default'},
+        el('td',{style:'white-space:normal'},q.title,el('div',{class:'dim'},'ID '+q.id)),el('td',{},q.state),
+        el('td',{style:'white-space:normal'},q.objectives.length||q.collections.length?[
+          ...q.objectives.map(o=>el('div',{},'Kill group '+o.group+': '+o.count+'/'+(o.required??'?'))),
+          ...q.collections.map(o=>el('div',{},o.name+': '+o.count+'/'+o.required+' in bag'))]:'—'))))));
+  } else {
+    const rows = d[botTab];
+    if (!rows) { ed.append(el('p',{class:'dim'},'This save has no recorded slots for this area.')); return; }
+    ed.append(el('p',{class:'dim'},`${rows.filter(Boolean).length} / ${rows.length} slots occupied`));
+    const grid=el('div',{class:'slots '+(botTab==='equip'?'eq':'bag')});
+    rows.forEach((item,i)=>{
+      // The bank can be large: show occupied slots with their original indices.
+      if (botTab==='inn'&&!item) return;
+      grid.append(readOnlyBotSlot(item,botTab==='equip'?d.equip_names[i]:'Slot '+(i+1)));
+    });
+    if (!grid.children.length) ed.append(el('p',{class:'dim'},'Empty bank.'));
+    ed.append(grid);
+  }
+}
+$('#botSearch').onclick = () => {botPage=1;botSearch();};
+$('#botRefresh').onclick = () => botSearch();
+$('#botQ').onkeydown = e => {if(e.key==='Enter'){botPage=1;botSearch();}};
+for(const id of ['botKind','botStatus','botNation','botMin','botMax']){
+  $('#'+id).onchange=()=>{botPage=1;botSearch();};
+}
+$('#botPrev').onclick=()=>{if(botPage>1){botPage--;botSearch();}};
+$('#botNext').onclick=()=>{if(botPage<botPages){botPage++;botSearch();}};
+setInterval(()=>{if(mode==='bots'&&$('#botAuto').value==='on'&&!botLoading)botSearch();},15000);
 
 // -------------------------------------------------------------------- init
 (async () => {
