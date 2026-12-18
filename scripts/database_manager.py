@@ -1134,6 +1134,101 @@ def hunt_bots_quick_revive(db, template):
         db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
                    (json.dumps(settings, sort_keys=True), HUNT_BOT_BASES["settings"]))
 
+# The old rule is retained so locally edited word lists and already migrated
+# databases are not overwritten, or renamed a second time.
+HUNT_NAMES_060 = ROOT / "data/hunt-bot-names-060.json"
+
+
+def hunt_bots_varied_names(db, template):
+    rule_id = HUNT_BOT_BASES["names"]
+    row = db.execute(
+        "SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+        (rule_id,),
+    ).fetchone()
+    previous = json.loads(HUNT_NAMES_060.read_text(encoding="utf-8"))
+    if not row or json.loads(row[0]) != previous:
+        return
+    data = dict(hunt_bot_rows())[rule_id]
+    db.execute(
+        "UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+        (data, rule_id),
+    )
+    styles = json.loads(data)
+    handles = styles["handles"]
+    words = styles["english"]
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    rosters = [name for name in ("hunt_bots", "natural_bots") if name in tables]
+    reserved = set()
+    if "lobby_characters" in tables:
+        reserved.update(row[0].lower() for row in db.execute("SELECT name FROM lobby_characters"))
+    player_names = reserved.copy()
+    if "character_friends" in tables:
+        reserved.update(row[0].lower() for row in db.execute("SELECT friend FROM character_friends"))
+    names = sorted({row[0].lower() for table in rosters for row in db.execute(f"SELECT name FROM {table}")})
+    reserved.update(names)
+    mapping = {}
+    # Keep roughly a third of the original identities. The others receive
+    # unique neutral or English handles from the same word list as new bots.
+    for name in names:
+        hashed = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest(), "big")
+        if name in player_names or hashed % 100 >= 65:
+            continue
+        start = (hashed // 100) % len(handles)
+        base = handles[start]
+        candidate = None
+        for offset in range(len(handles)):
+            handle = handles[(start + offset) % len(handles)]
+            if 4 <= len(handle) <= 20 and handle.lower() not in reserved:
+                candidate = handle
+                break
+        if candidate is None:
+            # The standalone handles eventually fill up in large rosters.
+            # Try combinations before falling back to numbered names.
+            for offset in range(32):
+                a = words[(hashed // 10000 + offset) % len(words)]
+                b = words[(hashed // 1000000 + offset * 17) % len(words)]
+                combined = a + b
+                if a != b and len(combined) <= 20 and combined.lower() not in reserved:
+                    candidate = combined
+                    break
+        if candidate is None:
+            serial = 0
+            while True:
+                serial += 1
+                number = str((hashed // len(handles)) % 10000 + serial)
+                candidate = base[:20-len(number)] + number
+                if len(candidate) >= 4 and candidate.lower() not in reserved:
+                    break
+        reserved.add(candidate.lower())
+        mapping[name] = candidate
+    if not mapping:
+        return
+    db.execute("CREATE TEMP TABLE bot_name_changes (old TEXT PRIMARY KEY COLLATE NOCASE, new TEXT NOT NULL COLLATE NOCASE UNIQUE)")
+    db.executemany("INSERT INTO bot_name_changes VALUES (?,?)", mapping.items())
+    # New names do not collide with any existing bot, player, or friend.
+    # Update every name-keyed row without deleting the character's progress.
+    for table in rosters + ["natural_bot_items", "natural_bot_inn", "natural_bot_quests", "natural_bot_clans"]:
+        if table in tables:
+            db.execute(f"""UPDATE {table} SET name=(SELECT new FROM bot_name_changes WHERE old={table}.name COLLATE NOCASE)
+                           WHERE name COLLATE NOCASE IN (SELECT old FROM bot_name_changes)""")
+    if "character_friends" in tables:
+        db.execute("""UPDATE character_friends SET friend=(SELECT new FROM bot_name_changes WHERE old=friend COLLATE NOCASE)
+                      WHERE friend COLLATE NOCASE IN (SELECT old FROM bot_name_changes)""")
+    if "natural_bot_pals" in tables:
+        # Pairs are sorted lowercase names, so a rename may reverse either pair.
+        db.execute("""CREATE TEMP TABLE renamed_bot_pals AS
+                      SELECT lower(coalesce(x.new, p.a)) AS a,
+                             lower(coalesce(y.new, p.b)) AS b, p.seconds
+                      FROM natural_bot_pals p
+                      LEFT JOIN bot_name_changes x ON x.old=p.a
+                      LEFT JOIN bot_name_changes y ON y.old=p.b""")
+        db.execute("DELETE FROM natural_bot_pals")
+        db.execute("""INSERT INTO natural_bot_pals SELECT min(a,b),max(a,b),seconds
+                      FROM renamed_bot_pals""")
+        db.execute("DROP TABLE renamed_bot_pals")
+    db.execute("DROP TABLE bot_name_changes")
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1182,7 +1277,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('057-natural-quests', hunt_bots_natural_quests),
               ('058-natural-clans', hunt_bots_natural_clans),
               ('059-natural-builds', hunt_bots_natural_builds),
-              ('060-hunt-bots-quick-revive', hunt_bots_quick_revive))
+              ('060-hunt-bots-quick-revive', hunt_bots_quick_revive),
+              ('061-hunt-bot-varied-names', hunt_bots_varied_names))
 
 
 def migrate_content(db, template=None):

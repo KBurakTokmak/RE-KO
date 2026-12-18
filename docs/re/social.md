@@ -280,7 +280,12 @@ user-in and user-out packets in place of the region list. Region detail replies
 are split before they exceed the client's signed frame length.
 The reserved-name set and the random generator live in `bots.rs` too, with a
 nickname generator for the hunting bots (patterns and word lists in
-`data/hunt-bots.json`, ASCII, 4 to 20 characters). Online counts, `/online`, rankings, the party
+`data/hunt-bots.json`, ASCII, 4 to 20 characters). Short fantasy handles and
+English words dominate, with Turkish words, mixed names and numbered nicknames.
+Migration `061-hunt-bot-varied-names` refreshes the original name rule and
+renames about 65% of the existing bot roster while preserving all name-keyed
+progress, items, clan and friendship records. Custom naming rules stay intact.
+Online counts, `/online`, rankings, the party
 board, letters, whispers (not found), trades, parties and skill or attack
 targeting never see them. Players see them enter and leave through the regular
 region lists and user-in records. A bot name never matches a saved character

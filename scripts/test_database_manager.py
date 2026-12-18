@@ -1174,11 +1174,11 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-8:]],
+        self.assertEqual([r for r, _ in self.shipped[-9:]],
                          ["053-merchant-bot-spots", "054-hunt-bots-lives",
                           "055-hunt-bots-natural", "056-natural-economy", "057-natural-quests",
                           "058-natural-clans", "059-natural-builds",
-                          "060-hunt-bots-quick-revive"])
+                          "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1234,6 +1234,45 @@ class DatabaseTests(unittest.TestCase):
                 db.execute("INSERT INTO natural_bot_clans VALUES ('Other', 7, 3)")
             db.execute("INSERT INTO natural_bot_pals VALUES ('A', 'B', 60)")
 
+    def test_varied_names_migration_preserves_rosters_and_linked_progress(self):
+        with manager.connect(self.save) as db:
+            old = json.loads(manager.HUNT_NAMES_060.read_text(encoding="utf-8"))
+            db.execute("INSERT INTO world_reference_rules VALUES ('HUNT_BOT',6000,?)", (json.dumps(old),))
+            db.execute("CREATE TABLE hunt_bots (name TEXT PRIMARY KEY COLLATE NOCASE, level INTEGER)")
+            db.execute("CREATE TABLE natural_bots (name TEXT PRIMARY KEY COLLATE NOCASE, level INTEGER)")
+            db.execute("CREATE TABLE natural_bot_items (name TEXT PRIMARY KEY COLLATE NOCASE, item INTEGER)")
+            db.execute("CREATE TABLE natural_bot_inn (name TEXT PRIMARY KEY COLLATE NOCASE, item INTEGER)")
+            db.execute("CREATE TABLE natural_bot_quests (name TEXT PRIMARY KEY COLLATE NOCASE, quest INTEGER)")
+            db.execute("CREATE TABLE natural_bot_clans (name TEXT PRIMARY KEY COLLATE NOCASE, clan_id INTEGER)")
+            db.execute("CREATE TABLE natural_bot_pals (a TEXT COLLATE NOCASE,b TEXT COLLATE NOCASE,seconds INTEGER, PRIMARY KEY(a,b))")
+            db.execute("CREATE TABLE lobby_characters (name TEXT PRIMARY KEY COLLATE NOCASE)")
+            db.execute("CREATE TABLE character_friends (friend TEXT PRIMARY KEY COLLATE NOCASE)")
+            db.execute("INSERT INTO lobby_characters VALUES ('Nox')")
+            old_names = [f"Emre{i:02}" for i in range(12)]
+            for i, name in enumerate(old_names):
+                db.execute("INSERT INTO natural_bots VALUES (?,?)", (name, i+1))
+                for table, value in (("natural_bot_items", 99), ("natural_bot_inn", 88),
+                                     ("natural_bot_quests", 101), ("natural_bot_clans", 7)):
+                    db.execute(f"INSERT INTO {table} VALUES (?,?)", (name, value))
+                db.execute("INSERT INTO character_friends VALUES (?)", (name,))
+            db.execute("INSERT INTO natural_bot_pals VALUES ('emre00','emre01',90)")
+            db.execute("INSERT INTO hunt_bots VALUES ('KralDeniz',44)")
+            manager.hunt_bots_varied_names(db, None)
+            rows = db.execute("SELECT name,level FROM natural_bots ORDER BY level").fetchall()
+            self.assertGreater(sum(name != old_names[i] for i, (name, _) in enumerate(rows)), 0)
+            self.assertEqual([level for _, level in rows], list(range(1,13)))
+            new_names = {name.lower() for name, _ in rows}
+            self.assertNotIn("nox", new_names)
+            self.assertTrue(all(name.isascii() and name[0].isalpha() and 4 <= len(name) <= 20
+                                for name in new_names))
+            for table in ("natural_bot_items","natural_bot_inn","natural_bot_quests","natural_bot_clans"):
+                self.assertEqual({row[0].lower() for row in db.execute(f"SELECT name FROM {table}")}, new_names)
+            self.assertEqual({row[0].lower() for row in db.execute("SELECT friend FROM character_friends")}, new_names)
+            self.assertEqual(db.execute("SELECT * FROM natural_bot_pals").fetchone(),
+                             (*sorted([rows[0][0].lower(),rows[1][0].lower()]),90))
+            manager.hunt_bots_varied_names(db, None)
+            self.assertEqual(db.execute("SELECT name,level FROM natural_bots ORDER BY level").fetchall(), rows)
+
     def test_natural_builds_migration_rerolls_the_spec_by_the_odds_and_is_repeatable(self):
         with manager.connect(self.save) as db:
             db.execute("CREATE TABLE natural_bots (name TEXT PRIMARY KEY, job INTEGER, spec TEXT, seed INTEGER)")
@@ -1250,7 +1289,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT spec FROM natural_bots WHERE job=1").fetchone()[0], "")
 
     def test_update_applies_the_hunt_bot_migration_once(self):
-        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-6:]):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-7:-1]):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:

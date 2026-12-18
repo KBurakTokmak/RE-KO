@@ -361,7 +361,7 @@ pub(crate) struct NameStyles {
     pub turkish: Vec<String>,
     /// English MMO words (Shadow, Blade, Storm).
     pub english: Vec<String>,
-    /// Turkish first names.
+    /// Turkish and international first names.
     pub first: Vec<String>,
     /// Tags after a first name or word (`Emre_TR`).
     pub tags: Vec<String>,
@@ -369,6 +369,9 @@ pub(crate) struct NameStyles {
     pub suffixes: Vec<String>,
     /// Years, city plates and other lucky numbers.
     pub numbers: Vec<String>,
+    /// Short fantasy names and ready-made MMO handles.
+    #[serde(default)]
+    pub handles: Vec<String>,
 }
 
 /// Shapes of a nickname, with their relative weight.
@@ -392,18 +395,21 @@ enum Shape {
     Underscore,
     /// `Sh4dowKurt`: a two-word name with light leetspeak.
     Leet,
+    /// A short standalone handle, sometimes with a number.
+    Handle,
 }
 
-const SHAPES: [(Shape, u64); 9] = [
-    (Shape::TwoWords, 24),
-    (Shape::FirstNumber, 15),
-    (Shape::WordNumber, 12),
-    (Shape::Wrapped, 8),
-    (Shape::FirstTag, 8),
-    (Shape::King, 5),
-    (Shape::FirstSuffix, 10),
-    (Shape::Underscore, 6),
-    (Shape::Leet, 8),
+const SHAPES: [(Shape, u64); 10] = [
+    (Shape::TwoWords, 27),
+    (Shape::FirstNumber, 8),
+    (Shape::WordNumber, 9),
+    (Shape::Wrapped, 6),
+    (Shape::FirstTag, 4),
+    (Shape::King, 2),
+    (Shape::FirstSuffix, 3),
+    (Shape::Underscore, 5),
+    (Shape::Leet, 7),
+    (Shape::Handle, 29),
 ];
 
 fn leet(name: &str, rng: &mut Rng) -> String {
@@ -450,6 +456,14 @@ fn build(shape: Shape, rng: &mut Rng, parts: &NameStyles, words: &[&String]) -> 
                 format!("xX{w}Xx")
             } else {
                 format!("x{w}x")
+            })
+        }
+        Shape::Handle => {
+            let handle = rng.pick(&parts.handles)?;
+            Some(match rng.range(0, 3) {
+                0 => format!("{handle}{}", rng.pick(&parts.numbers)?),
+                1 => handle.to_ascii_lowercase(),
+                _ => handle.clone(),
             })
         }
         Shape::FirstNumber => Some(format!(

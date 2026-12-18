@@ -116,7 +116,23 @@ fn nicknames_mix_turkish_flavour_and_several_shapes() {
         .iter()
         .filter(|n| parts.turkish.iter().any(|w| n.contains(w.as_str())))
         .count();
-    assert!(turkish > 300, "{turkish} names with a Turkish word");
+    assert!(
+        (300..1000).contains(&turkish),
+        "{turkish} names with a Turkish word"
+    );
+    let international = names
+        .iter()
+        .filter(|name| {
+            parts.english.iter().chain(&parts.handles).any(|word| {
+                name.to_ascii_lowercase()
+                    .contains(&word.to_ascii_lowercase())
+            })
+        })
+        .count();
+    assert!(
+        international > 1000,
+        "{international} international-style names"
+    );
     assert!(names.iter().any(|n| n.starts_with("Kral")));
     assert!(names.iter().any(|n| n.starts_with('x') && n.ends_with('x')));
     assert!(names.iter().any(|n| n.contains('_')));
@@ -137,6 +153,7 @@ fn nicknames_avoid_taken_and_reserved_names() {
         tags: vec![],
         suffixes: vec!["Zed".into()],
         numbers: vec!["7".into()],
+        handles: vec![],
     };
     reserve("QxqaZed");
     let taken: HashSet<String> = ["qxqb7".to_string()].into();
@@ -162,6 +179,7 @@ fn a_name_a_character_took_while_running_is_never_picked() {
         tags: vec![],
         suffixes: vec!["Zed".into()],
         numbers: vec!["9".into()],
+        handles: vec![],
     };
     // Created and renamed characters record their name the same way.
     note_character_name("QXQCZED");
