@@ -369,8 +369,14 @@ pub(super) fn load(
     Ok(good)
 }
 
-/// Writes natural bots (one transaction owned by the caller).
-pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite::Result<()> {
+/// Writes natural bots (one transaction owned by the caller); `online` is
+/// whether the bot is in the world now (what the admin tool shows, and whom a
+/// restart brings back first).
+pub(super) fn save(
+    tx: &Connection,
+    rows: &[(&Identity, bool)],
+    stamp: i64,
+) -> rusqlite::Result<()> {
     let mut upsert = tx.prepare(
         "INSERT INTO natural_bots(name,nation,race,class,job,spec,face,hair,level,xp,coins,seed,
             zone,area,x,z,online,next_login,session_end,born,play_day,play_budget_ms,played_ms,
@@ -388,7 +394,7 @@ pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite:
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
     )?;
     let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    for i in rows {
+    for &(i, online) in rows {
         let Some(nat) = i.nat.as_deref() else {
             continue;
         };
@@ -409,7 +415,7 @@ pub(super) fn save(tx: &Connection, rows: &[&Identity], stamp: i64) -> rusqlite:
             i.area,
             f64::from(i.x),
             f64::from(i.z),
-            i64::from(i.resume),
+            i64::from(online),
             big(i.next_login),
             big(i.session_end),
             big(i.born),
@@ -3173,7 +3179,11 @@ pub(crate) fn load_for_test(
 #[cfg(test)]
 pub(crate) fn save_for_test(db: &Connection, rows: &[Identity]) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
-    save(&tx, &rows.iter().collect::<Vec<_>>(), 0)?;
+    save(
+        &tx,
+        &rows.iter().map(|i| (i, i.resume)).collect::<Vec<_>>(),
+        0,
+    )?;
     tx.commit()
 }
 

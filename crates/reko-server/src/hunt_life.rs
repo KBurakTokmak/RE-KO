@@ -124,10 +124,10 @@ pub(super) fn save_roster(
 ) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     let stamp = i64::try_from(skills::now_ms() / 1000).unwrap_or(0);
-    let natural: Vec<&Identity> = rows
+    let natural: Vec<(&Identity, bool)> = rows
         .iter()
-        .map(|(i, _)| i)
-        .filter(|i| i.nat.is_some())
+        .filter(|(i, _)| i.nat.is_some())
+        .map(|(i, online)| (i, *online))
         .collect();
     super::natural::save(&tx, &natural, stamp)?;
     {

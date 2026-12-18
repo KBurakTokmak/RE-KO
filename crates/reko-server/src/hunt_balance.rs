@@ -242,11 +242,34 @@ impl Squad {
             && present < bots::NATURAL_MAX
         {
             let ident = &self.nat_bench[index];
-            if !ident.resume || !Self::rested(ident, now) {
+            // (An open stall is the stall pass's; a failed login waits for
+            // its `next_login` like any other.)
+            let stalled = ident
+                .nat
+                .as_ref()
+                .and_then(|n| n.stall.as_ref())
+                .is_some_and(|s| s.until > now);
+            if !ident.resume || stalled || ident.next_login > now || !Self::rested(ident, now) {
                 index += 1;
                 continue;
             }
+            if !self
+                .brains
+                .iter()
+                .skip(HUNTER_MAX)
+                .any(|b| matches!(b.state, State::Away))
+            {
+                break;
+            }
             let band = band_of(ident.level);
+            // Its day's budget starts now when the day changed (a restart
+            // overnight), as for the other logins.
+            let mut day_rng = Rng::new(self.rng.next());
+            if let Some(nat) = self.nat_bench[index].nat.as_mut()
+                && nat.new_day(now, &mut day_rng)
+            {
+                self.nat_bench[index].dirty = true;
+            }
             match self.login_natural(config, deps, index, now) {
                 Some(session) => {
                     added.push(session);

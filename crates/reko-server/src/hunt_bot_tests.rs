@@ -10494,7 +10494,28 @@ fn bots_online_at_a_restart_come_back_within_the_first_manage_ticks() {
     let mut again = env.spawn();
     again.wake();
     let mut later = skills::now_ms();
+    let saved_online = |env: &Env| -> usize {
+        env.lobby
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM natural_bots WHERE online<>0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    // Until they are back the save lists none of them online (the admin
+    // tool reads it), yet they still come back first.
+    assert_eq!(saved_online(&env), 0, "cleared at startup");
     // Two manage ticks at most: three logins a tick would leave most out.
     run(&env, &mut again, &mut later, 12);
     assert_eq!(again.natural_ids().len(), online, "all are back at once");
+    assert!(again.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    assert_eq!(
+        saved_online(&env),
+        online,
+        "the save lists who is in the world"
+    );
 }

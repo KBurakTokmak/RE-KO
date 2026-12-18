@@ -2457,6 +2457,15 @@ pub(crate) fn spawn(
         reserve(&row.name);
     }
     let nat_bench = natural::load(db, config, creation, &names)?;
+    // Which bots were online is read (`Identity::resume`); from now on the
+    // flag says who is in the world, set again as each one logs in, so the
+    // admin tool never lists a bot that has not come back (yet).
+    for table in ["natural_bots", "hunt_bots"] {
+        if let Err(error) = db.execute(&format!("UPDATE {table} SET online=0 WHERE online<>0"), [])
+        {
+            tracing::warn!(%error, table, "saved online flags not cleared");
+        }
+    }
     for row in &nat_bench {
         names.insert(row.name.to_ascii_lowercase());
         reserve(&row.name);

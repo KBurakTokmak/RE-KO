@@ -1166,7 +1166,7 @@ impl Squad {
             nat.items_dirty = true;
             let (id, name, coins) = (b.id, b.name.clone(), b.nat.as_ref().map_or(0, |n| n.coins));
             let write = |tx: &rusqlite::Connection| -> anyhow::Result<()> {
-                Ok(super::natural::save(tx, &[&ident], stamp)?)
+                Ok(super::natural::save(tx, &[(&ident, true)], stamp)?)
             };
             match merchant::bot_buy(
                 &mut hub,

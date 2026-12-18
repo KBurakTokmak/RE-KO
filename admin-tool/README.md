@@ -50,7 +50,9 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   include saved kill counters and current bag counts for exchange requirements.
   Refresh manually or every 15 seconds. Online state reflects the last server
   save (natural bots save roughly every 15 seconds, seeded hunters on their
-  longer save interval). With the server stopped, bots in the main save are shown
+  longer save interval). A server start clears every saved flag and sets it
+  again as each bot logs back in, so a bot that has not come back is shown
+  offline. With the server stopped, bots in the main save are shown
   offline. Backups show their recorded online state. Seeded hunters have saved
   identities and progression, with generated gear and no saved bag, bank or
   wallet. Merchant bots have only a configured count; their individual stalls
