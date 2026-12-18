@@ -4261,6 +4261,8 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
     let mut interval = tokio::time::interval(Duration::from_millis(config.settings.tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut slow_logged = 0u64;
+    // Ticks in a row that panicked.
+    let mut panics = 0u32;
     loop {
         interval.tick().await;
         // A tick takes tens of milliseconds of locking and path work: keep it
@@ -4338,7 +4340,16 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
             Ok((back, failed)) => {
                 squad = back;
                 if let Some(message) = failed {
-                    tracing::error!(%message, "hunting bot tick panicked; going on");
+                    panics += 1;
+                    // A lock poisoned by the panic (or a squad that fails
+                    // every tick) cannot recover: stop as before.
+                    if lobby.social.is_poisoned() || lobby.db.is_poisoned() || panics >= 20 {
+                        tracing::error!(%message, panics, "hunting bots stopped");
+                        return;
+                    }
+                    tracing::error!(%message, panics, "hunting bot tick panicked; going on");
+                } else {
+                    panics = 0;
                 }
             }
             Err(error) => {
