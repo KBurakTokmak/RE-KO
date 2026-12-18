@@ -829,7 +829,12 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Gear (`NatData::gear`, `better_slot`): only items the real stats, class and level allow
     (a bot strips what it can no longer wear at login). Warriors choose one-handed
     or two-handed per seed (a two-hander sends a worn shield to the bag), one-handers
-    carry a shield 25 % of the time; priests always do; others never. Armour: a piece
+    carry a shield 25 % of the time; priests always do; others never. Rogues (not archers)
+    and one-handed warriors also hold a second one-handed weapon in the left hand (best
+    in the right, second best in the left, swapped when the left one is stronger; a
+    better find pushes the old main hand over;
+    never beside a two-hander or bow); a shield build takes a weapon until it finds a
+    shield, which replaces it. Armour: a piece
     more than 5 % better in defence wins; within 5 % the one with more of the job's
     bonus (STR warrior, DEX rogue, HP mage and priest) wins. Accessories go by bonus
     score (warrior STR+HP, rogue DEX+HP, mage MP+HP, priest HP). Shops, loot, stalls and

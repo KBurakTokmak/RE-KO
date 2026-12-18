@@ -303,6 +303,8 @@ pub(crate) struct GearPref {
     pub two_handed: bool,
     /// Wears a shield (priests always, one-handed warriors by chance).
     pub shield: bool,
+    /// A rogue of the archer build: a bow, never a second weapon.
+    pub archer: bool,
     /// A mage's main element (0 fire, 1 glacier, 2 lightning): its weapon
     /// scores that element's damage with the attack (see `weapon_score`).
     pub element: u8,
@@ -318,6 +320,7 @@ impl GearPref {
             two_handed,
             base: [0; 5],
             element: 0,
+            archer: false,
             shield: match job {
                 4 => true,
                 1 => !two_handed && hash(seed, 2) % 100 < WARRIOR_SHIELD_PERCENT,
@@ -333,7 +336,11 @@ impl GearPref {
             "lightning" => 2,
             _ => 0,
         };
-        Self { element, ..self }
+        Self {
+            element,
+            archer: self.job == 2 && spec == "archer",
+            ..self
+        }
     }
 
     /// What a weapon is worth to the build: its attack, and for a mage also the
@@ -1333,6 +1340,156 @@ mod tests {
         assert!(nat.equip_better(&combat, &ch, 60, false));
         assert_eq!((nat.equip[6].id, nat.equip[8].id), (both, 0));
         assert!(nat.bag.iter().any(|i| i.id == shield) && nat.bag.iter().any(|i| i.id == one));
+    }
+
+    /// One-handed weapons that fit either hand and that `ch` may wield at
+    /// level 60, of one family with three different attacks, weakest first.
+    fn dual_weapons(combat: &crate::combat::Catalog, ch: &Character) -> Option<[u32; 3]> {
+        let mut by_family: std::collections::BTreeMap<i32, Vec<(i32, u32)>> = Default::default();
+        for id in combat.base_ids().filter(|id| id % 1000 == 0) {
+            let (row, ext) = combat.item(id).unwrap();
+            let attack = super::natural::power(combat, id).0;
+            if ext.is_none()
+                || integer(row, 12) != 0
+                || attack <= 0
+                || combat.two_handed(id)
+                || is_bow(combat, id)
+                || !combat.equip_slot(id, 6)
+                || !combat.equip_slot(id, 8)
+                || combat.eligible(id, ch, 60).is_err()
+            {
+                continue;
+            }
+            by_family
+                .entry(integer(row, 10) / 10)
+                .or_default()
+                .push((attack, id));
+        }
+        by_family.into_values().find_map(|mut list| {
+            list.sort();
+            list.dedup_by_key(|(attack, _)| *attack);
+            (list.len() >= 3).then(|| [list[0].1, list[1].1, list[2].1])
+        })
+    }
+
+    #[test]
+    fn rogues_and_one_handed_warriors_hold_a_second_weapon_in_the_off_hand() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        let rogue = character(1, 108, [255, 255, 255, 255, 255]);
+        let Some([a, b, c]) = dual_weapons(&combat, &rogue) else {
+            return;
+        };
+        // Two daggers: the better in the main hand, the other in the off hand.
+        let mut nat = NatData {
+            gear: GearPref::for_bot(2, 1).with_spec("dagger"),
+            ..NatData::default()
+        };
+        nat.bag[0] = item(a);
+        nat.bag[1] = item(b);
+        assert!(nat.equip_better(&combat, &rogue, 60, false));
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, a));
+        // A better one pushes the old main hand into the off hand.
+        nat.bag[2] = item(c);
+        assert!(nat.equip_better(&combat, &rogue, 60, false));
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (c, b));
+        assert!(
+            nat.bag.iter().any(|i| i.id == a),
+            "the weakest stays in the bag"
+        );
+        // Settled: nothing swaps any more.
+        assert!(!nat.equip_better(&combat, &rogue, 60, false));
+        // A stronger weapon that ended up in the off hand (another family
+        // than the main one) is moved to the main hand.
+        nat.equip.swap(6, 8);
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, c));
+        assert!(nat.equip_better(&combat, &rogue, 60, false));
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (c, b));
+        assert!(!nat.equip_better(&combat, &rogue, 60, false));
+        // A full bag loses nothing.
+        let mut full = NatData {
+            gear: GearPref::for_bot(2, 1).with_spec("dagger"),
+            ..NatData::default()
+        };
+        full.equip[6] = item(a);
+        full.bag.fill(item(0));
+        full.bag[0] = item(b);
+        full.equip_better(&combat, &rogue, 60, false);
+        let all = |nat: &NatData| {
+            let mut ids: Vec<u32> = nat.bag.iter().chain(&nat.equip).map(|i| i.id).collect();
+            ids.retain(|&id| id != 0);
+            ids.sort();
+            ids
+        };
+        assert_eq!(all(&full), {
+            let mut v = vec![a, b];
+            v.sort();
+            v
+        });
+        // An archer, a mage and a priest take no off-hand weapon.
+        for (job, spec, class) in [(2u8, "archer", 108u16), (3, "fire", 110), (4, "", 112)] {
+            let mut other = NatData {
+                gear: GearPref::for_bot(job, 1).with_spec(spec),
+                ..NatData::default()
+            };
+            other.equip[6] = item(b);
+            let ch = character(1, class, [255, 255, 255, 255, 255]);
+            assert_ne!(other.better_slot(&combat, a, &ch, 60), Some(8), "job {job}");
+        }
+        // A one-handed warrior without a shield build: a weapon in the off hand.
+        let warrior = character(1, 106, [255, 255, 255, 255, 255]);
+        let plain = pref_seed(1, |p| !p.two_handed && !p.shield);
+        let mut nat = NatData {
+            gear: GearPref::for_bot(1, plain),
+            ..NatData::default()
+        };
+        nat.equip[6] = item(b);
+        nat.bag[0] = item(a);
+        if combat.eligible(a, &warrior, 60).is_ok() {
+            assert_eq!(nat.better_slot(&combat, a, &warrior, 60), Some(8));
+            assert!(nat.equip_better(&combat, &warrior, 60, false));
+            assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, a));
+        }
+        // A two-handed warrior never does.
+        let two = pref_seed(1, |p| p.two_handed);
+        let mut nat = NatData {
+            gear: GearPref::for_bot(1, two),
+            ..NatData::default()
+        };
+        nat.equip[6] = item(b);
+        assert_ne!(nat.better_slot(&combat, a, &warrior, 60), Some(8));
+        // A shield build takes a weapon while it has no shield, and a shield replaces it.
+        let shield = combat.base_ids().filter(|id| id % 1000 == 0).find(|&id| {
+            let (row, ext) = combat.item(id).unwrap();
+            ext.is_some()
+                && integer(row, 12) == 2
+                && integer(row, 22) > 0
+                && integer(row, 15) == 0
+                && combat.eligible(id, &warrior, 60).is_ok()
+        });
+        let Some(shield) = shield else { return };
+        let shield_seed = pref_seed(1, |p| p.shield);
+        let mut nat = NatData {
+            gear: GearPref::for_bot(1, shield_seed),
+            ..NatData::default()
+        };
+        nat.equip[6] = item(b);
+        nat.bag[0] = item(a);
+        assert!(nat.equip_better(&combat, &warrior, 60, false));
+        assert_eq!(nat.equip[8].id, a);
+        nat.bag[1] = item(shield);
+        assert!(nat.equip_better(&combat, &warrior, 60, false));
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, shield));
+        assert!(nat.bag.iter().any(|i| i.id == a));
+        // The shield is never swapped back for a weapon.
+        assert!(!nat.equip_better(&combat, &warrior, 60, false));
     }
 
     /// Staffs a level-80 mage may wield: (id, attack, [fire, glacier, lightning]).

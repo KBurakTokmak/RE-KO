@@ -640,12 +640,30 @@ impl NatData {
                     }
                     // Left hand: only a shield (defence, no attack), and only
                     // for a build that carries one (never beside a two-hander).
-                    8 => {
-                        attack == 0
-                            && armour > 0
+                    8 if attack == 0 => {
+                        armour > 0
                             && (pref.job == 0 || pref.shield)
                             && !catalog.two_handed(self.equip[6].id)
-                            && (worn.id == 0 || armour > power(catalog, worn.id).1)
+                            && (worn.id == 0
+                                || power(catalog, worn.id).0 > 0
+                                || armour > power(catalog, worn.id).1)
+                    }
+                    // Left hand, a weapon: a rogue (not an archer) or a one-handed
+                    // warrior holds a second one-handed weapon beside the main one
+                    // (never a bow or two-hander), replaced by a better weapon and
+                    // by a shield (for a shield build), never by a worse weapon.
+                    8 => {
+                        let main = self.equip[6].id;
+                        !two && !is_bow(catalog, id)
+                            && ((pref.job == 1 && !pref.two_handed)
+                                || (pref.job == 2 && !pref.archer))
+                            && main != 0
+                            && !catalog.two_handed(main)
+                            && !is_bow(catalog, main)
+                            && (worn.id == 0
+                                || (power(catalog, worn.id).0 > 0
+                                    && !is_bow(catalog, worn.id)
+                                    && score > pref.weapon_score(catalog, worn.id)))
                     }
                     _ if pref.job == 0 => worn.id == 0 || armour > power(catalog, worn.id).1,
                     // An accessory: what the job values most.
@@ -714,6 +732,20 @@ impl NatData {
             } else {
                 Item { count: 1, ..worn }
             };
+            changed = true;
+        }
+        // The stronger of two one-handed weapons belongs in the main hand
+        // (the off hand counts half): a better weapon of another family
+        // could only take the off hand.
+        let (main, off) = (self.equip[6], self.equip[8]);
+        if main.id != 0
+            && off.id != 0
+            && power(catalog, off.id).0 > 0
+            && catalog.equip_slot(off.id, 6)
+            && catalog.equip_slot(main.id, 8)
+            && self.gear.weapon_score(catalog, off.id) > self.gear.weapon_score(catalog, main.id)
+        {
+            self.equip.swap(6, 8);
             changed = true;
         }
         self.items_dirty |= changed;
