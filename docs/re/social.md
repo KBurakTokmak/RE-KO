@@ -1154,7 +1154,7 @@ Phrases are exact, ignoring case, spacing and a trailing `?`, `!` or `.`.
 - All chat (range 50 m): `add`, `add pls`, `add plz`, `add please`, `add me`,
   `add party`, `add pt`, `pls add`, `plz add`, `pt`, `pt pls`, `pt plz`, `party`,
   `party pls`, `party plz`, `party please`. One answers: the nearest bot party
-  in the player's zone that has a living member within 50 m at a level the
+  in the player's zone that has a living member within 30 m at a level the
   party rule accepts (2/3 to 3/2 or within 8), and of the player's nation
   (either nation where the zone allows mixed parties, as for players: Moradon).
   With room (under 8 bots and players) its leader sends the native invite

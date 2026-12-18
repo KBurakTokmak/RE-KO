@@ -15,8 +15,9 @@ use std::collections::VecDeque;
 
 /// How long a bot party invitation can be answered.
 const INVITE_MS: u64 = 60_000;
-/// Range (metres) of all chat, and so of a bot hearing a request.
-const HEAR_M: u16 = 50;
+/// Range (metres) within which a bot answers a party request (all chat
+/// itself carries 50 m; owner choice: only bots close by invite).
+const HEAR_M: u16 = 30;
 /// The same player may ask for a party this often.
 const PLAYER_COOLDOWN: u64 = 5_000;
 /// How long the parties that invited a player are remembered for the round.
