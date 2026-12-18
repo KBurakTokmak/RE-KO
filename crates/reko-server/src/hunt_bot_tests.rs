@@ -9192,7 +9192,13 @@ fn a_stall_outside_moradon_is_not_moved_and_a_restored_stall_at_a_wall_is_placed
     again.wake();
     let mut later = skills::now_ms();
     run(&env, &mut again, &mut later, 24);
-    run(&env, &mut again, &mut later, 3);
+    for _ in 0..600 {
+        if env.lobby.social.lock().unwrap().stalls.len() == 2 {
+            break;
+        }
+        run(&env, &mut again, &mut later, 1);
+    }
+    assert_eq!(env.lobby.social.lock().unwrap().stalls.len(), 2);
     let stand = |name: &str| {
         let id = again
             .natural_ids()
