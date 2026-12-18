@@ -2010,6 +2010,12 @@ impl Squad {
         let position = b.pos();
         // `announce`: viewers that already see it get the record again at the new place.
         hub.place_hunter(id, position, true);
+        // A bot moved here while walking: the clients still run its last
+        // move packet (they kept walking it on, off the market's edge), so
+        // a stop at the new place ends that walk.
+        let stop = super::move_packet(id, b.x, b.z, b.y, 0, 0);
+        hub.broadcast_visual(id, None, None, &stop);
+        b.next_move_packet = 0;
     }
 
     /// Opens the stalls of bots that just began standing (the tick after
