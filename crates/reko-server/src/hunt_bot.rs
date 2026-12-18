@@ -58,6 +58,11 @@ mod builds;
 mod clanning;
 #[path = "hunt_economy.rs"]
 mod economy;
+/// Upgrade attempts of natural bots since the process started (simulations).
+#[cfg(test)]
+pub(crate) fn upgrade_attempts() -> u64 {
+    economy::UPGRADE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+}
 #[path = "hunt_humans.rs"]
 mod humans;
 #[path = "hunt_life.rs"]
@@ -107,6 +112,8 @@ impl Config {
         }
     }
 }
+#[cfg(test)]
+pub(crate) use economy::ANVIL_BACKOFF_CHECKS;
 pub(crate) use natural::NatData;
 #[cfg(test)]
 pub(crate) use quests::STATS as QUEST_STATS;
@@ -1458,6 +1465,13 @@ struct Brain {
     /// wear and can pay for (set when its gear is refitted), and when that
     /// was last looked at.
     gear_due: Option<u8>,
+    /// A town visit left the worn gear for the squad's anvil step.
+    anvil_due: bool,
+    /// Gear checks left in which an anvil trip is not taken (a trip or a
+    /// visit at an anvil found nothing to upgrade).
+    anvil_backoff: u8,
+    /// Walking to the anvil (the upgrade follows on arrival).
+    anvil_walk: bool,
     gear_check: u64,
     /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
     clan: u16,
@@ -1567,6 +1581,9 @@ impl Brain {
             huntable_at: 0,
             party_focus: Vec::new(),
             gear_due: None,
+            anvil_due: false,
+            anvil_backoff: 0,
+            anvil_walk: false,
             gear_check: 0,
             clan: 0,
             trade_at: 0,
@@ -2387,6 +2404,9 @@ fn realize(
         huntable_at: 0,
         party_focus: Vec::new(),
         gear_due: None,
+        anvil_due: false,
+        anvil_backoff: 0,
+        anvil_walk: false,
         gear_check: 0,
         clan: 0,
         trade_at: 0,
@@ -4327,6 +4347,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
             squad.next_trade = now + 5_000;
             squad.browse_stalls(config, lobby, now);
         }
+        squad.upgrade_at_anvils(config, lobby, now);
         // Natural bots' rows are written soon after a logout or level
         // and every 15 s otherwise (the stopper ends the process
         // without a chance to flush); the seeded rows are written on

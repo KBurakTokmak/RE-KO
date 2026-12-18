@@ -69,6 +69,85 @@ fn recipes(db: &rusqlite::Connection) -> anyhow::Result<Vec<Recipe>> {
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
+/// Recipes of the upgrade table, plus the owner's light variants of the
+/// reverse poison conversions (read by the anvil and by natural bots alike).
+fn all_recipes(db: &rusqlite::Connection) -> anyhow::Result<Vec<Recipe>> {
+    let mut candidates = recipes(db)?;
+    // The owner also permits unenchanted weapons to convert. Derive the matching
+    // light reverse variant from the source poison conversion, retaining its cost.
+    let light: Vec<_> = candidates
+        .iter()
+        .filter(|r| {
+            (100000..200000).contains(&r.index)
+                && (47..=50).contains(&(r.origin % 1000))
+                && r.required
+                    .iter()
+                    .filter(|&&id| id != 0)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    == [379256000]
+        })
+        .map(|r| {
+            let mut r = r.clone();
+            r.origin -= 40;
+            r.delta += 10;
+            r
+        })
+        .collect();
+    candidates.extend(light);
+    Ok(candidates)
+}
+
+/// Accessories upgrade only with one Accessory Enchant Scroll (known 1453
+/// server behavior: class 0 rows in the normal upgrade table).
+fn is_accessory(origin: u32, weapon_kind: i32) -> bool {
+    origin / 100_000_000 == 3 || matches!(weapon_kind, 91..=94)
+}
+
+/// Whether the item's class admits this upgrade at all, for the anvil of
+/// players and bots: class 0 items stay excluded except accessories with an
+/// enchant scroll, rebirth items (ext 11|12) and the +10 unique conversions.
+fn class_allows(
+    class: u8,
+    ext_kind: i32,
+    accessory: bool,
+    enchant: bool,
+    has_bonus: bool,
+    reverse_window: bool,
+    ingredients: &[u32],
+) -> bool {
+    if accessory {
+        enchant && !has_bonus && !reverse_window && class == 0
+    } else {
+        class != 8
+            && (matches!(class, 1..=4)
+                || (class == 0
+                    && (matches!(ext_kind, 11 | 12)
+                        || (ingredients == [379256000] && ext_kind == 4))))
+    }
+}
+
+/// The reverse conversion (poison scroll) must end on a rebirth variant.
+fn reverse_result_allows(
+    ingredients: &[u32],
+    has_bonus: bool,
+    result_class: Option<u8>,
+    result_ext: &[reko_assets::CellValue],
+) -> bool {
+    ingredients != [379256000]
+        || (!has_bonus
+            && matches!(result_class, Some(4) | Some(0))
+            && matches!(combat::integer(result_ext, 7), 11 | 12))
+}
+
+/// Durability of a freshly upgraded item.
+pub(crate) fn upgraded_durability(
+    base: &[reko_assets::CellValue],
+    ext: &[reko_assets::CellValue],
+) -> u16 {
+    (combat::integer(base, 19) + combat::integer(ext, 12)).clamp(0, 65535) as u16
+}
+
 fn kind_matches(kind: i32, weapon: i32, id: u32) -> bool {
     match kind {
         -1 => true,
@@ -106,6 +185,13 @@ fn select_recipe<'a>(
     object: Option<u16>,
 ) -> Option<&'a Recipe> {
     candidates.iter().find(|r| {
+        // The origin first: it rejects almost every row before anything is built.
+        if r.origin != origin % 100000
+            || !(r.index >= 300000 || r.index / 100000 == origin / 100000000)
+            || !object.is_none_or(|o| r.npc == 0 || r.npc == o)
+        {
+            return false;
+        }
         let mut required: Vec<_> = r.required.iter().copied().filter(|i| *i != 0).collect();
         required.sort_unstable();
         let class_ok = match r.tier {
@@ -116,10 +202,7 @@ fn select_recipe<'a>(
             0 => accessory && enchant && class == 0,
             _ => false,
         };
-        r.origin == origin % 100000
-            && (r.index >= 300000 || r.index / 100000 == origin / 100000000)
-            && object.is_none_or(|o| r.npc == 0 || r.npc == o)
-            && required == ingredients
+        required == ingredients
             && class_ok
             && (r.index >= 200000 || kind_matches(r.kind, weapon_kind, origin))
             && bonus.is_none_or(|id| {
@@ -161,7 +244,7 @@ impl Book {
             }
         }
         Ok(Self {
-            recipes: recipes(db)?,
+            recipes: all_recipes(db)?,
             classes,
         })
     }
@@ -173,8 +256,15 @@ impl Book {
             .copied()
     }
 
-    /// Every ordinary one-scroll upgrade of an item, whatever the scroll.
-    pub(crate) fn options(&self, catalog: &combat::Catalog, origin: u32) -> Vec<Plan> {
+    /// Every upgrade of an item with exactly one scroll (no bonus item) that
+    /// an anvil of `anvils` (object ids) offers, whatever the scroll: the
+    /// player's rules, so bots can do nothing a player could not.
+    pub(crate) fn options(
+        &self,
+        catalog: &combat::Catalog,
+        origin: u32,
+        anvils: &[u16],
+    ) -> Vec<Plan> {
         let mut scrolls: Vec<u32> = self
             .recipes
             .iter()
@@ -189,40 +279,57 @@ impl Book {
         scrolls.dedup();
         scrolls
             .into_iter()
-            .filter_map(|s| self.plan(catalog, origin, s))
+            .filter_map(|s| self.plan(catalog, origin, s, anvils))
             .collect()
     }
 
-    /// The ordinary one-scroll upgrade of a non-accessory item with this
-    /// scroll (any anvil), by the same recipe rules as a player's anvil.
-    pub(crate) fn plan(&self, catalog: &combat::Catalog, origin: u32, scroll: u32) -> Option<Plan> {
+    /// The upgrade of an item with this one scroll, by the rules of the
+    /// player's anvil request (class, recipe, reverse and rebirth checks).
+    pub(crate) fn plan(
+        &self,
+        catalog: &combat::Catalog,
+        origin: u32,
+        scroll: u32,
+        anvils: &[u16],
+    ) -> Option<Plan> {
         let (base, ext) = catalog.item(origin)?;
         let ext = ext?;
         let (class, _) = self.class_of(origin)?;
         let weapon = combat::integer(base, 10);
-        // Accessories, rebirth and reverse conversions are not for bots.
-        if origin / 100_000_000 == 3
-            || matches!(weapon, 91..=94)
-            || !matches!(class, 1..=4)
-            || matches!(combat::integer(ext, 7), 11 | 12)
-            || matches!(scroll, 379256000 | 379257000 | 379258000 | 700002000)
+        let ext_kind = combat::integer(ext, 7);
+        let accessory = is_accessory(origin, weapon);
+        let enchant = ENCHANT_SCROLLS.contains(&scroll);
+        let ingredients = [scroll];
+        if !class_allows(
+            class,
+            ext_kind,
+            accessory,
+            enchant,
+            false,
+            false,
+            &ingredients,
+        ) || (scroll == 379257000 && !matches!(ext_kind, 11 | 12))
         {
             return None;
         }
-        let r = select_recipe(
-            &self.recipes,
-            origin,
-            weapon,
-            class,
-            false,
-            false,
-            &[scroll],
-            None,
-            None,
-        )?;
+        let r = anvils.iter().find_map(|&anvil| {
+            select_recipe(
+                &self.recipes,
+                origin,
+                weapon,
+                class,
+                accessory,
+                enchant,
+                &ingredients,
+                None,
+                Some(anvil),
+            )
+        })?;
         let upgraded = origin.checked_add_signed(r.delta)?;
-        catalog.item(upgraded)?.1?;
-        Some(Plan {
+        let (_, new_ext) = catalog.item(upgraded)?;
+        let new_ext = new_ext?;
+        let result_class = self.class_of(upgraded).map(|(class, _)| class);
+        reverse_result_allows(&ingredients, false, result_class, new_ext).then_some(Plan {
             scroll,
             coins: r.coins,
             upgraded,
@@ -267,6 +374,17 @@ const ENCHANT_SCROLLS: [u32; 5] = [
 ];
 type Outcome = ([starter::Item; 28], u32, Vec<u8>, u8);
 fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Result<Outcome> {
+    attempt_seeded(lobby, account, s, p, crate::skills::now_ms())
+}
+/// The anvil request with the success roll's seed given (tests compare a
+/// player's anvil with a bot's on the same roll).
+pub(crate) fn attempt_seeded(
+    lobby: &Lobby,
+    account: &str,
+    s: &Session,
+    p: &[u8],
+    mut rng: u64,
+) -> anyhow::Result<Outcome> {
     anyhow::ensure!(
         s.entered && s.skills.hp > 0 && matches!(p.get(1), Some(2 | 7)),
         "upgrade unavailable"
@@ -345,18 +463,18 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
     // Accessories upgrade only with one Accessory Enchant Scroll (known 1453 server
     // behavior: class 0 rows in the normal upgrade table). Other class 0 items stay
     // excluded; rebirth items (ext 11|12) and +10 unique conversions keep class 0 support.
-    let accessory = origin / 100_000_000 == 3 || matches!(weapon_kind, 91..=94);
+    let accessory = is_accessory(origin, weapon_kind);
     let enchant = ingredients.len() == 1 && ENCHANT_SCROLLS.contains(&ingredients[0]);
     anyhow::ensure!(
-        if accessory {
-            enchant && bonus.is_none() && p[1] != 7 && class == 0
-        } else {
-            class != 8
-                && (matches!(class, 1..=4)
-                    || (class == 0
-                        && (matches!(ext_kind, 11 | 12)
-                            || (ingredients == [379256000] && ext_kind == 4))))
-        },
+        class_allows(
+            class,
+            ext_kind,
+            accessory,
+            enchant,
+            bonus.is_some(),
+            p[1] == 7,
+            &ingredients
+        ),
         "unsupported upgrade class"
     );
     anyhow::ensure!(
@@ -367,29 +485,7 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
         p[1] != 7 || ingredients == [379256000] || ingredients == [379257000],
         "invalid reverse materials"
     );
-    let mut candidates = recipes(&tx)?;
-    // The owner also permits unenchanted weapons to convert. Derive the matching
-    // light reverse variant from the source poison conversion, retaining its cost.
-    let light: Vec<_> = candidates
-        .iter()
-        .filter(|r| {
-            (100000..200000).contains(&r.index)
-                && (47..=50).contains(&(r.origin % 1000))
-                && r.required
-                    .iter()
-                    .filter(|&&id| id != 0)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    == [379256000]
-        })
-        .map(|r| {
-            let mut r = r.clone();
-            r.origin -= 40;
-            r.delta += 10;
-            r
-        })
-        .collect();
-    candidates.extend(light);
+    let candidates = all_recipes(&tx)?;
     let recipe = select_recipe(
         &candidates,
         origin,
@@ -412,16 +508,11 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
         .item(upgraded)
         .ok_or_else(|| anyhow::anyhow!("result absent from client"))?;
     let newext = newext.ok_or_else(|| anyhow::anyhow!("result extension absent from client"))?;
-    if ingredients == [379256000] {
-        let result_class = upgrade_item_type(&tx, upgraded)?.map(|(class, _)| class);
-        anyhow::ensure!(
-            bonus.is_none()
-                && matches!(result_class, Some(4) | Some(0))
-                && matches!(combat::integer(newext, 7), 11 | 12),
-            "item has no compatible reverse variant"
-        );
-    }
-    let mut rng = crate::skills::now_ms();
+    let result_class = upgrade_item_type(&tx, upgraded)?.map(|(class, _)| class);
+    anyhow::ensure!(
+        reverse_result_allows(&ingredients, bonus.is_some(), result_class, newext),
+        "item has no compatible reverse variant"
+    );
     let success = mode == 2 || succeeds(recipe.rate, bonus.is_some(), &mut rng);
     let mut response = vec![0x5b, p[1], mode, u8::from(success)];
     if success {
@@ -440,8 +531,7 @@ fn attempt(lobby: &Lobby, account: &str, s: &Session, p: &[u8]) -> anyhow::Resul
             flag: 0,
             id: upgraded,
             count: 1,
-            durability: (combat::integer(newbase, 19) + combat::integer(newext, 12)).clamp(0, 65535)
-                as u16,
+            durability: upgraded_durability(newbase, newext),
         }
     } else {
         starter::Item::default()

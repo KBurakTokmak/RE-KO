@@ -605,8 +605,9 @@ pub(crate) fn bot_buy(
         hub.stalls[&seller].published && buyer_id != seller,
         "Cannot trade here."
     );
-    let stack = trade::tradable(catalog, listing.original.id)?;
-    anyhow::ensure!(!stack && count == 1, "Bots buy single items only.");
+    // One unit at a time (a single item, or one scroll of a stack).
+    trade::tradable(catalog, listing.original.id)?;
+    anyhow::ensure!(count == 1, "Bots buy one unit at a time.");
     let cost = listing
         .price
         .checked_mul(u32::from(count))

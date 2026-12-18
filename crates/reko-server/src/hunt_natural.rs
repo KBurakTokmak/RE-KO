@@ -1103,6 +1103,7 @@ pub(super) fn fit(
     if std::mem::take(&mut brain.sell_requested) {
         economy::town_visit(config, catalog, brain, &session.character, now);
     }
+    let pool = economy::Pool::of(brain);
     let Some(nat) = brain.nat.as_mut() else {
         return Ok(false);
     };
@@ -1132,15 +1133,37 @@ pub(super) fn fit(
         } else {
             brain.zone
         };
+        let allowed = Squad::natural_zones(brain.nation, brain.level);
         let mut towns = vec![here];
         towns.extend(
-            Squad::natural_zones(brain.nation, brain.level)
-                .into_iter()
+            allowed
+                .iter()
+                .copied()
                 .filter(|z| matches!(z, 1 | 2 | 21) && *z != here),
         );
+        // After an anvil trip that tried nothing, a few checks pass without one.
+        let backing_off = economy::take_anvil_backoff(&mut brain.anvil_backoff);
         brain.gear_due = towns
             .into_iter()
-            .find(|&town| nat.gear_wanted(econ, catalog, &session.character, brain.level, town));
+            .find(|&town| nat.gear_wanted(econ, catalog, &session.character, brain.level, town))
+            // Gear it wears that it can upgrade and pay: to the town of an
+            // anvil a player could use, if it may be there. The check is the
+            // arrival's: what the town's shops take of its Noah first (the
+            // potions and arrows it lacks), then the cap and the reserve.
+            .or_else(|| {
+                let mut anvils = econ.anvil_zones();
+                anvils.retain(|z| *z == here || allowed.contains(z));
+                anvils.sort_by_key(|&z| z != here);
+                nat.anvil_trip(
+                    econ,
+                    catalog,
+                    &config.support,
+                    &pool,
+                    brain.level,
+                    &anvils,
+                    backing_off,
+                )
+            });
     }
     session.equipment = nat.equip;
     session.inventory = nat.bag;
@@ -1297,7 +1320,7 @@ struct Group {
 
 /// How far from its zone's town start a natural bot still counts as in town
 /// (Moradon's market lies about 55 m from it) and may shop where it stands.
-const TOWN_SHOP_RADIUS_M: f32 = 80.0;
+pub(super) const TOWN_SHOP_RADIUS_M: f32 = 80.0;
 
 impl Squad {
     /// Turns the damage shares of dead monsters into experience with the
@@ -1966,6 +1989,7 @@ impl Squad {
         self.brains[slot].retire = false;
         self.brains[slot].parked = false;
         self.brains[slot].nat = None;
+        self.brains[slot].anvil_due = false;
         self.brains[slot].stall_trip = false;
         self.brains[slot].sold_at_exit = false;
         self.counters.logouts += 1;

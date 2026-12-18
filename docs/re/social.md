@@ -594,7 +594,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   town visit (arrival, or the walk to log out), in this order: wearable inn items
   come out, an NPC buys what it does not need (or the item is kept, see net
   worth), potions and arrows are bought, a better wearable piece the shops sell
-  is bought and worn, and in Moradon upgrade scrolls are bought and used.
+  is bought and worn, and at a town anvil the worn gear is upgraded.
   Prices are the real NPC unit prices (item price times the extension factor;
   the sell-back value of `shops::sell_value`). What a town sells is built from
   the selling groups of that zone's loaded merchant NPCs (as `shops::trade`
@@ -628,14 +628,48 @@ It shares the movement, combat, party and support code of the seeded hunters
     stalls; the check also runs every 15 minutes, not only at a refit). A piece an upgrade replaced is
     stored in the inn when worth 5,000 or more (16 slots stay free) instead of
     being sold.
-    Upgrades use the anvil's recipes and rate roll (`upgrading::Book`,
-    `upgrading::succeeds`): only worn items it will keep using (not outgrown
-    within five levels), only recipes with one scroll sold by a shop, a success
-    rate of 40 % or more, up to +7, an attempt chain that spends scroll and
-    recipe Noah up to 45 % of the Noah it had when the visit began (one budget
-    for all slots); a failure destroys
-    the item as for a player. Upgrading an item only to sell it dearer is not
-    done.
+    Upgrades follow the player's anvil rules and have no bot-only limit on
+    rate or plus level: the shared rule functions of `upgrading` (class and
+    accessory/rebirth/reverse checks, recipe selection by the anvil object, the
+    `succeeds` roll, the recipe's Noah, the new item's durability, one item and
+    no flag) serve both the anvil request and `Book::plan`, and a test compares
+    a player's result and Noah with a bot's on the same roll. A bot upgrades
+    only where a player could: a town with a type 8 anvil object and an anvil
+    NPC (`Economy::anvils`; in the supplied data that is Moradon only), and it
+    must stand within the player's range of the object (`upgrading::anvil_in_range`):
+    one that does not walks there with its normal pathing to a walkable,
+    connected point beside the anvil (`Squad::reach_anvil`, never a jump) and
+    upgrades on arrival (`Brain::anvil_walk`); with no path it upgrades only if
+    already in range. A bot already in town between hunts (within the town
+    shop radius of the route start) is accepted as due too. A flag dropped
+    because the bot is ineligible, or a walk cut short, sets the back-off. A bot of the
+    homelands makes a town trip to Moradon (as for gear, only into a zone it
+    may enter) when `NatData::anvil_trip` finds an upgrade it can pay *after*
+    the arrival's restock (the potions and arrows it lacks, within their share
+    of its Noah); a visit or trip that upgraded nothing backs the bot off
+    `ANVIL_BACKOFF_CHECKS` gear checks, so near the cap it cannot travel in a
+    loop. The visit only marks the bot (`Brain::anvil_due`, set when
+    `upgrade_wanted` holds); `Squad::upgrade_at_anvils` (every tick) runs
+    `NatData::upgrade_gear` with no lock held (the stall snapshot takes the hub
+    lock briefly; only a purchase takes the database lock and then the hub
+    lock): for each worn item it keeps using (not outgrown within five levels)
+    it takes the likeliest single-scroll recipe that gives a stronger item,
+    pays the anvil's Noah, rolls, and on a failure the item is destroyed as for
+    a player; after a success it goes on up the plus levels. All attempts of one
+    visit (scrolls and anvil Noah together) stay within 45 % of the Noah it had
+    when the upgrading began or what is above the reserve, whichever is less
+    (`upgrade_budget`; the reserve, `NatData::upgrade_reserve`, is the price
+    of a full kit of potions, and arrows for an archer, at the town's shop).
+    The scroll is one it carries (not sealed), else the cheaper of the
+    cheapest stall of its zone that lists it (bought as in `browse_stalls`,
+    one unit, `merchant::bot_buy`, which now also buys one unit of a stack) and
+    the NPC shop of the town (price with the tariff; it needs a free bag slot,
+    as a player's purchase does). Bot-only rules left are policy: the 45 % cap
+    per visit, the reserve, keeping to worn items it keeps using, a stronger
+    result, one scroll without the bonus item, and the back-off. Every attempt
+    logs an INFO line (target `reko_server::hunt_bot`, "natural bot upgrade
+    attempt": bot, before, after or `burned`, scroll, cost, source `carried`,
+    `shop` or `stall:<seller>`, zone).
   - Net worth: Noah plus the market value (the price a merchant bot would ask,
     `Market::price_item`, else the NPC price) of the bag, worn items and inn. A
     spare tradable item is worth trading when its market value is at least 20,000
@@ -670,7 +704,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     bot per 60 to 180 s while it stands in town): a natural bot looks at every
     published stall in its zone (players' and natural bots'; the seeded merchants'
     only for upgrades, because their prices follow the same rules so nothing there
-    is under market) and buys single items that are a wearable upgrade for at
+    is under market) and buys single items (and the upgrade scrolls of `upgrade_gear`) that are a wearable upgrade for at
     most 50 % of its Noah, or underpriced resale goods (market value at least
     150 % of the price, price at most 20 % of its Noah, worth trading) it
     will list later. Candidates are chosen from a snapshot with no lock held;

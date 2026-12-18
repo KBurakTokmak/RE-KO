@@ -4956,6 +4956,351 @@ fn squad_reset(
     crate::merchant::open_natural(&mut hub, seller, &lines, b"");
 }
 
+/// Adds a one-scroll upgrade of the test sword (+1 to +2, certain, 100 Noah).
+fn with_sword_recipe(env: &Env, chain: bool) {
+    with_piece_recipe(env, 110110001, chain);
+}
+
+/// Adds a certain one-scroll upgrade (100 Noah) of `id` to the next plus, and
+/// with `chain` one of that to the next as well.
+fn with_piece_recipe(env: &Env, id: u32, chain: bool) {
+    let db = env.lobby.db.lock().unwrap();
+    db.execute(
+        "INSERT OR IGNORE INTO world_upgrade_item_types VALUES(?1,1,0)",
+        [id / 1000 * 1000],
+    )
+    .unwrap();
+    for (n, origin) in [id % 100000, (id + 1) % 100000]
+        .into_iter()
+        .take(if chain { 2 } else { 1 })
+        .enumerate()
+    {
+        let mut row = serde_json::json!({
+            "nIndex": 100000 + n, "nNPCNum": 5001, "nOriginType": -1, "nOriginItem": origin,
+            "nReqItem1": SCROLL, "nReqNoah": 100, "bRateType": 3, "nGenRate": 10000,
+            "nGiveItem": 1
+        });
+        for i in 2..=8 {
+            row[format!("nReqItem{i}")] = 0.into();
+        }
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES('ITEM_UPGRADE',?1,?2)",
+            rusqlite::params![100000 + n, row.to_string()],
+        )
+        .unwrap();
+    }
+}
+
+/// The worn item of a slot in the bot's saved rows.
+fn equip_row(env: &Env, name: &str, slot: usize) -> Option<u32> {
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT item_id FROM natural_bot_items WHERE name=?1 AND place='equip' AND slot=?2",
+            rusqlite::params![name, slot],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+#[test]
+fn a_bot_buys_the_upgrade_scroll_from_a_cheaper_stall_else_from_the_npc_shop() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_sword_recipe(&env, false);
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let (seller, buyer) = (ids[0], ids[1]);
+    let names = squad.natural_names();
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    // (No tariff is set, so the shop asks the unit price.)
+    let shop = crate::merchant_bot::npc_unit_price(catalog, SCROLL).expect("a priced scroll");
+    let start = 50_000_000u32;
+    let scrolls = crate::starter::Item {
+        count: 3,
+        durability: 1,
+        ..item_of(SCROLL, 3)
+    };
+    for (stall_price, from_stall) in [(shop - 1, true), (shop + 1, false), (shop, false)] {
+        squad_reset(
+            &mut squad,
+            seller,
+            buyer,
+            scrolls,
+            stall_price as u32,
+            0,
+            &env,
+            now,
+        );
+        let (seller_before, _) = bot_rows(&env, &names[0]);
+        {
+            let nat = squad.nat_mut(buyer);
+            nat.coins = start;
+            nat.equip = Default::default();
+            nat.equip[6] = item_of(110110001, 1);
+        }
+        squad.save_now(&env.config, &env.lobby);
+        let buyer_before = bot_rows(&env, &names[1]).0;
+        squad.upgrade_for_test(&env.config, &env.lobby, now);
+        // The upgrade is saved with the bot (shop path too), not only held in memory
+        // (the tick applies the sale to the seller's memory before it saves).
+        squad.apply_sales_for_test(&env.lobby);
+        squad.save_now(&env.config, &env.lobby);
+        assert_eq!(
+            equip_row(&env, &names[1], 6),
+            Some(110110002),
+            "saved, price {stall_price}"
+        );
+        let nat = squad.nat_mut(buyer);
+        assert_eq!(nat.equip[6].id, 110110002, "price {stall_price}");
+        assert!(
+            nat.bag.iter().all(|i| i.id != SCROLL),
+            "the scroll is used, not kept"
+        );
+        let paid = u64::from(start - nat.coins);
+        let (seller_after, seller_items) = bot_rows(&env, &names[0]);
+        let listed = seller_items
+            .iter()
+            .find(|(id, _)| *id == SCROLL)
+            .map_or(0, |(_, n)| *n);
+        if from_stall {
+            assert_eq!(paid, stall_price + 100);
+            assert_eq!(u64::from(seller_after - seller_before), stall_price);
+            assert_eq!(listed, 2, "the listing lost exactly one scroll");
+            // Noah of both bots is conserved but for the anvil's 100.
+            assert_eq!(
+                u64::from(seller_after) + u64::from(buyer_before) - paid,
+                u64::from(seller_before) + u64::from(buyer_before) - 100
+            );
+            let hub = env.lobby.social.lock().unwrap();
+            assert_eq!(crate::merchant::offers(&hub, 21)[0].count, 2);
+        } else {
+            assert_eq!(paid, shop + 100, "price {stall_price}");
+            assert_eq!(seller_after, seller_before, "the stall is untouched");
+            assert_eq!(listed, 3);
+        }
+    }
+}
+
+#[test]
+fn a_bot_buys_two_scrolls_from_one_stack_in_one_visit() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_sword_recipe(&env, true);
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let (seller, buyer) = (ids[0], ids[1]);
+    let names = squad.natural_names();
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let shop = crate::merchant_bot::npc_unit_price(catalog, SCROLL).expect("a priced scroll");
+    let price = shop - 10;
+    let scrolls = crate::starter::Item {
+        durability: 1,
+        ..item_of(SCROLL, 3)
+    };
+    squad_reset(
+        &mut squad,
+        seller,
+        buyer,
+        scrolls,
+        price as u32,
+        0,
+        &env,
+        now,
+    );
+    let seller_before = bot_rows(&env, &names[0]).0;
+    {
+        let nat = squad.nat_mut(buyer);
+        nat.coins = 100_000_000;
+        nat.equip = Default::default();
+        nat.equip[6] = item_of(110110001, 1);
+    }
+    squad.upgrade_for_test(&env.config, &env.lobby, now);
+    let nat = squad.nat_mut(buyer);
+    assert_eq!(nat.equip[6].id, 110110003, "two upgrades in one visit");
+    let (seller_after, items) = bot_rows(&env, &names[0]);
+    assert_eq!(u64::from(seller_after - seller_before), 2 * price);
+    assert_eq!(
+        items.iter().find(|(id, _)| *id == SCROLL).map(|i| i.1),
+        Some(1)
+    );
+    let hub = env.lobby.social.lock().unwrap();
+    assert_eq!(crate::merchant::offers(&hub, 21)[0].count, 1);
+}
+
+/// A kind 24 NPC at Moradon, and a type 8 object row under it, so that the
+/// economy has a real anvil standing at (x, z) metres.
+fn with_anvil_object(env: &mut Env, x: f64, z: f64) {
+    let merchant = crate::shops::merchant(crate::population::Spawn {
+        id: 300,
+        monster: false,
+        position: Position {
+            zone: 21,
+            x: 0,
+            z: 0,
+            y: 0,
+        },
+        prototype: 5001,
+        appearance: 0,
+        name: "Anvil".into(),
+        kind: 24,
+        group: 0,
+        nation: 0,
+        level: 1,
+        size: 100,
+        weapons: [0, 0],
+        direction: 0,
+        bounds: [0; 4],
+        hp: 1,
+        armor: 0,
+        resistance: [0; 6],
+        respawn_ms: 0,
+        regen_type: 0,
+        move_type: 0,
+        route: None,
+    });
+    let db = env.lobby.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO world_reference_rules VALUES('K_OBJECTPOS',2105001,?1)",
+        [
+            serde_json::json!({"Type": "8", "PosX": x.to_string(), "PosZ": z.to_string()})
+                .to_string(),
+        ],
+    )
+    .unwrap();
+    env.config
+        .load_economy(&db, env.lobby.combat.as_ref().unwrap(), Some(&[merchant]));
+}
+
+#[test]
+fn a_bot_far_from_the_anvil_walks_there_and_upgrades_on_arrival() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_sword_recipe(&env, false);
+    // The Moradon anvil of the supplied data.
+    with_anvil_object(&mut env, 337.9, 389.9);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item_of(SCROLL, 1);
+        nat.equip = Default::default();
+        nat.equip[6] = item_of(110110001, 1);
+        nat.coins = 3_000_000;
+    });
+    squad.set_anvil_for_test(id, 0, "visit", (330.0, 405.0));
+    squad.arm_anvil_for_test(id);
+    let mut last = squad.dm_for_test(id);
+    let (mut longest, mut walked) = (0.0f32, 0.0f32);
+    let mut upgraded_at = None;
+    for tick in 0..200 {
+        squad.anvil_step_for_test(&env.config, &env.lobby, now);
+        // (Checked before the next tick: a sword may not suit the bot's class.)
+        if squad.natural_data(id).equip[6].id == 110110002 {
+            upgraded_at = Some(tick);
+            break;
+        }
+        run(&env, &mut squad, &mut now, 1);
+        let here = squad.dm_for_test(id);
+        let step = (here.0 - last.0).hypot(here.1 - last.1);
+        longest = longest.max(step);
+        walked += step;
+        last = here;
+    }
+    assert!(upgraded_at.is_some(), "the upgrade follows the walk");
+    // It walked (many small steps, never a jump of more than a few metres)
+    // and stands within the player's range of the anvil when it upgrades.
+    assert!(walked > 50.0, "walked {walked} dm");
+    assert!(longest <= 80.0, "longest step {longest} dm");
+    let here = squad.dm_for_test(id);
+    let anvil = Position {
+        zone: 21,
+        x: 3379,
+        z: 3899,
+        y: 0,
+    };
+    let at = Position {
+        zone: 21,
+        x: here.0 as u16,
+        z: here.1 as u16,
+        y: 0,
+    };
+    assert!(crate::upgrading::anvil_in_range(at, anvil), "{here:?}");
+}
+
+#[test]
+fn a_bot_in_town_between_hunts_upgrades_and_a_dropped_flag_backs_off() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_sword_recipe(&env, false);
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 10, 0);
+    squad.set_place_for_test(id, 21, 10);
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item_of(SCROLL, 1);
+        nat.equip[6] = item_of(110110001, 1);
+        nat.coins = 3_000_000;
+    });
+    // In the market (the town start), hunting: the in-place visit upgrades.
+    let market = squad
+        .town_start_for_test(&env.config, id)
+        .unwrap_or((330.0, 405.0));
+    squad.set_anvil_for_test(id, 0, "hunt", market);
+    squad.arm_anvil_for_test(id);
+    squad.anvil_step_for_test(&env.config, &env.lobby, now);
+    assert_eq!(squad.anvil_state_for_test(id).0, 0, "no back-off");
+    assert_eq!(squad.natural_data(id).equip[6].id, 110110002);
+    // A flag of a bot far out in the fields is dropped, with a back-off.
+    squad.set_anvil_for_test(id, 0, "hunt", (3000.0, 3000.0));
+    squad.arm_anvil_for_test(id);
+    squad.anvil_step_for_test(&env.config, &env.lobby, now);
+    assert_eq!(
+        squad.anvil_state_for_test(id).0,
+        hunt_bot::ANVIL_BACKOFF_CHECKS
+    );
+}
+
+#[test]
+fn the_anvil_back_off_skips_exactly_its_checks_and_then_a_trip_is_allowed() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    // A visit that upgraded nothing sets the back-off; the gear checks that
+    // follow take it down one by one, and the one after them is free.
+    squad.set_anvil_for_test(id, hunt_bot::ANVIL_BACKOFF_CHECKS, "hunt", (3000.0, 3000.0));
+    let checks: Vec<bool> = (0..5).map(|_| squad.take_backoff_for_test(id)).collect();
+    assert_eq!(checks, [true, true, true, false, false]);
+    assert_eq!(hunt_bot::ANVIL_BACKOFF_CHECKS, 3);
+}
+
 #[test]
 fn a_bot_out_of_potions_walks_to_a_shop_and_restocks_with_its_own_noah() {
     for shops in [false, true] {
@@ -10196,6 +10541,7 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
         }
     }
     report(&squad, &format!("after {hours} h"));
+    println!("UPGRADE attempts: {}", hunt_bot::upgrade_attempts());
     println!("stuck plans (most at one sample): {stuck_max}");
     assert_eq!(stuck_max, 0, "bots stuck in a visit or transfer");
     if std::env::var("SIM_GEAR").is_ok() {

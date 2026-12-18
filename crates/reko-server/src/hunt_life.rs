@@ -877,6 +877,15 @@ impl Brain {
 
     /// A walk planned by a plan ended.
     pub(super) fn arrive(&mut self, config: &Config, now: u64) {
+        // The walk to an anvil ends: the upgrade is due (`Squad::upgrade_at_anvils`).
+        // A walk another plan put in its place (party follow, rescue) keeps
+        // the flag: only a walk that ended beside an anvil makes it due.
+        if std::mem::take(&mut self.anvil_walk) {
+            match config.economy().and_then(|e| e.at_anvil(self.pos())) {
+                Some(false) => self.anvil_backoff = economy::ANVIL_BACKOFF_CHECKS,
+                _ => self.anvil_due = true,
+            }
+        }
         match self.plan {
             Plan::Hunt => {}
             Plan::Visit(None) => {
