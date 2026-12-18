@@ -18,7 +18,9 @@ const INVITE_MS: u64 = 60_000;
 /// Range (metres) of all chat, and so of a bot hearing a request.
 const HEAR_M: u16 = 50;
 /// The same player may ask for a party this often.
-const PLAYER_COOLDOWN: u64 = 15_000;
+const PLAYER_COOLDOWN: u64 = 5_000;
+/// How long the parties that invited a player are remembered for the round.
+const TRIED_MS: u64 = 600_000;
 /// A party answers a request this often, and a player's favour this often.
 const PARTY_COOLDOWN: u64 = 6_000;
 const COMMAND_COOLDOWN: u64 = 4_000;
@@ -241,6 +243,9 @@ pub(super) struct Favours {
     /// Favours have their own limit, so a favour never blocks an invitation.
     favour_cd: HashMap<u16, u64>,
     party_cd: HashMap<u32, u64>,
+    /// Parties (and solo bots, `SOLO_KEY | id`) that already invited each
+    /// player, with when the list is forgotten: repeated asks go round them.
+    tried: HashMap<u16, (Vec<u32>, u64)>,
     next_health: u64,
     next_topup: u64,
     /// Players in each held party, refreshed every tick.
@@ -388,6 +393,7 @@ impl Squad {
             self.humans_health(hub);
         }
         self.humans.player_cd.retain(|_, until| *until > now);
+        self.humans.tried.retain(|_, (_, until)| *until > now);
         self.humans.favour_cd.retain(|_, until| *until > now);
         self.humans.party_cd.retain(|_, until| *until > now);
     }
@@ -436,6 +442,10 @@ impl Squad {
                 self.make_party(config, &[slot], now);
                 pid = self.next_party - 1;
                 created = true;
+            } else if let Some(joined) = b.party {
+                // It was seated in a bot party since the invitation (Moradon
+                // forms them every few seconds): the player joins that one.
+                pid = joined;
             }
         }
         let joined = (now < until && pid != SOLO)
@@ -464,6 +474,11 @@ impl Squad {
             })
             .flatten();
         let Some(pid) = joined else {
+            tracing::info!(
+                player,
+                inviter,
+                "bot party invitation accepted too late or refused"
+            );
             // A party formed for this player that cannot take it ends at once.
             if created
                 && hub.bot_link.humans_of(pid).is_empty()
@@ -901,8 +916,9 @@ impl Squad {
         let (zone, nation, level) = (s.position.zone, s.character.nation(), s.progress.level);
         let at = (f32::from(s.position.x), f32::from(s.position.z));
         let range = f32::from(HEAR_M) * 10.0;
-        // (distance, party, the near bot): one with room, one full.
-        let mut open: Option<(f32, u32, u16)> = None;
+        // (distance, party, the near bot) of every party with room, and the
+        // nearest full one.
+        let mut open: Vec<(f32, u32, u16)> = Vec::new();
         let mut full: Option<(f32, u32, u16)> = None;
         for (&pid, party) in &self.parties {
             if self.humans.party_cd.get(&pid).is_some_and(|&t| t > now) {
@@ -924,40 +940,85 @@ impl Squad {
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             let Some((d, bot)) = near else { continue };
-            let slot = if size < FULL { &mut open } else { &mut full };
-            if slot.is_none_or(|(best, ..)| d < best) {
-                *slot = Some((d, pid, bot));
+            if size < FULL {
+                open.push((d, pid, bot));
+            } else if full.is_none_or(|(best, ..)| d < best) {
+                full = Some((d, pid, bot));
             }
         }
-        // The nearest free hunter that could lead a new party.
-        let solo = (0..self.brains.len())
-            .filter_map(|slot| {
-                let b = &self.brains[slot];
-                let d = (b.x - at.0).hypot(b.z - at.1);
-                (b.party.is_none()
-                    && b.plan == Plan::Hunt
-                    && alive(b)
-                    && b.zone == zone
-                    && nations_ok(zone, b.nation, nation)
-                    && d <= range
-                    && level_ok(level, b.level)
-                    && !self
-                        .humans
-                        .party_cd
-                        .get(&(SOLO_KEY | u32::from(b.id)))
-                        .is_some_and(|&t| t > now))
-                .then_some((d, b.id))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        self.humans.player_cd.insert(player, now + PLAYER_COOLDOWN);
-        let open = match (open, solo) {
-            (Some(party), Some(bot)) if bot.0 + PARTY_PREFERENCE < party.0 => {
-                Some((bot.0, SOLO, bot.1))
+        // Hunting bots that hear the player: when none of them is within the
+        // party level rule, the nearest says why nobody invites.
+        let mut matched = false;
+        let mut gap: Option<(f32, u16, u8)> = None;
+        for b in &self.brains {
+            let d = (b.x - at.0).hypot(b.z - at.1);
+            if !(alive(b)
+                && b.plan == Plan::Hunt
+                && b.zone == zone
+                && nations_ok(zone, b.nation, nation)
+                && d <= range)
+            {
+                continue;
             }
-            (None, Some(bot)) => Some((bot.0, SOLO, bot.1)),
-            (open, _) => open,
+            if level_ok(level, b.level) {
+                matched = true;
+            } else if gap.is_none_or(|(best, ..)| d < best) {
+                gap = Some((d, b.id, b.level));
+            }
+        }
+        let gap = gap.filter(|_| !matched);
+        // Free hunters that could lead a new party.
+        let solo = (0..self.brains.len()).filter_map(|slot| {
+            let b = &self.brains[slot];
+            let d = (b.x - at.0).hypot(b.z - at.1);
+            (b.party.is_none()
+                && b.plan == Plan::Hunt
+                && alive(b)
+                && b.zone == zone
+                && nations_ok(zone, b.nation, nation)
+                && d <= range
+                && level_ok(level, b.level)
+                && !self
+                    .humans
+                    .party_cd
+                    .get(&(SOLO_KEY | u32::from(b.id)))
+                    .is_some_and(|&t| t > now))
+            .then_some((d, b.id))
+        });
+        self.humans.player_cd.insert(player, now + PLAYER_COOLDOWN);
+        // Nearest first, a party ahead of a solo bot unless that bot is more
+        // than `PARTY_PREFERENCE` nearer. Each ask goes to the next one the
+        // player has not had an invitation from; after the last, round again.
+        let mut choices: Vec<(f32, u32, u16)> = open
+            .into_iter()
+            .chain(solo.map(|(d, bot)| (d + PARTY_PREFERENCE, SOLO, bot)))
+            .collect();
+        choices.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let key = |&(_, pid, bot): &(f32, u32, u16)| {
+            if pid == SOLO {
+                SOLO_KEY | u32::from(bot)
+            } else {
+                pid
+            }
         };
-        if let Some((_, pid, bot)) = open {
+        let tried = &mut self
+            .humans
+            .tried
+            .entry(player)
+            .or_insert_with(|| (Vec::new(), 0));
+        tried.1 = now + TRIED_MS;
+        let pick = match choices.iter().find(|c| !tried.0.contains(&key(c))) {
+            Some(c) => Some(*c),
+            None if !choices.is_empty() => {
+                tried.0.clear();
+                choices.first().copied()
+            }
+            None => None,
+        };
+        if let Some(c) = pick {
+            tried.0.push(key(&c));
+        }
+        if let Some((_, pid, bot)) = pick {
             let (cooldown, inviter) = if pid == SOLO {
                 (SOLO_KEY | u32::from(bot), bot)
             } else {
@@ -984,6 +1045,22 @@ impl Squad {
         } else if let Some((_, pid, bot)) = full {
             self.humans.party_cd.insert(pid, now + PARTY_COOLDOWN);
             self.say_all(lobby, bot, "party full");
+        } else if let Some((_, bot, bot_level)) = gap
+            && !self
+                .humans
+                .party_cd
+                .get(&(SOLO_KEY | u32::from(bot)))
+                .is_some_and(|&t| t > now)
+        {
+            self.humans
+                .party_cd
+                .insert(SOLO_KEY | u32::from(bot), now + PARTY_COOLDOWN);
+            let text = if level < bot_level {
+                "level too low"
+            } else {
+                "level too high"
+            };
+            self.say_all(lobby, bot, text);
         }
     }
 

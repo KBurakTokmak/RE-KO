@@ -534,7 +534,11 @@ It shares the movement, combat, party and support code of the seeded hunters
   kill (`danger`, at most 0.35 counts as safe) and the experience an hour (real
   reward by the player formula, kills an hour from kill time, walking and rest,
   limited by the spawns' respawn). An area is worth the mean experience an hour of
-  its safe kinds; the bot picks the best (a crowded area is worth a little less)
+  its safe kinds; the bot picks the best (a crowded area is worth a little less,
+  and an area with fewer than three spawns of its safe kinds per bot there is
+  worth only that share, so crowds spread instead of waiting for respawns;
+  bots already there move at their next area change, and a crowded home zone
+  can send a bot to its other zone)
   and attacks only those safe kinds (`Brain::safe`). Weak gear therefore goes to
   a much lower spot, strong gear to monsters of its own level or the better paying
   lower ones, and both change as gear and level improve (re-weighed when the area
@@ -1149,8 +1153,15 @@ Phrases are exact, ignoring case, spacing and a trailing `?`, `!` or `.`.
   new party with the player when accepted; the bot then stays and hunts with
   the player like any bot of a held party, and the party ends when the player
   leaves, goes away or disconnects, or the bot logs out or dies for good. A
-  full party makes one of its bots say `party full` in all chat instead. A
-  player is answered once per 15 s and a party (or solo bot) once per 6 s.
+  full party makes one of its bots say `party full` in all chat instead. With
+  neither, and no hunting bot within hearing inside the level rule, the
+  nearest hunting bot says `level too low` (or `level too high`). If the solo
+  bot was seated in a bot party between the invitation and the accept, the
+  player joins that party when it has room; a refused accept is logged. A
+  player is answered once per 5 s and a party (or solo bot) once per 6 s.
+  Repeated asks go round the candidates (nearest first): each ask invites from
+  a party or solo bot that has not invited the player yet, and after the last
+  one the round starts again (the list is forgotten after 10 minutes).
   Players already in a party, or invited, are ignored.
 - Top-up: a bot party with room (bots and players under the party size, at
   most 8), also one held by players, recruits a free bot of the same kind
@@ -1245,7 +1256,7 @@ keep-alive requests the client sends on its own, so a player that only casts
 or heals stays in the party and an idle one is released.
 
 Favours (party chat) and invitations have separate rate limits (4 s and
-15 s), so one never blocks the other.
+5 s), so one never blocks the other.
 
 ### Party board (party finder)
 

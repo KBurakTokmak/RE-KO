@@ -4047,6 +4047,46 @@ fn the_best_spot_is_the_one_that_pays_the_most_experience_an_hour_it_can_handle(
 }
 
 #[test]
+fn a_spot_crowded_past_its_monsters_sends_the_next_bot_to_another_one() {
+    let Some(mut env) = spots_env(&["Few", "Many"]) else {
+        return;
+    };
+    // The same monster, but the few pay twice as much each.
+    env.config.rewards.insert(921, 4000);
+    env.config.rewards.insert(922, 2000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.natural_strength(id, 3000, 1500, 6000);
+    // The better spot has only a few monsters; the other plenty.
+    squad.natural_profiles(std::collections::HashMap::from([
+        (
+            0,
+            vec![hunt_bot::PoolMob {
+                count: 4,
+                ..mob(921, 31)
+            }],
+        ),
+        (
+            1,
+            vec![hunt_bot::PoolMob {
+                count: 20,
+                ..mob(922, 27)
+            }],
+        ),
+    ]));
+    let empty = squad.natural_spot(&env.config, id, 21).expect("a spot");
+    assert_eq!(empty.0, 0, "alone: the better monsters");
+    let crowded = squad
+        .natural_spot_with(&env.config, id, 21, &[6, 0])
+        .expect("a spot");
+    assert_eq!(crowded.0, 1, "six bots on four monsters: elsewhere");
+}
+
+#[test]
 fn two_deaths_in_a_spot_close_it_until_the_lost_experience_is_earned_back() {
     let Some(mut env) = spots_env(&["Alpha", "Beta"]) else {
         return;
@@ -6675,9 +6715,43 @@ fn a_player_too_far_or_of_another_level_is_not_invited() {
         .unwrap()
         .bot_link
         .ask(env.player, 1, b"add pls");
+    let mut rx = env.lobby.chat.subscribe();
     now += 20_000;
     human_tick(&env, &mut squad, now);
     assert!(packets_with(&env, &[0x2f, 2]).is_empty(), "level rule");
+    let said = rx.try_recv().expect("a bot explains");
+    assert_eq!(chat_text(&said.packet), "level too low");
+}
+
+#[test]
+fn a_solo_bot_seated_in_a_bot_party_before_the_accept_takes_the_player_along() {
+    let Some((env, mut squad, mut now, ids)) = solo_invite_env(2) else {
+        return;
+    };
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pt");
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let invites = packets_with(&env, &[0x2f, 2]);
+    assert_eq!(invites.len(), 1, "the solo bot invites");
+    let inviter = u16::from_le_bytes([invites[0][2], invites[0][3]]);
+    // Moradon seats it with another lone bot before the player answers.
+    squad.make_party_for_test(&env.config, &ids, now);
+    let pid = squad.party_ids()[0];
+    now += 1000;
+    accept_invite(&env, &mut squad, now);
+    let hub = env.lobby.social.lock().unwrap();
+    assert_eq!(hub.bot_link.party_of(env.player), Some(pid), "joined");
+    drop(hub);
+    assert!(squad.party_of(pid).unwrap().1.contains(&inviter));
+    assert!(
+        packets_with(&env, &[0x2f, 3, 0xff, 0xff]).is_empty(),
+        "no refusal"
+    );
 }
 
 fn favours(env: &mut Env) -> Option<(Squad, u64, u32, Vec<u16>)> {
@@ -9069,4 +9143,69 @@ fn a_natural_bot_in_a_players_party_keeps_the_party_and_its_spot_through_deaths(
     assert!(deaths >= 2, "it died and came back: {deaths}");
     assert_eq!(squad.party_of_for_test(victim), Some(pid));
     assert_eq!(plan_of(&squad, victim), "hunt");
+}
+
+#[test]
+fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
+    let Some(env) = natural_env(6, 0) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 4);
+    let ids: Vec<u16> = squad.probe().iter().map(|p| p.id).take(6).collect();
+    assert_eq!(ids.len(), 6, "enough hunters");
+    for &id in &ids {
+        squad.set_level(id, 20);
+    }
+    for pair in ids.chunks(2) {
+        squad.force_party(pair);
+    }
+    assert_eq!(squad.party_ids().len(), 3);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = 20;
+    let party_of = |squad: &Squad, bot: u16| {
+        squad
+            .party_ids()
+            .into_iter()
+            .find(|&pid| squad.party_of(pid).unwrap().1.contains(&bot))
+            .expect("a party member invites")
+    };
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        packets_with(&env, &[]);
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .ask(env.player, 1, b"party pls");
+        now += 7_000;
+        human_tick(&env, &mut squad, now);
+        let invites = packets_with(&env, &[0x2f, 2]);
+        assert_eq!(invites.len(), 1, "one invitation per ask");
+        let inviter = u16::from_le_bytes([invites[0][2], invites[0][3]]);
+        seen.push(party_of(&squad, inviter));
+        // The player declines and asks again.
+        crate::party::process(
+            &mut env.lobby.social.lock().unwrap(),
+            env.player,
+            &[0x2f, 2, 0],
+        );
+        human_tick(&env, &mut squad, now);
+    }
+    let mut first = seen[..3].to_vec();
+    first.sort_unstable();
+    first.dedup();
+    assert_eq!(first.len(), 3, "each party in turn: {seen:?}");
+    assert_eq!(seen[3], seen[0], "then the first again");
 }

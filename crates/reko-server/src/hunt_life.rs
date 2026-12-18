@@ -2360,6 +2360,12 @@ impl Squad {
             .map(|p| (p.leader, p.members.clone()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn make_party_for_test(&mut self, config: &Config, ids: &[u16], now: u64) {
+        let slots: Vec<usize> = ids.iter().map(|&id| Self::slot(id)).collect();
+        self.make_party(config, &slots, now);
+    }
+
     pub(crate) fn party_ids(&self) -> Vec<u32> {
         self.parties.keys().copied().collect()
     }

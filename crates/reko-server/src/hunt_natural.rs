@@ -62,6 +62,9 @@ const FREE_DEATH_RECOVERY: u64 = 5;
 const MIN_FREE_RECOVERY: u64 = 50;
 /// Most levels below its own a natural bot may hunt (weak gear goes low).
 pub(super) const NATURAL_LEVEL_BELOW: u8 = 40;
+/// Spawns a bot keeps busy: kills take seconds and respawns half a minute, so
+/// one monster each leaves most of them waiting.
+const MOBS_PER_BOT: f64 = 3.0;
 /// Largest share of its health a bot may lose per kill (fighting alone, or
 /// per member of a party) for a monster to count as safe.
 const DANGER_MAX: f64 = 0.35;
@@ -2226,6 +2229,8 @@ pub(crate) struct Candidate {
     pub area: usize,
     pub score: f64,
     pub safe: Vec<u16>,
+    /// Spawns of the safe kinds in the area (0 before the world is read).
+    pub mobs: u32,
 }
 
 impl Squad {
@@ -2353,12 +2358,14 @@ impl Squad {
                         area: i,
                         score: f64::from(a.level[0]),
                         safe: Vec::new(),
+                        mobs: 0,
                     });
                 }
                 continue;
             };
             let mut safe = Vec::new();
             let mut worth = 0.0;
+            let mut mobs = 0;
             for k in kinds {
                 if k.level > low.saturating_add(NATURAL_LEVEL_ABOVE)
                     || k.level.saturating_add(NATURAL_LEVEL_BELOW) < high
@@ -2369,6 +2376,7 @@ impl Squad {
                 if r.danger <= limit {
                     safe.push(k.proto);
                     worth += r.xp_hour;
+                    mobs += k.count;
                 }
             }
             if !safe.is_empty() {
@@ -2392,6 +2400,7 @@ impl Squad {
                     area: i,
                     score,
                     safe,
+                    mobs,
                 });
             }
         }
@@ -2434,6 +2443,7 @@ impl Squad {
                             area: i,
                             score: 0.0,
                             safe: vec![k.proto],
+                            mobs: k.count,
                         },
                     ));
                 }
@@ -2465,7 +2475,18 @@ impl Squad {
             .into_iter()
             .max_by(|a, b| {
                 let w = |c: &Candidate| {
-                    c.score * (1.0 - 0.3 * occ.get(c.area).map_or(0.0, |&o| o as f64) / cap)
+                    let here = occ.get(c.area).map_or(0.0, |&o| o as f64);
+                    // Bots share the monsters: a spot with fewer of its safe
+                    // monsters than `MOBS_PER_BOT` a bot (with this group) is
+                    // worth that share of its XP, so crowds spread to the
+                    // next spots instead of waiting for respawns.
+                    let share = if c.mobs == 0 {
+                        1.0
+                    } else {
+                        let bots = here + members.len() as f64;
+                        (f64::from(c.mobs) / (bots * MOBS_PER_BOT)).min(1.0)
+                    };
+                    c.score * share * (1.0 - 0.3 * here / cap)
                 };
                 w(a).total_cmp(&w(b))
             })
@@ -2645,10 +2666,20 @@ impl Squad {
         id: u16,
         zone: u8,
     ) -> Option<(usize, Vec<u16>)> {
+        self.natural_spot_with(config, id, zone, &vec![0; config.areas.len()])
+    }
+
+    /// `natural_spot` with other bots already in the areas.
+    pub(crate) fn natural_spot_with(
+        &self,
+        config: &Config,
+        id: u16,
+        zone: u8,
+        occ: &[usize],
+    ) -> Option<(usize, Vec<u16>)> {
         let slot = Self::slot(id);
-        let occ = vec![0; config.areas.len()];
         let b = &self.brains[slot];
-        self.best_spot(config, b.nation, &[zone], &[slot], &occ)
+        self.best_spot(config, b.nation, &[zone], &[slot], occ)
             .map(|c| (c.area, c.safe))
     }
 
