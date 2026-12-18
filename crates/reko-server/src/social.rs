@@ -72,6 +72,9 @@ pub(crate) struct Hub {
     pub summons: HashMap<String, Position>,
     /// Like `summons`, by a bot mage: lowercase name -> (destination, mage name).
     pub bot_summons: HashMap<String, (Position, String)>,
+    /// Admin `summon` of a hunting bot: (bot id, destination), applied by
+    /// the bot squad on its next tick (`hunt_bot::step`).
+    pub admin_bot_summons: Vec<(u16, Position)>,
     pub skill_refresh: HashSet<u16>,
     /// Players whose level/experience another task changed in the save.
     pub progress_refresh: HashSet<u16>,

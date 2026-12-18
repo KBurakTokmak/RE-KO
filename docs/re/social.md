@@ -700,7 +700,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     out of reach, finished ones in this
     town are handed in, then new eligible ones are taken, at most three at
     once, best first (a quest is only taken when some spot of its zones holds a
-    monster it wants that is safe for the bot, `Brain::huntable`, and when the
+    monster it wants that is safe for the bot, `Brain::huntable`; in a party, and
+    always for a priest, which never hunts alone, any monster counts, see
+    `Brain::quest_huntable`; and when the
     bot has two or more levels left before it outgrows it): the Noah and the gear it would wear that the rewards
     are worth (gear by what a shop charges, at least 1,000), a tenth of the
     experience, then the level closest to its own. A quest needs an area its

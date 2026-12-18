@@ -38,8 +38,8 @@ the same text is sent as ordinary chat. Details and evidence are in
 | `op event result bdw` | `op event result bdw <room> karus\|elmorad\|draw` | Decide one Border Defence War room (`op event status` lists rooms) |
 | `gmvisible` | `gmvisible on\|off\|status` | Show or hide this admin to normal players (session only) |
 | `teleport`, `tp` | `tp <x> <z>` | Warp within the current zone to map coordinates |
-| `goto`, `tpto` | `goto <name>` | Move yourself to an online character, in any zone |
-| `summon`, `tphere` | `summon <name>` | Bring an online character to you, in any zone; applied within a quarter second by their own connection (a dead player is refused) |
+| `goto`, `tpto` | `goto <name>` | Move yourself to an online character, hunting bot or merchant bot, in any zone |
+| `summon`, `tphere` | `summon <name>` | Bring an online character to you, in any zone; applied within a quarter second by their own connection (a dead player is refused). A hunting bot (seeded or natural) is brought on the bot squad's next tick, leaves its party (also one with a player), waits a minute and then hunts from an area of that zone (refused where bots have no area); merchant bots keep their stall |
 | `zonechange` | `zonechange [id\|name]` | Move to a zone; no argument lists zones |
 | `spawn`, `+monsummon` | `spawn <id\|name>` | Summon one temporary monster next to you |
 | `mobfind` | `mobfind [page] <name>` | Search monster prototypes by name |

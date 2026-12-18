@@ -139,6 +139,13 @@ fn player_warp(
     let (PlayerWarp::Goto(name) | PlayerWarp::Summon(name)) = *warp;
     anyhow::ensure!(!name.is_empty(), "Usage: goto <name> or summon <name>.");
     let mut hub = lobby.social.lock().unwrap();
+    if !hub
+        .players
+        .values()
+        .any(|p| p.s.character.name.eq_ignore_ascii_case(name))
+    {
+        return bot_warp(lobby, &mut hub, s, warp, name);
+    }
     let target = hub
         .players
         .values()
@@ -157,6 +164,58 @@ fn player_warp(
         PlayerWarp::Goto(_) => Ok((Some(target.position), format!("Moved to {found}."))),
         PlayerWarp::Summon(_) => {
             hub.summons.insert(found.to_ascii_lowercase(), s.position);
+            Ok((None, format!("Summoning {found}.")))
+        }
+    }
+}
+
+/// `goto` / `summon` of a server-only bot: a hunting bot (seeded or
+/// natural) or a stall merchant. A summoned hunter is moved by its squad on
+/// the next tick and then picks a spot where it stands; merchants keep their
+/// stall.
+fn hunting_zone(lobby: &Lobby, zone: u8) -> bool {
+    lobby
+        .hunt_bots
+        .as_ref()
+        .is_some_and(|c| c.areas.iter().any(|a| a.zone == zone))
+}
+
+fn bot_warp(
+    lobby: &Lobby,
+    hub: &mut crate::social::Hub,
+    s: &Session,
+    warp: &PlayerWarp<'_>,
+    name: &str,
+) -> anyhow::Result<(Option<Position>, String)> {
+    let hunter = hub
+        .hunters
+        .iter()
+        .find(|(_, h)| h.session.character.name.eq_ignore_ascii_case(name))
+        .map(|(&id, h)| (id, &h.session));
+    let merchant = hub
+        .bots
+        .values()
+        .find(|b| b.session.character.name.eq_ignore_ascii_case(name))
+        .map(|b| &b.session);
+    let (id, target) = match (hunter, merchant) {
+        (Some((id, session)), _) => (Some(id), session),
+        (None, Some(session)) => (None, session),
+        (None, None) => anyhow::bail!("{name} is not online."),
+    };
+    let found = target.character.name.clone();
+    match (warp, id) {
+        (PlayerWarp::Goto(_), _) => Ok((Some(target.position), format!("Moved to {found}."))),
+        (PlayerWarp::Summon(_), None) => {
+            anyhow::bail!("{found} is a merchant and keeps its stall; use goto.")
+        }
+        (PlayerWarp::Summon(_), Some(id)) => {
+            anyhow::ensure!(target.skills.hp > 0, "{found} is dead.");
+            anyhow::ensure!(
+                hunting_zone(lobby, s.position.zone),
+                "{found} cannot hunt in this zone."
+            );
+            hub.admin_bot_summons.retain(|(bot, _)| *bot != id);
+            hub.admin_bot_summons.push((id, s.position));
             Ok((None, format!("Summoning {found}.")))
         }
     }

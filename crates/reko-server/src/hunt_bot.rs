@@ -2537,6 +2537,28 @@ struct Acts<'a> {
 }
 
 impl Brain {
+    /// Admin `summon`: the bot appears at `to` (its party left, unless a
+    /// player holds the party) and picks a spot of that zone at once.
+    fn admin_summon_brain(&mut self, config: &Config, to: Position, now: u64) {
+        self.interrupt(now);
+        self.zone = to.zone;
+        self.put(config, f32::from(to.x), f32::from(to.z));
+        self.respawned = true;
+        self.dirty = true;
+        self.row_dirty = true;
+        self.plan = Plan::Hunt;
+        // Earlier travel plans end here, and it stays in this zone a while.
+        self.after = None;
+        self.stall_trip = false;
+        self.back = None;
+        self.transfer_cd = now + natural::ZONE_STAY_MINUTES * 60_000;
+        // A minute where it was brought before it thinks of its spot.
+        self.state = State::Idle {
+            until: now + 60_000,
+        };
+        self.area_until = now + 60_000;
+    }
+
     fn pos(&self) -> Position {
         Position {
             zone: self.zone,
@@ -3856,6 +3878,9 @@ pub(crate) fn step(
         }
         squad.apply_sales(&mut hub);
         squad.sync_leaders(&mut hub);
+        for (id, to) in std::mem::take(&mut hub.admin_bot_summons) {
+            squad.admin_summon(config, id, to, now);
+        }
         for (id, hint) in hub.hunter_pickups.drain() {
             if let Some(b) = id
                 .checked_sub(HUNTER_FIRST)

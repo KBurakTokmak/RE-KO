@@ -6009,6 +6009,8 @@ fn quests_are_kept_while_started_and_dropped_when_unstarted_unreachable_or_far_o
     let id = squad.natural_ids()[0];
     squad.natural_set_progress(id, 12, 0);
     squad.set_place_for_test(id, 21, 12);
+    // Not a priest: a priest's quests never depend on its solo strength.
+    squad.set_job_for_test(id, 1);
     squad.set_huntable_for_test(id, Some(vec![proto]));
     squad.natural_edit(id, |nat| {
         nat.accept_quest(9701);
@@ -6039,6 +6041,43 @@ fn quests_are_kept_while_started_and_dropped_when_unstarted_unreachable_or_far_o
 }
 
 #[test]
+fn a_priest_out_of_a_party_keeps_quests_its_solo_strength_could_not_hunt() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let proto = area_proto(&env);
+    with_quests(
+        &mut env,
+        proto,
+        &[TestQuest::kills(
+            9721,
+            10,
+            proto,
+            5,
+            &[(QUEST_COINS, 1_000)],
+        )],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.set_job_for_test(id, 1);
+    squad.natural_set_progress(id, 12, 0);
+    squad.set_place_for_test(id, 21, 12);
+    squad.natural_edit(id, |nat| nat.accept_quest(9721));
+    // Alone it could hunt nothing, but a priest hunts in parties.
+    squad.set_huntable_for_test(id, Some(Vec::new()));
+    squad.set_job_for_test(id, 4);
+    squad.drop_stale_for_test(&env.config, id);
+    assert_eq!(quest_flags(&squad, id, 1), vec![9721], "a priest keeps it");
+    // Any other class alone drops it.
+    squad.set_job_for_test(id, 1);
+    squad.drop_stale_for_test(&env.config, id);
+    assert!(quest_flags(&squad, id, 1).is_empty());
+}
+
+#[test]
 fn a_quest_it_would_outgrow_at_once_or_cannot_hunt_is_not_taken() {
     let Some(mut env) = natural_env(0, 1) else {
         return;
@@ -6060,6 +6099,7 @@ fn a_quest_it_would_outgrow_at_once_or_cannot_hunt_is_not_taken() {
     let mut now = skills::now_ms();
     log_natural_in(&env, &mut squad, &mut now, 1);
     let id = squad.natural_ids()[0];
+    squad.set_job_for_test(id, 1);
     // Level 14 on a level 10 quest: one more level and it is outgrown.
     squad.set_huntable_for_test(id, Some(vec![proto]));
     visit_town(&env, &mut squad, &mut now, id, 14);
@@ -10236,4 +10276,50 @@ fn a_saved_invalid_hand_combination_is_repaired_at_login_and_every_hunter_set_is
             equip.iter().map(|i| i.id).collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn an_admin_summon_brings_a_hunting_bot_out_of_its_party_to_the_admin() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 3);
+    let bot = ids[1];
+    let from = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.id == bot)
+        .expect("the bot");
+    let to = Position {
+        zone: from.zone,
+        x: (from.x * 10.0) as u16 + 300,
+        z: (from.z * 10.0) as u16 + 300,
+        y: 0,
+    };
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .admin_bot_summons
+        .push((bot, to));
+    run(&env, &mut squad, &mut now, 1);
+    let at = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.id == bot)
+        .expect("the bot");
+    assert!(
+        (at.x * 10.0 - f32::from(to.x)).abs() < 5.0 && (at.z * 10.0 - f32::from(to.z)).abs() < 5.0,
+        "brought to the admin: {at:?}"
+    );
+    assert!(squad.party_of_for_test(bot).is_none(), "out of its party");
+    assert!(!squad.party_of(pid).is_some_and(|p| p.1.contains(&bot)));
+    let hub = env.lobby.social.lock().unwrap();
+    let mirror = hub.hunters[&bot].session.position;
+    assert_eq!(
+        (mirror.x, mirror.z),
+        (to.x, to.z),
+        "the world sees it there"
+    );
+    assert!(hub.admin_bot_summons.is_empty());
 }

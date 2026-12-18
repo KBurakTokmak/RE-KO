@@ -1209,6 +1209,44 @@ impl Squad {
         })
     }
 
+    /// Applies an admin `summon` of a hunting bot (`gm_teleport::bot_warp`):
+    /// alive and not at a stall, it leaves its party (unless a player holds
+    /// it) and appears at `to`.
+    pub(super) fn admin_summon(&mut self, config: &Config, id: u16, to: Position, now: u64) {
+        let Some(slot) = id
+            .checked_sub(HUNTER_FIRST)
+            .map(usize::from)
+            .filter(|&slot| slot < self.brains.len())
+        else {
+            return;
+        };
+        let b = &self.brains[slot];
+        if b.hp == 0
+            || matches!(b.state, State::Away | State::Dead { .. })
+            || matches!(b.plan, Plan::Stall(_))
+        {
+            return;
+        }
+        // It hunts from an area of the zone it is brought to (none: it stays
+        // where it is).
+        let (nation, level, natural) = (b.nation, b.level, b.natural());
+        let area = if config.areas[b.area].zone == to.zone {
+            Some(b.area)
+        } else {
+            let occ = self.occupancy_of(config, natural);
+            config.closest_area(to.zone, nation, level, &occ)
+        };
+        let Some(area) = area else {
+            return;
+        };
+        // Out of its party (a player's too: the party would pull it back),
+        // and the world forgets its claims and strikes at the old spot.
+        self.leave_party(slot, now, false);
+        self.forget.push(id);
+        self.brains[slot].area = area;
+        self.brains[slot].admin_summon_brain(config, to, now);
+    }
+
     pub(super) fn leave_party(&mut self, slot: usize, now: u64, cooldown: bool) {
         let Some(id) = self.brains[slot].party.take() else {
             return;

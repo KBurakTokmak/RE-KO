@@ -53,7 +53,7 @@ const DEATHS_MAX_PER_HOUR: f64 = 0.7;
 const DEATHS_PER_HOUR_SAFE: f64 = 0.03;
 const DEATHS_PER_DANGER: f64 = 0.8;
 /// Minutes a bot stays where it arrived before it considers another zone.
-const ZONE_STAY_MINUTES: u64 = 45;
+pub(super) const ZONE_STAY_MINUTES: u64 = 45;
 /// Deaths in one spot after which a bot stays away until it has earned the
 /// experience those deaths cost back.
 const BAN_DEATHS: u8 = 2;

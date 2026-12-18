@@ -817,6 +817,18 @@ impl Brain {
     /// What a solo bot hunts for its quests: the monsters they want, as far
     /// as its spot judged them safe (nothing else narrows what it attacks, so
     /// once they are done it hunts everything safe again).
+    /// The monsters that decide whether a quest is worth taking or keeping:
+    /// what it can hunt alone, or nothing (any) in a party, where the party
+    /// hunts what its members' quests want (`party_focus`). A priest never
+    /// hunts alone (it waits for a party), so its solo strength never decides.
+    pub(super) fn quest_huntable(&self) -> Option<&[u16]> {
+        if self.party.is_some() || self.job == 4 {
+            None
+        } else {
+            self.huntable.as_deref()
+        }
+    }
+
     pub(super) fn focus(&self) -> Option<&[u16]> {
         let nat = self.nat.as_ref()?;
         let safe = self.safe_here()?;
@@ -840,9 +852,8 @@ impl Brain {
         let Some(nat) = self.nat.as_mut() else {
             return;
         };
-        // A party hunts what its members' quests want (`party_focus`), so
-        // what one member could hunt alone does not decide a quest's fate.
-        let huntable = if self.party.is_some() {
+        // (Field by field: `nat` is borrowed; same rule as `quest_huntable`.)
+        let huntable = if self.party.is_some() || self.job == 4 {
             None
         } else {
             self.huntable.as_deref()
@@ -910,7 +921,7 @@ impl Brain {
                     && book
                         .find(d.flag, self.job, self.nation)
                         .is_some_and(|f| std::ptr::eq(f, d))
-                    && book.reachable(config, d, self.nation, self.level, self.huntable.as_deref())
+                    && book.reachable(config, d, self.nation, self.level, self.quest_huntable())
             })
     }
 }
@@ -940,11 +951,7 @@ pub(super) fn visit(
         nation,
         brain.level,
         &zones,
-        if brain.party.is_some() {
-            None
-        } else {
-            brain.huntable.as_deref()
-        },
+        brain.quest_huntable(),
     );
     for flag in stale {
         #[cfg(test)]
@@ -997,11 +1004,7 @@ pub(super) fn visit(
                 character,
                 &who,
                 nat,
-                if brain.party.is_some() {
-                    None
-                } else {
-                    brain.huntable.as_deref()
-                },
+                brain.quest_huntable(),
             )
             .into_iter()
             .take(room)
@@ -1082,6 +1085,10 @@ impl Squad {
     }
 
     /// Sets the monsters some spot holds safe for the bot (tests).
+    pub(crate) fn set_job_for_test(&mut self, id: u16, job: u8) {
+        self.brains[Self::slot(id)].job = job;
+    }
+
     pub(crate) fn set_huntable_for_test(&mut self, id: u16, huntable: Option<Vec<u16>>) {
         self.brains[Self::slot(id)].huntable = huntable;
     }
