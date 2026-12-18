@@ -814,9 +814,6 @@ impl Brain {
         }
     }
 
-    /// What a solo bot hunts for its quests: the monsters they want, as far
-    /// as its spot judged them safe (nothing else narrows what it attacks, so
-    /// once they are done it hunts everything safe again).
     /// The monsters that decide whether a quest is worth taking or keeping:
     /// what it can hunt alone, or nothing (any) in a party, where the party
     /// hunts what its members' quests want (`party_focus`). A priest never
@@ -829,6 +826,9 @@ impl Brain {
         }
     }
 
+    /// What a solo bot hunts for its quests: the monsters they want, as far
+    /// as its spot judged them safe (nothing else narrows what it attacks, so
+    /// once they are done it hunts everything safe again).
     pub(super) fn focus(&self) -> Option<&[u16]> {
         let nat = self.nat.as_ref()?;
         let safe = self.safe_here()?;
@@ -1084,11 +1084,12 @@ impl Squad {
         self.brains[Self::slot(id)].area_until = until;
     }
 
-    /// Sets the monsters some spot holds safe for the bot (tests).
+    /// Sets a bot's job (tests).
     pub(crate) fn set_job_for_test(&mut self, id: u16, job: u8) {
         self.brains[Self::slot(id)].job = job;
     }
 
+    /// Sets the monsters some spot holds safe for the bot (tests).
     pub(crate) fn set_huntable_for_test(&mut self, id: u16, huntable: Option<Vec<u16>>) {
         self.brains[Self::slot(id)].huntable = huntable;
     }
