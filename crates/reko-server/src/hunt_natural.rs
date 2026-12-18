@@ -80,6 +80,9 @@ pub(super) const MAX_COINS: u32 = 2_100_000_000;
 /// What a natural bot owns besides its level and experience.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NatData {
+    /// Anvil results of the last upgrade step (true: upgraded), shown to
+    /// the players nearby as the anvil effect; never saved.
+    pub anvil_results: Vec<bool>,
     pub coins: u32,
     pub bag: [Item; 28],
     pub equip: [Item; 14],

@@ -106,6 +106,8 @@ pub(crate) struct Economy {
     /// Where those anvil objects stand (decimetres), as the player's range
     /// rule measures; empty in the test path (no object table).
     anvil_spots: HashMap<u8, Vec<(u16, u16)>>,
+    /// The anvil NPC of each town with one (the id its effect names).
+    pub(super) anvil_npcs: HashMap<u8, u16>,
     /// Per town zone: what its shops sell (the selling groups of the loaded
     /// merchants, by the rules of `shops::trade`) with the unit price.
     shops: HashMap<u8, HashMap<u32, u64>>,
@@ -227,6 +229,7 @@ impl Economy {
         // town, of the object the test recipes name.
         let mut anvils: HashMap<u8, Vec<u16>> = HashMap::new();
         let mut anvil_spots: HashMap<u8, Vec<(u16, u16)>> = HashMap::new();
+        let mut anvil_npcs: HashMap<u8, u16> = HashMap::new();
         match merchants {
             Some(merchants) => {
                 for m in merchants
@@ -246,6 +249,7 @@ impl Economy {
                         && !list.contains(&m.prototype)
                     {
                         list.push(m.prototype);
+                        anvil_npcs.entry(m.zone()).or_insert(m.id);
                         anvil_spots
                             .entry(m.zone())
                             .or_default()
@@ -303,6 +307,7 @@ impl Economy {
             upgrades: upgrading::Book::load(db).unwrap_or_default(),
             anvils,
             anvil_spots,
+            anvil_npcs,
             shops,
             gear,
             tariff: Mutex::new(HashMap::new()),
@@ -1169,6 +1174,7 @@ impl NatData {
                         "burned".to_string()
                     }
                 };
+                self.anvil_results.push(result != "burned");
                 #[cfg(test)]
                 UPGRADE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(
@@ -1726,6 +1732,19 @@ impl Squad {
                 &mut rng,
                 Some(&mut market),
             );
+            // The anvil's burned/upgraded effect for the players nearby, as a
+            // player's upgrade shows it (`WIZ_OBJECT_EVENT`, sent to the region).
+            let results = std::mem::take(&mut nat.anvil_results);
+            if let Some(&npc) = econ.anvil_npcs.get(&zone)
+                && !results.is_empty()
+            {
+                let mut hub = lobby.social.lock().unwrap();
+                for ok in results {
+                    let mut event = vec![0x33, 8, u8::from(ok)];
+                    event.extend(npc.to_le_bytes());
+                    hub.broadcast_visual(id, None, None, &event);
+                }
+            }
             let b = &mut self.brains[slot];
             b.nat = Some(nat);
             if changed {

@@ -672,6 +672,13 @@ pub(crate) async fn handle(
                 let mut event = vec![0x33, 8, effect];
                 event.extend(s.anvil.unwrap().1.to_le_bytes());
                 super::send_response(sock, peer, &None, &event, "ANVIL_EFFECT").await;
+                // The anvil's effect is shown to the region too (the native
+                // server sends it with SendToRegion).
+                lobby
+                    .social
+                    .lock()
+                    .unwrap()
+                    .broadcast_visual(s.player_id, None, None, &event);
             }
             if let Some(c) = lobby.combat.as_ref() {
                 crate::durability::refresh(s, c, lobby.skills.as_ref());
