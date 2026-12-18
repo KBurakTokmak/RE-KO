@@ -60,6 +60,20 @@ pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// as merchants (percent) and the minutes they stand.
 pub(super) const MERCHANT_PERCENT: u64 = 60;
 const STALL_MINUTES: [u64; 2] = [45, 150];
+/// Centre of the open round plaza of the Moradon market, in decimetres: the
+/// middle of the largest wall-free disc of the client collision map.
+const PLAZA: (f32, f32) = (3240.0, 4140.0);
+/// Natural stalls stand between these distances (metres) from the plaza centre,
+/// most of them around the mode, thinning out toward the outer market.
+const STALL_RING_M: (f32, f32, f32) = (6.0, 14.0, 40.0);
+/// Free ground (metres) a natural stall keeps from any wall, column or edge.
+const STALL_WALL_CLEARANCE_M: f32 = 3.0;
+/// Distance (decimetres) a natural stall keeps from other stalls and merchants.
+const STALL_GAP_DM: f32 = 30.0;
+/// A known walkable market point that stall places must be reachable from.
+const MARKET_ANCHOR: (f32, f32) = (3300.0, 4050.0);
+/// Random tries per relaxation step when placing a natural stall.
+const STALL_TRIES: usize = 200;
 /// A bot buys an upgrade from a stall for at most this share of its Noah,
 /// resale goods for at most the second share, and only when the item's
 /// market value is at least this many percent of the price.
@@ -1242,10 +1256,12 @@ impl Squad {
         }
     }
 
-    /// Moves a natural bot that begins to stand at a stall to a free Moradon
-    /// stall spot of the seeded merchants (a little off the exact spot), or at
-    /// a random point of the spots' bounding box when none is free, and shows
-    /// it there. Seeded merchants and other natural stalls keep their places.
+    /// Moves a natural bot that begins to stand at a stall to a random point
+    /// around the plaza of the Moradon market (walkable, three metres from
+    /// any wall, three metres from other stalls), and shows it there. When
+    /// no such point is found, the old rule applies: a free merchant spot,
+    /// else a point of the spots' bounding box. Seeded merchants and other
+    /// stalls keep their places.
     fn place_stall(&mut self, config: &Config, hub: &mut Hub, slot: usize) {
         const SPACING_DM: f32 = 30.0;
         let b = &self.brains[slot];
@@ -1257,6 +1273,11 @@ impl Squad {
             return;
         }
         let spots = &config.stall_spots;
+        if spots.is_empty() {
+            // No market data (no merchant rows): it stands where it is.
+            self.brains[slot].stall_pick = false;
+            return;
+        }
         let mut taken: Vec<(f32, f32)> = hub
             .bots
             .values()
@@ -1294,13 +1315,25 @@ impl Squad {
                 (p.0 / 10.0, p.1 / 10.0),
             )
         };
+        // A stall restored at login stays where it was saved when that place
+        // complies and is three metres from every other stand.
+        let restored = std::mem::take(&mut self.brains[slot].stall_restore);
+        let here = (self.brains[slot].x, self.brains[slot].z);
+        if restored && stall_site_ok(config, zone, here) && !near(&taken, here, STALL_GAP_DM) {
+            self.brains[slot].stall_pick = false;
+            return;
+        }
         let mut rng = Rng::new(self.rng.next());
-        let mut free: Vec<(f32, f32)> = spots
-            .iter()
-            .map(|&(x, z, _)| (x, z))
-            .filter(|&p| !near(&taken, p, SPACING_DM))
-            .collect();
-        let mut pick = None;
+        let mut pick = pick_plaza_stall(config, zone, &taken, &mut rng);
+        let mut free: Vec<(f32, f32)> = if pick.is_some() {
+            Vec::new()
+        } else {
+            spots
+                .iter()
+                .map(|&(x, z, _)| (x, z))
+                .filter(|&p| !near(&taken, p, SPACING_DM))
+                .collect()
+        };
         while !free.is_empty() && pick.is_none() {
             let (x, z) = free.swap_remove(rng.range(0, free.len() as u64 - 1) as usize);
             // Up to 1.5 m either way so that a spot reused later does not stack.
@@ -1316,21 +1349,29 @@ impl Squad {
                 pick = Some((x, z));
             }
         }
-        if pick.is_none() && !spots.is_empty() {
+        if pick.is_none() {
             // Every spot is taken: anywhere in their box, two metres from the others.
             let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
             for &(x, z, _) in spots {
                 lo = (lo.0.min(x), lo.1.min(z));
                 hi = (hi.0.max(x), hi.1.max(z));
             }
-            for attempt in 0..80 {
+            // Clear of walls first; only when nothing is, any reachable point.
+            let clear = |p: (f32, f32)| {
+                config
+                    .terrain
+                    .open_around(zone, p.0 / 10.0, p.1 / 10.0, STALL_WALL_CLEARANCE_M)
+            };
+            for attempt in 0..160 {
                 let at = |rng: &mut Rng, lo: f32, hi: f32| {
                     lo + rng.range(0, 10_000) as f32 / 10_000.0 * (hi - lo)
                 };
                 let p = (at(&mut rng, lo.0, hi.0), at(&mut rng, lo.1, hi.1));
+                let gap_ok = attempt % 80 >= 60 || !near(&taken, p, 20.0);
                 if walkable(p)
                     && reachable((spots[0].0, spots[0].1), p)
-                    && (attempt >= 60 || !near(&taken, p, 20.0))
+                    && gap_ok
+                    && (attempt >= 80 || clear(p))
                 {
                     pick = Some(p);
                     break;
@@ -1406,6 +1447,75 @@ impl Squad {
     }
 }
 
+/// A random point around the plaza: uniform angle, distance from a
+/// triangular law (dense at the mode, thin toward the outer market).
+fn plaza_point(rng: &mut Rng) -> (f32, f32) {
+    let (lo, mode, hi) = STALL_RING_M;
+    let u = rng.range(0, 10_000) as f32 / 10_000.0;
+    let split = (mode - lo) / (hi - lo);
+    let r = if u < split {
+        lo + (u * (hi - lo) * (mode - lo)).sqrt()
+    } else {
+        hi - ((1.0 - u) * (hi - lo) * (hi - mode)).sqrt()
+    };
+    let a = rng.range(0, 10_000) as f32 / 10_000.0 * std::f32::consts::TAU;
+    (PLAZA.0 + r * 10.0 * a.cos(), PLAZA.1 + r * 10.0 * a.sin())
+}
+
+/// A uniformly random point of the disc around the plaza.
+fn disc_point(rng: &mut Rng) -> (f32, f32) {
+    let r = STALL_RING_M.2 * (rng.range(0, 10_000) as f32 / 10_000.0).sqrt();
+    let a = rng.range(0, 10_000) as f32 / 10_000.0 * std::f32::consts::TAU;
+    (PLAZA.0 + r * 10.0 * a.cos(), PLAZA.1 + r * 10.0 * a.sin())
+}
+
+/// A free place around the plaza for a natural stall, `None` when the tries
+/// at every gap fail. The gap to the `taken` places relaxes from three metres
+/// to two and one; the wall clearance never does.
+pub(super) fn pick_plaza_stall(
+    config: &Config,
+    zone: u8,
+    taken: &[(f32, f32)],
+    rng: &mut Rng,
+) -> Option<(f32, f32)> {
+    let near = |p: (f32, f32), gap: f32| taken.iter().any(|t| (t.0 - p.0).hypot(t.1 - p.1) < gap);
+    // The ring law first; when the dense part is full, anywhere in the disc
+    // at the full gap before the gap relaxes.
+    for (gap, anywhere) in [
+        (STALL_GAP_DM, false),
+        (STALL_GAP_DM, true),
+        (20.0, true),
+        (10.0, true),
+    ] {
+        for _ in 0..STALL_TRIES {
+            let p = if anywhere {
+                disc_point(rng)
+            } else {
+                plaza_point(rng)
+            };
+            if stall_site_ok(config, zone, p) && !near(p, gap) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a natural stall may stand at `p` (decimetres): inside the market
+/// ring around the plaza, clear of walls and reachable on foot.
+pub(super) fn stall_site_ok(config: &Config, zone: u8, p: (f32, f32)) -> bool {
+    let (dx, dz) = (p.0 - PLAZA.0, p.1 - PLAZA.1);
+    dx.hypot(dz) <= STALL_RING_M.2 * 10.0
+        && config
+            .terrain
+            .open_around(zone, p.0 / 10.0, p.1 / 10.0, STALL_WALL_CLEARANCE_M)
+        && config.terrain.connected(
+            zone,
+            (MARKET_ANCHOR.0 / 10.0, MARKET_ANCHOR.1 / 10.0),
+            (p.0 / 10.0, p.1 / 10.0),
+        )
+}
+
 #[cfg(test)]
 impl NatData {
     /// Whether the character would wear the item (it beats what it wears).
@@ -1427,6 +1537,38 @@ impl NatData {
 /// Test access to the economy (see `hunt_bot_tests`).
 #[cfg(test)]
 impl Config {
+    /// The plaza centre (decimetres) and the outer radius (metres) of the
+    /// natural stall ring (tests).
+    pub(crate) fn plaza_for_test() -> ((f32, f32), f32) {
+        (PLAZA, STALL_RING_M.2)
+    }
+
+    /// Whether a natural stall may stand at the point, decimetres (tests).
+    pub(crate) fn stall_site_ok_for_test(&self, p: (f32, f32)) -> bool {
+        stall_site_ok(self, 21, p)
+    }
+
+    /// `count` natural stalls placed one after the other beside `taken`
+    /// places, as the squad does (tests).
+    pub(crate) fn plaza_stalls_for_test(
+        &self,
+        taken: &[(f32, f32)],
+        count: usize,
+        seed: u64,
+    ) -> Vec<(f32, f32)> {
+        let mut rng = Rng::new(seed);
+        let mut all = taken.to_vec();
+        let mut placed = Vec::new();
+        for _ in 0..count {
+            let Some(p) = pick_plaza_stall(self, 21, &all, &mut rng) else {
+                break;
+            };
+            all.push(p);
+            placed.push(p);
+        }
+        placed
+    }
+
     /// Whether a gear trip looks worth it for the bot, and whether buying
     /// there really buys something (tests: the two must agree).
     pub(crate) fn gear_trip_and_purchase_for_test(

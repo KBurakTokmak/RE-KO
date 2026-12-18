@@ -8471,84 +8471,61 @@ fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
+/// The real Moradon collision map (the fixture world has none); `false` when
+/// the client files are missing.
+fn moradon_terrain(env: &mut Env) -> bool {
+    env.config.terrain = Terrain::load(&reko_common::game_dir(), &[21]);
+    env.config.terrain.has_zone(21)
+}
+
+/// Seeded merchants' stall spots (decimetres) of the shipped data.
+fn merchant_spots(env: &Env) -> Vec<(f32, f32)> {
+    let db = env.lobby.db.lock().unwrap();
+    crate::merchant_bot::stall_spots(&db, 21)
+        .iter()
+        .map(|s| (s.0, s.1))
+        .collect()
+}
+
+/// A wall-clearance check for a stall place in decimetres.
+fn clear_of_walls(env: &Env, p: (f32, f32)) -> bool {
+    env.config
+        .terrain
+        .open_around(21, p.0 / 10.0, p.1 / 10.0, 3.0)
+}
+
 #[test]
-fn natural_stalls_take_the_moradon_merchant_spots_and_keep_off_the_taken_ones() {
-    let Some(mut env) = natural_env(0, 3) else {
+fn natural_stalls_stand_around_the_plaza_and_keep_off_walls_and_each_other() {
+    let Some(mut env) = natural_env(0, 4) else {
         return;
     };
+    if !moradon_terrain(&mut env) {
+        return;
+    }
     with_economy(&mut env);
-    let (all, merchant) = {
-        let db = env.lobby.db.lock().unwrap();
-        let all = crate::merchant_bot::stall_spots(&db, 21);
-        assert!(all.len() > 20, "the Moradon spot list of the merchants");
-        let catalog = env.lobby.combat.as_ref().unwrap();
-        let market = crate::merchant_bot::Market::load(&db, catalog)
-            .unwrap()
-            .expect("merchant rules");
-        let mut hub = env.lobby.social.lock().unwrap();
-        crate::merchant_bot::resize(&mut hub, &db, &market, catalog, 1, skills::now_ms(), 3)
-            .unwrap();
-        let merchant: Vec<(f32, f32)> = hub
-            .bots
-            .values()
-            .map(|b| {
-                (
-                    f32::from(b.session.position.x),
-                    f32::from(b.session.position.z),
-                )
-            })
-            .collect();
-        (all, merchant)
-    };
-    assert_eq!(merchant.len(), 1);
-    let near_zone21 = |p: (f32, f32)| all.iter().any(|s| apart((s.0, s.1), p) <= 25.0);
-    // Three spots, one of them under a standing merchant.
-    let others: Vec<(f32, f32, i16)> = all
-        .iter()
-        .copied()
-        .filter(|s| apart((s.0, s.1), merchant[0]) > 40.0)
-        .take(2)
+    env.config.stall_spots = merchant_spots(&env)
+        .into_iter()
+        .map(|p| (p.0, p.1, 0))
         .collect();
-    env.config.stall_spots = vec![(merchant[0].0, merchant[0].1, 0), others[0], others[1]];
     env.config.thresholds = vec![1_000_000; 100];
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
-    log_natural_in(&env, &mut squad, &mut now, 3);
+    log_natural_in(&env, &mut squad, &mut now, 4);
     let item = pricey_item(&env);
     let ids = squad.natural_ids();
-    for &id in &ids[..2] {
+    for &id in &ids {
         stall_up(&env, &mut squad, id, item, now);
         run(&env, &mut squad, &mut now, 3);
     }
-    let spots: Vec<(f32, f32)> = ids[..2].iter().map(|&id| hunter_at(&env, id)).collect();
-    for p in &spots {
-        assert!(
-            others.iter().any(|s| apart((s.0, s.1), *p) <= 25.0),
-            "a free Moradon spot (taken ones stay empty): {p:?}"
-        );
-        assert!(near_zone21(*p));
-        assert!(apart(*p, merchant[0]) > 40.0, "not on the merchant");
-    }
-    assert!(apart(spots[0], spots[1]) > 20.0, "two stalls, two places");
-    // Every spot is taken: a third bot stands in the spots' box, two metres off the others.
-    let third = ids[2];
-    stall_up(&env, &mut squad, third, item, now);
-    run(&env, &mut squad, &mut now, 3);
-    let p = hunter_at(&env, third);
-    let xs = env.config.stall_spots.iter().map(|s| s.0);
-    let zs = env.config.stall_spots.iter().map(|s| s.1);
-    let (x0, x1) = (
-        xs.clone().fold(f32::MAX, f32::min),
-        xs.fold(f32::MIN, f32::max),
-    );
-    let (z0, z1) = (
-        zs.clone().fold(f32::MAX, f32::min),
-        zs.fold(f32::MIN, f32::max),
-    );
-    assert!(p.0 >= x0 - 1.0 && p.0 <= x1 + 1.0 && p.1 >= z0 - 1.0 && p.1 <= z1 + 1.0);
-    for other in spots.iter().chain(merchant.iter()) {
-        assert!(apart(p, *other) >= 20.0, "two metres from {other:?}: {p:?}");
+    let (plaza, radius) = Config::plaza_for_test();
+    let places: Vec<(f32, f32)> = ids.iter().map(|&id| hunter_at(&env, id)).collect();
+    for (i, p) in places.iter().enumerate() {
+        assert!(clear_of_walls(&env, *p), "three metres from walls: {p:?}");
+        assert!(apart(*p, plaza) <= radius * 10.0, "inside the ring: {p:?}");
+        for q in &places[i + 1..] {
+            assert!(apart(*p, *q) >= 30.0, "three metres apart: {p:?} {q:?}");
+        }
     }
     // The place is what is saved, so a restart stands there again.
     assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
@@ -8569,6 +8546,47 @@ fn natural_stalls_take_the_moradon_merchant_spots_and_keep_off_the_taken_ones() 
             "{name}: {x} {z}"
         );
     }
+}
+
+#[test]
+fn many_natural_stalls_spread_around_the_plaza_thinning_out_toward_the_edge() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    if !moradon_terrain(&mut env) {
+        return;
+    }
+    with_economy(&mut env);
+    // Some merchant stalls stand at their spots already.
+    let merchants: Vec<(f32, f32)> = merchant_spots(&env).into_iter().take(20).collect();
+    assert_eq!(merchants.len(), 20);
+    let (plaza, radius) = Config::plaza_for_test();
+    let placed = env.config.plaza_stalls_for_test(&merchants, 150, 7);
+    assert_eq!(placed.len(), 150, "the plaza holds every stall");
+    for (i, p) in placed.iter().enumerate() {
+        assert!(clear_of_walls(&env, *p), "three metres from walls: {p:?}");
+        assert!(apart(*p, plaza) <= radius * 10.0, "inside the ring: {p:?}");
+        assert!(
+            !(p.0 >= 2960.0 && p.0 <= 3170.0 && p.1 >= 3700.0 && p.1 <= 3800.0),
+            "not at the foot of the south-west wall: {p:?}"
+        );
+        for q in placed[i + 1..].iter().chain(merchants.iter()) {
+            assert!(apart(*p, *q) >= 30.0, "three metres apart: {p:?} {q:?}");
+        }
+    }
+    // Density (stalls per area) is higher near the plaza than at the edge.
+    let ring = |lo: f32, hi: f32| {
+        let n = placed
+            .iter()
+            .filter(|p| (lo * 10.0..hi * 10.0).contains(&apart(**p, plaza)))
+            .count();
+        n as f32 / (hi * hi - lo * lo)
+    };
+    let (inner, outer) = (ring(6.0, 20.0), ring(radius - 8.0, radius));
+    assert!(
+        inner > 2.0 * outer,
+        "denser around the plaza: {inner} against {outer}"
+    );
 }
 
 #[test]
@@ -8716,43 +8734,60 @@ fn a_natural_reset_removes_every_natural_bot_and_their_clans_and_nothing_else() 
 }
 
 #[test]
-fn a_stall_outside_moradon_is_not_moved_and_a_restored_unplaced_stall_is_placed() {
-    let Some(mut env) = natural_env(0, 1) else {
+fn a_stall_outside_moradon_is_not_moved_and_a_restored_stall_at_a_wall_is_placed_anew() {
+    let Some(mut env) = natural_env(0, 2) else {
         return;
     };
+    if !moradon_terrain(&mut env) {
+        return;
+    }
     with_economy(&mut env);
     env.config.stall_spots = vec![(3300.0, 4050.0, 0), (3230.0, 4050.0, 0)];
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
-    log_natural_in(&env, &mut squad, &mut now, 1);
-    let id = squad.natural_ids()[0];
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let (id, other) = (squad.natural_ids()[0], squad.natural_ids()[1]);
     let item = pricey_item(&env);
-    let at_spot = |p: (f32, f32)| {
-        env.config
-            .stall_spots
-            .iter()
-            .any(|s| apart((s.0, s.1), p) <= 25.0)
-    };
     // Outside Moradon the bot stays where it stands.
     stall_up(&env, &mut squad, id, item, now);
     let nation = squad.nation_of_for_test(id);
     squad.set_place_for_test(id, nation, 1);
     let before = hunter_at(&env, id);
-    assert!(!at_spot(before), "the test post is not a stall spot");
     run(&env, &mut squad, &mut now, 3);
-    assert_eq!(
-        hunter_at(&env, id),
-        before,
-        "no Moradon spot outside Moradon"
-    );
-    // In Moradon, a stall saved before it was placed is placed on login.
-    squad.set_place_for_test(id, 21, 1);
-    let rec = crate::hunt_bot::StallRec {
+    assert_eq!(hunter_at(&env, id), before, "no Moradon place elsewhere");
+    // In Moradon: one stall saved at the foot of a wall, one at a good place.
+    let (plaza, radius) = Config::plaza_for_test();
+    let mut wall = None;
+    let mut good = None;
+    for dx in (-300..=300).step_by(10) {
+        for dz in (-300..=300).step_by(10) {
+            let p = (plaza.0 + dx as f32, plaza.1 + dz as f32);
+            if apart(p, plaza) > radius * 10.0
+                || !env.config.terrain.walkable(21, p.0 / 10.0, p.1 / 10.0)
+            {
+                continue;
+            }
+            if env.config.stall_site_ok_for_test(p) {
+                good.get_or_insert(p);
+            } else if !clear_of_walls(&env, p) {
+                wall.get_or_insert(p);
+            }
+        }
+    }
+    let (wall, good) = (wall.expect("a spot by a wall"), good.expect("a good spot"));
+    assert!(!env.config.stall_site_ok_for_test(wall));
+    let rec = |now: u64| crate::hunt_bot::StallRec {
         until: now + 30 * 60_000,
         prices: vec![(0, item.id, 300_000)],
     };
-    squad.begin_stall(&env.config, id, rec, now);
+    let names = [squad.name_of_for_test(id), squad.name_of_for_test(other)];
+    stall_up(&env, &mut squad, other, item, now);
+    for (who, p) in [(id, wall), (other, good)] {
+        squad.set_place_for_test(who, 21, 1);
+        squad.stand_in_town(who, p.0 / 10.0, p.1 / 10.0, now);
+        squad.begin_stall(&env.config, who, rec(now), now);
+    }
     assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
     {
         let mut hub = env.lobby.social.lock().unwrap();
@@ -8763,10 +8798,122 @@ fn a_stall_outside_moradon_is_not_moved_and_a_restored_unplaced_stall_is_placed(
     again.wake();
     let mut later = skills::now_ms();
     run(&env, &mut again, &mut later, 24);
-    let id = again.natural_ids()[0];
     run(&env, &mut again, &mut later, 3);
-    assert_eq!(again.plan_of(id), "stall");
-    assert!(at_spot(hunter_at(&env, id)), "placed on a merchant spot");
+    let stand = |name: &str| {
+        let id = again
+            .natural_ids()
+            .into_iter()
+            .find(|&i| again.name_of_for_test(i).eq_ignore_ascii_case(name))
+            .expect("the bot logged in again");
+        assert_eq!(again.plan_of(id), "stall");
+        hunter_at(&env, id)
+    };
+    let moved = stand(&names[0]);
+    assert!(apart(moved, wall) > 30.0, "the wall stall moved: {moved:?}");
+    assert!(env.config.stall_site_ok_for_test(moved), "to a good place");
+    let kept = stand(&names[1]);
+    assert!(apart(kept, good) <= 10.0, "a good stall stays: {kept:?}");
+}
+
+#[test]
+fn restored_stalls_that_pile_up_or_hug_a_merchant_are_spread_and_a_lone_good_one_stays() {
+    let Some(mut env) = natural_env(0, 4) else {
+        return;
+    };
+    if !moradon_terrain(&mut env) {
+        return;
+    }
+    with_economy(&mut env);
+    env.config.stall_spots = merchant_spots(&env)
+        .into_iter()
+        .map(|p| (p.0, p.1, 0))
+        .collect();
+    // One seeded merchant stands at the first spot of the list.
+    let merchant = {
+        let db = env.lobby.db.lock().unwrap();
+        let catalog = env.lobby.combat.as_ref().unwrap();
+        let market = crate::merchant_bot::Market::load(&db, catalog)
+            .unwrap()
+            .expect("merchant rules");
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::merchant_bot::resize(&mut hub, &db, &market, catalog, 1, skills::now_ms(), 1)
+            .unwrap();
+        let m = hub
+            .bots
+            .values()
+            .next()
+            .expect("a merchant")
+            .session
+            .position;
+        (f32::from(m.x), f32::from(m.z))
+    };
+    let (plaza, radius) = Config::plaza_for_test();
+    let mut goods = Vec::new();
+    for dx in (-300..=300).step_by(10) {
+        for dz in (-300..=300).step_by(10) {
+            let p = (plaza.0 + dx as f32, plaza.1 + dz as f32);
+            if apart(p, plaza) <= radius * 10.0
+                && env.config.stall_site_ok_for_test(p)
+                && apart(p, merchant) > 100.0
+            {
+                goods.push(p);
+            }
+        }
+    }
+    let (pile, lone) = (goods[0], *goods.last().unwrap());
+    assert!(apart(pile, lone) > 100.0);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 4);
+    let item = pricey_item(&env);
+    let ids = squad.natural_ids();
+    let names: Vec<String> = ids.iter().map(|&id| squad.name_of_for_test(id)).collect();
+    // Two stalls on one point, one next to the merchant, one alone.
+    let saved = [pile, pile, (merchant.0 + 15.0, merchant.1), lone];
+    for (&id, p) in ids.iter().zip(saved) {
+        stall_up(&env, &mut squad, id, item, now);
+        squad.set_place_for_test(id, 21, 1);
+        squad.stand_in_town(id, p.0 / 10.0, p.1 / 10.0, now);
+        squad.begin_stall(
+            &env.config,
+            id,
+            crate::hunt_bot::StallRec {
+                until: now + 30 * 60_000,
+                prices: vec![(0, item.id, 300_000)],
+            },
+            now,
+        );
+    }
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.hunters.clear();
+        hub.stalls.clear();
+    }
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    run(&env, &mut again, &mut later, 24);
+    run(&env, &mut again, &mut later, 3);
+    let at = |name: &str| {
+        let id = again
+            .natural_ids()
+            .into_iter()
+            .find(|&i| again.name_of_for_test(i).eq_ignore_ascii_case(name))
+            .expect("the bot logged in again");
+        assert_eq!(again.plan_of(id), "stall");
+        hunter_at(&env, id)
+    };
+    let places: Vec<(f32, f32)> = names.iter().map(|n| at(n)).collect();
+    for (i, p) in places.iter().enumerate() {
+        assert!(env.config.stall_site_ok_for_test(*p), "{p:?}");
+        assert!(apart(*p, merchant) >= 30.0, "off the merchant: {p:?}");
+        for q in &places[i + 1..] {
+            assert!(apart(*p, *q) >= 30.0, "three metres apart: {p:?} {q:?}");
+        }
+    }
+    assert!(apart(places[3], lone) <= 10.0, "the lone good stall stays");
 }
 
 // ---- Natural bots: the level-band director --------------------------------
@@ -9086,7 +9233,7 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
         run(&env, &mut squad, &mut now, 1);
     }
     run(&env, &mut squad, &mut now, 10);
-    // Every traveller reached Moradon. Most stand at a stall on a merchant spot;
+    // Every traveller reached Moradon. Most stand at a stall around the plaza;
     // one whose goods the town NPC bought first (what a bot keeps depends on its
     // job, which depends on the names other tests reserved) logged out there
     // with nothing to list.
@@ -9095,9 +9242,10 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
         if state(&squad, id) == "stall" {
             standing += 1;
             let p = hunter_at(&env, id);
+            let (plaza, radius) = Config::plaza_for_test();
             assert!(
-                spots.iter().any(|s| apart((s.0, s.1), p) <= 25.0),
-                "on a merchant spot of Moradon: {p:?}"
+                apart(plaza, p) <= radius * 10.0,
+                "around the plaza of Moradon: {p:?}"
             );
             let hub = env.lobby.social.lock().unwrap();
             assert!(crate::merchant::stall_lines(&hub, id).is_some());

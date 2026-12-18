@@ -481,6 +481,22 @@ impl Terrain {
             .unwrap_or(false)
     }
 
+    /// Whether the point and every sampled point within `radius` metres of it
+    /// are walkable (clear of walls, columns and the zone edge).
+    pub(crate) fn open_around(&self, zone: u8, x: f32, z: f32, radius: f32) -> bool {
+        if !self.walkable(zone, x, z) {
+            return false;
+        }
+        let rings = (radius / 1.0).ceil() as u32;
+        (1..=rings).all(|ring| {
+            let r = radius * ring as f32 / rings as f32;
+            (0..16).all(|k| {
+                let a = k as f32 * std::f32::consts::TAU / 16.0;
+                self.walkable(zone, x + r * a.cos(), z + r * a.sin())
+            })
+        })
+    }
+
     /// Whether both points are walkable and in the same connected region.
     pub(crate) fn connected(&self, zone: u8, a: (f32, f32), b: (f32, f32)) -> bool {
         let Some(map) = self.zones.get(&zone) else {

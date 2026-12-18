@@ -463,14 +463,23 @@ It shares the movement, combat, party and support code of the seeded hunters
   (`town_visit` plans the stall without a second roll) and takes a stall spot
   as below. Without goods, in a party with a player, after a failed arrival or
   without the shop rules it logs out where it is, keeping its goods. When it begins to stand it moves to
-  a free Moradon stall spot of the seeded merchants (any nation's spot of zone
-  21, up to 1.5 m off the exact spot, not within 3 m of a standing merchant or
-  another natural stall), or, when every spot is taken, to a random point of the
-  spots' bounding box, 2 m from the others (best effort: after 60 attempts it
-  accepts any reachable point), always reachable on foot from a spot and clear of
-  player stalls too. A saved stall that was not yet placed at a spot is placed
-  when the bot logs in again; an old saved stall outside Moradon is dropped and
-  the bot keeps its goods. The new place is shown to
+  a random point around the round plaza in the middle of the Moradon market
+  (centre and radius measured from the client collision map: the middle of its
+  largest wall-free disc, `PLAZA` in `hunt_economy.rs`): uniform angle, distance
+  from a triangular law (6 m to 40 m, densest near 14 m, thinning out toward the
+  outer market), walkable, reachable on foot from a market point, at least 3 m
+  from any non-walkable cell (never at the foot of a wall, column or fountain)
+  and 3 m from every standing merchant, natural stall and player stall. When the
+  dense part is full it tries anywhere in the disc at the same gap, then relaxes
+  the gap to 2 m and 1 m (never the wall clearance); with no point at all it
+  falls back to the old rule (a free merchant spot, else a point of the spots'
+  bounding box; that last box point also keeps the wall clearance, and drops it
+  only when nothing else works). Without a merchant spot list the bot stands
+  where it is. A restored Moradon stall stays at its saved place only when that
+  place complies (3 m wall clearance, inside the ring, reachable) and is 3 m
+  from every other stall and merchant; otherwise it is placed anew, so an old
+  pile resolves with one stall left in place. An
+  old saved stall outside Moradon is dropped and the bot keeps its goods. The new place is shown to
   nearby players (user-out and user-in) and saved with the bot's row, so a
   restart reopens the stall in the same place.
 - Fairness: a natural bot swings with its real attack and hit rate and at its

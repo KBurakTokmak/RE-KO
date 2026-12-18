@@ -2242,14 +2242,11 @@ impl Squad {
                     brain.plan = Plan::Stall(until);
                     brain.stall_open = true;
                     brain.sold_at_exit = true;
-                    // A stall planned but not yet placed at a merchant spot
-                    // (saved before it opened) is placed now; one already
-                    // standing at a spot stays.
-                    let at = (brain.x, brain.z);
-                    brain.stall_pick = !config
-                        .stall_spots
-                        .iter()
-                        .any(|s| (s.0 - at.0).hypot(s.1 - at.1) <= 25.0);
+                    // A restored stall stays only where its saved place
+                    // complies (wall clearance, ring, three metres from the
+                    // others); `place_stall` decides, else it is placed anew.
+                    brain.stall_pick = brain.zone == 21;
+                    brain.stall_restore = brain.zone == 21;
                 } else if let Some(nat) = brain.nat.as_mut() {
                     nat.stall = None;
                 }

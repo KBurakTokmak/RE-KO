@@ -1439,6 +1439,8 @@ struct Brain {
     stall_flushed: bool,
     /// ... and it first picks its place among the Moradon stall spots.
     stall_pick: bool,
+    /// ... a stall restored at login: it stays when its saved place complies.
+    stall_restore: bool,
     /// Natural bots: logging out through Moradon to stand at a stall there.
     stall_trip: bool,
     /// Natural bots: when a town visit for quests is next worth it.
@@ -1557,6 +1559,7 @@ impl Brain {
             stall_open: false,
             stall_flushed: false,
             stall_pick: false,
+            stall_restore: false,
             stall_trip: false,
             quest_check: 0,
             quest_eval: 0,
@@ -2376,6 +2379,7 @@ fn realize(
         stall_open: false,
         stall_flushed: false,
         stall_pick: false,
+        stall_restore: false,
         stall_trip: false,
         quest_check: 0,
         quest_eval: 0,
