@@ -220,6 +220,10 @@ impl Brain {
     fn reaches(&self, c: Channel, m: &life::Ally) -> bool {
         (c.spell.slot == WOLF || c.target == m.id) && self.can_buff(m, c.spell)
     }
+    /// Health the active HP buff adds to `max_hp` (a refit keeps it).
+    pub(super) fn hp_buff(&self) -> u16 {
+        self.supplies.buffs[HP].0
+    }
     pub(super) fn reset_supplies(&mut self, mp: u16) {
         self.max_hp = self.max_hp.saturating_sub(self.supplies.buffs[HP].0);
         self.supplies = Supplies::new(mp);
@@ -239,7 +243,9 @@ impl Brain {
                 continue;
             }
             if slot == HP {
-                self.max_hp -= *value;
+                // (Saturating: a refit recomputes the maximum with the bonus
+                // kept, see `hp_buff`, but a lost bonus must never panic.)
+                self.max_hp = self.max_hp.saturating_sub(*value).max(1);
                 self.hp = self.hp.min(self.max_hp);
                 self.dirty = true;
             }
@@ -704,6 +710,20 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_hp_buff_expiring_after_a_refit_lowered_the_maximum_never_panics() {
+        let mut b = Brain::vacant(HUNTER_FIRST);
+        b.supplies = Supplies::new(100);
+        // A refit recomputed the maximum below the buff's bonus.
+        b.supplies.buffs[HP] = (400, 1_000);
+        b.max_hp = 300;
+        b.hp = 300;
+        assert_eq!(b.hp_buff(), 400);
+        b.expire_support(2_000);
+        assert_eq!((b.max_hp, b.hp), (1, 1));
+        assert_eq!(b.hp_buff(), 0);
+    }
 
     #[test]
     fn drinks_share_a_timer_and_cannot_restore_dead_hunters() {

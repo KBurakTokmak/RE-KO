@@ -990,7 +990,9 @@ pub(super) fn fit(
     let share = f64::from(brain.hp) / f64::from(brain.max_hp.max(1));
     session.skills.set_limits(stats.hp.max(50), stats.mp);
     brain.stats = stats;
-    brain.max_hp = session.skills.max_hp;
+    // The active HP buff stays on top of the new maximum; its expiry takes
+    // it off again.
+    brain.max_hp = session.skills.max_hp.saturating_add(brain.hp_buff());
     if brain.hp > 0 {
         brain.hp = ((f64::from(brain.max_hp) * share).round() as u16).clamp(1, brain.max_hp);
     }

@@ -4268,58 +4268,79 @@ pub(crate) async fn run(lobby: Arc<Lobby>) {
         let tick = lobby.clone();
         let started = std::time::Instant::now();
         let stepping = tokio::task::spawn_blocking(move || {
-            if let (Some(config), Some(world), Some(catalog)) = (
-                tick.hunt_bots.as_ref(),
-                tick.monsters.as_ref(),
-                tick.combat.as_ref(),
-            ) {
-                let deps = tick_deps(&tick, catalog);
-                let now = skills::now_ms();
-                if config.economy().is_none() {
-                    config.load_economy(&tick.db.lock().unwrap(), catalog, Some(&tick.merchants));
+            // A bug in one tick must not stop every bot for good: the panic
+            // is logged and the next tick goes on with the same squad.
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let (Some(config), Some(world), Some(catalog)) = (
+                    tick.hunt_bots.as_ref(),
+                    tick.monsters.as_ref(),
+                    tick.combat.as_ref(),
+                ) {
+                    let deps = tick_deps(&tick, catalog);
+                    let now = skills::now_ms();
+                    if config.economy().is_none() {
+                        config.load_economy(
+                            &tick.db.lock().unwrap(),
+                            catalog,
+                            Some(&tick.merchants),
+                        );
+                    }
+                    if config.quests().is_none() {
+                        config.load_quests(&tick.db.lock().unwrap(), catalog);
+                    }
+                    if now >= squad.next_economy {
+                        squad.next_economy = now + 30_000;
+                        config.refresh_economy(&tick.db.lock().unwrap());
+                    }
+                    squad.nat_exp = deps.exp_percent;
+                    squad.run_reset(config, &tick, now);
+                    squad.refresh_profiles(world, config, now);
+                    step(world, &tick.social, config, &deps, &mut squad, now);
+                    squad.clan_tick(config, &tick, now);
+                    squad.human_tick(config, &tick, now);
+                    // Bots always autoloot: the boxes of their parties are
+                    // distributed within a tick of the drop.
+                    if let Some(book) = &world.loot {
+                        book.collect_bot_party_boxes(&tick, now);
+                    }
+                    if now >= squad.next_trade {
+                        squad.next_trade = now + 5_000;
+                        squad.browse_stalls(config, &tick, now);
+                    }
+                    // Natural bots' rows are written soon after a logout or level
+                    // and every 15 s otherwise (the stopper ends the process
+                    // without a chance to flush); the seeded rows are written on
+                    // the slow `save_seconds` cadence, which writes every dirty row.
+                    let natural_due =
+                        std::mem::take(&mut squad.urgent) || now >= squad.next_nat_save;
+                    if natural_due {
+                        squad.next_nat_save = now + 15_000;
+                    }
+                    if now >= squad.next_save {
+                        squad.next_save = now + config.settings.save_seconds * 1000;
+                        save(&tick, &mut squad, false);
+                    } else if natural_due {
+                        save(&tick, &mut squad, true);
+                    }
                 }
-                if config.quests().is_none() {
-                    config.load_quests(&tick.db.lock().unwrap(), catalog);
-                }
-                if now >= squad.next_economy {
-                    squad.next_economy = now + 30_000;
-                    config.refresh_economy(&tick.db.lock().unwrap());
-                }
-                squad.nat_exp = deps.exp_percent;
-                squad.run_reset(config, &tick, now);
-                squad.refresh_profiles(world, config, now);
-                step(world, &tick.social, config, &deps, &mut squad, now);
-                squad.clan_tick(config, &tick, now);
-                squad.human_tick(config, &tick, now);
-                // Bots always autoloot: the boxes of their parties are
-                // distributed within a tick of the drop.
-                if let Some(book) = &world.loot {
-                    book.collect_bot_party_boxes(&tick, now);
-                }
-                if now >= squad.next_trade {
-                    squad.next_trade = now + 5_000;
-                    squad.browse_stalls(config, &tick, now);
-                }
-                // Natural bots' rows are written soon after a logout or level
-                // and every 15 s otherwise (the stopper ends the process
-                // without a chance to flush); the seeded rows are written on
-                // the slow `save_seconds` cadence, which writes every dirty row.
-                let natural_due = std::mem::take(&mut squad.urgent) || now >= squad.next_nat_save;
-                if natural_due {
-                    squad.next_nat_save = now + 15_000;
-                }
-                if now >= squad.next_save {
-                    squad.next_save = now + config.settings.save_seconds * 1000;
-                    save(&tick, &mut squad, false);
-                } else if natural_due {
-                    save(&tick, &mut squad, true);
-                }
-            }
-            squad
+            }));
+            let failed = caught.err().map(|panic| {
+                panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default()
+            });
+            (squad, failed)
         })
         .await;
         match stepping {
-            Ok(back) => squad = back,
+            Ok((back, failed)) => {
+                squad = back;
+                if let Some(message) = failed {
+                    tracing::error!(%message, "hunting bot tick panicked; going on");
+                }
+            }
             Err(error) => {
                 tracing::error!(%error, "hunting bots stopped");
                 return;
