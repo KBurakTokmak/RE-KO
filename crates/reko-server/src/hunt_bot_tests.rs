@@ -5205,11 +5205,19 @@ fn a_bot_far_from_the_anvil_walks_there_and_upgrades_on_arrival() {
         nat.coins = 3_000_000;
     });
     squad.set_anvil_for_test(id, 0, "visit", (330.0, 405.0));
+    env.move_player(Position {
+        zone: 21,
+        x: 3379,
+        z: 3899,
+        y: 0,
+    });
     squad.arm_anvil_for_test(id);
     let mut last = squad.dm_for_test(id);
     let (mut longest, mut walked) = (0.0f32, 0.0f32);
     let mut upgraded_at = None;
     for tick in 0..200 {
+        // Region effects must still reach a player whose actor view was reset.
+        env.lobby.social.lock().unwrap().reset_view(env.player);
         squad.anvil_step_for_test(&env.config, &env.lobby, now);
         // (Checked before the next tick: a sword may not suit the bot's class.)
         if squad.natural_data(id).equip[6].id == 110110002 {
@@ -5224,6 +5232,10 @@ fn a_bot_far_from_the_anvil_walks_there_and_upgrades_on_arrival() {
         last = here;
     }
     assert!(upgraded_at.is_some(), "the upgrade follows the walk");
+    assert!(
+        env.queue().contains(&vec![0x33, 8, 1, 44, 1]),
+        "the nearby player receives the successful anvil effect"
+    );
     // It walked (many small steps, never a jump of more than a few metres)
     // and stands within the player's range of the anvil when it upgrades.
     assert!(walked > 50.0, "walked {walked} dm");
@@ -5242,6 +5254,29 @@ fn a_bot_far_from_the_anvil_walks_there_and_upgrades_on_arrival() {
         y: 0,
     };
     assert!(crate::upgrading::anvil_in_range(at, anvil), "{here:?}");
+}
+
+#[test]
+fn anvil_bots_return_through_the_trusted_moradon_exit() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    if !env.config.terrain.has_zone(21) {
+        return;
+    }
+    env.config.set_natural_wanted(1);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    for at in [(337.9, 392.9), (340.9, 389.9)] {
+        squad.set_anvil_for_test(id, 0, "hunt", at);
+        assert!(
+            squad.anvil_return_route_for_test(&env.config, id, now),
+            "the bot at {at:?} routes through the town start and exits"
+        );
+    }
 }
 
 #[test]
@@ -8863,6 +8898,20 @@ fn natural_stalls_stand_around_the_plaza_and_keep_off_walls_and_each_other() {
         stall_up(&env, &mut squad, id, item, now);
         run(&env, &mut squad, &mut now, 3);
     }
+    // Stalls open only after the bot walks to its reserved place.
+    for _ in 0..600 {
+        if ids
+            .iter()
+            .all(|id| env.lobby.social.lock().unwrap().stalls.contains_key(id))
+        {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 1);
+    }
+    assert!(
+        ids.iter()
+            .all(|id| env.lobby.social.lock().unwrap().stalls.contains_key(id))
+    );
     let (plaza, radius) = Config::plaza_for_test();
     let places: Vec<(f32, f32)> = ids.iter().map(|&id| hunter_at(&env, id)).collect();
     for (i, p) in places.iter().enumerate() {

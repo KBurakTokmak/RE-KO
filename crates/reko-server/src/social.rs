@@ -204,6 +204,31 @@ impl Hub {
         self.send_many(&viewers, &crate::target_hp::packet(mob, max_hp, hp));
     }
 
+    /// The native anvil event belongs to the region, independently of
+    /// whether a viewer currently has the upgrading character in view.
+    pub(crate) fn broadcast_anvil_effect(
+        &mut self,
+        position: Position,
+        npc: u16,
+        effect: u8,
+        direct: Option<u16>,
+    ) {
+        let mut packet = vec![0x33, 8, effect];
+        packet.extend(npc.to_le_bytes());
+        let viewers: Vec<_> = self
+            .players
+            .iter()
+            .filter_map(|(&viewer, p)| {
+                (Some(viewer) != direct
+                    && p.s.entered
+                    && !p.s.zone_loading
+                    && crate::population::same_region_view(position, p.s.position))
+                .then_some(viewer)
+            })
+            .collect();
+        self.send_many(&viewers, &packet);
+    }
+
     pub fn broadcast_visual(
         &mut self,
         actor: u16,

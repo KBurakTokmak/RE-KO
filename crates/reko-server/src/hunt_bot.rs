@@ -1138,6 +1138,54 @@ impl Config {
         }
     }
 
+    /// Moradon's raised market is joined to the lower town by a diagonal
+    /// stair. Its walkable surface is above the height grid; these waypoints
+    /// follow the original collision mesh from the lower to the upper landing.
+    const MORADON_MARKET_STAIRS: [Leg; 5] = [
+        (314.0, 352.0, Some(8.7)),
+        (316.0, 354.0, Some(8.8)),
+        (320.0, 358.0, Some(11.1)),
+        (324.0, 362.0, Some(13.5)),
+        (330.0, 368.0, Some(13.5)),
+    ];
+
+    fn town_legs(&self, zone: u8, from: (f32, f32), to: (f32, f32), limit: usize) -> life::Back {
+        if self.terrain.connected(zone, from, to) || zone != 21 {
+            return match self.find_path(zone, from, to, limit) {
+                Found::Path(path) => {
+                    life::Back::Legs(path.into_iter().map(|(x, z)| (x, z, None)).collect())
+                }
+                Found::Later => life::Back::Later,
+                Found::Missing => life::Back::No,
+            };
+        }
+        // Both searches are local to the stair landings. Avoid triggering the
+        // long-search cooldown between the two halves of the same route.
+        let limit = limit.min(6_000);
+        let mut stairs = Self::MORADON_MARKET_STAIRS;
+        let point = |leg: Leg| (leg.0, leg.1);
+        if self.terrain.connected(zone, from, point(stairs[4])) {
+            stairs.reverse();
+        }
+        let entry = point(stairs[0]);
+        let exit = point(stairs[4]);
+        if !self.terrain.connected(zone, from, entry) || !self.terrain.connected(zone, exit, to) {
+            return life::Back::No;
+        }
+        let mut legs: Vec<Leg> = match self.find_path(zone, from, entry, limit) {
+            Found::Path(path) => path.into_iter().map(|(x, z)| (x, z, None)).collect(),
+            Found::Later => return life::Back::Later,
+            Found::Missing => return life::Back::No,
+        };
+        legs.extend(stairs);
+        match self.find_path(zone, exit, to, limit) {
+            Found::Path(path) => legs.extend(path.into_iter().map(|(x, z)| (x, z, None))),
+            Found::Later => return life::Back::Later,
+            Found::Missing => return life::Back::No,
+        }
+        life::Back::Legs(legs)
+    }
+
     /// Number of trusted waypoints of a route (tests).
     #[cfg(test)]
     pub(crate) fn trusted_legs(&self, zone: u8, nation: u8) -> usize {
@@ -2739,20 +2787,37 @@ impl Brain {
             return;
         }
         let mut waypoints: Vec<Leg> = Vec::new();
+        // The town's facilities (including Moradon's anvil) are farther
+        // from the route start than the ordinary 40 m hunting threshold.
+        // Return through the town and its trusted exit instead of searching
+        // directly across the walls and moat to a distant hunting area.
+        let town_radius = if self.natural()
+            && self.zone == 21
+            && config.terrain.connected(self.zone, here, (330.0, 368.0))
+        {
+            natural::TOWN_SHOP_RADIUS_M
+        } else {
+            40.0
+        };
         let near_start = route
             .map(|r| config.start_of(r))
-            .filter(|s| (s.0 - here.0).hypot(s.1 - here.1) <= 40.0);
+            .filter(|s| (s.0 - here.0).hypot(s.1 - here.1) <= town_radius);
         let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
         let later = |brain: &mut Self| brain.pause_for(now, config.settings.tick_ms);
         if let Some(start) = near_start {
-            match config.find_path(self.zone, here, start, 4_000) {
-                Found::Path(leg) => waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None))),
-                Found::Missing if config.terrain.has_zone(self.zone) => {
+            let limit = if (start.0 - here.0).hypot(start.1 - here.1) > 40.0 {
+                12_000
+            } else {
+                4_000
+            };
+            match config.town_legs(self.zone, here, start, limit) {
+                life::Back::Legs(legs) => waypoints.extend(legs),
+                life::Back::No if config.terrain.has_zone(self.zone) => {
                     self.pause(config, now, false);
                     return;
                 }
-                Found::Missing => {}
-                Found::Later => return later(self),
+                life::Back::No => {}
+                life::Back::Later => return later(self),
             }
             waypoints.extend(cached.iter().copied());
         } else {
@@ -3055,6 +3120,11 @@ impl Brain {
 
     /// Without a real player in the zone: timers and position only.
     fn drift(&mut self, config: &Config, now: u64) {
+        if matches!(self.plan, Plan::Stall(_)) && !self.stall_walk && self.hp > 0 {
+            self.moving = false;
+            self.packet_due = false;
+            return;
+        }
         match self.state {
             State::Dead { until } if now >= until => {
                 self.respawn(config, now);
@@ -3185,6 +3255,12 @@ impl Brain {
             self.die(config, now, acts.out, forgotten);
             return;
         }
+        // A merchant stays at its stall, even on a plaza component that the
+        // hunting rescue logic would otherwise try to leave.
+        if matches!(self.plan, Plan::Stall(_)) && !self.stall_walk {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
+        }
         let step = f32::from(self.speed(s)) * tick;
         if self.support_step(config, now, info, acts) {
             self.flush_motion(s, was_moving, now, acts.out);
@@ -3235,8 +3311,8 @@ impl Brain {
         let Some(info) = info else {
             return false;
         };
-        if self.anchor.is_some() {
-            // Every bot walks to its player by itself.
+        if self.anvil_walk || self.anchor.is_some() {
+            // Anvil trips and walks to a player use their own route.
             return false;
         }
         if info.leader == self.id {

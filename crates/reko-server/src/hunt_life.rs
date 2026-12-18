@@ -623,6 +623,10 @@ impl Brain {
     /// Stops what the hunter does so its plan can change now.
     pub(super) fn interrupt(&mut self, now: u64) {
         self.supplies.cancel();
+        if std::mem::take(&mut self.anvil_walk) || self.anvil_due {
+            self.anvil_due = false;
+            self.anvil_backoff = economy::ANVIL_BACKOFF_CHECKS;
+        }
         self.cast = None;
         self.heal = None;
         self.path.clear();
@@ -749,6 +753,21 @@ impl Brain {
             self.arrive(config, now);
             return true;
         }
+        if self.zone == 21 && !config.terrain.connected(self.zone, here, start) {
+            match config.town_legs(self.zone, here, start, 12_000) {
+                Back::Legs(legs) => {
+                    self.set_legs(&legs);
+                    self.state = State::Walk;
+                    self.packet_due = true;
+                    return true;
+                }
+                Back::Later => {
+                    self.pause_for(now, config.settings.tick_ms);
+                    return true;
+                }
+                Back::No => {}
+            }
+        }
         // Back along the way of the area the hunter stands in (it may not have
         // reached the area it was sent to); far from every area, a search.
         let from = config
@@ -847,25 +866,26 @@ impl Brain {
                     self.packet_due = true;
                     return true;
                 }
-                match config.find_path(self.zone, here, start, 80_000) {
-                    Found::Path(leg) => {
-                        self.set_path(&leg);
+                match config.town_legs(self.zone, here, start, 80_000) {
+                    Back::Legs(mut legs) => {
+                        legs.extend(route.legs());
+                        self.set_legs(&legs);
                         self.state = State::Walk;
                         self.packet_due = true;
                         true
                     }
-                    Found::Later => {
+                    Back::Later => {
                         self.pause_for(now, config.settings.tick_ms);
                         true
                     }
-                    Found::Missing if self.natural() => {
+                    Back::No if self.natural() => {
                         // Cut off from the way out (a closed corner of the
                         // town): the zone change is only a packet, so the
                         // bot leaves from where it stands instead of stalling.
                         self.arrive(config, now);
                         true
                     }
-                    Found::Missing => false,
+                    Back::No => false,
                 }
             }
             Found::Later => {
@@ -878,13 +898,15 @@ impl Brain {
     /// A walk planned by a plan ended.
     pub(super) fn arrive(&mut self, config: &Config, now: u64) {
         // The walk to an anvil ends: the upgrade is due (`Squad::upgrade_at_anvils`).
-        // A walk another plan put in its place (party follow, rescue) keeps
-        // the flag: only a walk that ended beside an anvil makes it due.
+        // An unrelated plan clears the detour in interrupt(); a completed
+        // anvil walk never counts as arrival at a different plan's destination.
         if std::mem::take(&mut self.anvil_walk) {
             match config.economy().and_then(|e| e.at_anvil(self.pos())) {
                 Some(false) => self.anvil_backoff = economy::ANVIL_BACKOFF_CHECKS,
                 _ => self.anvil_due = true,
             }
+            self.pause(config, now, false);
+            return;
         }
         match self.plan {
             Plan::Hunt => {}

@@ -1603,7 +1603,7 @@ impl Squad {
     /// purchase of `browse_stalls`: the bot's whole state and both sides'
     /// Noah and items in one transaction, memory after the commit). Takes the
     /// database lock and then the hub lock, so only when a bot is due.
-    pub(super) fn upgrade_at_anvils(&mut self, config: &Config, lobby: &Lobby, _now: u64) {
+    pub(super) fn upgrade_at_anvils(&mut self, config: &Config, lobby: &Lobby, now: u64) {
         let (Some(catalog), Some(econ)) = (lobby.combat.as_ref(), config.economy()) else {
             return;
         };
@@ -1644,7 +1644,7 @@ impl Squad {
             // range of the object, it walks there (shops and stalls are not
             // distance-checked, the anvil is) and the upgrade follows on
             // arrival.
-            if !self.reach_anvil(config, econ, slot) {
+            if !self.reach_anvil(config, econ, slot, now) {
                 continue;
             }
             let b = &mut self.brains[slot];
@@ -1740,9 +1740,7 @@ impl Squad {
             {
                 let mut hub = lobby.social.lock().unwrap();
                 for ok in results {
-                    let mut event = vec![0x33, 8, u8::from(ok)];
-                    event.extend(npc.to_le_bytes());
-                    hub.broadcast_visual(id, None, None, &event);
+                    hub.broadcast_anvil_effect(self.brains[slot].pos(), npc, u8::from(ok), None);
                 }
             }
             let b = &mut self.brains[slot];
@@ -1763,7 +1761,7 @@ impl Squad {
     /// the upgrade follows on arrival (`Brain::arrive`). Never a jump. With no
     /// such path it upgrades only if already in range; a bot on its way out
     /// does not detour. Returns true when it may upgrade now.
-    fn reach_anvil(&mut self, config: &Config, econ: &Economy, slot: usize) -> bool {
+    fn reach_anvil(&mut self, config: &Config, econ: &Economy, slot: usize, now: u64) -> bool {
         let b = &mut self.brains[slot];
         let Some(spots) = econ.anvil_spots.get(&b.zone) else {
             // (No object table, as in tests: the bot is at the anvil.)
@@ -1787,25 +1785,29 @@ impl Squad {
                 let (x, z) = (f32::from(x) / 10.0, f32::from(z) / 10.0);
                 [(3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)].map(|(dx, dz)| (x + dx, z + dz))
             })
-            .filter(|&(x, z)| {
-                config.terrain.walkable(zone, x, z) && config.terrain.connected(zone, from, (x, z))
-            })
+            .filter(|&(x, z)| config.terrain.walkable(zone, x, z))
             .collect();
         goals.sort_by(|a, c| near(a.0, a.1).total_cmp(&near(c.0, c.1)));
-        let Some(&goal) = goals.first() else {
-            b.anvil_backoff = ANVIL_BACKOFF_CHECKS;
-            return false;
-        };
-        match config.find_path(zone, from, goal, 80_000) {
-            Found::Path(leg) => {
-                b.set_path(&leg);
-                b.state = State::Walk;
-                b.packet_due = true;
-                b.anvil_walk = true;
+        for goal in goals {
+            match config.town_legs(zone, from, goal, 12_000) {
+                life::Back::Legs(legs) => {
+                    b.set_legs(&legs);
+                    b.state = State::Walk;
+                    b.packet_due = true;
+                    b.anvil_walk = true;
+                    return false;
+                }
+                life::Back::Later => {
+                    // Give the next tick a chance to plan the same trip
+                    // before the hunting or town plan starts another walk.
+                    b.anvil_due = true;
+                    b.pause_for(now, config.settings.tick_ms * 2);
+                    return false;
+                }
+                life::Back::No => {}
             }
-            Found::Later => b.anvil_due = true,
-            Found::Missing => b.anvil_backoff = ANVIL_BACKOFF_CHECKS,
         }
+        b.anvil_backoff = ANVIL_BACKOFF_CHECKS;
         false
     }
 
@@ -1925,9 +1927,11 @@ impl Squad {
                 .enumerate()
                 .filter(|&(i, o)| i != slot && o.zone == zone && matches!(o.plan, Plan::Stall(_)))
                 // A bot still walking to its stall holds the place it walks to.
-                .map(|(_, o)| match o.path.first() {
-                    Some(&(x, z, _)) if o.stall_walk => (x, z),
-                    _ => (o.x, o.z),
+                .map(|(_, o)| {
+                    o.stall_goal.unwrap_or_else(|| match o.path.first() {
+                        Some(&(x, z, _)) if o.stall_walk => (x, z),
+                        _ => (o.x, o.z),
+                    })
                 }),
         );
         let near = |taken: &[(f32, f32)], p: (f32, f32), gap: f32| {
@@ -2021,22 +2025,22 @@ impl Squad {
     fn go_to_stall(&mut self, config: &Config, hub: &mut Hub, slot: usize, (x, z): (f32, f32)) {
         let b = &mut self.brains[slot];
         let (id, zone) = (b.id, b.zone);
-        match config.find_path(zone, b.at(), (x / 10.0, z / 10.0), 80_000) {
-            Found::Path(leg) => {
-                b.set_path(&leg);
+        match config.town_legs(zone, b.at(), (x / 10.0, z / 10.0), 80_000) {
+            life::Back::Legs(legs) => {
+                b.set_legs(&legs);
                 b.state = State::Walk;
                 b.packet_due = true;
                 b.stall_walk = true;
                 return;
             }
-            Found::Later => {
+            life::Back::Later => {
                 // The search budget of this tick is spent: the same place
                 // again next tick.
                 b.stall_goal = Some((x, z));
                 b.stall_pick = true;
                 return;
             }
-            Found::Missing => {}
+            life::Back::No => {}
         }
         // No path: moved at once, as before (a restored stall not shown yet
         // is seen there).
@@ -2066,7 +2070,7 @@ impl Squad {
             let Plan::Stall(until) = b.plan else {
                 continue;
             };
-            if matches!(b.state, State::Away) {
+            if matches!(b.state, State::Away) || b.stall_pick {
                 continue;
             }
             if b.stall_walk {
@@ -2534,6 +2538,48 @@ impl Squad {
     pub(crate) fn town_start_for_test(&self, config: &Config, id: u16) -> Option<(f32, f32)> {
         let b = &self.brains[Self::slot(id)];
         config.route(b.zone, b.nation).map(|r| config.start_of(r))
+    }
+
+    /// Plans a return from the anvil to a real Moradon hunting area.
+    pub(crate) fn anvil_return_route_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        now: u64,
+    ) -> bool {
+        let b = &mut self.brains[Self::slot(id)];
+        b.area = config
+            .areas
+            .iter()
+            .position(|a| a.name == "Moradon Southwest Wolds")
+            .unwrap();
+        b.zone = 21;
+        config.search_budget.store(SEARCH_BUDGET, Ordering::Relaxed);
+        config.long_quiet.store(0, Ordering::Relaxed);
+        let start = config.start_of(config.route(21, b.nation).unwrap());
+        let anvil = b.at();
+        let life::Back::Legs(outbound) = config.town_legs(21, start, anvil, 12_000) else {
+            return false;
+        };
+        assert!(outbound.contains(&(320.0, 358.0, Some(11.1))));
+        config.search_budget.store(SEARCH_BUDGET, Ordering::Relaxed);
+        config.long_quiet.store(0, Ordering::Relaxed);
+        b.route_path(config, now);
+        if !matches!(b.state, State::Walk)
+            || !b
+                .path
+                .iter()
+                .any(|&(x, z, _)| (x / 10.0 - start.0).hypot(z / 10.0 - start.1) < 1.0)
+            || !b.path.contains(&(3200.0, 3580.0, Some(111.0)))
+        {
+            return false;
+        }
+        for _ in 0..1000 {
+            if b.walk(config, 22.5) {
+                return (b.at().0 - anvil.0).hypot(b.at().1 - anvil.1) > 80.0;
+            }
+        }
+        false
     }
 
     /// One gear check's look at the back-off (tests).

@@ -482,8 +482,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   from every other stall and merchant; otherwise it is placed anew, so an old
   pile resolves with one stall left in place. An
   old saved stall outside Moradon is dropped and the bot keeps its goods. The bot walks to the new place
-  along its normal path (the search may span ticks, toward the same place) and
-  the stall opens on arrival; clients ignore a jump of a character they already
+  along its normal path, using the market stairs if needed. The search may
+  span ticks with its destination reserved; the stall opens on arrival and
+  the bot remains at that place without hunting movement; clients ignore a jump of a character they already
   show, so a bot moved at once was seen where it was, apart from its booth. A
   walking bot holds its destination against other stalls. Only when no path
   exists is it moved at once (user-out and user-in). The place is saved with
@@ -644,7 +645,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     one that does not walks there with its normal pathing to a walkable,
     connected point beside the anvil (`Squad::reach_anvil`, never a jump) and
     upgrades on arrival (`Brain::anvil_walk`); with no path it upgrades only if
-    already in range. A bot already in town between hunts (within the town
+    already in range. Moradon's raised market is reached in either direction
+    over the stair's original collision-mesh waypoints; after upgrading, the
+    bot returns through the town start and its trusted exit toward its hunting
+    area. Each result sends the native region-wide anvil object event to
+    nearby players, independent of the upgrading bot's visibility.
+    A bot already in town between hunts (within the town
     shop radius of the route start) is accepted as due too. A flag dropped
     because the bot is ineligible, or a walk cut short, sets the back-off. A bot of the
     homelands makes a town trip to Moradon (as for gear, only into a zone it
@@ -1005,7 +1011,9 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   From the last waypoint a path search reaches the field. Respawn and every
   town-to-area walk use these legs. A test checks that no other leg of any
   area route crosses a collision face at body height. The market plaza is
-  its own region (its stairs are not modelled).
+  its own region; the trusted diagonal stair from the lower town to the
+  raised market (8.7 to 13.5 m) follows the collision mesh and is walked in
+  both directions for town and anvil trips.
 - Behaviour: a 500 ms task. A hunter keeps the level drawn from its area band.
   Idle (0.5 to 4 s, mostly short after a kill), rest below 40 % HP, else the
   nearest reachable monster of the area within 5 levels below to 4 above that
