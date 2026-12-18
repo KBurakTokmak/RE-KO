@@ -1895,6 +1895,12 @@ impl Squad {
             self.brains[slot].stall_pick = false;
             return;
         }
+        if let Some((x, z)) = self.brains[slot].stall_goal.take() {
+            // The search for its place goes on (it spans ticks).
+            self.brains[slot].stall_pick = false;
+            self.go_to_stall(config, hub, slot, (x, z));
+            return;
+        }
         let mut taken: Vec<(f32, f32)> = hub
             .bots
             .values()
@@ -1918,7 +1924,11 @@ impl Squad {
                 .iter()
                 .enumerate()
                 .filter(|&(i, o)| i != slot && o.zone == zone && matches!(o.plan, Plan::Stall(_)))
-                .map(|(_, o)| (o.x, o.z)),
+                // A bot still walking to its stall holds the place it walks to.
+                .map(|(_, o)| match o.path.first() {
+                    Some(&(x, z, _)) if o.stall_walk => (x, z),
+                    _ => (o.x, o.z),
+                }),
         );
         let near = |taken: &[(f32, f32)], p: (f32, f32), gap: f32| {
             taken.iter().any(|t| (t.0 - p.0).hypot(t.1 - p.1) < gap)
@@ -2001,6 +2011,35 @@ impl Squad {
             // No spot list (or nothing walkable): it stands where it is.
             return;
         };
+        self.go_to_stall(config, hub, slot, (x, z));
+    }
+
+    /// Sends a bot that begins to stand to its stall place: it walks there
+    /// and the stall opens on arrival (`run_stalls`). The clients ignore a
+    /// jump of a character they already show, so a bot moved at once was
+    /// still seen where it was, apart from its stall.
+    fn go_to_stall(&mut self, config: &Config, hub: &mut Hub, slot: usize, (x, z): (f32, f32)) {
+        let b = &mut self.brains[slot];
+        let (id, zone) = (b.id, b.zone);
+        match config.find_path(zone, b.at(), (x / 10.0, z / 10.0), 80_000) {
+            Found::Path(leg) => {
+                b.set_path(&leg);
+                b.state = State::Walk;
+                b.packet_due = true;
+                b.stall_walk = true;
+                return;
+            }
+            Found::Later => {
+                // The search budget of this tick is spent: the same place
+                // again next tick.
+                b.stall_goal = Some((x, z));
+                b.stall_pick = true;
+                return;
+            }
+            Found::Missing => {}
+        }
+        // No path: moved at once, as before (a restored stall not shown yet
+        // is seen there).
         b.x = x;
         b.z = z;
         b.y = config.height_dm(zone, x, z);
@@ -2010,9 +2049,6 @@ impl Squad {
         let position = b.pos();
         // `announce`: viewers that already see it get the record again at the new place.
         hub.place_hunter(id, position, true);
-        // A bot moved here while walking: the clients still run its last
-        // move packet (they kept walking it on, off the market's edge), so
-        // a stop at the new place ends that walk.
         let stop = super::move_packet(id, b.x, b.z, b.y, 0, 0);
         hub.broadcast_visual(id, None, None, &stop);
         b.next_move_packet = 0;
@@ -2032,6 +2068,14 @@ impl Squad {
             };
             if matches!(b.state, State::Away) {
                 continue;
+            }
+            if b.stall_walk {
+                if matches!(b.state, State::Walk) {
+                    continue;
+                }
+                // Arrived (or stopped on the way): the stall opens where it stands.
+                b.stall_walk = false;
+                b.row_dirty = true;
             }
             if b.stall_open {
                 if !b.stall_flushed {

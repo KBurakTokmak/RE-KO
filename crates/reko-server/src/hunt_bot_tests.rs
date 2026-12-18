@@ -9577,7 +9577,8 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
         }
         run(&env, &mut squad, &mut now, 1);
     }
-    run(&env, &mut squad, &mut now, 10);
+    // Time to walk from where it arrived to the stall place (it opens on arrival).
+    run(&env, &mut squad, &mut now, 600);
     // Every traveller reached Moradon. Most stand at a stall around the plaza;
     // one whose goods the town NPC bought first (what a bot keeps depends on its
     // job, which depends on the names other tests reserved) logged out there

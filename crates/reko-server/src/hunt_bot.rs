@@ -1472,6 +1472,10 @@ struct Brain {
     anvil_backoff: u8,
     /// Walking to the anvil (the upgrade follows on arrival).
     anvil_walk: bool,
+    /// Walking to the place its stall opens at (the stall opens on arrival).
+    stall_walk: bool,
+    /// The stall place a path search is still looking for (kept across ticks).
+    stall_goal: Option<(f32, f32)>,
     gear_check: u64,
     /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
     clan: u16,
@@ -1584,6 +1588,8 @@ impl Brain {
             anvil_due: false,
             anvil_backoff: 0,
             anvil_walk: false,
+            stall_walk: false,
+            stall_goal: None,
             gear_check: 0,
             clan: 0,
             trade_at: 0,
@@ -2407,6 +2413,8 @@ fn realize(
         anvil_due: false,
         anvil_backoff: 0,
         anvil_walk: false,
+        stall_walk: false,
+        stall_goal: None,
         gear_check: 0,
         clan: 0,
         trade_at: 0,

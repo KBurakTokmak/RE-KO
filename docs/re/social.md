@@ -481,9 +481,13 @@ It shares the movement, combat, party and support code of the seeded hunters
   place complies (3 m wall clearance, inside the ring, reachable) and is 3 m
   from every other stall and merchant; otherwise it is placed anew, so an old
   pile resolves with one stall left in place. An
-  old saved stall outside Moradon is dropped and the bot keeps its goods. The new place is shown to
-  nearby players (user-out and user-in) and saved with the bot's row, so a
-  restart reopens the stall in the same place.
+  old saved stall outside Moradon is dropped and the bot keeps its goods. The bot walks to the new place
+  along its normal path (the search may span ticks, toward the same place) and
+  the stall opens on arrival; clients ignore a jump of a character they already
+  show, so a bot moved at once was seen where it was, apart from its booth. A
+  walking bot holds its destination against other stalls. Only when no path
+  exists is it moved at once (user-out and user-in). The place is saved with
+  the bot's row, so a restart reopens the stall in the same place.
 - Fairness: a natural bot swings with its real attack and hit rate and at its
   weapon's delay (`BotStrike.power`, rolled by `World::natural_damage_roll`: hit
   roll against the monster's evasion, `attack * 200 / (defence + 240)` with the
