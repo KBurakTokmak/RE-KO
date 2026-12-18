@@ -10471,3 +10471,30 @@ fn an_admin_summon_brings_a_hunting_bot_out_of_its_party_to_the_admin() {
     );
     assert!(hub.admin_bot_summons.is_empty());
 }
+
+#[test]
+fn bots_online_at_a_restart_come_back_within_the_first_manage_ticks() {
+    let Some(env) = natural_env(0, 12) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 12 {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let online = squad.natural_ids().len();
+    assert!(online > 6, "enough bots to tell ({online})");
+    assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
+    env.lobby.social.lock().unwrap().hunters.clear();
+    let mut again = env.spawn();
+    again.wake();
+    let mut later = skills::now_ms();
+    // Two manage ticks at most: three logins a tick would leave most out.
+    run(&env, &mut again, &mut later, 12);
+    assert_eq!(again.natural_ids().len(), online, "all are back at once");
+}

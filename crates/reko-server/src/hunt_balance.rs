@@ -21,6 +21,9 @@ const FLOOR_FROM: usize = 20;
 /// New accounts and logins per manage tick.
 const NEW_PER_TICK: usize = 2;
 const LOGINS_PER_TICK: usize = 3;
+/// Logins a manage tick of the bots that were online when the server
+/// stopped: they come back within a minute of a restart, not over many.
+const RESUME_PER_TICK: usize = 40;
 /// Chance (percent) that one logout attempt of a tick goes ahead.
 const LOGOUT_PERCENT: u64 = 35;
 
@@ -228,6 +231,32 @@ impl Squad {
                 continue;
             }
             index += 1;
+        }
+        // The bots that were online when the server stopped come back first,
+        // quickly (their saved place), up to the online target.
+        let mut quick = RESUME_PER_TICK;
+        let mut index = 0;
+        while index < self.nat_bench.len()
+            && quick > 0
+            && grinding < wanted
+            && present < bots::NATURAL_MAX
+        {
+            let ident = &self.nat_bench[index];
+            if !ident.resume || !Self::rested(ident, now) {
+                index += 1;
+                continue;
+            }
+            let band = band_of(ident.level);
+            match self.login_natural(config, deps, index, now) {
+                Some(session) => {
+                    added.push(session);
+                    online[band] += 1;
+                    grinding += 1;
+                    present += 1;
+                    quick -= 1;
+                }
+                None => index += 1,
+            }
         }
         // New level-1 characters (one per account, no cap on the table) while
         // Moradon is short and none rests there or is about to log in.

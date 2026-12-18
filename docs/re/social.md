@@ -428,7 +428,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   to the table as the accounts level up; the start (everyone level 1) is skewed.
   Each tick the director, in order: stands up accounts whose stall was still open
   at a restart; makes up to two new level-1 accounts when Moradon is under its
-  target and no Moradon-band account rests or is about to log in; logs in up to
+  target and no Moradon-band account rests or is about to log in; brings back
+  first, 40 a tick, the accounts that were online when the server stopped
+  (so a restart refills the world within a minute); logs in up to
   three due accounts (budget left, rest over) into bands under target, chosen at
   random weighted by the shortage (when no short band has a due account, any
   band below its limit, target plus a fifth, takes the place; never above it); and,
