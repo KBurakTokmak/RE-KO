@@ -11234,4 +11234,18 @@ fn a_natural_bot_leaving_a_party_loses_the_party_judged_safe_list() {
     squad.leave_for_test(a, now);
     assert!(!squad.natural_in_party(a));
     assert_eq!(squad.safe_here_for_test(a), None, "the plain window again");
+    // A party whose time ran out dissolves the same way for every member.
+    squad.natural_party(&[a, b], 0);
+    for id in [a, b] {
+        squad.set_safe_for_test(id, &[901]);
+    }
+    squad.keep_parties_for_test(now);
+    for id in [a, b] {
+        assert!(!squad.natural_in_party(id));
+        assert_eq!(
+            squad.safe_here_for_test(id),
+            None,
+            "dissolved: no party list"
+        );
+    }
 }

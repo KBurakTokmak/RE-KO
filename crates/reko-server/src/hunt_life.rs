@@ -1278,18 +1278,28 @@ impl Squad {
         self.brains[slot].admin_summon_brain(config, to, now);
     }
 
+    /// A natural bot out of its party: the monster list judged for the
+    /// party's strength does not hold for it alone (it would fight up to ten
+    /// levels above itself), so the plain level window applies, and with
+    /// `choose` it picks a solo spot soon.
+    fn forget_party_list(&mut self, slot: usize, now: u64, choose: bool) {
+        let b = &mut self.brains[slot];
+        if b.natural() {
+            b.safe_area = usize::MAX;
+            if choose {
+                b.area_until = now;
+            }
+        }
+    }
+
     pub(super) fn leave_party(&mut self, slot: usize, now: u64, cooldown: bool) {
         let Some(id) = self.brains[slot].party.take() else {
             return;
         };
         let hunter = self.brains[slot].id;
-        if self.brains[slot].natural() {
-            // The party's judged monster list (party strength) does not hold
-            // for the bot alone: back to the plain window, and a solo spot
-            // is chosen soon.
-            self.brains[slot].safe_area = usize::MAX;
-            self.brains[slot].area_until = now;
-        }
+        // (A bot out on a trip, `!cooldown`, keeps its area time: it goes back
+        // to its party with a player, `back`, and must not wander off first.)
+        self.forget_party_list(slot, now, cooldown);
         if !cooldown {
             // Out for supplies (or a trip): back to a party with a player.
             self.brains[slot].back = Some((id, now + humans::BACK_MS));
@@ -1538,7 +1548,7 @@ impl Squad {
     }
 
     /// Drops parties that ended, shrank or lost their members.
-    fn keep_parties(&mut self, now: u64) {
+    pub(super) fn keep_parties(&mut self, now: u64) {
         let ids: Vec<u32> = self.parties.keys().copied().collect();
         for id in ids {
             let (until, members) = {
@@ -1566,6 +1576,7 @@ impl Squad {
                     let slot = Self::slot(m);
                     self.brains[slot].party = None;
                     self.brains[slot].party_cd = now + 5 * 60_000;
+                    self.forget_party_list(slot, now, true);
                 }
                 self.parties.remove(&id);
                 continue;

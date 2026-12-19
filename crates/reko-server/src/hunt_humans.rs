@@ -1543,6 +1543,9 @@ impl Squad {
         b.supplies.max_mana = 3000;
         b.supplies.mana = 3000;
     }
+    pub(crate) fn keep_parties_for_test(&mut self, now: u64) {
+        self.keep_parties(now);
+    }
     pub(crate) fn leave_for_test(&mut self, id: u16, now: u64) {
         self.leave_party(Self::slot(id), now, false);
     }
