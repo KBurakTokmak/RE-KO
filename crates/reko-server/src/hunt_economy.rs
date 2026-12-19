@@ -46,7 +46,7 @@ pub(super) const UPGRADE_PERCENT: u64 = 45;
 /// worth now plus the attempt's cost), or when a bot this rich can shrug off
 /// the loss: the item's value and the cost together at most this share
 /// (percent) of its Noah.
-pub(super) const UPGRADE_GAMBLE_PERCENT: u64 = 5;
+pub(super) const UPGRADE_GAMBLE_PERCENT: u64 = 10;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
@@ -3261,7 +3261,7 @@ mod tests {
             coins: 3_000,
             ..NatData::default()
         };
-        // (Coins low enough that the loss is more than 5 % of them.)
+        // (Coins low enough that the loss is more than 10 % of them.)
         assert!((now + cost) * 100 > 3_000 * UPGRADE_GAMBLE_PERCENT);
         assert_eq!(
             poor.worth_the_risk(&econ, catalog, 110110001, &plan, cost),

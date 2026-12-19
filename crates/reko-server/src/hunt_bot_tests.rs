@@ -3953,7 +3953,12 @@ fn many_natural_bots_share_an_area_beyond_the_seeded_limit() {
 
 /// A natural env with the one area copied into `names` areas (same ground).
 fn spots_env(names: &[&str]) -> Option<Env> {
-    let mut env = natural_env(0, 1)?;
+    spots_env_with(names, 1)
+}
+
+/// `spots_env` with `natural` bots.
+fn spots_env_with(names: &[&str], natural: usize) -> Option<Env> {
+    let mut env = natural_env(0, natural)?;
     let first = env.config.areas[0].clone();
     env.config.areas.clear();
     for name in names {
@@ -4084,6 +4089,166 @@ fn a_spot_crowded_past_its_monsters_sends_the_next_bot_to_another_one() {
         .natural_spot_with(&env.config, id, 21, &[6, 0])
         .expect("a spot");
     assert_eq!(crowded.0, 1, "six bots on four monsters: elsewhere");
+}
+
+#[test]
+fn a_party_hunts_up_to_five_levels_above_its_average_where_its_lowest_member_alone_may_not() {
+    let Some(mut env) = spots_env_with(&["Low", "High"], 2) else {
+        return;
+    };
+    env.config.rewards.insert(931, 800);
+    env.config.rewards.insert(932, 3000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 2 {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    assert!(ids.len() >= 2, "two bots logged in");
+    let (a, b) = (ids[0], ids[1]);
+    squad.natural_set_progress(a, 40, 0);
+    squad.natural_set_progress(b, 36, 0);
+    for id in [a, b] {
+        squad.natural_strength(id, 4000, 2000, 8000);
+    }
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![mob(931, 30)]),
+        (1, vec![mob(932, 42)]),
+    ]));
+    // Alone the level 36 bot may go two above itself: not level 42.
+    assert_eq!(squad.natural_spot(&env.config, b, 21).unwrap().0, 0);
+    // Together (average 38) the window reaches 43.
+    squad.force_party(&[a, b]);
+    let spot = squad.natural_group_spot(&env.config, &[a, b], 21).unwrap();
+    assert_eq!(spot, 1, "the party hunts the level 42 monsters");
+}
+
+#[test]
+fn a_spot_with_under_three_monsters_a_group_is_left_to_groups_with_a_quest_there() {
+    let Some(mut env) = spots_env_with(&["Few", "Many"], 3) else {
+        return;
+    };
+    env.config.rewards.insert(941, 4000);
+    env.config.rewards.insert(942, 1000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 3 {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    assert!(ids.len() >= 3, "three bots logged in");
+    let (me, others) = (ids[0], &ids[1..3]);
+    // Each a solo group, `me` among them.
+    squad.set_area_for_test(me, 1);
+    for &id in &ids[..3] {
+        squad.natural_set_progress(id, 30, 0);
+        squad.natural_strength(id, 3000, 1500, 6000);
+    }
+    squad.natural_profiles(std::collections::HashMap::from([
+        (
+            0,
+            vec![hunt_bot::PoolMob {
+                count: 7,
+                ..mob(941, 30)
+            }],
+        ),
+        (
+            1,
+            vec![hunt_bot::PoolMob {
+                count: 30,
+                ..mob(942, 28)
+            }],
+        ),
+    ]));
+    // No one else at the better spot: 7 monsters for one group.
+    for &id in others {
+        squad.set_area_for_test(id, 1);
+    }
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 0);
+    // Two other groups there: 7 monsters for three, under three each.
+    for &id in others {
+        squad.set_area_for_test(id, 0);
+    }
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 1);
+    // A bot with a quest for those monsters still goes.
+    squad.natural_edit(me, |nat| nat.targets = vec![941]);
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 0);
+}
+
+#[test]
+fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_is() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let proto = area_proto(&env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, 21, 30);
+    let character = character_of(&env, &squad, id);
+    let probe = squad.natural_data(id);
+    let Some((slot, old, better)) = [4usize, 10, 1, 12, 13].into_iter().find_map(|slot| {
+        let (low, high) = armour_pair(&env, &character, 30, slot, 5_000)?;
+        let mut bare = probe.clone();
+        bare.equip = Default::default();
+        bare.equip[slot] = item_of(low, 1);
+        bare.would_wear(env.lobby.combat.as_ref().unwrap(), &character, 30, high)
+            .then_some((slot, low, high))
+    }) else {
+        panic!("the catalog has a worn piece and a better one for some armour slot");
+    };
+    let slot = (0..14)
+        .find(|&s| env.lobby.combat.as_ref().unwrap().equip_slot(old, s))
+        .unwrap_or(slot);
+    // Level 10 quests: twenty levels below the bot.
+    with_quests(
+        &mut env,
+        proto,
+        &[
+            TestQuest::kills(9751, 10, proto, 1, &[(better, 1)]),
+            TestQuest::kills(9752, 10, proto, 1, &[(QUEST_COINS, 50_000)]),
+        ],
+    );
+    squad.natural_edit(id, |nat| {
+        nat.equip = Default::default();
+        nat.equip[slot] = item_of(old, 1);
+    });
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let check = |squad: &Squad, flag, castle| {
+        squad.gear_quest_for_test(&env.config, catalog, &character, id, flag, castle)
+    };
+    assert_eq!(
+        check(&squad, 9751, true),
+        (true, true),
+        "a castle gear upgrade"
+    );
+    assert_eq!(
+        check(&squad, 9751, false),
+        (false, false),
+        "Moradon's random gear"
+    );
+    assert_eq!(check(&squad, 9752, true), (false, false), "only Noah");
+    // Once it wears the better piece the reward is no upgrade any more.
+    squad.natural_edit(id, |nat| nat.equip[slot] = item_of(better, 1));
+    assert_eq!(
+        check(&squad, 9751, true),
+        (false, false),
+        "no longer an upgrade"
+    );
 }
 
 #[test]

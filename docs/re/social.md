@@ -549,20 +549,27 @@ It shares the movement, combat, party and support code of the seeded hunters
   (`refresh_profiles`, every area including the seeded ones natural bots may use: per area and monster kind its health, armor, melee damage,
   delay, spawn count and respawn). A bot weighs every natural-open area of the
   zones it may enter (Moradon, its homeland, Eslant from level 60) for its group
-  (itself, or its whole party): per monster kind within two levels above and 40
-  below its level, from its real attack (or spell damage), defence, health and
+  (itself, or its whole party): per monster kind within two levels above a solo
+  bot's level, or five above a party's average level (`Squad::level_cap`, owner
+  rule), and 40 below, from its real attack (or spell damage), defence, health and
   swing speed, the seconds a kill takes, the share of health a member loses per
-  kill (`danger`, at most 0.35 counts as safe) and the experience an hour (real
+  kill (`danger`, at most 0.35 counts as safe; a party is judged by its average
+  health and defence, not by its weakest member, since the monster hits whoever
+  holds it and priests heal, and two deaths at a spot still close it) and the
+  experience an hour (real
   reward by the player formula, kills an hour from kill time, walking and rest,
   limited by the spawns' respawn). An area is worth the mean experience an hour of
   its safe kinds; the bot picks the best (a crowded area is worth a little less,
   and an area with fewer than three spawns of its safe kinds per bot there is
   worth only that share, so crowds spread instead of waiting for respawns;
+  an area with fewer than three of those spawns for each group hunting there,
+  this one included, is chosen only by groups with a quest for its monsters,
+  unless no area has enough (owner rule, `MOBS_PER_GROUP`);
   bots already there move at their next area change, and a crowded home zone
   can send a bot to its other zone)
-  and attacks only those safe kinds (`Brain::safe`, kept with the area it was
-  judged for: a bot moved without a new spot choice uses the plain level
-  window). Weak gear therefore goes to
+  and attacks only those safe kinds, up to ten levels above itself (`Brain::safe`,
+  kept with the area it was judged for: a bot moved without a new spot choice uses
+  the plain level window). Weak gear therefore goes to
   a much lower spot, strong gear to monsters of its own level or the better paying
   lower ones, and both change as gear and level improve (re-weighed when the area
   time ends, 15 to 60 minutes). A zone is left only for a spot worth 1.25 times
@@ -642,7 +649,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     that can burn the item is weighed (`NatData::worth_the_risk`): the exact
     chance of the roll (`upgrading::success_chance`, a little above
     rate/10000) times the upgraded item's market value must cover the item's
-    value plus the attempt's cost, unless that loss is at most 5 % of the
+    value plus the attempt's cost, unless that loss is at most 10 % of the
     bot's Noah (`UPGRADE_GAMBLE_PERCENT`, a rich bot tries either way); a
     certain attempt only needs to make the item stronger. In a one-hour
     simulation on a save copy this halved the attempts (640 to 308); before
@@ -765,7 +772,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     away from town, `NatData::stale_quests`): unstarted ones it has outgrown
     (more than four levels above) or no safe spot holds the monsters of,
     started ones once it is more than eight levels above or the monsters are
-    out of reach, finished ones in this
+    out of reach; a gear quest (a Luferson or El Morad castle quest whose
+    reward, or one of its choices, is an item the bot would wear:
+    `NatData::gear_quest`; Moradon's pay randomized gear and do not count) is
+    taken and kept at any level difference (owner rule), noted at each visit
+    (`note_gear_quests`; until the first visit after a start every quest
+    paying gear counts); finished ones in this
     town are handed in, then new eligible ones are taken, at most three at
     once, best first (a quest is only taken when some spot of its zones holds a
     monster it wants that is safe for the bot, `Brain::huntable`; in a party, and

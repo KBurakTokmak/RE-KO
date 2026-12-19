@@ -585,6 +585,13 @@ const GEAR_TOP: u8 = 75;
 
 /// Levels above itself a natural bot attacks (below it, the configured five).
 const NATURAL_LEVEL_ABOVE: u8 = 2;
+/// A party's window reaches this many levels above its average level (owner
+/// rule: a level 40 party hunts level 45 monsters).
+pub(super) const PARTY_LEVEL_ABOVE: u8 = 5;
+/// Once its spot choice judged the monsters of its area (`Brain::safe_here`),
+/// a bot fights the judged ones up to this many levels above its own level
+/// (a low member of a party judged by the party's average).
+const JUDGED_LEVEL_ABOVE: u8 = 10;
 
 /// What a hunter does in a fight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3090,15 +3097,20 @@ impl Brain {
                 // including ones below the bot's solo levelling bracket.
                 mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
             } else if self.natural() {
-                // Up to two levels above it, and only the monsters its spot
-                // choice judged safe for its strength (the plain window of
-                // five below before the world has been read). Quest monsters
+                // The monsters its spot choice judged safe for its group (whose
+                // window is the party's: `Squad::level_cap`), or before that
+                // up to two levels above it and five below. Quest monsters
                 // come first (`Brain::choose`) but never keep it off the others.
-                mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
-                    && match self.safe_here() {
-                        None => mob.level.saturating_add(s.level_below) >= self.level,
-                        Some(safe) => safe.contains(&mob.prototype),
+                match self.safe_here() {
+                    None => {
+                        mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
+                            && mob.level.saturating_add(s.level_below) >= self.level
                     }
+                    Some(safe) => {
+                        mob.level <= self.level.saturating_add(JUDGED_LEVEL_ABOVE)
+                            && safe.contains(&mob.prototype)
+                    }
+                }
             } else {
                 mob.level.saturating_add(s.level_below) >= self.level
                     && mob.level <= self.level.saturating_add(s.level_above)

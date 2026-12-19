@@ -67,6 +67,9 @@ pub(super) const NATURAL_LEVEL_BELOW: u8 = 40;
 /// Spawns a bot keeps busy: kills take seconds and respawns half a minute, so
 /// one monster each leaves most of them waiting.
 const MOBS_PER_BOT: f64 = 3.0;
+/// Monsters (of its judged kinds) a spot must hold for each group hunting
+/// there for a group without a quest there to choose it.
+const MOBS_PER_GROUP: f64 = 3.0;
 /// Largest share of its health a bot may lose per kill (fighting alone, or
 /// per member of a party) for a monster to count as safe.
 const DANGER_MAX: f64 = 0.35;
@@ -83,6 +86,11 @@ pub(crate) struct NatData {
     /// Actual attempts (origin, target, succeeded) for anvil effects and
     /// announcements; never stored in the save.
     pub anvil_results: Vec<(u32, u32, bool)>,
+    /// The active quests whose reward is a gear upgrade for it (`gear_quest`),
+    /// as its last town visit found; until a visit has looked (`gear_known`,
+    /// after a restart), every quest that pays gear counts. Never saved.
+    pub gear_quests: Vec<u16>,
+    pub gear_known: bool,
     pub coins: u32,
     pub bag: [Item; 28],
     pub equip: [Item; 14],
@@ -1622,12 +1630,12 @@ impl Squad {
             .drift_pool(world, config, area, now)
             .into_iter()
             .filter(|&(proto, level)| {
-                level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
-                    && if safe.is_empty() {
-                        level.saturating_add(s.level_below) >= high
-                    } else {
-                        safe.contains(&proto)
-                    }
+                if safe.is_empty() {
+                    level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
+                        && level.saturating_add(s.level_below) >= high
+                } else {
+                    level <= low.saturating_add(JUDGED_LEVEL_ABOVE) && safe.contains(&proto)
+                }
             })
             .collect();
         // Quest monsters first, as when it is watched; the others when none
@@ -2426,20 +2434,15 @@ pub(crate) fn rate(group: &[Fighter], mob: &PoolMob, xp_member: f64) -> Rating {
         .max(0.01);
     let kill_s = mob.hp / dps + 3.0;
     let delay_s = (mob.delay_ms / 1000.0).clamp(0.5, 10.0);
+    // A party is judged by its average health and defence (owner rule: the
+    // monster hits whoever holds it and the priests heal, so the weakest
+    // member does not decide; a bot that dies twice at a spot leaves it).
     let n = group.len().max(1) as f64;
-    let mut danger = 0.0f64;
-    let mut lost = 0.0f64;
-    for f in group {
-        let hit = (mob.damage * 200.0 / (f.defence + 240.0)).max(0.0) * 0.8;
-        let share = hit / delay_s * kill_s / n;
-        danger = danger.max(share / f.max_hp.max(1.0));
-        lost = lost.max(share);
-    }
-    let max_hp = group
-        .iter()
-        .map(|f| f.max_hp)
-        .fold(f64::MAX, f64::min)
-        .max(1.0);
+    let defence = group.iter().map(|f| f.defence).sum::<f64>() / n;
+    let max_hp = (group.iter().map(|f| f.max_hp).sum::<f64>() / n).max(1.0);
+    let hit = (mob.damage * 200.0 / (defence + 240.0)).max(0.0) * 0.8;
+    let lost = hit / delay_s * kill_s / n;
+    let danger = lost / max_hp;
     // Resting after a fight: 3 % of the health a second, about half the time.
     let rest_s = lost / (max_hp * 0.03) * 0.5;
     let per_kill_s = kill_s + KILL_OVERHEAD_S + rest_s;
@@ -2586,6 +2589,44 @@ impl Squad {
     /// mean experience an hour of the monsters in it that are safe for the
     /// group and within its level window. An area without a profile (no world
     /// yet) counts by the plain level band instead.
+    /// The highest monster level a group's spot choice considers: two above
+    /// a solo bot, `PARTY_LEVEL_ABOVE` above a party's average level.
+    pub(super) fn level_cap(group: &[Fighter]) -> u8 {
+        match group {
+            [one] => one.level.saturating_add(NATURAL_LEVEL_ABOVE),
+            _ => {
+                let sum: u32 = group.iter().map(|f| u32::from(f.level)).sum();
+                let average = sum / group.len().max(1) as u32;
+                u8::try_from(average)
+                    .unwrap_or(u8::MAX)
+                    .saturating_add(PARTY_LEVEL_ABOVE)
+            }
+        }
+    }
+
+    /// Hunting groups (parties and solo natural bots) in each area, leaving
+    /// out `members`.
+    fn groups_per_area(&self, config: &Config, members: &[usize]) -> Vec<usize> {
+        let mut seen: HashSet<(usize, bool, u32)> = HashSet::new();
+        for (slot, b) in self.brains.iter().enumerate() {
+            if !b.natural()
+                || matches!(b.state, State::Away)
+                || b.plan != Plan::Hunt
+                || members.contains(&slot)
+                || b.area >= config.areas.len()
+            {
+                continue;
+            }
+            let key = b.party.map_or((false, u32::from(b.id)), |p| (true, p));
+            seen.insert((b.area, key.0, key.1));
+        }
+        let mut out = vec![0; config.areas.len()];
+        for (area, _, _) in seen {
+            out[area] += 1;
+        }
+        out
+    }
+
     pub(super) fn candidates(
         &self,
         config: &Config,
@@ -2599,6 +2640,7 @@ impl Squad {
             .iter()
             .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
         let size = members.len();
+        let cap = Self::level_cap(&group);
         let mut out = Vec::new();
         // Without potions (or arrows) a group plays it safer.
         let limit = if members.iter().any(|&m| self.brains[m].unsupplied(config)) {
@@ -2637,9 +2679,7 @@ impl Squad {
             let mut worth = 0.0;
             let mut mobs = 0;
             for k in kinds {
-                if k.level > low.saturating_add(NATURAL_LEVEL_ABOVE)
-                    || k.level.saturating_add(NATURAL_LEVEL_BELOW) < high
-                {
+                if k.level > cap || k.level.saturating_add(NATURAL_LEVEL_BELOW) < high {
                     continue;
                 }
                 let r = rate(&group, k, self.kill_xp(config, &group, k));
@@ -2760,6 +2800,16 @@ impl Squad {
         // most of them undone. A quest spot already crowded out (under
         // `QUEST_SPOT_SHARE`) does not hold it: the crowd rule keeps applying
         // and the score bonus alone favours such a spot.
+        // A spot with fewer than `MOBS_PER_GROUP` of its monsters for each
+        // group hunting there (this one included) is left to the groups with
+        // a quest there (owner rule), unless no spot has enough.
+        let groups = self.groups_per_area(config, members);
+        let enough = |c: &Candidate| {
+            c.mobs == 0 || f64::from(c.mobs) / (groups[c.area] + 1) as f64 >= MOBS_PER_GROUP
+        };
+        if spots.iter().any(|c| enough(c) || c.wanted > 0) {
+            spots.retain(|c| enough(c) || c.wanted > 0);
+        }
         if spots
             .iter()
             .any(|c| c.wanted > 0 && share(c) >= QUEST_SPOT_SHARE)
@@ -2997,6 +3047,14 @@ impl Squad {
         zone: u8,
     ) -> Option<(usize, Vec<u16>)> {
         self.natural_spot_with(config, id, zone, &vec![0; config.areas.len()])
+    }
+
+    /// Puts a bot in an area, hunting alone (tests).
+    pub(crate) fn set_area_for_test(&mut self, id: u16, area: usize) {
+        let slot = Self::slot(id);
+        self.leave_party(slot, 0, false);
+        self.brains[slot].plan = Plan::Hunt;
+        self.brains[slot].area = area;
     }
 
     /// `natural_spot` with other bots already in the areas.
@@ -3293,7 +3351,7 @@ impl Squad {
                     if k.level + 8 < low {
                         continue;
                     }
-                    let window = k.level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
+                    let window = k.level <= Self::level_cap(&group)
                         && k.level.saturating_add(NATURAL_LEVEL_BELOW) >= high;
                     let r = rate(&group, k, self.kill_xp(config, &group, k));
                     parts.push(format!(
@@ -3322,6 +3380,51 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fighter(level: u8, defence: f64, max_hp: f64) -> Fighter {
+        Fighter {
+            level,
+            attack: 500.0,
+            spell: 0.0,
+            defence,
+            max_hp,
+            swing_s: 1.5,
+        }
+    }
+
+    #[test]
+    fn a_partys_window_reaches_five_above_its_average_level_a_solo_bots_two() {
+        assert_eq!(Squad::level_cap(&[fighter(40, 0.0, 1.0)]), 42);
+        let party = [
+            fighter(36, 0.0, 1.0),
+            fighter(40, 0.0, 1.0),
+            fighter(41, 0.0, 1.0),
+        ];
+        assert_eq!(Squad::level_cap(&party), 44, "average 39, plus five");
+    }
+
+    #[test]
+    fn a_partys_danger_is_judged_by_its_average_health_and_defence() {
+        let mob = PoolMob {
+            proto: 1,
+            level: 45,
+            hp: 3000.0,
+            armor: 200.0,
+            damage: 300.0,
+            delay_ms: 1500.0,
+            count: 10,
+            respawn_s: 30.0,
+        };
+        let tank = fighter(42, 600.0, 3000.0);
+        let mage = fighter(40, 100.0, 300.0);
+        let pair = rate(&[tank, mage], &mob, 0.0).danger;
+        // The same as two members of the average strength.
+        let average = fighter(41, 350.0, 1650.0);
+        let even = rate(&[average, average], &mob, 0.0).danger;
+        assert!((pair - even).abs() < 1e-9, "{pair} {even}");
+        // Far below what the mage alone would have to take.
+        assert!(pair < rate(&[mage, mage], &mob, 0.0).danger / 2.0);
+    }
 
     #[test]
     fn natural_attack_skills_leave_out_damage_over_time_only_spells() {
