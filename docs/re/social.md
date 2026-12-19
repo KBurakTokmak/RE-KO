@@ -650,6 +650,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     bot returns through the town start and its trusted exit toward its hunting
     area. Each result sends the native region-wide anvil object event to
     nearby players, independent of the upgrading bot's visibility.
+    Normal +7 to +8 attempts and every rebirth level upgrade also produce
+    a global English chat notice after the result is saved. Both success and
+    failure name the bot, the target item's English name and intended plus
+    level, with the `(Rebirth)` suffix for rebirth items. Other normal upgrades
+    do not produce global notices.
     A bot already in town between hunts (within the town
     shop radius of the route start) is accepted as due too. A flag dropped
     because the bot is ineligible, or a walk cut short, sets the back-off. A bot of the

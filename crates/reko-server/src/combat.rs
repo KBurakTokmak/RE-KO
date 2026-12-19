@@ -16,6 +16,53 @@ pub(crate) fn integer(row: &[CellValue], column: usize) -> i32 {
     }
 }
 
+/// Upgrade level a generic extension row stands for.
+pub(crate) fn extension_level(group: i32, ext: &[CellValue]) -> Option<u32> {
+    let id = integer(ext, 0);
+    let header = match ext.get(1) {
+        Some(CellValue::String(text)) => text.as_str(),
+        _ => "",
+    };
+    if let Some(at) = header.rfind("(+") {
+        let digits: String = header[at + 2..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(level) = digits.parse() {
+            return Some(level);
+        }
+    }
+    let remark = match ext.get(3) {
+        Some(CellValue::String(text)) => text.as_str(),
+        _ => "",
+    };
+    let trailing: String = remark
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if let Ok(level) = trailing.parse::<u32>()
+        && level > 0
+        && integer(ext, 2) == 0
+    {
+        return Some(level);
+    }
+    if id == 0 {
+        return None;
+    }
+    // Weapon/armour tables list power series in blocks (10 rows early, 30 in
+    // the later groups); accessory tables carry no level in the id.
+    let block = match group {
+        0..=17 => 10,
+        24..=41 => 30,
+        _ => return None,
+    };
+    (integer(ext, 2) == 0).then(|| ((id - 1) % block + 1) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

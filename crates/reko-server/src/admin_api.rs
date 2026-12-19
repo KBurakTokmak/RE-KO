@@ -207,47 +207,6 @@ fn string(row: &[CellValue], column: usize) -> String {
     }
 }
 
-/// Upgrade level a generic extension row stands for.
-fn extension_level(group: i32, ext: &[CellValue]) -> Option<u32> {
-    let id = combat::integer(ext, 0);
-    let header = string(ext, 1);
-    if let Some(at) = header.rfind("(+") {
-        let digits: String = header[at + 2..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if let Ok(level) = digits.parse() {
-            return Some(level);
-        }
-    }
-    let remark = string(ext, 3);
-    let trailing: String = remark
-        .chars()
-        .rev()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if let Ok(level) = trailing.parse::<u32>()
-        && level > 0
-        && combat::integer(ext, 2) == 0
-    {
-        return Some(level);
-    }
-    if id == 0 {
-        return None;
-    }
-    // Weapon/armour tables list power series in blocks (10 rows early, 30 in
-    // the later groups); accessory tables carry no level in the id.
-    let block = match group {
-        0..=17 => 10,
-        24..=41 => 30,
-        _ => return None,
-    };
-    (combat::integer(ext, 2) == 0).then(|| ((id - 1) % block + 1) as u32)
-}
-
 impl ItemCatalog {
     /// Loads the item and extension tables from the client's `Data` folder.
     pub fn load(game_dir: &Path) -> anyhow::Result<Self> {
@@ -281,7 +240,7 @@ impl ItemCatalog {
         };
         let header = string(ext, 1).trim().to_string();
         let group = combat::integer(base, 1);
-        let level = extension_level(group, ext);
+        let level = combat::extension_level(group, ext);
         let unique = level.is_none()
             && self
                 .header_counts

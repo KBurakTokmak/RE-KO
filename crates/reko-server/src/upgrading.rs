@@ -338,6 +338,58 @@ impl Book {
     }
 }
 
+/// Natural-bot upgrade notices use the target item and grade even when it
+/// burns. Only normal +7 to +8 upgrades and existing rebirth level upgrades
+/// are publicly announced.
+pub(crate) fn bot_upgrade_notice(
+    catalog: &combat::Catalog,
+    name: &str,
+    origin: u32,
+    target: u32,
+    succeeded: bool,
+) -> Option<String> {
+    let (old_base, Some(old_ext)) = catalog.item(origin)? else {
+        return None;
+    };
+    let (base, Some(ext)) = catalog.item(target)? else {
+        return None;
+    };
+    let old_level = combat::extension_level(combat::integer(old_base, 1), old_ext)?;
+    let level = combat::extension_level(combat::integer(base, 1), ext)?;
+    let old_rebirth = matches!(combat::integer(old_ext, 7), 11 | 12);
+    let rebirth = matches!(combat::integer(ext, 7), 11 | 12);
+    if old_rebirth != rebirth
+        || level != old_level + 1
+        || (!rebirth && (old_level, level) != (7, 8))
+    {
+        return None;
+    }
+    // Generic extension headers describe elemental/stat variants. Unique
+    // items instead carry their complete name in the extension itself.
+    let reko_assets::CellValue::String(base_name) = base.get(2)? else {
+        return None;
+    };
+    let reko_assets::CellValue::String(header) = ext.get(1)? else {
+        return None;
+    };
+    let item = if !header.is_empty() && (header.contains("(+") || combat::integer(ext, 2) != 0) {
+        header
+            .rsplit_once("(+")
+            .map_or(header.as_str(), |(item, _)| item)
+    } else {
+        base_name
+    };
+    let item = item.trim().replace("<selfname>", name);
+    if item.is_empty() {
+        return None;
+    }
+    let result = if succeeded { "succeeded" } else { "failed" };
+    let suffix = if rebirth { " (Rebirth)" } else { "" };
+    Some(format!(
+        "{name} has {result} to upgrade {item} (+{level}){suffix}."
+    ))
+}
+
 /// Whether an upgrade succeeds at this rate (in 10,000), as the anvil rolls it.
 pub(crate) fn succeeds(rate: u32, bonus: bool, seed: &mut u64) -> bool {
     let upper = crate::loot::roll(seed, 9000, 10000);
@@ -713,6 +765,41 @@ pub(crate) async fn handle(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn natural_bot_upgrade_notices_use_target_names_and_levels() {
+        let Ok(catalog) = combat::Catalog::load_items(&reko_common::game_dir()) else {
+            return;
+        };
+        let notice = |origin, target, succeeded| {
+            bot_upgrade_notice(&catalog, "PlayerName", origin, target, succeeded)
+        };
+        for (origin, target) in [(156210007, 156210008), (156210047, 156210048)] {
+            assert_eq!(
+                notice(origin, target, true).as_deref(),
+                Some("PlayerName has succeeded to upgrade Raptor (+8).")
+            );
+            assert_eq!(
+                notice(origin, target, false).as_deref(),
+                Some("PlayerName has failed to upgrade Raptor (+8).")
+            );
+        }
+        assert_eq!(
+            notice(156211004, 156211005, true).as_deref(),
+            Some("PlayerName has succeeded to upgrade Raptor (+5) (Rebirth).")
+        );
+        assert_eq!(
+            notice(156211031, 156211032, false).as_deref(),
+            Some("PlayerName has failed to upgrade Raptor (+2) (Rebirth).")
+        );
+        assert_eq!(
+            notice(170251244, 170251245, true).as_deref(),
+            Some("PlayerName has succeeded to upgrade Chitin Shield (+5) (Rebirth).")
+        );
+        assert!(notice(156210006, 156210007, true).is_none());
+        assert!(notice(156210008, 156210009, false).is_none());
+        assert!(notice(156210007, 156211001, true).is_none());
+    }
+
     use super::*;
     #[test]
     fn reverse_conversion_accepts_source_poison_and_owner_light_but_preserves_invalid_inputs() {

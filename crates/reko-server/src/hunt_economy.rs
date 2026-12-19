@@ -1174,7 +1174,8 @@ impl NatData {
                         "burned".to_string()
                     }
                 };
-                self.anvil_results.push(result != "burned");
+                self.anvil_results
+                    .push((item.id, plan.upgraded, result != "burned"));
                 #[cfg(test)]
                 UPGRADE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(
@@ -1739,8 +1740,16 @@ impl Squad {
                 && !results.is_empty()
             {
                 let mut hub = lobby.social.lock().unwrap();
-                for ok in results {
+                for &(_, _, ok) in &results {
                     hub.broadcast_anvil_effect(self.brains[slot].pos(), npc, u8::from(ok), None);
+                }
+            }
+            for (origin, target, ok) in results {
+                if let Some(message) =
+                    upgrading::bot_upgrade_notice(catalog, &name, origin, target, ok)
+                {
+                    self.upgrade_notices.push((name.clone(), message));
+                    self.urgent = true;
                 }
             }
             let b = &mut self.brains[slot];

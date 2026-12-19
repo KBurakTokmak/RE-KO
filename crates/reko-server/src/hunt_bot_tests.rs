@@ -5280,6 +5280,65 @@ fn anvil_bots_return_through_the_trusted_moradon_exit() {
 }
 
 #[test]
+fn a_bot_upgrade_notice_reaches_other_zones_once_after_the_save() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_piece_recipe(&env, 110110007, false);
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let name = squad.name_of_for_test(id);
+    squad.natural_set_progress(id, 10, 0);
+    squad.set_place_for_test(id, 21, 10);
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item_of(SCROLL, 1);
+        nat.equip = Default::default();
+        nat.equip[6] = item_of(110110007, 1);
+        nat.coins = 3_000_000;
+    });
+    let market = squad.town_start_for_test(&env.config, id).unwrap();
+    squad.set_anvil_for_test(id, 0, "hunt", market);
+    squad.arm_anvil_for_test(id);
+    env.move_player(Position {
+        zone: 2,
+        ..env.session.position
+    });
+    env.queue();
+    squad.anvil_step_for_test(&env.config, &env.lobby, now);
+    let message = format!("{name} has succeeded to upgrade Dagger (+8).");
+    let packet = crate::operator_chat::notice(message.as_bytes());
+    assert_eq!(squad.natural_data(id).equip[6].id, 110110008);
+    assert!(!env.queue().contains(&packet));
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_upgrade_save BEFORE INSERT ON natural_bot_items
+         BEGIN SELECT RAISE(ABORT, 'test save failure'); END;",
+        )
+        .unwrap();
+    hunt_bot::save(&env.lobby, &env.config, &mut squad, true);
+    assert!(!env.queue().contains(&packet));
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_upgrade_save")
+        .unwrap();
+    hunt_bot::save(&env.lobby, &env.config, &mut squad, true);
+    assert_eq!(equip_row(&env, &name, 6), Some(110110008));
+    assert_eq!(env.queue().iter().filter(|p| **p == packet).count(), 1);
+    hunt_bot::save(&env.lobby, &env.config, &mut squad, true);
+    assert!(!env.queue().contains(&packet));
+}
+
+#[test]
 fn a_bot_in_town_between_hunts_upgrades_and_a_dropped_flag_backs_off() {
     let Some(mut env) = natural_env(0, 1) else {
         return;

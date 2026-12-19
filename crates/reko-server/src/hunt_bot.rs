@@ -1680,6 +1680,8 @@ pub(crate) struct Squad {
     purge: Vec<u16>,
     /// A natural bot's row should be written at once (logout, level).
     urgent: bool,
+    /// Upgrade chat notices waiting for the bot's items and Noah to be saved.
+    upgrade_notices: Vec<(String, String)>,
     /// Lowercase names in use (present, benched or taken by characters).
     names: HashSet<String>,
     rng: Rng,
@@ -2562,6 +2564,7 @@ pub(crate) fn spawn(
         forget: Vec::new(),
         purge: Vec::new(),
         urgent: false,
+        upgrade_notices: Vec::new(),
         names,
         rng: Rng::new(seed),
         counters: Counters::default(),
@@ -4366,10 +4369,7 @@ pub(crate) fn step(
 }
 
 /// Writes the changed roster rows in one transaction (the `db` lock alone).
-fn save(lobby: &Lobby, squad: &mut Squad, natural_only: bool) {
-    let Some(config) = lobby.hunt_bots.as_ref() else {
-        return;
-    };
+pub(crate) fn save(lobby: &Lobby, config: &Config, squad: &mut Squad, natural_only: bool) {
     let db = lobby.db.lock().unwrap();
     // Sales of a stall committed since the last tick are applied before the
     // rows are written, or a stale bag would put the sold item back.
@@ -4381,7 +4381,17 @@ fn save(lobby: &Lobby, squad: &mut Squad, natural_only: bool) {
     if let Err(error) = life::save_roster(&db, &rows, &deletes) {
         tracing::warn!(%error, "hunter roster not saved; trying again later");
         squad.requeue(&rows, deletes);
+        return;
     }
+    drop(db);
+    squad.upgrade_notices.retain(|(name, message)| {
+        if rows.iter().any(|(row, _)| row.name == *name) {
+            crate::event_runtime::notice(lobby, None, None, message);
+            false
+        } else {
+            !deletes.contains(name)
+        }
+    });
 }
 
 /// Copy both multipliers under one guard. Separate lock calls inside a
@@ -4442,9 +4452,9 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         }
         if now >= squad.next_save {
             squad.next_save = now + config.settings.save_seconds * 1000;
-            save(lobby, squad, false);
+            save(lobby, config, squad, false);
         } else if natural_due {
-            save(lobby, squad, true);
+            save(lobby, config, squad, true);
         }
     }
 }
