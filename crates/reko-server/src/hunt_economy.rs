@@ -55,8 +55,6 @@ const ARROW_TARGET: u32 = 300;
 pub(super) const BURN_PER_HOUR: [f64; 3] = [5.0, 3.0, 150.0];
 /// Out of potions (or arrows) the death risk of unwatched hunting grows by this factor.
 pub(super) const UNSUPPLIED_RISK: f64 = 1.6;
-/// A bot out of supplies judges a spot's danger by this share of the usual limit.
-pub(super) const UNSUPPLIED_DANGER: f64 = 0.6;
 /// Minutes between two supply trips of one bot.
 pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// Share of the bots that stop playing and have something to sell that stand
@@ -299,7 +297,12 @@ impl Economy {
                     sold = true;
                 }
             }
-            if sold && (0..14).any(|slot| catalog.equip_slot(id, slot)) {
+            // Owner rule: the castle towns' weapon and armour shops (groups
+            // ending 000) sell the +0 pieces that cannot be upgraded; a bot
+            // buys gear only in Moradon's shops (+1, upgradeable). The town
+            // trip finds Moradon when the homeland has nothing for it.
+            let plus_zero = merchants.is_some() && id % 1000 == 0;
+            if sold && !plus_zero && (0..14).any(|slot| catalog.equip_slot(id, slot)) {
                 let low = catalog.level_bound(id).map_or(0, |(low, _)| low);
                 gear.push(Offer {
                     id,
@@ -2966,6 +2969,63 @@ mod tests {
             bot(edge, true).anvil_trip(&econ, catalog, &book, &pool, 10, &[21], false),
             Some(21)
         );
+    }
+
+    #[test]
+    fn bots_buy_gear_only_in_moradon_never_the_castle_plus_zero_pieces() {
+        let Some((lobby, _)) = setup(10_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let db = lobby.db.lock().unwrap();
+        let shop = |zone: u8, group: u32, id: u16| {
+            crate::shops::merchant(crate::population::Spawn {
+                id,
+                monster: false,
+                position: Position {
+                    zone,
+                    x: 0,
+                    z: 0,
+                    y: 0,
+                },
+                prototype: 9000 + id,
+                appearance: 0,
+                name: "Armor".into(),
+                kind: 21,
+                group,
+                nation: 0,
+                level: 1,
+                size: 100,
+                weapons: [0, 0],
+                direction: 0,
+                bounds: [0; 4],
+                hp: 1,
+                armor: 0,
+                resistance: [0; 6],
+                respawn_ms: 0,
+                regen_type: 0,
+                move_type: 0,
+                route: None,
+            })
+        };
+        // The castle armour shop (group ending 000) and Moradon's (001).
+        let merchants = [shop(1, 202_000, 1), shop(21, 202_001, 2)];
+        let econ = Economy::build(&db, catalog, Some(&merchants));
+        let castle = econ.shops.get(&1).map_or(0, |s| {
+            s.keys()
+                .filter(|&&id| (0..14).any(|slot| catalog.equip_slot(id, slot)))
+                .count()
+        });
+        assert!(castle > 0, "the castle shop sells +0 armour");
+        assert!(!econ.gear.is_empty(), "Moradon's +1 armour is offered");
+        for offer in &econ.gear {
+            assert_ne!(offer.id % 1000, 0, "{} is a +0 piece", offer.id);
+            assert!(
+                econ.shops[&21].contains_key(&offer.id),
+                "{} is sold in Moradon",
+                offer.id
+            );
+        }
     }
 
     #[test]

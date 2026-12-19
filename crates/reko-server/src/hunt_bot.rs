@@ -409,6 +409,16 @@ pub(crate) struct Area {
     /// Only natural bots hunt here (`hunters` is `[0, 0]`: no seeded hunter does).
     #[serde(default)]
     pub natural: bool,
+    /// Smallest group (party size) that chooses this spot; 1 for everybody.
+    #[serde(default = "default_min_party")]
+    pub min_party: usize,
+    /// Marked in the shipped data so area numbers stay; never loaded.
+    #[serde(default)]
+    pub removed: bool,
+}
+
+fn default_min_party() -> usize {
+    1
 }
 
 impl Area {
@@ -589,13 +599,6 @@ const GEAR_TOP: u8 = 75;
 
 /// Levels above itself a natural bot attacks (below it, the configured five).
 const NATURAL_LEVEL_ABOVE: u8 = 2;
-/// A party's window reaches this many levels above its average level (owner
-/// rule: a level 40 party hunts level 45 monsters).
-pub(super) const PARTY_LEVEL_ABOVE: u8 = 5;
-/// Once its spot choice judged the monsters of its area (`Brain::safe_here`),
-/// a bot fights the judged ones up to this many levels above its own level
-/// (a low member of a party judged by the party's average).
-const JUDGED_LEVEL_ABOVE: u8 = 10;
 
 /// What a hunter does in a fight.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -654,7 +657,11 @@ impl Config {
                 Rule::Settings(value) => {
                     anyhow::ensure!(settings.replace(*value).is_none(), "two settings rows");
                 }
-                Rule::Area(value) => areas.push(value),
+                Rule::Area(value) => {
+                    if !value.removed {
+                        areas.push(value);
+                    }
+                }
                 Rule::Route(value) => routes.push(value),
                 Rule::Look(value) => looks.push(value),
                 Rule::Gear(value) => gear.push(value),
@@ -807,7 +814,7 @@ impl Config {
             s.party_percent <= 100
                 && s.party_size[0] >= 2
                 && s.party_size[0] <= s.party_size[1]
-                && s.party_size[1] <= 5
+                && s.party_size[1] <= 8
                 && s.party_minutes[0] >= 1
                 && s.party_minutes[0] <= s.party_minutes[1]
                 && s.party_level_spread <= 20
@@ -1737,6 +1744,10 @@ pub(crate) struct Squad {
     /// every five minutes) and when to read them again.
     profiles: HashMap<usize, Vec<natural::PoolMob>>,
     next_profiles: u64,
+    /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
+    pick: std::sync::atomic::AtomicU64,
+    /// Parties that moved to another zone and gather again on arrival.
+    regroups: Vec<natural::Regroup>,
     /// Server experience percent natural bots weigh a spot by.
     nat_exp: u32,
     /// Time the last tick covered (ms).
@@ -2658,6 +2669,8 @@ pub(crate) fn spawn(
         drift_pools: HashMap::new(),
         profiles: HashMap::new(),
         next_profiles: 0,
+        pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
+        regroups: Vec::new(),
         nat_exp: 100,
         dt_ms: 0,
         next_trade: 0,
@@ -3194,8 +3207,8 @@ impl Brain {
                 // including ones below the bot's solo levelling bracket.
                 mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
             } else if self.natural() {
-                // The monsters its spot choice judged safe for its group (whose
-                // window is the party's: `Squad::level_cap`), or before that
+                // The monsters of the spot its group was placed at (owner
+                // bands, any level: `Squad::best_spot`), or before that
                 // up to two levels above it and five below. Quest monsters
                 // come first (`Brain::choose`) but never keep it off the others.
                 match self.safe_here() {
@@ -3203,10 +3216,9 @@ impl Brain {
                         mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
                             && mob.level.saturating_add(s.level_below) >= self.level
                     }
-                    Some(safe) => {
-                        mob.level <= self.level.saturating_add(JUDGED_LEVEL_ABOVE)
-                            && safe.contains(&mob.prototype)
-                    }
+                    // The owner's band chose the spot: its monsters are fair
+                    // targets whatever their level.
+                    Some(safe) => safe.contains(&mob.prototype),
                 }
             } else {
                 mob.level.saturating_add(s.level_below) >= self.level

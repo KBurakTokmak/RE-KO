@@ -41,6 +41,11 @@ const TRIP_MINUTES: [u64; 2] = [1, 2];
 const TRIP_FROM_LEVEL: u8 = 25;
 /// Used bag slots from which a bot walks to a town to sell.
 const CROWDED: usize = 24;
+/// Size of the parties natural bots form when their level has party-only
+/// spots (`Area::min_party`); the other parties follow `party_size`.
+pub(super) const BIG_PARTY: [usize; 2] = [6, 8];
+/// How long a regrouping party waits for its last member (ms).
+const REGROUP_WAIT_MS: u64 = 15 * 60_000;
 /// Minutes between two looks at whether a shop sells gear it would wear.
 const GEAR_CHECK_MINUTES: u64 = 15;
 /// Deaths an hour of unwatched hunting costs a bot, at the monsters' own
@@ -62,21 +67,14 @@ const BAN_DEATHS: u8 = 2;
 /// much).
 const FREE_DEATH_RECOVERY: u64 = 5;
 const MIN_FREE_RECOVERY: u64 = 50;
-/// Most levels below its own a natural bot may hunt (weak gear goes low).
-pub(super) const NATURAL_LEVEL_BELOW: u8 = 40;
+/// Seconds a kill takes besides the swings (walking to the next monster).
+const KILL_OVERHEAD_S: f64 = 6.0;
 /// Spawns a bot keeps busy: kills take seconds and respawns half a minute, so
 /// one monster each leaves most of them waiting.
 const MOBS_PER_BOT: f64 = 3.0;
 /// Monsters (of its judged kinds) a spot must hold for each group hunting
 /// there for a group without a quest there to choose it.
 const MOBS_PER_GROUP: f64 = 3.0;
-/// Largest share of its health a bot may lose per kill (fighting alone, or
-/// per member of a party) for a monster to count as safe.
-const DANGER_MAX: f64 = 0.35;
-/// Seconds a kill takes besides the swings (walking to the next monster).
-const KILL_OVERHEAD_S: f64 = 6.0;
-/// Share by which a spot in another zone must beat the best one here.
-const ZONE_MARGIN: f64 = 1.25;
 /// Largest wallet (as for players).
 pub(super) const MAX_COINS: u32 = 2_100_000_000;
 
@@ -1225,6 +1223,18 @@ impl Config {
             .max(level.saturating_sub(area.level[1]))
     }
 
+    /// Whether a natural bot of this nation and level is inside the band of a
+    /// spot only a big party may choose (it then looks for a big party).
+    pub(crate) fn party_only_band(&self, nation: u8, level: u8) -> bool {
+        self.areas.iter().any(|a| {
+            a.min_party >= BIG_PARTY[0]
+                && a.open(nation, true)
+                && a.level[0] <= level
+                && level <= a.level[1]
+                && level >= crate::zone_rules::rule(a.zone).min_level
+        })
+    }
+
     /// The zone to log a natural bot of this level in when `best_zone` has no
     /// suited area at all: the one (among those its level may enter) holding
     /// the area closest to its level. No level is ever left without a place.
@@ -1238,7 +1248,7 @@ impl Config {
             .filter_map(|zone| {
                 self.areas
                     .iter()
-                    .filter(|a| a.zone == zone && a.open(nation, true))
+                    .filter(|a| a.zone == zone && a.open(nation, true) && a.min_party <= 1)
                     .map(|a| Self::band_gap(a, level))
                     .min()
                     .map(|gap| (gap, zone))
@@ -1260,7 +1270,7 @@ impl Config {
             .areas
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.zone == zone && a.open(nation, true))
+            .filter(|(_, a)| a.zone == zone && a.open(nation, true) && a.min_party <= 1)
             .filter(|(i, _)| {
                 !self.terrain.has_zone(zone) || !self.route_to_area(*i, nation).is_empty()
             })
@@ -1307,6 +1317,7 @@ impl Config {
                 && self.areas.iter().any(|a| {
                     a.zone == zone
                         && a.open(nation, true)
+                        && a.min_party <= 1
                         && level.saturating_add(ahead) >= a.level[0]
                         && level <= a.level[1].saturating_add(self.settings.outgrown_above)
                 })
@@ -1315,6 +1326,17 @@ impl Config {
 }
 
 // ---- Squad ---------------------------------------------------------------
+
+/// A party that moved to another zone (to a spot only a big party may
+/// choose): the members walk there one by one and form the party again.
+pub(super) struct Regroup {
+    /// Slot and name of each member (a slot may be taken by another bot).
+    pub members: Vec<(usize, String)>,
+    pub zone: u8,
+    pub area: usize,
+    pub safe: Vec<u16>,
+    pub deadline: u64,
+}
 
 /// What a kill gave one group of natural bots.
 struct Group {
@@ -1634,7 +1656,7 @@ impl Squad {
                     level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
                         && level.saturating_add(s.level_below) >= high
                 } else {
-                    level <= low.saturating_add(JUDGED_LEVEL_ABOVE) && safe.contains(&proto)
+                    safe.contains(&proto)
                 }
             })
             .collect();
@@ -1654,13 +1676,26 @@ impl Squad {
         // kill costs a member (the profile of the monsters), or with how far
         // the monsters stand above it before the world has been read.
         let group = self.group_fighters(&members);
-        let danger = self.profiles.get(&area).map(|kinds| {
-            let rated: Vec<f64> = kinds
-                .iter()
-                .filter(|k| pool.iter().any(|&(p, _)| p == k.proto))
-                .map(|k| rate(&group, k, 0.0).danger)
-                .collect();
-            rated.iter().sum::<f64>() / rated.len().max(1) as f64
+        let rated: Vec<Rating> = self
+            .profiles
+            .get(&area)
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .filter(|k| pool.iter().any(|&(p, _)| p == k.proto))
+                    .map(|k| rate(&group, k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mean = |f: fn(&Rating) -> f64| {
+            (!rated.is_empty()).then(|| rated.iter().map(f).sum::<f64>() / rated.len() as f64)
+        };
+        let danger = mean(|r| r.danger);
+        // Unwatched kills are limited by what the group's damage does to the
+        // monsters' health: a 20,000 health Titan takes the party far longer
+        // than a small monster (the configured rate is the ceiling).
+        let kills_per_hour = mean(|r| r.kill_s).map_or(f64::from(s.drift_kills_per_hour), |k| {
+            f64::from(s.drift_kills_per_hour).min(3600.0 / (k + KILL_OVERHEAD_S))
         });
         let shops = config.economy().is_some();
         for &m in &members {
@@ -1696,7 +1731,7 @@ impl Squad {
                 self.counters.drift_deaths += 1;
             }
         }
-        self.brains[slot].drift_kills += seconds * f64::from(s.drift_kills_per_hour) / 3600.0;
+        self.brains[slot].drift_kills += seconds * kills_per_hour / 3600.0;
         while self.brains[slot].drift_kills >= 1.0 {
             self.brains[slot].drift_kills -= 1.0;
             let Some(&(prototype, mob_level)) = self.brains[slot].rng.pick(&pool) else {
@@ -1780,6 +1815,13 @@ impl Squad {
                 (false, None)
             }
         };
+        // Alone at a spot only a bigger party may choose (its party ended):
+        // it need not wait before another zone.
+        let stranded = config
+            .areas
+            .get(self.brains[slot].area)
+            .is_some_and(|a| a.min_party > self.party_slots(slot).len())
+            && !self.regrouping(slot);
         let (stop, halted, level, zone, wait, follower, area_over, alone, crowded, restock) = {
             let b = &self.brains[slot];
             let Some(nat) = b.nat.as_ref() else {
@@ -1791,7 +1833,7 @@ impl Squad {
                 !allowed,
                 b.level,
                 b.zone,
-                now < b.transfer_cd,
+                now < b.transfer_cd && !stranded,
                 b.party.is_some_and(|p| self.parties[&p].leader != b.id),
                 now >= b.area_until,
                 b.party.is_none(),
@@ -1931,12 +1973,28 @@ impl Squad {
             (b.nation, b.level, b.after.is_some())
         };
         let occ = self.occupancy_of(config, true);
-        let spot = self.best_spot(config, nation, &[zone], &[slot], &occ);
+        // A party's spot is where it gathers again.
+        let name = self.brains[slot].name.clone();
+        let planned = self
+            .regroups
+            .iter()
+            .find(|r| r.zone == zone && r.members.iter().any(|(s, n)| *s == slot && *n == name))
+            .map(|r| (r.area, r.safe.clone()));
+        let spot = if planned.is_some() {
+            None
+        } else {
+            self.best_spot(config, nation, &[zone], &[slot], &occ)
+                .or_else(|| self.fallback_spot(config, nation, &[zone], &[slot], &occ))
+        };
         if let Some(spot) = &spot {
             self.settle(&[slot], &spot.safe, spot.area);
         }
-        let mut area = spot
-            .map(|c| c.area)
+        if let Some((area, safe)) = &planned {
+            self.settle(&[slot], safe, *area);
+        }
+        let mut area = planned
+            .map(|p| p.0)
+            .or_else(|| spot.map(|c| c.area))
             .or_else(|| self.pick_area(config, zone, nation, (level, level), 1, None, &occ, true));
         if area.is_none() && (trip || walk_out) {
             // In Moradon above its areas: any area will do as a place to stand.
@@ -1963,6 +2021,8 @@ impl Squad {
         brain.reset_supplies(brain.stats.mp);
         brain.zone = zone;
         brain.area = area;
+        // An empty-hunt count from the old zone says nothing about this one.
+        brain.hunt_empty_since = None;
         brain.interrupt(now);
         brain.put(config, metres(mx), metres(mz));
         brain.seg_from = (brain.x, brain.z, f32::from(brain.y));
@@ -2409,7 +2469,6 @@ pub(super) fn direct_damage_only(skills: &mut Vec<Skill>) {
 #[derive(Clone, Debug)]
 pub(crate) struct PoolMob {
     pub proto: u16,
-    pub level: u8,
     pub hp: f64,
     pub armor: f64,
     /// Melee damage and delay (ms) of its attack.
@@ -2417,7 +2476,6 @@ pub(crate) struct PoolMob {
     pub delay_ms: f64,
     /// Spawns of it inside the area and seconds to respawn.
     pub count: u32,
-    pub respawn_s: f64,
 }
 
 /// What a natural bot fights with, as numbers.
@@ -2437,7 +2495,8 @@ pub(crate) struct Fighter {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rating {
     pub danger: f64,
-    pub xp_hour: f64,
+    /// Seconds the group takes to kill one of the monsters.
+    pub kill_s: f64,
 }
 
 /// Skills add this much to a basic swing's damage in the estimate.
@@ -2445,7 +2504,7 @@ const SKILL_FACTOR: f64 = 1.2;
 
 /// Weighs `mob` against a group fighting it together, from what the monster
 /// hits for, the group's damage rate and the experience of a kill (per member).
-pub(crate) fn rate(group: &[Fighter], mob: &PoolMob, xp_member: f64) -> Rating {
+pub(crate) fn rate(group: &[Fighter], mob: &PoolMob) -> Rating {
     let dps: f64 = group
         .iter()
         .filter(|f| f.attack > 0.0 || f.spell > 0.0)
@@ -2466,16 +2525,7 @@ pub(crate) fn rate(group: &[Fighter], mob: &PoolMob, xp_member: f64) -> Rating {
     let hit = (mob.damage * 200.0 / (defence + 240.0)).max(0.0) * 0.8;
     let lost = hit / delay_s * kill_s / n;
     let danger = lost / max_hp;
-    // Resting after a fight: 3 % of the health a second, about half the time.
-    let rest_s = lost / (max_hp * 0.03) * 0.5;
-    let per_kill_s = kill_s + KILL_OVERHEAD_S + rest_s;
-    // The spawns of the monster limit how fast it can be killed at all.
-    let supply = f64::from(mob.count) * 3600.0 / (mob.respawn_s + per_kill_s).max(1.0);
-    let kills = (3600.0 / per_kill_s).min(supply);
-    Rating {
-        danger,
-        xp_hour: kills * xp_member,
-    }
+    Rating { danger, kill_s }
 }
 
 impl Config {
@@ -2520,7 +2570,6 @@ impl Brain {
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
     pub area: usize,
-    pub score: f64,
     pub safe: Vec<u16>,
     /// Spawns of the safe kinds in the area (0 before the world is read).
     pub mobs: u32,
@@ -2579,13 +2628,11 @@ impl Squad {
                 } else {
                     kinds.push(PoolMob {
                         proto: m.prototype,
-                        level: m.level,
                         hp: f64::from(m.max_hp.max(1)),
                         armor: f64::from(m.armor),
                         damage: f64::from(m.damage),
                         delay_ms: m.delay_ms as f64,
                         count: 1,
-                        respawn_s: m.respawn_seconds as f64,
                     });
                 }
             }
@@ -2596,51 +2643,11 @@ impl Squad {
         profiles
     }
 
-    /// Experience of one kill of `mob` for a member of the group.
-    fn kill_xp(&self, config: &Config, group: &[Fighter], mob: &PoolMob) -> f64 {
-        let party = (group.len() > 1).then(|| {
-            (
-                group.len() as u32,
-                group.iter().map(|f| u32::from(f.level)).sum(),
-            )
-        });
-        let reward = config.rewards.get(&mob.proto).copied().unwrap_or(0);
-        let total: f64 = group
-            .iter()
-            .map(|f| {
-                let credit = crate::monsters::ExperienceCredit {
-                    party,
-                    prototype: mob.proto,
-                    level: mob.level,
-                    position: crate::movement::Position::default(),
-                    damage: 1,
-                    total_damage: 1,
-                    npc: false,
-                };
-                let (xp, _) = crate::quest_rewards::amounts(&credit, f.level, reward, 0);
-                f64::from(crate::rates::gain(xp, 100, 0, self.nat_exp))
-            })
-            .sum();
-        total / group.len().max(1) as f64
-    }
-
-    /// Every natural area (of `zones`) the group may hunt, with its worth: the
-    /// mean experience an hour of the monsters in it that are safe for the
-    /// group and within its level window. An area without a profile (no world
-    /// yet) counts by the plain level band instead.
-    /// The highest monster level a group's spot choice considers: two above
-    /// a solo bot, `PARTY_LEVEL_ABOVE` above a party's average level.
-    pub(super) fn level_cap(group: &[Fighter]) -> u8 {
-        match group {
-            [one] => one.level.saturating_add(NATURAL_LEVEL_ABOVE),
-            _ => {
-                let sum: u32 = group.iter().map(|f| u32::from(f.level)).sum();
-                let average = sum / group.len().max(1) as u32;
-                u8::try_from(average)
-                    .unwrap_or(u8::MAX)
-                    .saturating_add(PARTY_LEVEL_ABOVE)
-            }
-        }
+    /// The group's level for the owner's bands: a solo bot's level, a party's
+    /// average.
+    fn group_level(group: &[Fighter]) -> u8 {
+        let sum: u32 = group.iter().map(|f| u32::from(f.level)).sum();
+        u8::try_from(sum / group.len().max(1) as u32).unwrap_or(u8::MAX)
     }
 
     /// Hunting groups (parties and solo natural bots) in each area, leaving
@@ -2672,6 +2679,25 @@ impl Squad {
         out
     }
 
+    /// A random number for the spot choice (a splitmix64 step of the seed).
+    fn pick_roll(&self) -> u64 {
+        let seed = self
+            .pick
+            .fetch_add(0x9E37_79B9_7F4A_7C15, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Every natural area (of `zones`) suitable for the group (owner rule):
+    /// natural-open for its nation, the group's level (a solo bot's, a party's
+    /// average) inside the area's band, the group big enough for the area's
+    /// `min_party`, room in the area, not closed to a member by two deaths and
+    /// reachable. Before the
+    /// world has been read an area is judged by its band alone; afterwards an
+    /// area it shows no monster of is no spot. `safe` lists the area's monsters.
     pub(super) fn candidates(
         &self,
         config: &Config,
@@ -2681,21 +2707,13 @@ impl Squad {
         occ: &[usize],
     ) -> Vec<Candidate> {
         let group = self.group_fighters(members);
-        let (low, high) = group
-            .iter()
-            .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
+        let level = Self::group_level(&group);
         let size = members.len();
-        let cap = Self::level_cap(&group);
         let mut out = Vec::new();
-        // Without potions (or arrows) a group plays it safer.
-        let limit = if members.iter().any(|&m| self.brains[m].unsupplied(config)) {
-            DANGER_MAX * economy::UNSUPPLIED_DANGER
-        } else {
-            DANGER_MAX
-        };
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
-                || !a.open(nation, true)
+                || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
+                || a.min_party > size
                 || occ
                     .get(i)
                     .is_some_and(|&o| o + size > config.area_cap(true))
@@ -2709,68 +2727,45 @@ impl Squad {
             {
                 continue;
             }
-            let Some(kinds) = self.profiles.get(&i) else {
-                // A band is only compared with other bands: once the world
-                // has been read an area it holds nothing of is no spot.
-                if self.profiles.is_empty() && config.suits(a, low) && config.suits(a, high) {
-                    out.push(Candidate {
-                        area: i,
-                        score: f64::from(a.level[0]),
-                        safe: Vec::new(),
-                        mobs: 0,
-                        wanted: 0,
-                    });
-                }
+            if level < a.level[0] || level > a.level[1] {
                 continue;
+            }
+            let (safe, mobs) = match self.profiles.get(&i) {
+                Some(kinds) => (
+                    kinds.iter().map(|k| k.proto).collect::<Vec<_>>(),
+                    kinds.iter().map(|k| k.count).sum(),
+                ),
+                None if self.profiles.is_empty() => (Vec::new(), 0),
+                None => continue,
             };
-            let mut safe = Vec::new();
-            let mut worth = 0.0;
-            let mut mobs = 0;
-            for k in kinds {
-                if k.level > cap || k.level.saturating_add(NATURAL_LEVEL_BELOW) < high {
-                    continue;
-                }
-                let r = rate(&group, k, self.kill_xp(config, &group, k));
-                if r.danger <= limit {
-                    safe.push(k.proto);
-                    worth += r.xp_hour;
-                    mobs += k.count;
-                }
-            }
-            if !safe.is_empty() {
-                let mut score = worth / safe.len() as f64;
-                // A spot with monsters its quests ask for is worth more (a
-                // bonus on the XP/hour of the safe kinds; never an unsafe
-                // kind); see `Brain::focus` for what a solo bot then hunts.
-                let wanting = members
-                    .iter()
-                    .filter(|&&m| {
-                        self.brains[m]
-                            .nat
-                            .as_ref()
-                            .is_some_and(|n| n.targets.iter().any(|t| safe.contains(t)))
-                    })
-                    .count();
-                if wanting > 0 {
-                    score *= 1.0 + quests::SPOT_BONUS * wanting as f64 / size as f64;
-                }
-                out.push(Candidate {
-                    area: i,
-                    score,
-                    safe,
-                    mobs,
-                    wanted: wanting,
-                });
-            }
+            // A quest raises a spot's rank (`best_spot`): members whose
+            // active quests want a monster of it.
+            let wanting = members
+                .iter()
+                .filter(|&&m| {
+                    self.brains[m]
+                        .nat
+                        .as_ref()
+                        .is_some_and(|n| n.targets.iter().any(|t| safe.contains(t)))
+                })
+                .count();
+            out.push(Candidate {
+                area: i,
+                safe,
+                mobs,
+                wanted: wanting,
+            });
         }
         out
     }
 
-    /// The least dangerous spot of the zones when no kind of monster is safe
-    /// for the group (a bot too weak for anywhere is better off there than
-    /// idle): the area holding the kind it loses the smallest share of its
-    /// health to, that kind only.
-    pub(super) fn easiest_spot(
+    /// When no spot is suitable: the spot of the zones whose band lies closest
+    /// below the group's level (else the closest above) that has room (owner
+    /// rule: a full spot is skipped, the bot takes the best one it finds free),
+    /// random among the spots of that band; only when no spot anywhere has
+    /// room, the least occupied one of the closest band. A spot is never one a
+    /// smaller group may not choose and never one closed to a member.
+    pub(super) fn fallback_spot(
         &self,
         config: &Config,
         nation: u8,
@@ -2779,52 +2774,123 @@ impl Squad {
         occ: &[usize],
     ) -> Option<Candidate> {
         let group = self.group_fighters(members);
+        let level = Self::group_level(&group);
         let size = members.len();
-        let cap = group
-            .iter()
-            .map(|f| f.level)
-            .min()
-            .unwrap_or(0)
-            .saturating_add(JUDGED_LEVEL_ABOVE);
-        let mut best: Option<(f64, Candidate)> = None;
+        let groups = self.groups_per_area(config, members);
+        let mobs_of = |i: usize| -> u32 {
+            self.profiles
+                .get(&i)
+                .map_or(0, |kinds| kinds.iter().map(|k| k.count).sum())
+        };
+        // (rank, area, has room)
+        let mut best: Vec<(u8, usize, bool)> = Vec::new();
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
-                || !a.open(nation, true)
-                || occ
-                    .get(i)
-                    .is_some_and(|&o| o + size > config.area_cap(true))
+                || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
+                || a.min_party > size
                 || members.iter().any(|&m| {
                     self.brains[m].banned_from(config, &a.name)
                         || self.brains[m]
                             .hunt_avoid_area
                             .is_some_and(|(area, _)| area == i)
                 })
+                || (config.terrain.has_zone(a.zone) && config.route_to_area(i, nation).is_empty())
+                || (!self.profiles.is_empty() && !self.profiles.contains_key(&i))
             {
                 continue;
             }
-            if config.terrain.has_zone(a.zone) && config.route_to_area(i, nation).is_empty() {
-                continue;
-            }
-            for k in self.profiles.get(&i).into_iter().flatten() {
-                if k.level > cap {
-                    continue;
-                }
-                let danger = rate(&group, k, 0.0).danger;
-                if best.as_ref().is_none_or(|(d, _)| danger < *d) {
-                    best = Some((
-                        danger,
-                        Candidate {
-                            area: i,
-                            score: 0.0,
-                            safe: vec![k.proto],
-                            mobs: k.count,
-                            wanted: 0,
-                        },
-                    ));
-                }
-            }
+            // Bands below the level rank first (0), then those above (1).
+            let above = u8::from(a.level[1] >= level && a.level[0] > level);
+            let rank = above * 128 + Config::band_gap(a, level).min(127);
+            let mobs = f64::from(mobs_of(i));
+            let room = occ
+                .get(i)
+                .is_none_or(|&o| o + size <= config.area_cap(true))
+                && (mobs == 0.0 || mobs / (groups[i] + 1) as f64 >= MOBS_PER_GROUP);
+            best.push((rank, i, room));
         }
-        best.map(|(_, c)| c)
+        let roll = self.pick_roll();
+        let free_rank = best.iter().filter(|b| b.2).map(|b| b.0).min();
+        let area = match free_rank {
+            Some(rank) => {
+                let tied: Vec<usize> = best
+                    .iter()
+                    .filter(|b| b.2 && b.0 == rank)
+                    .map(|b| b.1)
+                    .collect();
+                tied[(roll % tied.len() as u64) as usize]
+            }
+            None => {
+                let top = best.iter().map(|b| b.0).min()?;
+                let least = best
+                    .iter()
+                    .filter(|b| b.0 == top)
+                    .map(|b| occ.get(b.1).copied().unwrap_or(0))
+                    .min()?;
+                let tied: Vec<usize> = best
+                    .iter()
+                    .filter(|b| b.0 == top && occ.get(b.1).copied().unwrap_or(0) == least)
+                    .map(|b| b.1)
+                    .collect();
+                tied[(roll % tied.len() as u64) as usize]
+            }
+        };
+        let (safe, mobs) = self.profiles.get(&area).map_or((Vec::new(), 0), |kinds| {
+            (
+                kinds.iter().map(|k| k.proto).collect(),
+                kinds.iter().map(|k| k.count).sum(),
+            )
+        });
+        Some(Candidate {
+            area,
+            safe,
+            mobs,
+            wanted: 0,
+        })
+    }
+
+    /// The zones every member of the group may enter (and so choose spots
+    /// in): a mixed-nation party of Moradon has Moradon only.
+    pub(super) fn group_zones(&self, members: &[usize]) -> Vec<u8> {
+        let mut zones: Option<Vec<u8>> = None;
+        for &m in members {
+            let b = &self.brains[m];
+            let own = Self::natural_zones(b.nation, b.level);
+            zones = Some(match zones {
+                None => own,
+                Some(z) => z.into_iter().filter(|x| own.contains(x)).collect(),
+            });
+        }
+        zones.unwrap_or_default()
+    }
+
+    /// The zones a group may choose spots in from `zone`: its own, and for a
+    /// big party the zones every member may enter, once every member has
+    /// stayed `ZONE_STAY_MINUTES` where it arrived.
+    pub(super) fn party_zones(&self, members: &[usize], zone: u8, now: u64) -> Vec<u8> {
+        if members.len() < BIG_PARTY[0] || members.iter().any(|&m| now < self.brains[m].transfer_cd)
+        {
+            return vec![zone];
+        }
+        let mut zones = self.group_zones(members);
+        if !zones.contains(&zone) {
+            zones.push(zone);
+        }
+        zones
+    }
+
+    /// A joiner or a merged member takes over the spot judgement of its
+    /// party's leader (area, monster list), as the player parties do.
+    pub(super) fn adopt_spot(&mut self, member: usize, leader: usize) {
+        let (area, safe, safe_area) = {
+            let l = &self.brains[leader];
+            (l.area, l.safe.clone(), l.safe_area)
+        };
+        let b = &mut self.brains[member];
+        b.area = area;
+        b.safe = safe;
+        b.safe_area = safe_area;
+        b.hunt_empty_since = None;
     }
 
     /// The zones a bot of this nation and level may be in.
@@ -2835,8 +2901,13 @@ impl Squad {
             .collect()
     }
 
-    /// The best spot of `zones` for the group, with some crowding allowance
-    /// (a full area is worth less than an empty one).
+    /// A spot of `zones` for the group, chosen at random with the same chance
+    /// for each suitable one (owner rule: an even spread over the spots).
+    /// Crowding only filters: a spot with fewer than `MOBS_PER_GROUP` of its
+    /// monsters for each group hunting there (this one included), and for a
+    /// solo bot one with fewer than `QUEST_SPOT_SHARE` of three monsters per
+    /// bot, is left to the groups with a quest there (unless no spot
+    /// remains). A group with quests there chooses among the quest spots.
     pub(super) fn best_spot(
         &self,
         config: &Config,
@@ -2845,11 +2916,7 @@ impl Squad {
         members: &[usize],
         occ: &[usize],
     ) -> Option<Candidate> {
-        let cap = config.area_cap(true) as f64;
         let mut spots = self.candidates(config, nation, zones, members, occ);
-        // Bots share the monsters: a spot with fewer of its safe monsters than
-        // `MOBS_PER_BOT` a bot (with this group) is worth that share of its XP,
-        // so crowds spread to the next spots instead of waiting for respawns.
         let share = |c: &Candidate| {
             if c.mobs == 0 {
                 return 1.0;
@@ -2858,14 +2925,6 @@ impl Squad {
             let bots = here + members.len() as f64;
             (f64::from(c.mobs) / (bots * MOBS_PER_BOT)).min(1.0)
         };
-        // A bot with quests goes where the monsters they want are, whatever
-        // the other spots would pay: levelling past its quests is what left
-        // most of them undone. A quest spot already crowded out (under
-        // `QUEST_SPOT_SHARE`) does not hold it: the crowd rule keeps applying
-        // and the score bonus alone favours such a spot.
-        // A spot with fewer than `MOBS_PER_GROUP` of its monsters for each
-        // group hunting there (this one included) is left to the groups with
-        // a quest there (owner rule), unless no spot has enough.
         let groups = self.groups_per_area(config, members);
         let enough = |c: &Candidate| {
             c.mobs == 0 || f64::from(c.mobs) / (groups[c.area] + 1) as f64 >= MOBS_PER_GROUP
@@ -2873,25 +2932,29 @@ impl Squad {
         if spots.iter().any(|c| enough(c) || c.wanted > 0) {
             spots.retain(|c| enough(c) || c.wanted > 0);
         }
+        if members.len() == 1
+            && spots
+                .iter()
+                .any(|c| c.wanted > 0 || share(c) >= QUEST_SPOT_SHARE)
+        {
+            spots.retain(|c| c.wanted > 0 || share(c) >= QUEST_SPOT_SHARE);
+        }
         if spots
             .iter()
             .any(|c| c.wanted > 0 && share(c) >= QUEST_SPOT_SHARE)
         {
             spots.retain(|c| c.wanted > 0 && share(c) >= QUEST_SPOT_SHARE);
         }
-        spots.into_iter().max_by(|a, b| {
-            let w = |c: &Candidate| {
-                let here = occ.get(c.area).map_or(0.0, |&o| o as f64);
-                c.score * share(c) * (1.0 - 0.3 * here / cap)
-            };
-            w(a).total_cmp(&w(b))
-        })
+        if spots.is_empty() {
+            return None;
+        }
+        let at = (self.pick_roll() % spots.len() as u64) as usize;
+        Some(spots.swap_remove(at))
     }
 
-    /// The zone a natural bot belongs in: the one holding the best spot for
-    /// its strength; it leaves its zone only for a spot worth `ZONE_MARGIN`
-    /// times its best one here. Before the world has been read, the level
-    /// rule of `Config::best_zone`.
+    /// The zone a natural bot belongs in: its own while a spot there suits its
+    /// group; otherwise the first zone (Eslant, homeland, Moradon) with one.
+    /// Before the world has been read, the level rule of `Config::best_zone`.
     pub(super) fn natural_zone(&self, config: &Config, slot: usize) -> Option<u8> {
         let b = &self.brains[slot];
         let (nation, level, zone) = (b.nation, b.level, b.zone);
@@ -2900,21 +2963,126 @@ impl Squad {
         }
         let mut occ = self.occupancy_of(config, true);
         occ[b.area] = occ[b.area].saturating_sub(1);
-        let zones = Self::natural_zones(nation, level);
-        let here = zones
-            .contains(&zone)
-            .then(|| self.best_spot(config, nation, &[zone], &[slot], &occ))
-            .flatten();
-        let other: Vec<u8> = zones.iter().copied().filter(|&z| z != zone).collect();
-        let there = self.best_spot(config, nation, &other, &[slot], &occ);
-        match (here, there) {
-            (Some(h), Some(t)) if t.score > h.score * ZONE_MARGIN => {
-                Some(config.areas[t.area].zone)
-            }
-            (Some(_), _) => Some(zone),
-            (None, Some(t)) => Some(config.areas[t.area].zone),
-            (None, None) => config.best_zone(nation, level, zone),
+        let members = self.hunting_group(slot);
+        let low = members
+            .iter()
+            .map(|&m| self.brains[m].level)
+            .min()
+            .unwrap_or(level);
+        let zones = Self::natural_zones(nation, low);
+        if zones.contains(&zone)
+            && self
+                .best_spot(config, nation, &[zone], &members, &occ)
+                .is_some()
+        {
+            return Some(zone);
         }
+        zones
+            .iter()
+            .copied()
+            .filter(|&z| z != zone)
+            .find(|&z| {
+                self.best_spot(config, nation, &[z], &members, &occ)
+                    .is_some()
+            })
+            .or_else(|| config.best_zone(nation, level, zone))
+    }
+
+    /// Whether the bot walks to another zone with its party and waits to
+    /// gather there again.
+    pub(super) fn regrouping(&self, slot: usize) -> bool {
+        let name = &self.brains[slot].name;
+        self.regroups
+            .iter()
+            .any(|r| r.members.iter().any(|(s, n)| *s == slot && n == name))
+    }
+
+    /// A party that chose a spot in another zone: every member leaves the
+    /// party and walks through the exit; `gather_regroups` forms it again
+    /// once they have arrived (a member that cannot go just leaves).
+    pub(super) fn regroup_to(
+        &mut self,
+        config: &Config,
+        members: &[usize],
+        area: usize,
+        safe: Vec<u16>,
+        now: u64,
+    ) {
+        let zone = config.areas[area].zone;
+        let mut going = Vec::new();
+        for &m in members {
+            let ready = self.brains[m].plan == Plan::Hunt
+                && matches!(
+                    self.brains[m].state,
+                    State::Idle { .. } | State::Rest | State::Fight { .. }
+                );
+            self.leave_party(m, now, !ready);
+            if !ready {
+                self.brains[m].area_until = now;
+                continue;
+            }
+            self.set_plan(m, Plan::Transfer, now);
+            let b = &mut self.brains[m];
+            b.transfer_to = zone;
+            b.after = None;
+            going.push((m, b.name.clone()));
+        }
+        if going.len() >= 2 {
+            self.regroups.push(Regroup {
+                members: going,
+                zone,
+                area,
+                safe,
+                deadline: now + REGROUP_WAIT_MS,
+            });
+        }
+    }
+
+    /// Forms again the parties that moved to another zone once every member
+    /// has arrived (or the wait is over: then those that did).
+    pub(super) fn gather_regroups(&mut self, config: &Config, now: u64) {
+        let regroups = std::mem::take(&mut self.regroups);
+        for r in regroups {
+            let mut here = Vec::new();
+            let mut pending = false;
+            for (slot, name) in &r.members {
+                let b = &self.brains[*slot];
+                if b.name != *name
+                    || !b.natural()
+                    || matches!(b.state, State::Away | State::Dead { .. })
+                {
+                    continue;
+                }
+                if b.zone == r.zone && b.plan == Plan::Hunt && b.party.is_none() {
+                    here.push(*slot);
+                } else if b.plan == Plan::Transfer {
+                    pending = true;
+                }
+            }
+            if pending && now < r.deadline {
+                self.regroups.push(r);
+                continue;
+            }
+            if here.len() < 2 {
+                continue;
+            }
+            self.make_party(config, &here, now);
+            let [lo, hi] = config.settings.area_minutes;
+            let until = now + self.rng.range(lo, hi) * 60_000;
+            for &m in &here {
+                self.brains[m].area = r.area;
+                self.brains[m].area_until = until;
+            }
+            self.settle(&here, &r.safe, r.area);
+        }
+    }
+
+    /// The bot with the party members that hunt (itself alone otherwise).
+    pub(super) fn hunting_group(&self, slot: usize) -> Vec<usize> {
+        self.party_slots(slot)
+            .into_iter()
+            .filter(|&m| self.brains[m].plan == Plan::Hunt)
+            .collect()
     }
 
     /// Every few minutes: the monsters some spot of its zones holds that are
@@ -3309,6 +3477,10 @@ impl Config {
         self.closest_area(zone, nation, level, occ)
     }
 
+    pub(crate) fn natural_cap_for_test(&self) -> usize {
+        self.area_cap(true)
+    }
+
     pub(crate) fn best_zone_for(&self, nation: u8, level: u8, current: u8) -> Option<u8> {
         self.best_zone(nation, level, current)
     }
@@ -3347,9 +3519,121 @@ pub(crate) fn budget_for_day(now: u64, seed: u64) -> (u64, u64) {
 
 #[cfg(test)]
 impl Squad {
+    pub(crate) fn natural_party_zones(&self, ids: &[u16], zone: u8, now: u64) -> Vec<u8> {
+        let slots: Vec<usize> = ids.iter().map(|&i| Self::slot(i)).collect();
+        self.party_zones(&slots, zone, now)
+    }
+
+    pub(crate) fn natural_set_nation(&mut self, id: u16, nation: u8, zone: u8) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.nation = nation;
+        b.zone = zone;
+    }
+
+    pub(crate) fn natural_set_transfer_cd(&mut self, id: u16, until: u64) {
+        self.brains[Self::slot(id)].transfer_cd = until;
+    }
+
+    pub(crate) fn natural_safe_of(&self, id: u16) -> Option<Vec<u16>> {
+        self.brains[Self::slot(id)].safe_here().map(<[u16]>::to_vec)
+    }
+
+    pub(crate) fn natural_settle(&mut self, ids: &[u16], safe: &[u16], area: usize) {
+        let slots: Vec<usize> = ids.iter().map(|&i| Self::slot(i)).collect();
+        for &m in &slots {
+            self.brains[m].area = area;
+        }
+        self.settle(&slots, safe, area);
+    }
+
+    pub(crate) fn natural_fallback(
+        &self,
+        config: &Config,
+        ids: &[u16],
+        zone: u8,
+        occ: &[usize],
+    ) -> Option<usize> {
+        let slots: Vec<usize> = ids.iter().map(|&i| Self::slot(i)).collect();
+        let nation = self.brains[slots[0]].nation;
+        self.fallback_spot(config, nation, &[zone], &slots, occ)
+            .map(|c| c.area)
+    }
+
+    pub(crate) fn natural_form_parties(&mut self, config: &Config, now: u64) {
+        self.form_natural_parties(config, now);
+    }
+
+    /// Natural bots per area, parties and sizes (simulation summary).
+    pub(crate) fn spread_report_for_test(&self, config: &Config) -> String {
+        let mut per = vec![0usize; config.areas.len()];
+        let (mut hunting, mut partied, mut fallbacks) = (0, 0, 0);
+        let mut sizes = std::collections::BTreeMap::new();
+        let mut seen = HashSet::new();
+        for b in self.brains.iter().filter(|b| {
+            b.natural()
+                && b.plan == Plan::Hunt
+                && !matches!(b.state, State::Away | State::Dead { .. })
+        }) {
+            hunting += 1;
+            fallbacks += usize::from(b.fallback_area);
+            per[b.area] += 1;
+            if let Some(p) = b.party {
+                partied += 1;
+                if seen.insert(p) {
+                    *sizes.entry(self.parties[&p].members.len()).or_insert(0) += 1;
+                }
+            }
+        }
+        let used: Vec<usize> = per.iter().copied().filter(|&n| n > 0).collect();
+        let mut sorted = per.clone();
+        sorted.sort_unstable();
+        let empty: Vec<&str> = config
+            .areas
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.natural && per[*i] == 0)
+            .map(|(_, a)| a.name.as_str())
+            .collect();
+        let party_only: usize = config
+            .areas
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.min_party > 1)
+            .map(|(i, _)| per[i])
+            .sum();
+        let party_spots_used = config
+            .areas
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.min_party > 1 && per[*i] > 0)
+            .count();
+        let party_spots = config.areas.iter().filter(|a| a.min_party > 1).count();
+        let mut top: Vec<(usize, &str)> = per
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (n, config.areas[i].name.as_str()))
+            .collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        top.truncate(6);
+        format!(
+            "SPREAD top {top:?}\nSPREAD hunting natural bots {hunting} (in a fallback spot: {fallbacks}), partied {partied} ({:.0} %), party sizes {sizes:?}\n\
+             areas used {}/{} max {} median(used) {} ; natural areas empty {} ; party-only spots used {party_spots_used}/{party_spots} holding {party_only} bots\n\
+             empty natural areas: {empty:?}",
+            100.0 * partied as f64 / hunting.max(1) as f64,
+            used.len(),
+            config.areas.len(),
+            sorted.last().copied().unwrap_or(0),
+            used.get(used.len() / 2).copied().map_or(0, |_| {
+                let mut u = used.clone();
+                u.sort_unstable();
+                u[u.len() / 2]
+            }),
+            empty.len(),
+        )
+    }
+
     /// For every online natural bot (party leader or solo) of `min_level` or
-    /// more: where it hunts and how its zone's spots score for its group, with
-    /// each monster kind's level window, danger and XP an hour (diagnostics).
+    /// more: where it hunts and the suitable spots of its zone (diagnostics).
     pub(crate) fn spot_report_for_test(&self, config: &Config, min_level: u8) -> Vec<String> {
         let mut out = Vec::new();
         let occ = self.occupancy_of(config, true);
@@ -3362,78 +3646,25 @@ impl Squad {
             {
                 continue;
             }
-            let members: Vec<usize> = match b.party {
-                Some(p) => self.parties[&p]
-                    .members
-                    .iter()
-                    .map(|&m| Self::slot(m))
-                    .collect(),
-                None => vec![slot],
-            };
-            let group = self.group_fighters(&members);
+            let members = self.party_slots(slot);
             let levels: Vec<String> = members
                 .iter()
                 .map(|&m| format!("{}j{}", self.brains[m].level, self.brains[m].job))
                 .collect();
-            let limit = if members.iter().any(|&m| self.brains[m].unsupplied(config)) {
-                DANGER_MAX * economy::UNSUPPLIED_DANGER
-            } else {
-                DANGER_MAX
-            };
-            let best = self.best_spot(config, b.nation, &[b.zone], &members, &occ);
+            let cands = self.candidates(config, b.nation, &[b.zone], &members, &occ);
             out.push(format!(
-                "GROUP [{}] zone {} at '{}' best '{}' limit {limit:.2} plan {:?} hp {:?}",
+                "GROUP [{}] zone {} at '{}' plan {:?}: {} suitable spots",
                 levels.join(","),
                 b.zone,
                 config.areas[b.area].name,
-                best.as_ref()
-                    .map_or("-", |c| config.areas[c.area].name.as_str()),
                 b.plan,
-                group.iter().map(|f| f.max_hp as u32).collect::<Vec<_>>(),
+                cands.len()
             ));
-            let (low, high) = group
-                .iter()
-                .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
-            let mut cands = self.candidates(config, b.nation, &[b.zone], &members, &occ);
-            cands.sort_by(|x, y| y.score.total_cmp(&x.score));
-            for c in cands.iter().take(6) {
+            for c in cands.iter().take(8) {
                 out.push(format!(
-                    "  cand '{}' score {:.0} mobs {} occ {} wanted {}",
-                    config.areas[c.area].name, c.score, c.mobs, occ[c.area], c.wanted
+                    "  cand '{}' mobs {} occ {} wanted {}",
+                    config.areas[c.area].name, c.mobs, occ[c.area], c.wanted
                 ));
-            }
-            for (i, a) in config.areas.iter().enumerate() {
-                if a.zone != b.zone {
-                    continue;
-                }
-                let Some(kinds) = self.profiles.get(&i) else {
-                    continue;
-                };
-                let mut parts = Vec::new();
-                for k in kinds {
-                    if k.level + 8 < low {
-                        continue;
-                    }
-                    let window = k.level <= Self::level_cap(&group)
-                        && k.level.saturating_add(NATURAL_LEVEL_BELOW) >= high;
-                    let r = rate(&group, k, self.kill_xp(config, &group, k));
-                    parts.push(format!(
-                        "L{}x{} {}danger {:.2} xp/h {:.0}",
-                        k.level,
-                        k.count,
-                        if window { "" } else { "OUT-OF-WINDOW " },
-                        r.danger,
-                        r.xp_hour
-                    ));
-                }
-                if !parts.is_empty() {
-                    out.push(format!(
-                        "    area '{}' occ {}: {}",
-                        a.name,
-                        occ[i],
-                        parts.join("; ")
-                    ));
-                }
             }
         }
         out
@@ -3456,37 +3687,64 @@ mod tests {
     }
 
     #[test]
-    fn a_partys_window_reaches_five_above_its_average_level_a_solo_bots_two() {
-        assert_eq!(Squad::level_cap(&[fighter(40, 0.0, 1.0)]), 42);
+    fn a_groups_level_for_the_bands_is_a_solo_bots_level_or_a_partys_average() {
+        assert_eq!(Squad::group_level(&[fighter(40, 0.0, 1.0)]), 40);
         let party = [
             fighter(36, 0.0, 1.0),
             fighter(40, 0.0, 1.0),
             fighter(41, 0.0, 1.0),
         ];
-        assert_eq!(Squad::level_cap(&party), 44, "average 39, plus five");
+        assert_eq!(Squad::group_level(&party), 39);
+    }
+
+    #[test]
+    fn unwatched_kills_take_longer_against_monsters_with_a_lot_of_health() {
+        let party: Vec<Fighter> = (0..6)
+            .map(|_| Fighter {
+                attack: 1200.0,
+                ..fighter(70, 900.0, 4500.0)
+            })
+            .collect();
+        let small = PoolMob {
+            proto: 1,
+            hp: 3_000.0,
+            armor: 300.0,
+            damage: 300.0,
+            delay_ms: 1500.0,
+            count: 10,
+        };
+        let titan = PoolMob {
+            hp: 20_000.0,
+            armor: 1638.0,
+            ..small
+        };
+        let (a, b) = (rate(&party, &small), rate(&party, &titan));
+        assert!(b.kill_s > 3.0 * a.kill_s, "{} vs {}", a.kill_s, b.kill_s);
+        // Kills an hour (as `drift_natural` limits them): the Titan's pace is
+        // below the configured 130.
+        let per_hour = |k: f64| 3600.0 / (k + KILL_OVERHEAD_S);
+        assert!(per_hour(b.kill_s) < 100.0 && per_hour(a.kill_s) > 130.0);
     }
 
     #[test]
     fn a_partys_danger_is_judged_by_its_average_health_and_defence() {
         let mob = PoolMob {
             proto: 1,
-            level: 45,
             hp: 3000.0,
             armor: 200.0,
             damage: 300.0,
             delay_ms: 1500.0,
             count: 10,
-            respawn_s: 30.0,
         };
         let tank = fighter(42, 600.0, 3000.0);
         let mage = fighter(40, 100.0, 300.0);
-        let pair = rate(&[tank, mage], &mob, 0.0).danger;
+        let pair = rate(&[tank, mage], &mob).danger;
         // The same as two members of the average strength.
         let average = fighter(41, 350.0, 1650.0);
-        let even = rate(&[average, average], &mob, 0.0).danger;
+        let even = rate(&[average, average], &mob).danger;
         assert!((pair - even).abs() < 1e-9, "{pair} {even}");
         // Far below what the mage alone would have to take.
-        assert!(pair < rate(&[mage, mage], &mob, 0.0).danger / 2.0);
+        assert!(pair < rate(&[mage, mage], &mob).danger / 2.0);
     }
 
     #[test]

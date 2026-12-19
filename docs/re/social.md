@@ -559,10 +559,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   budget is spent it logs out and returns 0 to 16 hours after the next midnight.
   Hook (tier 2): the choice between logging out and standing as a merchant
   (`decide_natural`).
-- Level cap 80 (the level table's last row). Every level of both nations has a
-  natural-only or shared area whose monsters it may attack (two levels above to
-  five below), up to Eslant's Doom Soldier and Brahman areas for 74 to 80; a test
-  walks every level and nation against the shipped spawns. Gear tiers end at 75
+- Level cap 80 (the level table's last row). Every level of both nations up to
+  70 has a lone spot of the owner's bands, 71 to 80 only party-only spots (a test
+  walks every level and nation against the shipped spawns). Gear tiers end at 75
   (the last holds above). Natural-only homeland areas cover levels 49 to 66 where
   the seeded areas leave gaps (migration `055-hunt-bots-natural`).
   Migration `062-natural-spots` adds natural-only spots (areas 1050
@@ -578,45 +577,54 @@ It shares the movement, combat, party and support code of the seeded hunters
   that lists one of its monsters (it is shrunk until it does not, and dropped
   when under 15 m or four of its monsters remain), so no spawn is counted by
   two spots. The rows are literal data; nothing is computed at migration time.
-- Places (`Squad::best_spot`, `rate`): the world is read every five minutes
-  (`refresh_profiles`, every area including the seeded ones natural bots may use: per area and monster kind its health, armor, melee damage,
-  delay, spawn count and respawn). A bot weighs every natural-open area of the
-  zones it may enter (Moradon, its homeland, Eslant from level 60) for its group
-  (itself, or its whole party): per monster kind within two levels above a solo
-  bot's level, or five above a party's average level (`Squad::level_cap`, owner
-  rule), and 40 below, from its real attack (or spell damage), defence, health and
-  swing speed, the seconds a kill takes, the share of health a member loses per
-  kill (`danger`, at most 0.35 counts as safe; a party is judged by its average
-  health and defence, not by its weakest member, since the monster hits whoever
-  holds it and priests heal, and two deaths at a spot still close it) and the
-  experience an hour (real
-  reward by the player formula, kills an hour from kill time, walking and rest,
-  limited by the spawns' respawn). An area is worth the mean experience an hour of
-  its safe kinds; the bot picks the best (a crowded area is worth a little less,
-  and an area with fewer than three spawns of its safe kinds per bot there is
-  worth only that share, so crowds spread instead of waiting for respawns;
-  an area with fewer than three of those spawns for each group hunting there,
-  this one included, is chosen only by groups with a quest for its monsters,
-  unless no area has enough (owner rule, `MOBS_PER_GROUP`);
-  bots already there move at their next area change, and a crowded home zone
-  can send a bot to its other zone)
-  and attacks only those safe kinds, up to ten levels above itself (`Brain::safe`,
-  kept with the area it was judged for: a bot moved without a new spot choice uses
-  the plain level window). Weak gear therefore goes to
-  a much lower spot, strong gear to monsters of its own level or the better paying
-  lower ones, and both change as gear and level improve (re-weighed when the area
-  time ends, 15 to 60 minutes). A zone is left only for a spot worth 1.25 times
-  its best one here, checked once a minute, and a bot waits 45 minutes after
-  arriving before it considers another zone. Only before the world is read the plain level band (`Config::suits`, `best_zone`)
-  decides (bands are never compared with experience scores; once read, an area the
-  world shows nothing of is no spot); login
-  falls back to the closest area (`Config::closest_area`), and when none exists
-  the bot retries in 10 minutes. A bot that changes zone walks to the exit of its
-  zone's route (where no gate is mapped, as in Eslant, the arrival point) and
-  appears at the start of the destination; a failed arrival waits 10 minutes. 6 %
-  of area changes of homeland bots from level 25 are a visit to Moradon (1 to 2
-  minutes) and back. Natural-only areas have `"natural":true` and no seeded quota
-  (`Area::open`).
+- Places (`Squad::best_spot`, owner rule: an even spread). The owner reviewed
+  every spot (migration `063-owner-spots`): 101 were removed (marked
+  `"removed": true` in `data/hunt-bots.json` so area numbers keep their
+  place), 83 got new level bands, and 24 party-only Eslant spots were
+  appended (ids 1247 and up: Brahman, Paramun, Giant golem, Stone golem, Dark
+  stone and Titan, clustered from the spawns of both Eslants; the monsters
+  stand at level 80 to 130 on purpose). A spot is **suitable** for a group when it
+  is natural-open for its nation in a zone it may enter, the group's level (a
+  solo bot's, a party's average) lies inside the area's band, the group is
+  at least `min_party` strong (an optional area field, default 1; 6 for every
+  new Eslant spot and for the Uruk Blade, Uruk Tron, Deruvish, Apostle and
+  Harpy spots of both homelands; no upper limit), the area has room
+  (`natural_per_area`), it is not closed by two deaths and it is reachable.
+  The group picks one suitable spot at random, each with the same chance,
+  whatever its gear, the monsters' strength or pay. Crowding only filters
+  (`MOBS_PER_GROUP` monsters for each group there, and for a solo bot the
+  share of three monsters per bot, are left out when other spots remain). A group
+  with a quest for monsters of a suitable spot chooses among those spots
+  whatever the crowd (a quest never overrides the bands: quests for monsters
+  outside them are given up as unhuntable). With
+  no suitable spot the group falls back (`fallback_spot`) to the band closest
+  below its level (else above), ignoring the crowd and never a spot a smaller
+  group may not choose; a party with no suitable spot splits. All monsters of a
+  chosen area are fair targets whatever their level (the earlier +2/+10 and
+  danger windows are gone; before the world is read the plain window applies).
+  Lone bots have no suitable spot from level 71 (both nations) and rely on the
+  fallback or a big party. A zone is left only when no spot of the bot's group
+  suits there (first Eslant, homeland, Moradon with a suitable spot); a lone bot
+  left in a party-only spot (its party ended) need not wait out the 45
+  minutes. A party of six or more may choose spots of another zone: its members
+  walk through the exit separately (`regroup_to`) and gather again on arrival
+  (`gather_regroups`). Login still falls back to the closest area
+  (`Config::closest_area`), and when none exists the bot retries in 10 minutes.
+  A zone change walks to the exit of the zone's route (where no gate is mapped,
+  as in Eslant, the arrival point). 6 % of area changes of homeland bots from
+  level 25 are a visit to Moradon (1 to 2 minutes) and back. Natural-only areas
+  have `"natural":true` and no seeded quota (`Area::open`).
+- Parties of natural bots (`form_natural_parties`): natural bots always look for
+  a party, outside the `party_percent` share that limits the seeded hunters. In one
+  pass per manage tick every solo bot that is hunting (not in town, at a stall,
+  away, on a quest or supply trip, in a regroup or in the cooldown after leaving a
+  party) first joins a natural party with room of its zone and nation (leader
+  within `party_level_spread`, wherever it hunts; parties with a player are never
+  touched), then the rest of each zone and nation gather by level (clanmates and a
+  priest first). A bot whose level is inside a band with party-only spots aims at
+  6 to 8 members (`BIG_PARTY`) and its party grows to 8 by joiners; reaching six
+  makes the leader choose a spot at once. The others use `party_size` (2 to 5)
+  and priests keep `seat_lone_priests`. A bot stays solo only when nobody fits.
 - Capacity: natural bots are counted apart from the seeded hunters and hold up
   to `natural_per_area` (default 40) per area, so a large `op bots natural` count
   spreads over all suited areas; the seeded limit (10) is unchanged.
@@ -665,7 +673,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     round. A trip happens only when that same pick would buy something
     (`gear_wanted` is a dry run of `shop_gear`). Moradon's merchants sell
     gear too (the shop list is built from the item ids the merchants' groups
-    match, not the base ids); the homelands' shops need level 25. A bot that could buy something at a
+    match, not the base ids); the homelands' shops need level 25. Gear is
+    bought only in Moradon (owner rule): the castle towns' weapon and armour
+    shops (groups ending 000) sell the +0 pieces that cannot be upgraded, so
+    their gear is never offered to a bot; potions and sundries still come from
+    any town. A bot that could buy something at a
     town it may enter (`Brain::gear_due`, looked at on refit every 15 minutes)
     goes there alone, shops and returns (within 80 m of its own zone's town start, the
     market included, it shops where it stands; out in the fields it walks to town
@@ -1009,7 +1021,7 @@ It shares the movement, combat, party and support code of the seeded hunters
 
 Owner rule: 250 server-only hunters leave town, walk to a hunting area, fight
 ordinary monsters, get hit back, die and come back, so a small server looks
-populated. Moradon has 40 (20 per nation), Luferson 105 (Karus) and El Morad 105
+populated. Moradon has 40 (20 per nation), Luferson 97 (Karus; the owner removed a seeded spot of eight) and El Morad 105
 (El Morad). Ids 8750 to 8999 (`bots.rs`). A hunter has a name, look, race-legal
 class, stats and gear (`Session` mirror in `Hub.hunters`, never in
 `Hub.players`) and no socket or account (its progress is saved in the runtime table `hunt_bots`, see Persistence). Counts, rankings,
@@ -1124,8 +1136,8 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   and no broadcast; they only move timers and positions along, and the full
   simulation resumes on the next tick a player is in the zone.
 - Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; a player can
-  join one, see "Players in bot parties" below): every 5 s, hunters hunting alone in one area
-  are grouped until about `party_percent` (40) of the hunters are in a party of
+  join one, see "Players in bot parties" below): every 5 s, seeded hunters hunting alone in one area
+  are grouped until about `party_percent` (40) of them are in a party of
   `party_size` (2 to 5): same zone, nation and area, levels within
   `party_level_spread`, a priest first and distinct jobs before repeats. The
   leader is the lowest job number (warrior first). Only the leader shows the
@@ -1209,7 +1221,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   replace those that left: from Moradon it walks out of the south-west gate, vanishes and appears at
   the start of its homeland (Luferson or El Morad) as the same hunter; in a
   homeland it retires and Moradon gets a new low-level hunter. Head counts per
-  zone and nation (40, 105, 105) are kept by logins (at most three per 5 s);
+  zone and nation (40, 97, 105) are kept by logins (at most three per 5 s);
   a homeland hunter that arrived from Moradon counts for the homeland from
   the moment it starts walking, a surplus retires the highest level there. Count
   dips of a few hunters are normal while a leaver walks.

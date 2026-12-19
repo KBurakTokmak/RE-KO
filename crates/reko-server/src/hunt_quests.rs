@@ -31,9 +31,6 @@ const KEPT_EXTRA_LEVELS: u8 = 4;
 const MIN_HEADROOM: u8 = 2;
 /// Quests a bot holds at once.
 pub(super) const MAX_ACTIVE: usize = 3;
-/// How much a spot holding the monsters of its quests adds to a spot's score
-/// (a share of its experience per hour; only among the safe kinds).
-pub(super) const SPOT_BONUS: f64 = 2.0;
 /// Minutes between two town visits made only to look for quests.
 pub(super) const QUEST_CHECK_MINUTES: u64 = 15;
 /// A quest's experience reward counts for this share of its Noah value
@@ -1271,12 +1268,12 @@ impl Squad {
         config: &Config,
         id: u16,
         zones: &[u8],
-    ) -> Vec<(usize, f64, Vec<u16>)> {
+    ) -> Vec<(usize, Vec<u16>)> {
         let slot = Self::slot(id);
         let occ = self.occupancy_of(config, true);
         self.candidates(config, self.brains[slot].nation, zones, &[slot], &occ)
             .into_iter()
-            .map(|c| (c.area, c.score, c.safe))
+            .map(|c| (c.area, c.safe))
             .collect()
     }
 }

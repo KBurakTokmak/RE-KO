@@ -946,6 +946,9 @@ def hunt_bot_rows():
         kind = rule["kind"]
         index = counts.get(kind, 0)
         counts[kind] = index + 1
+        if rule.get("removed"):
+            # Area ids are positions: a removed row keeps its number but is never inserted.
+            continue
         rows.append((HUNT_BOT_BASES[kind] + index, json.dumps(rule, sort_keys=True)))
     return rows
 
@@ -1147,6 +1150,48 @@ def natural_spots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
 
 
+# Owner request: hunting spots reviewed by the owner. 101 spots are removed (marked
+# `"removed": true` in data/hunt-bots.json so every later id keeps its number), 83 get a new
+# level band, 17 spots of Uruk Blade/Tron, Deruvish, Apostle and Harpy need a party of six
+# (`min_party`) and 24 party-only Eslant spots are appended (ids 1247 and up). A row is only
+# removed or changed while it still equals the shipped one (data/hunt-bots-063.json holds the old
+# bands), so local edits stay. Repeatable.
+HUNT_OWNER_063 = ROOT / "data/hunt-bots-063.json"
+
+
+def owner_spots(db, template):
+    plan = json.loads(HUNT_OWNER_063.read_text(encoding="utf-8"))
+    areas = [rule for rule in json.loads(HUNT_BOTS.read_text(encoding="utf-8"))["rules"]
+             if rule["kind"] == "area"]
+    base = HUNT_BOT_BASES["area"]
+
+    def current(rule_id):
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    for rule_id in plan["removed"]:
+        shipped = dict(areas[rule_id - base])
+        shipped.pop("removed", None)
+        if str(rule_id) in plan["levels"]:
+            shipped["level"] = plan["levels"][str(rule_id)]
+        if current(rule_id) == shipped:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?", (rule_id,))
+    for rule_id in sorted({int(key) for key in plan["levels"]} | set(plan["party_only"])):
+        rule = areas[rule_id - base]
+        if rule.get("removed"):
+            continue
+        old = dict(rule)
+        old.pop("min_party", None)
+        if str(rule_id) in plan["levels"]:
+            old["level"] = plan["levels"][str(rule_id)]
+        if current(rule_id) == old:
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                       (json.dumps(rule, sort_keys=True), rule_id))
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+                   [row for row in hunt_bot_rows() if base <= row[0] < HUNT_BOT_BASES["route"]])
+
+
 # The old rule is retained so locally edited word lists and already migrated
 # databases are not overwritten, or renamed a second time.
 HUNT_NAMES_060 = ROOT / "data/hunt-bot-names-060.json"
@@ -1292,7 +1337,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('059-natural-builds', hunt_bots_natural_builds),
               ('060-hunt-bots-quick-revive', hunt_bots_quick_revive),
               ('061-hunt-bot-varied-names', hunt_bots_varied_names),
-              ('062-natural-spots', natural_spots))
+              ('062-natural-spots', natural_spots),
+              ('063-owner-spots', owner_spots))
 
 
 def migrate_content(db, template=None):

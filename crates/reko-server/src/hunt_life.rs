@@ -1241,6 +1241,7 @@ impl Squad {
             if area.zone != zone
                 || Some(i) == exclude
                 || !area.open(nation, natural)
+                || area.min_party > size
                 || !config.suits(area, levels.0)
                 || !config.suits(area, levels.1)
                 || occ[i] + size > config.area_cap(natural)
@@ -1456,6 +1457,7 @@ impl Squad {
             self.next_manage = now + 5_000;
             self.balance(config, deps, now, &mut added);
             self.balance_natural(config, deps, now, &mut added);
+            self.gather_regroups(config, now);
             self.form_parties(config, now);
             self.top_up_parties(config, now, false);
         }
@@ -1632,10 +1634,11 @@ impl Squad {
         if !b.natural() {
             return config.suits(area, b.level);
         }
-        !self
-            .party_slots(slot)
-            .iter()
-            .any(|&m| self.brains[m].banned_from(config, &area.name))
+        let group = self.party_slots(slot);
+        group.len() >= area.min_party
+            && !group
+                .iter()
+                .any(|&m| self.brains[m].banned_from(config, &area.name))
             && if self.profiles.is_empty() {
                 config.suits(area, b.level)
             } else {
@@ -1656,6 +1659,7 @@ impl Squad {
                 || (now < b.area_until && self.stay_ok(config, slot))
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
                 || self.held_party(b.party)
+                || self.regrouping(slot)
             {
                 continue;
             }
@@ -1684,12 +1688,17 @@ impl Squad {
                 for &m in &members {
                     self.brains[m].clear_recovered_spots(config);
                 }
-                let mut spot = self.best_spot(config, nation, &[zone], &members, occ);
+                // A big party may choose a spot of another zone too (it then
+                // walks there and gathers again, see `Squad::regroup_to`), but
+                // only a zone every member may enter, and not before the
+                // zone-stay time of its last move is over.
+                let zones = self.party_zones(&members, zone, now);
+                let mut spot = self.best_spot(config, nation, &zones, &members, occ);
                 if spot.is_none() && members.len() > 1 {
-                    // Nothing all of them may hunt: the members banned from
-                    // the leader's own best spot leave the party, or, when no
-                    // one is banned, all of them (the group is too weak for
-                    // anywhere); each then chooses alone on the next tick.
+                    // Members banned from the leader's own best spot leave the
+                    // party; when no one is banned the party keeps together and
+                    // takes the fallback spot, and only with no spot at all does
+                    // it dissolve (each then chooses alone on the next tick).
                     let banned: Vec<usize> = self
                         .best_spot(config, nation, &[zone], &[slot], occ)
                         .map(|c| {
@@ -1704,23 +1713,53 @@ impl Squad {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let leaving: Vec<usize> = if banned.is_empty() {
-                        members.iter().copied().filter(|&m| m != slot).collect()
+                    let fallback_spot = if banned.is_empty() {
+                        self.fallback_spot(config, nation, &[zone], &members, occ)
                     } else {
-                        banned
+                        None
                     };
-                    for m in leaving {
-                        self.leave_party(m, now, true);
-                        self.brains[m].area_until = now;
+                    let avoiding = members
+                        .iter()
+                        .any(|&m| self.brains[m].hunt_avoid_area.is_some());
+                    if let Some(c) = fallback_spot {
+                        spot = Some(c);
+                        fallback = true;
+                    } else if banned.is_empty() && avoiding {
+                        // Only a spot found empty a moment ago is in the way:
+                        // the party keeps together and looks again shortly.
+                        for &m in &members {
+                            occ[self.brains[m].area] += 1;
+                            self.brains[m].area_until = now + 15_000;
+                        }
+                        continue;
+                    } else {
+                        let leaving: Vec<usize> = if banned.is_empty() {
+                            members.iter().copied().filter(|&m| m != slot).collect()
+                        } else {
+                            banned
+                        };
+                        for m in leaving {
+                            self.leave_party(m, now, true);
+                            self.brains[m].area_until = now;
+                        }
+                        for &m in &members {
+                            occ[self.brains[m].area] += 1;
+                        }
+                        continue;
                     }
-                    for &m in &members {
-                        occ[self.brains[m].area] += 1;
-                    }
-                    continue;
                 }
                 if spot.is_none() {
-                    // Alone and nothing is safe: the easiest spot there is.
-                    spot = self.easiest_spot(config, nation, &[zone], &members, occ);
+                    // Nothing suits: the closest band below with room.
+                    spot = self.fallback_spot(config, nation, &[zone], &members, occ);
+                    fallback = spot.is_some();
+                }
+                if let Some(c) = &spot
+                    && config.areas[c.area].zone != zone
+                {
+                    // A spot in another zone: the party walks there.
+                    let (area, safe) = (c.area, c.safe.clone());
+                    self.regroup_to(config, &members, area, safe, now);
+                    continue;
                 }
                 safe = spot.as_ref().map(|c| c.safe.clone());
                 pick = spot.map(|c| c.area);
@@ -2081,10 +2120,15 @@ impl Squad {
     pub(super) fn form_parties(&mut self, config: &Config, now: u64) {
         let s = &config.settings;
         self.seat_lone_priests(config, now);
+        self.form_natural_parties(config, now);
+        // (Natural bots always look for a party: `form_natural_parties`; the
+        // share below only limits the seeded hunters.)
         let hunting: Vec<usize> = (0..self.brains.len())
             .filter(|&i| {
                 let b = &self.brains[i];
-                !matches!(b.state, State::Away | State::Dead { .. }) && b.plan == Plan::Hunt
+                !b.natural()
+                    && !matches!(b.state, State::Away | State::Dead { .. })
+                    && b.plan == Plan::Hunt
             })
             .collect();
         let want = (hunting.len() * s.party_percent as usize + 50) / 100;
@@ -2137,7 +2181,7 @@ impl Squad {
                 let mut members = vec![anchor];
                 // Clanmates of the anchor first (natural bots), then the rest.
                 let clan = self.brains[anchor].clan;
-                near.sort_by_key(|&i| {
+                near.sort_by_cached_key(|&i| {
                     let job = self.brains[i].job;
                     let priest_missing =
                         job == 4 && !members.iter().any(|&m| self.brains[m].job == 4);
@@ -2176,6 +2220,257 @@ impl Squad {
         }
     }
 
+    /// Natural bots always try to hunt in a party (owner rule; the seeded
+    /// hunters keep `party_percent`). One pass: every solo natural bot that
+    /// is hunting (not in town, at a stall, logging out, away or dead), off
+    /// its party cooldown and in no regroup first joins a natural party of
+    /// its zone and nation with room (leader within the level spread), then
+    /// the rest of each zone and nation gather by level into new parties
+    /// (clanmates and a priest first, distinct jobs before repeats). Parties
+    /// of bots whose level has party-only spots aim at `BIG_PARTY`; one that
+    /// cannot get that big yet forms smaller and grows by joiners. A bot
+    /// stays solo only when nobody fits. Parties with a player (`held`) are
+    /// never touched.
+    pub(super) fn form_natural_parties(&mut self, config: &Config, now: u64) {
+        let s = &config.settings;
+        let spread = s.party_level_spread;
+        let mut solos: Vec<usize> = Vec::new();
+        for i in 0..self.brains.len() {
+            let b = &self.brains[i];
+            if b.natural()
+                && b.party.is_none()
+                && b.party_cd <= now
+                && b.plan == Plan::Hunt
+                && !matches!(b.state, State::Away | State::Dead { .. })
+                && b.area < config.areas.len()
+                && b.back.is_none_or(|(_, until)| until <= now)
+                && !self.regrouping(i)
+            {
+                solos.push(i);
+            }
+        }
+        // 0. Small parties of bots whose level has party-only spots merge
+        // (same zone and nation, leaders within the level spread, at most
+        // eight together) so that parties of six or more come about.
+        let mut small: Vec<u32> = self
+            .parties
+            .iter()
+            .filter(|(id, p)| {
+                if !p.members.contains(&p.leader) {
+                    return false;
+                }
+                let l = &self.brains[Self::slot(p.leader)];
+                !self.held.contains(id)
+                    && p.members.len() < natural::BIG_PARTY[0]
+                    && self.humans_in(**id) == 0
+                    && l.natural()
+                    && l.plan == Plan::Hunt
+                    && config.party_only_band(l.nation, l.level)
+                    && p.members.iter().all(|&m| {
+                        let b = &self.brains[Self::slot(m)];
+                        b.natural() && b.plan == Plan::Hunt && b.party == Some(**id)
+                    })
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        small.sort_by_key(|id| std::cmp::Reverse(self.parties[id].members.len()));
+        let mut gone: HashSet<u32> = HashSet::new();
+        for k in 0..small.len() {
+            let a = small[k];
+            if gone.contains(&a) {
+                continue;
+            }
+            for &b in &small[k + 1..] {
+                if gone.contains(&b) {
+                    continue;
+                }
+                let (la, lb) = (
+                    &self.brains[Self::slot(self.parties[&a].leader)],
+                    &self.brains[Self::slot(self.parties[&b].leader)],
+                );
+                let total = self.parties[&a].members.len() + self.parties[&b].members.len();
+                if la.zone != lb.zone
+                    || !humans::nations_ok(la.zone, la.nation, lb.nation)
+                    || la.level.abs_diff(lb.level) > spread
+                    || total > natural::BIG_PARTY[1]
+                {
+                    continue;
+                }
+                let moving = self.parties.remove(&b).expect("party").members;
+                let leader = Self::slot(self.parties[&a].leader);
+                let (to_area, until) = (self.brains[leader].area, self.brains[leader].area_until);
+                for m in moving {
+                    self.parties.get_mut(&a).expect("party").members.push(m);
+                    self.adopt_spot(Self::slot(m), leader);
+                    let br = &mut self.brains[Self::slot(m)];
+                    br.party = Some(a);
+                    br.row_dirty = true;
+                    br.area = to_area;
+                    br.area_until = until;
+                }
+                gone.insert(b);
+                if total >= natural::BIG_PARTY[0] {
+                    for m in self.party_slots(leader) {
+                        self.brains[m].area_until = now;
+                    }
+                }
+                if total >= natural::BIG_PARTY[0] {
+                    break;
+                }
+            }
+        }
+        if solos.is_empty() {
+            return;
+        }
+        // 1. Join a natural party with room.
+        let full = s.party_size[1].min(humans::FULL);
+        let mut open: Vec<(u32, usize, usize)> = Vec::new();
+        for (&id, party) in &self.parties {
+            if self.held.contains(&id) || !party.members.contains(&party.leader) {
+                continue;
+            }
+            let leader = Self::slot(party.leader);
+            let l = &self.brains[leader];
+            if !l.natural()
+                || l.plan != Plan::Hunt
+                || matches!(l.state, State::Away | State::Dead { .. })
+            {
+                continue;
+            }
+            let big = config.party_only_band(l.nation, l.level);
+            let room = if big { natural::BIG_PARTY[1] } else { full };
+            if party.members.len() + self.humans_in(id) < room {
+                open.push((id, leader, room - party.members.len() - self.humans_in(id)));
+            }
+        }
+        let mut left: Vec<usize> = Vec::new();
+        for &i in &solos {
+            let (zone, nation, level) = {
+                let b = &self.brains[i];
+                (b.zone, b.nation, b.level)
+            };
+            let best = open
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, leader, room))| {
+                    let l = &self.brains[*leader];
+                    *room > 0
+                        && l.zone == zone
+                        && humans::nations_ok(zone, l.nation, nation)
+                        && l.level.abs_diff(level) <= spread
+                })
+                .min_by_key(|(_, (_, leader, _))| {
+                    let l = &self.brains[*leader];
+                    (l.level.abs_diff(level), l.area != self.brains[i].area)
+                })
+                .map(|(k, _)| k);
+            let Some(k) = best else {
+                left.push(i);
+                continue;
+            };
+            let (id, leader, _) = open[k];
+            open[k].2 -= 1;
+            let (to_area, until) = {
+                let l = &self.brains[leader];
+                (l.area, l.area_until)
+            };
+            let member = self.brains[i].id;
+            self.parties
+                .get_mut(&id)
+                .expect("party")
+                .members
+                .push(member);
+            let size = self.parties[&id].members.len();
+            self.adopt_spot(i, leader);
+            let b = &mut self.brains[i];
+            b.party = Some(id);
+            b.row_dirty = true;
+            b.area = to_area;
+            b.area_until = until;
+            if size == natural::BIG_PARTY[0] {
+                // Big enough for the party-only spots: the leader chooses again.
+                self.brains[leader].area_until = now;
+                for &m in &self.party_slots(leader) {
+                    self.brains[m].area_until = now;
+                }
+            }
+            self.counters.parties_formed += 1;
+        }
+        // 2. The rest gather by zone and nation, level by level.
+        let mut groups: BTreeMap<(u8, u8), Vec<usize>> = BTreeMap::new();
+        for i in left {
+            let b = &self.brains[i];
+            let nation = if crate::zone_rules::rule(b.zone).party_other_nation {
+                0
+            } else {
+                b.nation
+            };
+            groups.entry((b.zone, nation)).or_default().push(i);
+        }
+        for (_, mut group) in groups {
+            group.sort_by_key(|&i| (self.brains[i].level, self.brains[i].id));
+            while group.len() >= 2 {
+                let at = self.rng.range(0, group.len() as u64 - 1) as usize;
+                let anchor = group[at];
+                let level = self.brains[anchor].level;
+                let mut near: Vec<usize> = group
+                    .iter()
+                    .copied()
+                    .filter(|&i| i != anchor && self.brains[i].level.abs_diff(level) <= spread)
+                    .collect();
+                if near.is_empty() {
+                    group.retain(|&i| i != anchor);
+                    continue;
+                }
+                let big = config.party_only_band(self.brains[anchor].nation, level);
+                let [lo, hi] = if big {
+                    natural::BIG_PARTY
+                } else {
+                    s.party_size
+                };
+                let size = self.rng.range(lo as u64, hi as u64) as usize;
+                let mut members = vec![anchor];
+                let clan = self.brains[anchor].clan;
+                near.sort_by_cached_key(|&i| {
+                    let job = self.brains[i].job;
+                    let priest_missing =
+                        job == 4 && !members.iter().any(|&m| self.brains[m].job == 4);
+                    let mate = clan != 0 && self.brains[i].clan == clan;
+                    // Big-band bots first for a big party.
+                    let fit =
+                        big && !config.party_only_band(self.brains[i].nation, self.brains[i].level);
+                    (fit, !priest_missing, !mate, self.rng.range(0, 1000))
+                });
+                let mut rest = Vec::new();
+                for i in near {
+                    if members.len() >= size {
+                        break;
+                    }
+                    if members
+                        .iter()
+                        .any(|&m| self.brains[m].job == self.brains[i].job)
+                    {
+                        rest.push(i);
+                    } else {
+                        members.push(i);
+                    }
+                }
+                for i in rest {
+                    if members.len() >= size {
+                        break;
+                    }
+                    members.push(i);
+                }
+                if members.len() < 2 {
+                    group.retain(|&i| i != anchor);
+                    continue;
+                }
+                group.retain(|i| !members.contains(i));
+                self.make_party(config, &members, now);
+            }
+        }
+    }
+
     /// Forms a party of the hunters at `members` (indices).
     pub(super) fn make_party(&mut self, config: &Config, members: &[usize], now: u64) {
         let id = self.next_party;
@@ -2200,8 +2495,17 @@ impl Squad {
         );
         // The party hunts together in the leader's area.
         let area = self.brains[leader].area;
-        let until = self.brains[leader].area_until;
+        // A big party (natural bots) chooses among the spots only it may
+        // hunt at once; its members come from all over the zone.
+        let until = if members.len() >= natural::BIG_PARTY[0] && self.brains[leader].natural() {
+            now
+        } else {
+            self.brains[leader].area_until
+        };
         for &m in members {
+            if m != leader && self.brains[leader].natural() {
+                self.adopt_spot(m, leader);
+            }
             self.brains[m].area = area;
             self.brains[m].area_until = until;
         }
@@ -2236,13 +2540,22 @@ impl Squad {
                 (b.zone, b.nation, b.area, b.level)
             };
             // A natural party with room: the nearest in level.
-            let room = s.party_size[1].min(humans::FULL);
             let spread = s.party_level_spread.saturating_mul(2);
             let open = self
                 .parties
                 .iter()
                 // (A held party whose bots all left keeps no leader.)
                 .filter(|(id, party)| {
+                    if !party.members.contains(&party.leader) {
+                        return false;
+                    }
+                    // A party of a band with party-only spots grows to eight.
+                    let lead = &self.brains[Self::slot(party.leader)];
+                    let room = if config.party_only_band(lead.nation, lead.level) {
+                        natural::BIG_PARTY[1]
+                    } else {
+                        s.party_size[1].min(humans::FULL)
+                    };
                     party.members.contains(&party.leader)
                         && party.members.len() + self.humans_in(**id) < room
                 })
@@ -2273,6 +2586,7 @@ impl Squad {
                     .expect("party")
                     .members
                     .push(member);
+                self.adopt_spot(p, Self::slot(leader));
                 let b = &mut self.brains[p];
                 b.party = Some(id);
                 b.row_dirty = true;
@@ -2640,6 +2954,12 @@ impl Squad {
     }
 
     /// Puts the given hunters into one party led by the first (tests).
+    pub(crate) fn natural_clear_avoid_for_test(&mut self, id: u16) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.hunt_avoid_area = None;
+        b.hunt_empty_since = None;
+    }
+
     pub(crate) fn force_party(&mut self, ids: &[u16]) {
         for &id in ids {
             self.leave_party(Self::slot(id), 0, false);
