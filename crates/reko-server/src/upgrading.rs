@@ -338,10 +338,10 @@ impl Book {
     }
 }
 
-/// Natural-bot upgrade notices use the target item and grade even when it
+/// Global upgrade notices use the target item and grade even when it
 /// burns. Only normal +7 to +8 upgrades and existing rebirth level upgrades
 /// are publicly announced.
-pub(crate) fn bot_upgrade_notice(
+pub(crate) fn upgrade_notice(
     catalog: &combat::Catalog,
     name: &str,
     origin: u32,
@@ -388,6 +388,14 @@ pub(crate) fn bot_upgrade_notice(
     Some(format!(
         "{name} has {result} to upgrade {item} (+{level}){suffix}."
     ))
+}
+
+/// Successful upgrades stay in the yellow notice channel. The native
+/// 1453 shout channel renders failed upgrades in orange-red (0xFFF86605).
+pub(super) fn upgrade_notice_packet(message: &str, succeeded: bool) -> Vec<u8> {
+    let channel = if succeeded { 7 } else { 5 };
+    let bytes: Vec<u8> = message.chars().take(240).map(|c| c as u8).collect();
+    crate::chat::packet(channel, 0, u16::MAX, "", &bytes)
 }
 
 /// Whether an upgrade succeeds at this rate (in 10,000), as the anvil rolls it.
@@ -617,7 +625,12 @@ pub(crate) fn attempt_seeded(
         "wallet missing"
     );
     tx.commit()?;
+    drop(db);
     tracing::info!(character=%s.character.name,origin,upgraded,success,cost=recipe.coins,"anvil upgrade committed");
+    if let Some(message) = upgrade_notice(catalog, &s.character.name, origin, upgraded, success) {
+        let packet = upgrade_notice_packet(&message, success);
+        crate::event_runtime::send_where(lobby, &packet, |_| true);
+    }
     Ok((bag, coins, response, u8::from(success)))
 }
 pub(crate) async fn handle(
@@ -766,12 +779,12 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn natural_bot_upgrade_notices_use_target_names_and_levels() {
+    fn upgrade_notices_use_target_names_and_levels() {
         let Ok(catalog) = combat::Catalog::load_items(&reko_common::game_dir()) else {
             return;
         };
         let notice = |origin, target, succeeded| {
-            bot_upgrade_notice(&catalog, "PlayerName", origin, target, succeeded)
+            upgrade_notice(&catalog, "PlayerName", origin, target, succeeded)
         };
         for (origin, target) in [(156210007, 156210008), (156210047, 156210048)] {
             assert_eq!(
@@ -801,6 +814,144 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn player_upgrade_notice_is_global_only_after_a_committed_attempt() {
+        for (origin, scroll, subtype, class, rate, expected) in [
+            (
+                156210007u32,
+                379021000u32,
+                2,
+                3,
+                10_000,
+                "ServiceTest has succeeded to upgrade Raptor (+8).",
+            ),
+            (
+                156210007,
+                379021000,
+                2,
+                3,
+                0,
+                "ServiceTest has failed to upgrade Raptor (+8).",
+            ),
+            (
+                156211004,
+                379257000,
+                7,
+                4,
+                10_000,
+                "ServiceTest has succeeded to upgrade Raptor (+5) (Rebirth).",
+            ),
+            (
+                156211004,
+                379257000,
+                7,
+                4,
+                0,
+                "ServiceTest has failed to upgrade Raptor (+5) (Rebirth).",
+            ),
+        ] {
+            let Some((lobby, mut s)) = crate::world_service_tests::setup() else {
+                return;
+            };
+            s.player_id = 1;
+            s.anvil = Some((5001, 0, s.position));
+            let mut observer = s.clone();
+            observer.player_id = 2;
+            observer.position.zone = 2;
+            observer.character.name = "Observer".into();
+            observer.character.race = 12;
+            observer.character.class = 208;
+            {
+                let mut hub = lobby.social.lock().unwrap();
+                hub.synchronize("test", &s);
+                hub.synchronize("observer", &observer);
+                hub.take_queue(1);
+                hub.take_queue(2);
+            }
+            {
+                let db = lobby.db.lock().unwrap();
+                db.execute(
+                    "INSERT INTO world_upgrade_item_types VALUES (?1,?2,0)",
+                    params![origin / 1000 * 1000, class],
+                )
+                .unwrap();
+                db.execute("INSERT INTO character_inventory(account,slot,inventory_slot,item_id,durability,count) VALUES ('test',0,0,?1,100,1),('test',0,1,?2,1,2)", params![origin, scroll]).unwrap();
+                let row = serde_json::json!({
+                    "nIndex": 100000, "nOriginItem": origin % 100000, "nOriginType": -1,
+                    "nReqNoah": 100, "bRateType": 4, "nGenRate": rate, "nGiveItem": 1,
+                    "nNPCNum": 5001, "nReqItem1": scroll, "nReqItem2": 0,
+                    "nReqItem3": 0, "nReqItem4": 0, "nReqItem5": 0, "nReqItem6": 0,
+                    "nReqItem7": 0, "nReqItem8": 0
+                });
+                db.execute(
+                    "INSERT INTO world_reference_rules VALUES ('ITEM_UPGRADE',100000,?1)",
+                    [row.to_string()],
+                )
+                .unwrap();
+            }
+            let channel = if rate == 10_000 { 7 } else { 5 };
+            let packet = crate::chat::packet(channel, 0, u16::MAX, "", expected.as_bytes());
+            let count = |id| {
+                lobby
+                    .social
+                    .lock()
+                    .unwrap()
+                    .take_queue(id)
+                    .iter()
+                    .filter(|p| **p == packet)
+                    .count()
+            };
+            let mut request = vec![0x5b, subtype, 2, 0, 0];
+            for (id, pos) in [(origin, 0), (scroll, 1)]
+                .into_iter()
+                .chain(std::iter::repeat_n((0, 255), 8))
+            {
+                request.extend(id.to_le_bytes());
+                request.push(pos);
+            }
+            let seed = (0..100)
+                .find(|&seed| {
+                    let mut roll_seed = seed;
+                    !succeeds(0, false, &mut roll_seed)
+                })
+                .unwrap();
+            attempt_seeded(&lobby, "test", &s, &request, seed).unwrap();
+            assert_eq!((count(1), count(2)), (0, 0), "preview is silent");
+            request[2] = 1;
+            // A failed SQL transaction cannot announce an uncommitted result.
+            lobby
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER abort_upgrade BEFORE UPDATE ON character_wallets
+                 BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+                )
+                .unwrap();
+            assert!(attempt_seeded(&lobby, "test", &s, &request, seed).is_err());
+            assert_eq!((count(1), count(2)), (0, 0));
+            lobby
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER abort_upgrade")
+                .unwrap();
+            let (bag, coins, _, success) =
+                attempt_seeded(&lobby, "test", &s, &request, seed).unwrap();
+            assert_eq!(success, u8::from(rate == 10_000));
+            assert_eq!(bag[0].id, if success == 1 { origin + 1 } else { 0 });
+            assert_eq!(coins, 999900);
+            assert_eq!(
+                (count(1), count(2)),
+                (1, 1),
+                "both nations receive one notice"
+            );
+            assert!(attempt_seeded(&lobby, "test", &s, &request, seed).is_err());
+            assert_eq!((count(1), count(2)), (0, 0), "replay is silent");
+        }
+    }
+
     #[test]
     fn reverse_conversion_accepts_source_poison_and_owner_light_but_preserves_invalid_inputs() {
         for (origin, result) in [

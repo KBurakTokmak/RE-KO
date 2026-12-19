@@ -365,7 +365,13 @@ K_OBJECTPOS agree. Its special-object spawn must include status1 to reveal the
 native shape. Resolve an object-click ID0 only to the matching nearby anvil;
 reject forged nonzero IDs. Normal/preview upgrades match source recipes,
 reagent multisets, item classes and valid original-client result items. Preview
-consumes nothing; failure burns the origin. Reverse Scroll conversion uses source
+consumes nothing; failure burns the origin. As for natural bots, committed
+normal +7 to +8 attempts and every rebirth level upgrade announce success or
+failure globally to both nations, with the English item name and target grade.
+Successful notices use type 7 (yellow); failures use type 5 (the original
+client's orange-red shout color), for players and bots alike.
+Previews, refused requests and rolled-back transactions are silent.
+Reverse Scroll conversion uses source
 recipes plus the owner-requested plain-weapon compatibility rule. Accessory
 compounding is described in [rates](upgrade-rates.md#accessory-compounding);
 remaining specialist branches are separate. See [rates](upgrade-rates.md).

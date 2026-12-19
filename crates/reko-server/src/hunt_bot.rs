@@ -1681,7 +1681,7 @@ pub(crate) struct Squad {
     /// A natural bot's row should be written at once (logout, level).
     urgent: bool,
     /// Upgrade chat notices waiting for the bot's items and Noah to be saved.
-    upgrade_notices: Vec<(String, String)>,
+    upgrade_notices: Vec<(String, Vec<u8>)>,
     /// Lowercase names in use (present, benched or taken by characters).
     names: HashSet<String>,
     rng: Rng,
@@ -4384,9 +4384,9 @@ pub(crate) fn save(lobby: &Lobby, config: &Config, squad: &mut Squad, natural_on
         return;
     }
     drop(db);
-    squad.upgrade_notices.retain(|(name, message)| {
+    squad.upgrade_notices.retain(|(name, packet)| {
         if rows.iter().any(|(row, _)| row.name == *name) {
-            crate::event_runtime::notice(lobby, None, None, message);
+            crate::event_runtime::send_where(lobby, packet, |_| true);
             false
         } else {
             !deletes.contains(name)

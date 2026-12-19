@@ -1745,10 +1745,10 @@ impl Squad {
                 }
             }
             for (origin, target, ok) in results {
-                if let Some(message) =
-                    upgrading::bot_upgrade_notice(catalog, &name, origin, target, ok)
+                if let Some(message) = upgrading::upgrade_notice(catalog, &name, origin, target, ok)
                 {
-                    self.upgrade_notices.push((name.clone(), message));
+                    self.upgrade_notices
+                        .push((name.clone(), upgrading::upgrade_notice_packet(&message, ok)));
                     self.urgent = true;
                 }
             }

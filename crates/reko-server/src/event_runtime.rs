@@ -639,7 +639,7 @@ fn latin(text: &str) -> Vec<u8> {
 }
 
 /// Sends a packet to every entered player matching `filter`.
-fn send_where(lobby: &Lobby, packet: &[u8], filter: impl Fn(&Session) -> bool) {
+pub(crate) fn send_where(lobby: &Lobby, packet: &[u8], filter: impl Fn(&Session) -> bool) {
     let mut hub = lobby.social.lock().unwrap();
     let ids: Vec<u16> = hub
         .players
