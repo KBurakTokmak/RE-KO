@@ -95,16 +95,13 @@ the leash is an owner rule):
   (`UNHIT_GIVE_UP_M`, owner rule), unless the target is still within the
   monster's search range of its home or of where the chase started (a player
   standing still is reached; a monster that gave up would only pick the target
-  again on the way back). Monsters recruited by a help call keep their own
-  pursuit rule, so a boss may turn back while its helpers keep chasing. There is no other distance-to-player cut-off. Known 1453 server behavior differs: a tracing
+  again on the way back). There is no other distance-to-player cut-off. Known 1453 server behavior differs: a tracing
   monster drops its target and stands still (no walk home) once it is farther
   from where the chase started, or the target is farther from it, than its
   tracing range (if that player has damaged it) or its search range + 2 m
   (otherwise). In 1453 data, tracing ranges are mostly 45-60 m. The owner rule
   above replaces it.
-  Help-call recruits pursue within the monster's tracing range of the call and
-  100 m of the player (`ASSIST_PURSUIT_M`), since they may be called from far
-  away. Existing aggro switching to a higher-threat attacker is unchanged.
+  Existing aggro switching to a higher-threat attacker is unchanged.
   Guards, roaming, return-home and movement type 4 are unchanged.
 - Ticks land a few ms late; a step within 125 ms (`TICK_SLACK_MS`) of its end
   counts as finished so the next step is not held a whole tick (rubber-banding).
@@ -151,22 +148,17 @@ one point each). Facing from a two-point route and the per-NPC formation offset
 original game; the owner keeps that (no terrain pathfinding) so they cannot be
 lured into obscure places or clipped.
 
-Family and boss assistance (`Brain::recruit`): act types3/4 are group
-monsters. When one engages a player (new target or fresh damage) it calls
-help; idle same-family group monsters (act3/4) within its tracing range join
-against the same player, bypassing their own search radius (they count the
-target as an attacker for pursuit range). A boss (`byType`3) calls any
-simulated monster in range regardless of family. Monsters already holding a
-target, casting, stunned or dead ignore the call; passive act1/2 monsters
-never answer a family call, preserving neutral rules; guards, towers and
-event/static types are excluded. Calls resolve once per tick from collected
-requests, so idle ticks cost nothing. Known1453 servers search the3x3 region
-neighbourhood; RE-KO checks distance in the same zone. Note: the supplied
-1453 `FindFriend` returns early once the caller holds a target, so the shipped
-call is effectively inert; RE-KO follows the evident intent (and Open-KO's
-working gate). Remaining: healer assistance (WORLD-03), monster-versus-NPC
-fights (known1453 monsters only search players; only guards search NPCs, so none exist). War-zone guards
-(61-64 during events, towers and guards in 71/72) are covered above.
+No help calls (owner decision): group monsters (act types 3/4) and bosses
+do not call same-family or any other monsters when engaged, so hitting one
+monster never pulls its neighbours. The known 1453 server has a family and boss
+call, and RE-KO once implemented it, but it made fights swarm
+the player and the original client showed no such behavior. A monster fights
+only when it aggroes by its own search range and aggressiveness, or when it is
+hit itself. Spawn data has no boss minion link (the spawn `group` value is only
+sent to the client), so nothing else was removed. Remaining: healer assistance
+(WORLD-03), monster-versus-NPC fights (known 1453 monsters only search players;
+only guards search NPCs, so none exist). War-zone guards (61-64 during events,
+towers and guards in 71/72) are covered above.
 
 ### Town guards
 

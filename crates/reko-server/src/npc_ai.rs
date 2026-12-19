@@ -21,12 +21,10 @@ struct Rule {
     stand: u64,
     range: f32,
     search: f32,
-    trace: f32,
     bulk: f32,
     direct: u8,
     magic: u32,
     mode: u8,
-    family: u8,
 }
 #[derive(Clone)]
 struct Player {
@@ -197,11 +195,6 @@ struct Agent {
     patrol: Patrol,
     moving: bool,
     cast: Option<Cast>,
-    /// Player a family or boss call recruited this monster against; counts as
-    /// an attacker for pursuit range until the target is lost.
-    assisting: Option<u16>,
-    /// Target this monster last called help for.
-    shouted: Option<u16>,
     /// Target the chase state below belongs to.
     engaged: Option<u16>,
     /// Whether the target was inside melee reach on the previous tick.
@@ -238,20 +231,8 @@ const CHASE_GIVE_UP_M: f32 = 30.0;
 /// chasing 10 m, unless the target is still inside its search range from home
 /// or from where the chase started.
 const UNHIT_GIVE_UP_M: f32 = 10.0;
-/// Distance a help-call recruit pursues the called-on player.
-const ASSIST_PURSUIT_M: f32 = 100.0;
 /// Half a monster tick: timer jitter must not push a step into the next tick.
 const TICK_SLACK_MS: u64 = 125;
-/// A call for help from an engaged group monster or boss.
-struct Shout {
-    from: u16,
-    zone: u8,
-    position: Position,
-    family: u8,
-    boss: bool,
-    target: u16,
-    range: f32,
-}
 #[derive(Clone, Copy)]
 struct Cast {
     target: u16,
@@ -626,7 +607,7 @@ impl Brain {
         catalog: Option<&skills::Catalog>,
     ) -> anyhow::Result<()> {
         let modes = npc_magic::modes(db)?;
-        let mut q=db.prepare("SELECT prototype,act_type,damage,hit_rate,attack_delay,run_speed,attack_range,search_range,tracing_range,bulk,direct_attack,walk_speed,stand_ms,magic1,family FROM world_monster_ai")?;
+        let mut q=db.prepare("SELECT prototype,act_type,damage,hit_rate,attack_delay,run_speed,attack_range,search_range,tracing_range,bulk,direct_attack,walk_speed,stand_ms,magic1 FROM world_monster_ai")?;
         for r in q.query_map([], |r| {
             Ok((
                 r.get(0)?,
@@ -638,14 +619,12 @@ impl Brain {
                     run: r.get::<_, u16>(5)? as f32,
                     range: r.get::<_, u16>(6)? as f32,
                     search: r.get::<_, u16>(7)? as f32,
-                    trace: r.get::<_, u16>(8)? as f32,
                     bulk: r.get::<_, u16>(9)? as f32 / 100.0,
                     direct: r.get(10)?,
                     walk: r.get::<_, u16>(11)? as f32,
                     stand: r.get(12)?,
                     magic: r.get(13)?,
                     mode: 0,
-                    family: r.get(14)?,
                 },
             ))
         })? {
@@ -711,13 +690,11 @@ impl Brain {
                     run: small(5)?,
                     range: small(6)?,
                     search: small(7)?.min(GUARD_AGGRO_M),
-                    trace: small(8)?,
                     bulk: small(9)? / 100.0,
                     stand: n(10)?,
                     direct: 0,
                     magic: n(11)?.min(u64::from(u32::MAX)) as u32,
                     mode: 0,
-                    family: 0,
                 },
             ))
         })?;
@@ -1238,7 +1215,6 @@ impl Brain {
         }
         let mut events = Vec::new();
         let prey = self.prey(mobs);
-        let mut shouts: Vec<Shout> = Vec::new();
         for mob in mobs.values_mut() {
             if mob.role == Role::Guard {
                 self.guard_tick(mob, &prey, now, &mut events);
@@ -1270,8 +1246,6 @@ impl Brain {
                 patrol: Patrol::default(),
                 moving: false,
                 cast: None,
-                assisting: None,
-                shouted: None,
                 engaged: None,
                 in_reach: false,
                 act_at: 0,
@@ -1291,8 +1265,6 @@ impl Brain {
                 agent.last_damage_by.clear();
                 agent.moving = false;
                 agent.cast = None;
-                agent.assisting = None;
-                agent.shouted = None;
                 agent.engaged = None;
                 agent.leg = None;
                 agent.in_reach = false;
@@ -1359,43 +1331,31 @@ impl Brain {
                     .unwrap_or(0)
                     .saturating_sub(agent.damage_floor.get(&p.name).copied().unwrap_or(0))
             };
-            let assisting = agent.assisting;
             if let Some(id) = agent.target {
                 let keep = self.players.get(&id).is_some_and(|p| {
-                    let dist = distance(mob.position, p.position);
-                    if assisting == Some(id) && threat(p) == 0 {
-                        // Recruited by a help call, possibly from far away:
-                        // pursue within tracing range of the call.
-                        valid(p)
-                            && distance(agent.chase_start, mob.position) <= rule.trace
-                            && dist < ASSIST_PURSUIT_M
-                    } else {
-                        // Owner rule: a monster gives up once it has chased
-                        // 30 m without being damaged. `chase_start` moves to
-                        // the monster's position whenever it takes damage (or
-                        // picks a target), so damage keeps the chase going.
-                        // A monster nobody has hit this chase gives up after
-                        // 10 m once the target is outside its search range
-                        // from home and from where the chase started (so a
-                        // roaming monster still reaches a player standing
-                        // still, and cannot loop on re-acquiring).
-                        let chased = distance(agent.chase_start, mob.position);
-                        let hit = mob.damage_by.iter().any(|(name, done)| {
-                            *done > agent.damage_floor.get(name).copied().unwrap_or(0)
-                        });
-                        valid(p)
-                            && (threat(p) > 0 || !p.disguised)
-                            && chased < CHASE_GIVE_UP_M.max(rule.search + 2.0)
-                            && (hit
-                                || chased < UNHIT_GIVE_UP_M
-                                || distance(agent.home, p.position) <= rule.search
-                                || distance(agent.chase_start, p.position) <= rule.search)
-                    }
+                    // Owner rule: a monster gives up once it has chased
+                    // 30 m without being damaged. `chase_start` moves to
+                    // the monster's position whenever it takes damage (or
+                    // picks a target), so damage keeps the chase going.
+                    // A monster nobody has hit this chase gives up after
+                    // 10 m once the target is outside its search range
+                    // from home and from where the chase started (so a
+                    // roaming monster still reaches a player standing
+                    // still, and cannot loop on re-acquiring).
+                    let chased = distance(agent.chase_start, mob.position);
+                    let hit = mob.damage_by.iter().any(|(name, done)| {
+                        *done > agent.damage_floor.get(name).copied().unwrap_or(0)
+                    });
+                    valid(p)
+                        && (threat(p) > 0 || !p.disguised)
+                        && chased < CHASE_GIVE_UP_M.max(rule.search + 2.0)
+                        && (hit
+                            || chased < UNHIT_GIVE_UP_M
+                            || distance(agent.home, p.position) <= rule.search
+                            || distance(agent.chase_start, p.position) <= rule.search)
                 });
                 if !keep {
                     agent.target = None;
-                    agent.assisting = None;
-                    agent.shouted = None;
                     agent.returning = true;
                     agent.roam = None;
                     agent.damage_floor = mob.damage_by.clone();
@@ -1478,23 +1438,6 @@ impl Brain {
                     agent.chase_start = mob.position;
                     agent.roam = None;
                 }
-            }
-            if let Some(target) = agent.target
-                && (rule.friends() || s.kind == 3)
-                && (new_damage_detected || agent.shouted != Some(target))
-            {
-                // Known 1453 server behavior: an engaged group monster or boss
-                // calls help from its surroundings (CNpc::FindFriend).
-                agent.shouted = Some(target);
-                shouts.push(Shout {
-                    from: mob.id,
-                    zone: mob.position.zone,
-                    position: mob.position,
-                    family: rule.family,
-                    boss: s.kind == 3,
-                    target,
-                    range: rule.trace,
-                });
             }
             let speed = rule.run * f32::from(mob.speed_percent) / 100.0;
             let event_start = events.len();
@@ -1819,57 +1762,7 @@ impl Brain {
                 agent.moving = false;
             }
         }
-        self.recruit(mobs, &shouts, now);
         events
-    }
-    /// Applies help calls: idle monsters in range join against the caller's
-    /// target. A family call reaches only group monsters (act 3/4) of the same
-    /// family; a boss call reaches any simulated monster. Monsters already
-    /// fighting are left alone. Runs only when a call was made.
-    fn recruit(&mut self, mobs: &HashMap<u16, Mob>, shouts: &[Shout], now: u64) {
-        if shouts.is_empty() {
-            return;
-        }
-        for mob in mobs.values() {
-            if mob.role == Role::Guard || mob.hp == 0 || now < mob.stunned_until {
-                continue;
-            }
-            let (Some(s), Some(agent)) = (mob.definition.as_ref(), self.agents.get_mut(&mob.id))
-            else {
-                continue;
-            };
-            let Some(rule) = self.rules.get(&s.prototype) else {
-                continue;
-            };
-            if !agent.alive
-                || agent.target.is_some()
-                || agent.cast.is_some()
-                || rule.damage == 0
-                || matches!(s.kind, 50..=55 | 60 | 61 | 65..=68 | 171)
-            {
-                continue;
-            }
-            let call = shouts.iter().find(|c| {
-                c.from != mob.id
-                    && c.zone == mob.position.zone
-                    && (c.boss || (rule.friends() && rule.family == c.family))
-                    && distance(c.position, mob.position) <= c.range
-                    && self.players.contains_key(&c.target)
-            });
-            if let Some(call) = call {
-                agent.target = Some(call.target);
-                agent.assisting = Some(call.target);
-                agent.chase_start = mob.position;
-                agent.returning = false;
-                agent.roam = None;
-            }
-        }
-    }
-}
-impl Rule {
-    /// Act types 3 and 4 fight in family groups (known 1453 server behavior).
-    fn friends(&self) -> bool {
-        matches!(self.act, 3 | 4)
     }
 }
 
@@ -3448,7 +3341,7 @@ mod tests {
         assert!(events.iter().any(|e| e.packet[0] == 0x0b));
     }
     #[test]
-    fn engaged_group_monsters_call_same_family_idle_monsters_only() {
+    fn hitting_a_group_monster_or_boss_pulls_no_idle_neighbours() {
         let game = reko_common::game_dir();
         if !game.join("Data/NPC_Looks.tbl").exists() {
             return;
@@ -3479,7 +3372,7 @@ mod tests {
             x: base.x + dx,
             ..base
         };
-        // ids[0] caller, [1] same family, [2] other family, [3] same family but passive.
+        // ids[0] attacked, [1] same family, [2] other family, [3] same family but passive.
         for (i, proto) in [(1, 100u16), (2, 101), (3, 102)] {
             let m = mobs.mobs.get_mut(&ids[i]).unwrap();
             m.position = near(50 * i as u16);
@@ -3510,11 +3403,12 @@ mod tests {
         brain.players.get_mut(&1).unwrap().at = 1250;
         brain.tick(&mut mobs.mobs, 1250);
         assert_eq!(brain.agents[&ids[0]].target, Some(1));
-        assert_eq!(brain.agents[&ids[1]].target, Some(1), "same family joins");
-        assert_eq!(brain.agents[&ids[1]].assisting, Some(1));
-        assert_eq!(brain.agents[&ids[2]].target, None, "other family stays");
-        assert_eq!(brain.agents[&ids[3]].target, None, "passive stays");
-        // A boss calls any monster in range regardless of family.
+        // Owner decision: no help calls. Neighbours outside their own search
+        // range stay idle, whatever their family or act type.
+        for i in [1usize, 2, 3] {
+            assert_eq!(brain.agents[&ids[i]].target, None, "neighbour {i} stays");
+        }
+        // A boss does not rally anything either.
         mobs.mobs
             .get_mut(&ids[0])
             .unwrap()
@@ -3522,18 +3416,32 @@ mod tests {
             .as_mut()
             .unwrap()
             .kind = 3;
-        brain.agents.get_mut(&ids[0]).unwrap().shouted = None;
+        mobs.mobs
+            .get_mut(&ids[0])
+            .unwrap()
+            .damage_by
+            .insert("Helper".into(), 9);
         brain.players.get_mut(&1).unwrap().at = 1500;
         brain.tick(&mut mobs.mobs, 1500);
-        assert_eq!(brain.agents[&ids[2]].target, Some(1));
-        assert_eq!(brain.agents[&ids[3]].target, Some(1));
-        // Out-of-range monsters never hear the call.
+        assert_eq!(brain.agents[&ids[0]].target, Some(1));
+        for i in [1usize, 2, 3] {
+            assert_eq!(brain.agents[&ids[i]].target, None, "boss: neighbour {i}");
+        }
+        // A monster that is hit itself still fights back.
+        mobs.mobs
+            .get_mut(&ids[1])
+            .unwrap()
+            .damage_by
+            .insert("Helper".into(), 5);
         brain.players.get_mut(&1).unwrap().at = 1750;
-        mobs.mobs.get_mut(&ids[2]).unwrap().position = near(900);
-        brain.agents.get_mut(&ids[2]).unwrap().target = None;
-        brain.agents.get_mut(&ids[0]).unwrap().shouted = None;
         brain.tick(&mut mobs.mobs, 1750);
+        assert_eq!(
+            brain.agents[&ids[1]].target,
+            Some(1),
+            "attacked fights back"
+        );
         assert_eq!(brain.agents[&ids[2]].target, None);
+        assert_eq!(brain.agents[&ids[3]].target, None);
     }
     #[test]
     fn original_physical_formula_respects_armor_hit_rate_and_damage_cap() {
@@ -3547,12 +3455,10 @@ mod tests {
             stand: 5000,
             range: 5.0,
             search: 20.0,
-            trace: 30.0,
             bulk: 1.0,
             direct: 0,
             magic: 0,
             mode: 0,
-            family: 0,
         };
         let mut p = Player {
             name: "test".into(),
@@ -3828,12 +3734,10 @@ mod tests {
             stand: 1000,
             range: 7.0,
             search: 14.0,
-            trace: 35.0,
             bulk: 0.9,
             direct: 0,
             magic: 0,
             mode: 0,
-            family: 0,
         };
         let mut seed = 3;
         let mut misses = 0;
