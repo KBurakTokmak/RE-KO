@@ -38,6 +38,11 @@ const GEAR_PERCENT: u64 = 60;
 /// inn slots always left free.
 const INN_KEEP_VALUE: u64 = 5_000;
 const INN_SPARE: usize = 16;
+/// Units of a stackable item (bag and inn together) a bot keeps beyond its
+/// quest needs, for stalls or its own use; the rest goes to an NPC.
+pub(super) const STACK_KEEP: u32 = 10;
+/// Most attempts up one worn item an upgrade visit counts when it reserves scrolls.
+const UPGRADE_CHAIN: u64 = 9;
 /// Largest share (percent) of the Noah it had when a visit's upgrading began
 /// that a bot spends on upgrades there (scrolls and the anvil's Noah).
 pub(super) const UPGRADE_PERCENT: u64 = 45;
@@ -405,6 +410,24 @@ fn stack_value(econ: Option<&Economy>, catalog: &Catalog, item: &Item) -> u64 {
     unit.saturating_mul(u64::from(item.count.max(1)))
 }
 
+/// Whether what is left of a stack is worth keeping for a stall: a stall
+/// pays more for a unit than an NPC does, and the kept `STACK_KEEP` units
+/// are worth at least `TRADE_MIN_VALUE` (upgrade scrolls are, cheap materials
+/// are not). Without an economy nothing decides it: the stack is kept.
+fn stall_worthy(econ: Option<&Economy>, catalog: &Catalog, id: u32) -> bool {
+    let one = Item {
+        id,
+        durability: 1,
+        count: 1,
+        flag: 0,
+    };
+    econ.is_none_or(|e| {
+        let unit = e.unit_value(catalog, id);
+        unit > npc_payout(catalog, &one)
+            && unit.saturating_mul(u64::from(STACK_KEEP)) >= TRADE_MIN_VALUE
+    })
+}
+
 /// What an NPC pays for an item.
 fn npc_payout(catalog: &Catalog, item: &Item) -> u64 {
     let Some((row, Some(ext))) = catalog.item(item.id) else {
@@ -558,6 +581,7 @@ impl NatData {
     /// Sells to an NPC what the bot does not need, keeps (in the bag, or
     /// moves to the inn) what is worth trading for its net worth. Supplies
     /// stay. Returns whether anything was sold.
+    #[cfg(test)]
     pub(crate) fn dispose(
         &mut self,
         econ: Option<&Economy>,
@@ -565,7 +589,106 @@ impl NatData {
         character: &Character,
         level: u8,
     ) -> bool {
+        self.dispose_with(econ, catalog, character, level, &HashMap::new())
+    }
+
+    /// Unsealed units of an item in the bag and the inn together.
+    fn held_units(&self, id: u32) -> u32 {
+        self.bag
+            .iter()
+            .chain(self.inn.iter())
+            .filter(|i| i.id == id && !i.sealed())
+            .map(|i| u32::from(i.count))
+            .sum()
+    }
+
+    /// Units of a stackable item that are beyond what the bot keeps (quest
+    /// needs, plus `STACK_KEEP` or the scrolls its upgrades need, if more),
+    /// bag and inn counted together. Supplies, sealed and non-stackable
+    /// items have no excess.
+    fn stack_excess(&self, catalog: &Catalog, id: u32, scrolls: &HashMap<u32, u32>) -> u32 {
+        if id == 0 || is_supply(id) || stack_limit(catalog, id) <= 1 {
+            return 0;
+        }
+        let held = self.held_units(id);
+        let quest = self
+            .keep
+            .iter()
+            .filter(|&&(k, _)| k == id)
+            .map(|&(_, n)| n)
+            .max()
+            .unwrap_or(0);
+        let own = scrolls.get(&id).copied().unwrap_or(0).max(STACK_KEEP);
+        held.saturating_sub(quest.saturating_add(own))
+    }
+
+    /// Sells the excess of every stackable item to an NPC (inn first, then
+    /// the bag). Returns whether anything was sold.
+    fn sell_stack_excess(&mut self, catalog: &Catalog, scrolls: &HashMap<u32, u32>) -> bool {
+        let mut ids: Vec<u32> = self
+            .bag
+            .iter()
+            .chain(self.inn.iter())
+            .map(|i| i.id)
+            .filter(|&id| id != 0)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
         let mut sold = false;
+        for id in ids {
+            // A full purse would get nothing for it: keep the goods.
+            if self.coins >= MAX_COINS {
+                break;
+            }
+            let mut left = self.stack_excess(catalog, id, scrolls);
+            if left == 0 || catalog.item(id).is_none_or(|(_, ext)| ext.is_none()) {
+                continue;
+            }
+            let mut earned = 0u64;
+            for inn in [true, false] {
+                let list: &mut [Item] = if inn { &mut self.inn } else { &mut self.bag };
+                for slot in list.iter_mut().filter(|i| i.id == id && !i.sealed()) {
+                    if left == 0 {
+                        break;
+                    }
+                    let part = u16::try_from(left).unwrap_or(u16::MAX).min(slot.count);
+                    earned += npc_payout(
+                        catalog,
+                        &Item {
+                            count: part,
+                            ..*slot
+                        },
+                    );
+                    slot.count -= part;
+                    left -= u32::from(part);
+                    if slot.count == 0 {
+                        *slot = Item::default();
+                    }
+                    if inn {
+                        self.inn_dirty = true;
+                    }
+                    self.items_dirty = true;
+                    sold = true;
+                }
+            }
+            self.coins = u32::try_from(u64::from(self.coins) + earned)
+                .unwrap_or(MAX_COINS)
+                .min(MAX_COINS);
+        }
+        sold
+    }
+
+    /// `dispose`, with the upgrade scrolls (item, count) the bot's planned
+    /// anvil attempts need: they are kept even above `STACK_KEEP`.
+    pub(crate) fn dispose_with(
+        &mut self,
+        econ: Option<&Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        scrolls: &HashMap<u32, u32>,
+    ) -> bool {
+        let mut sold = self.sell_stack_excess(catalog, scrolls);
         let worth = self.net_worth(econ, catalog);
         for index in 0..self.bag.len() {
             let item = self.bag[index];
@@ -584,6 +707,15 @@ impl NatData {
                     continue;
                 }
                 // The inn is full: it stays in the bag for a stall.
+                continue;
+            }
+            if stack_limit(catalog, item.id) > 1
+                && (scrolls.contains_key(&item.id) || stall_worthy(econ, catalog, item.id))
+            {
+                // What is left of a stall-worthy stack, or of the scrolls the
+                // planned upgrade uses, is kept (`sell_stack_excess` already
+                // sold what is beyond the cap); cheap stacks a stall would not
+                // pay more for go to the NPC as before.
                 continue;
             }
             let value = npc_payout(catalog, &item);
@@ -1079,6 +1211,33 @@ impl NatData {
             || at_stake.saturating_mul(100) <= u64::from(self.coins) * UPGRADE_GAMBLE_PERCENT
     }
 
+    /// The carried scrolls the next anvil visit would use: per worn item the
+    /// attempts its share of the budget pays (at most `UPGRADE_CHAIN`), for
+    /// the scrolls it already carries.
+    pub(super) fn upgrade_scrolls(
+        &self,
+        econ: &Economy,
+        catalog: &Catalog,
+        at: &Anvil,
+    ) -> HashMap<u32, u32> {
+        let mut need: HashMap<u32, u32> = HashMap::new();
+        let mut left = self.upgrade_budget(at.reserve);
+        for slot in 0..14 {
+            let Some(step) = self.next_upgrade(econ, catalog, at.level, at.zone, slot, left, &[])
+            else {
+                continue;
+            };
+            if !matches!(step.source, Source::Carried) {
+                continue;
+            }
+            let each = u64::from(step.plan.coins).max(1);
+            let tries = (left / each).clamp(1, UPGRADE_CHAIN);
+            left = left.saturating_sub(tries * each);
+            *need.entry(step.plan.scroll).or_default() += u32::try_from(tries).unwrap_or(0);
+        }
+        need
+    }
+
     /// Whether it carries a scroll it may use (a sealed one is not).
     fn carries_scroll(&self, id: u32) -> bool {
         self.bag
@@ -1394,11 +1553,31 @@ pub(super) fn town_visit(
     let quest_xp = quests::visit(config, catalog, brain, &mut nat, character, now);
     let level = brain.level;
     nat.equip_better(catalog, character, level, archer);
-    nat.dispose(econ, catalog, character, level);
+    let scrolls = |nat: &NatData, brain: &Brain| -> HashMap<u32, u32> {
+        let Some(econ) = econ.filter(|e| e.anvils.contains_key(&brain.zone)) else {
+            return HashMap::new();
+        };
+        let at = Anvil {
+            name: &brain.name,
+            level,
+            zone: brain.zone,
+            reserve: nat.upgrade_reserve(
+                econ,
+                catalog,
+                &config.support,
+                &Pool::of(brain),
+                brain.zone,
+            ),
+        };
+        nat.upgrade_scrolls(econ, catalog, &at)
+    };
+    let planned = scrolls(&nat, brain);
+    nat.dispose_with(econ, catalog, character, level, &planned);
     if let Some(econ) = econ {
         nat.shop_supplies(econ, catalog, &config.support, brain);
         if nat.shop_gear(econ, catalog, character, level, brain.zone, archer) {
-            nat.dispose(Some(econ), catalog, character, level);
+            let planned = scrolls(&nat, brain);
+            nat.dispose_with(Some(econ), catalog, character, level, &planned);
         }
         brain.gear_due = None;
         // The anvil is used by the squad's next step (`Squad::upgrade_at_anvils`),
@@ -1465,6 +1644,8 @@ fn wants(
     if crate::trade::tradable(catalog, item.id).ok()? {
         return None;
     }
+    // (Stackables never reach here, `tradable` is true for them: a stack just
+    // dumped to an NPC is never rebought.)
     let price = u64::from(offer.price);
     let coins = u64::from(nat.coins);
     if price <= coins * BUY_UPGRADE_PERCENT / 100
@@ -2243,6 +2424,39 @@ impl NatData {
         id: u32,
     ) -> bool {
         self.better_slot(catalog, id, character, level).is_some()
+    }
+
+    pub(crate) fn held_for_test(&self, id: u32) -> u32 {
+        self.held_units(id)
+    }
+
+    /// A town visit's selling pass with the configured economy (tests).
+    pub(crate) fn dispose_in_economy_for_test(
+        &mut self,
+        config: &Config,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+    ) -> bool {
+        self.dispose_with(config.economy(), catalog, character, level, &HashMap::new())
+    }
+
+    /// Whether a stall pays more than an NPC for the item (tests).
+    pub(crate) fn stall_worthy_for_test(config: &Config, catalog: &Catalog, id: u32) -> bool {
+        stall_worthy(config.economy(), catalog, id)
+    }
+
+    /// What an NPC pays for `count` units of an item.
+    pub(crate) fn payout_for_test(catalog: &Catalog, id: u32, count: u16) -> u64 {
+        npc_payout(
+            catalog,
+            &Item {
+                id,
+                durability: 0,
+                count,
+                flag: 0,
+            },
+        )
     }
 
     pub(crate) fn retrieve_for_test(&mut self, catalog: &Catalog, slot: usize) -> bool {

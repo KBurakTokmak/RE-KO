@@ -2512,6 +2512,66 @@ fn a_long_search_is_not_cut_short_by_the_searches_before_it() {
 }
 
 #[test]
+fn load_counters_follow_ticks_and_searches() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    if !env.config.terrain.has_zone(1) {
+        return;
+    }
+    let from = env.config.search_origin(1, 1).unwrap();
+    let to = env
+        .config
+        .terrain
+        .nearest(1, from.0 + 60.0, from.1, 60.0, 2000)
+        .unwrap();
+    let before = env.config.search_counts();
+    assert!(env.config.probe_search(1, from, to, 80_000, 20_000, 0));
+    let after = env.config.search_counts();
+    assert_eq!(after[0], before[0] + 1, "one search ran");
+    assert!(after[1] > before[1], "its nodes were counted");
+    // An empty budget and a quiet period are refusals, not searches.
+    assert!(!env.config.probe_search(1, from, to, 4_000, 0, 0));
+    assert!(!env.config.probe_search(1, from, to, 80_000, 20_000, 3));
+    let refused = env.config.search_counts();
+    assert_eq!(refused[0], after[0], "refusals are not searches");
+    assert_eq!(refused[2], after[2] + 1, "budget refusal");
+    assert_eq!(refused[3], after[3] + 1, "quiet refusal");
+}
+
+#[test]
+fn load_line_counts_ticks_and_resets_every_minute() {
+    let Some(env) = small(1, |_| {}) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for tick in 1..=10u64 {
+        now += 500;
+        env.world.tick(now);
+        env.step(&mut squad, now);
+        squad.time_tick(&env.config, &env.world, now);
+        assert_eq!(squad.timed_ticks(), tick, "each tick is counted");
+    }
+    assert!(squad.load_lines().is_empty(), "no line before a minute");
+    // The first minute ends 60 s after the first tick: one line, counters reset.
+    for _ in 0..120 {
+        now += 500;
+        env.world.tick(now);
+        env.step(&mut squad, now);
+        squad.time_tick(&env.config, &env.world, now);
+    }
+    assert_eq!(squad.load_lines().len(), 1);
+    assert!(
+        squad.load_lines()[0].starts_with("ticks 121 "),
+        "{:?}",
+        squad.load_lines()
+    );
+    assert!(squad.timed_ticks() == 9, "counters start over");
+}
+
+#[test]
 fn a_hunter_on_a_blocked_cell_walks_out_while_players_watch() {
     let Some(mut env) = small(1, |_| {}) else {
         return;
@@ -7215,18 +7275,18 @@ fn only_the_needed_count_of_a_quest_item_is_protected_and_the_focus_ends_with_th
     let character = character_of(&env, &squad, id);
     squad.natural_edit(id, |nat| {
         nat.bag = [crate::starter::Item::default(); 28];
-        nat.bag[0] = item_of(SCROLL, 3);
-        nat.bag[1] = item_of(SCROLL, 4);
-        nat.bag[2] = item_of(SCROLL, 3);
+        nat.bag[0] = item_of(SCROLL, 8);
+        nat.bag[1] = item_of(SCROLL, 8);
+        nat.bag[2] = item_of(SCROLL, 4);
         nat.keep = vec![(SCROLL, 5)];
     });
     squad.natural_edit(id, |nat| {
         nat.dispose(None, catalog, &character, 5);
     });
     let kept = have(&squad, id, SCROLL);
-    assert!(
-        (5..10).contains(&kept),
-        "the surplus went to the NPC: {kept} kept"
+    assert_eq!(
+        kept, 15,
+        "the quest's 5 and `STACK_KEEP` more stay, the surplus went to the NPC"
     );
     // The focus: only while a safe quest monster is a target, alone.
     squad.set_safe_for_test(id, &[901, 902]);
@@ -7240,6 +7300,145 @@ fn only_the_needed_count_of_a_quest_item_is_protected_and_the_focus_ends_with_th
     );
     squad.natural_edit(id, |nat| nat.targets = vec![950]);
     assert_eq!(squad.focus_for_test(id), None, "never an unsafe monster");
+}
+
+/// A stackable item the NPC pays for, other than the quest scroll.
+fn stack_item(catalog: &crate::combat::Catalog) -> u32 {
+    let mut ids: Vec<u32> = catalog.base_ids().collect();
+    ids.sort_unstable();
+    ids.into_iter()
+        .find(|&id| {
+            id != SCROLL
+                && id / 1_000_000 != 389
+                && id / 1_000_000 != 391
+                && is_stack(catalog, id)
+                && crate::trade::tradable(catalog, id).unwrap_or(false)
+                && hunt_bot::NatData::payout_for_test(catalog, id, 1) > 0
+        })
+        .expect("a stackable item")
+}
+
+fn stack_nat(
+    catalog: &crate::combat::Catalog,
+    id: u32,
+    bag: u16,
+    inn: u16,
+) -> (hunt_bot::NatData, crate::characters::Character) {
+    let _ = catalog;
+    let mut nat = hunt_bot::NatData {
+        bag: [crate::starter::Item::default(); 28],
+        coins: 0,
+        ..Default::default()
+    };
+    if bag > 0 {
+        nat.bag[0] = item_of(id, bag);
+    }
+    if inn > 0 {
+        nat.inn.resize(192, Default::default());
+        nat.inn[0] = item_of(id, inn);
+    }
+    (
+        nat,
+        crate::characters::Character {
+            slot: 0,
+            name: "StackTest".into(),
+            race: 1,
+            class: 101,
+            face: 0,
+            hair: 0,
+            stats: [90, 90, 90, 90, 90],
+        },
+    )
+}
+
+#[test]
+fn a_bot_sells_the_stack_beyond_ten_to_an_npc_and_keeps_ten() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let id = stack_item(catalog);
+    let (mut nat, character) = stack_nat(catalog, id, 14, 0);
+    assert!(nat.dispose(None, catalog, &character, 5));
+    assert_eq!(nat.held_for_test(id), 10);
+    assert_eq!(
+        u64::from(nat.coins),
+        hunt_bot::NatData::payout_for_test(catalog, id, 4)
+    );
+    assert!(nat.items_dirty);
+    // A repeat visit sells nothing more.
+    let coins = nat.coins;
+    assert!(!nat.dispose(None, catalog, &character, 5));
+    assert_eq!((nat.coins, nat.held_for_test(id)), (coins, 10));
+    // Bag and inn are counted together, the inn is sold first.
+    let (mut nat, character) = stack_nat(catalog, id, 6, 8);
+    nat.dispose(None, catalog, &character, 5);
+    assert_eq!(nat.held_for_test(id), 10);
+    assert_eq!(nat.inn[0].count, 4, "4 of the 8 in the inn went");
+    assert!(nat.inn_dirty);
+    assert_eq!(nat.bag[0].count, 6);
+    // Quest needs come on top of the ten.
+    let (mut nat, character) = stack_nat(catalog, id, 30, 0);
+    nat.keep = vec![(id, 12)];
+    nat.dispose(None, catalog, &character, 5);
+    assert_eq!(nat.held_for_test(id), 22);
+    // An upgrade's scrolls above ten are kept; fewer still keep ten.
+    let (mut nat, character) = stack_nat(catalog, id, 30, 0);
+    let planned = std::collections::HashMap::from([(id, 18)]);
+    nat.dispose_with(None, catalog, &character, 5, &planned);
+    assert_eq!(nat.held_for_test(id), 18);
+    let (mut nat, character) = stack_nat(catalog, id, 30, 0);
+    let planned = std::collections::HashMap::from([(id, 3)]);
+    nat.dispose_with(None, catalog, &character, 5, &planned);
+    assert_eq!(nat.held_for_test(id), 10);
+    // Supplies are untouched.
+    let (mut nat, character) = stack_nat(catalog, POTION, 200, 0);
+    nat.dispose(None, catalog, &character, 5);
+    assert_eq!(nat.held_for_test(POTION), 200);
+    assert_eq!(nat.coins, 0);
+}
+
+#[test]
+fn a_cheap_stack_a_stall_pays_no_more_for_is_sold_whole_and_a_dear_one_keeps_ten() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let mut ids: Vec<u32> = catalog.base_ids().collect();
+    ids.sort_unstable();
+    let stackable = |id: &u32| {
+        id / 1_000_000 != 389
+            && id / 1_000_000 != 391
+            && is_stack(catalog, *id)
+            && crate::trade::tradable(catalog, *id).unwrap_or(false)
+            && hunt_bot::NatData::payout_for_test(catalog, *id, 1) > 0
+    };
+    let worthy = |id: u32| hunt_bot::NatData::stall_worthy_for_test(&env.config, catalog, id);
+    let cheap = ids
+        .iter()
+        .copied()
+        .filter(stackable)
+        .find(|&id| !worthy(id));
+    let dear = ids.iter().copied().filter(stackable).find(|&id| worthy(id));
+    assert!(
+        cheap.is_some() && dear.is_some(),
+        "the catalog has cheap and dear stackables"
+    );
+    if let Some(id) = cheap {
+        let (mut nat, character) = stack_nat(catalog, id, 14, 0);
+        nat.dispose_in_economy_for_test(&env.config, catalog, &character, 5);
+        assert_eq!(nat.held_for_test(id), 0, "cheap trash is sold whole");
+        assert_eq!(
+            u64::from(nat.coins),
+            hunt_bot::NatData::payout_for_test(catalog, id, 14)
+        );
+    }
+    if let Some(id) = dear {
+        let (mut nat, character) = stack_nat(catalog, id, 14, 0);
+        nat.dispose_in_economy_for_test(&env.config, catalog, &character, 5);
+        assert_eq!(nat.held_for_test(id), 10, "a stall-worthy stack keeps ten");
+    }
 }
 
 #[test]
@@ -10993,6 +11192,9 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     }
     report(&squad, &format!("after {hours} h"));
     println!("{}", squad.spread_report_for_test(config));
+    for line in squad.load_lines() {
+        println!("LOAD {line}");
+    }
     if let Some(min) = std::env::var("SIM_SPOTS").ok().and_then(|v| v.parse().ok()) {
         for line in squad.spot_report_for_test(config, min) {
             println!("{line}");

@@ -753,6 +753,17 @@ It shares the movement, combat, party and support code of the seeded hunters
     ignores a 100,000 item and a poor one keeps it for a stall. Prices do not
     change, only that choice. Supplies and items it will wear within five levels
     are never sold.
+  - Stackables (scrolls and the like, not potions and arrows): bots never
+    buy them from stalls and players rarely do, so a town visit sells the excess
+    to an NPC at the NPC price (inn
+    first, then the bag). Bag and inn are counted together; a bot keeps its
+    quest needs plus `STACK_KEEP` (10) more, or the scrolls its planned anvil
+    attempts need (`NatData::upgrade_scrolls`, up to 9 per worn item within its
+    upgrade budget) if that is more. What is left is kept only when it is
+    stall-worthy (`stall_worthy`: a stall pays more than an NPC and ten units
+    are worth at least 20,000, as upgrade scrolls are) or the planned upgrade
+    uses it; cheap stacks go to the NPC whole, as before. Stackables are never
+    rebought from stalls (`wants`).
   - Inn: a bot's own inn of 192 slots (`natural_bot_inn`; no fee, as the real
     inn charges none for items), shared stacks as in the real one. Valuable
     spares go in; wearable ones come out at the next visit; a stall takes up to

@@ -69,6 +69,8 @@ mod gates;
 mod humans;
 #[path = "hunt_life.rs"]
 mod life;
+#[path = "hunt_load.rs"]
+mod load;
 #[path = "hunt_natural.rs"]
 mod natural;
 #[path = "hunt_quests.rs"]
@@ -550,6 +552,8 @@ pub(crate) struct Config {
     /// Ticks to wait before another long (area-to-area) search may start, so
     /// a crowd changing areas does not starve the hunters that fight.
     long_quiet: AtomicUsize,
+    /// Path-search counters of the minute (`hunt_load.rs`).
+    searches: load::SearchStats,
     /// Administrator head count (`op bots hunter`); the area head counts are
     /// scaled down to it. `usize::MAX` keeps them whole.
     wanted: AtomicUsize,
@@ -687,6 +691,7 @@ impl Config {
             routes_cache: Mutex::new(HashMap::new()),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
             long_quiet: AtomicUsize::new(0),
+            searches: load::SearchStats::default(),
             wanted: AtomicUsize::new(usize::MAX),
             natural_wanted: AtomicUsize::new(0),
             natural_reset: AtomicBool::new(false),
@@ -1118,7 +1123,12 @@ impl Config {
     /// terrain data is answered with the straight leg.
     fn find_path(&self, zone: u8, a: (f32, f32), b: (f32, f32), max_nodes: usize) -> Found {
         let left = self.search_budget.load(Ordering::Relaxed);
-        if left == 0 || (max_nodes >= LONG_SEARCH && self.long_quiet.load(Ordering::Relaxed) > 0) {
+        if left == 0 {
+            self.searches.refused_budget();
+            return Found::Later;
+        }
+        if max_nodes >= LONG_SEARCH && self.long_quiet.load(Ordering::Relaxed) > 0 {
+            self.searches.refused_quiet();
             return Found::Later;
         }
         // The first search of a tick may use its whole allowance, and so may a
@@ -1145,6 +1155,7 @@ impl Config {
         }
         let mut spent = 0;
         let result = self.terrain.path_counted(zone, a, b, limit, &mut spent);
+        self.searches.searched(spent);
         if max_nodes >= LONG_SEARCH && spent > SEARCH_BUDGET / 4 {
             self.long_quiet.store(LONG_QUIET_TICKS, Ordering::Relaxed);
         }
@@ -1153,7 +1164,10 @@ impl Config {
         match result {
             Some(path) => Found::Path(path),
             // The budget ran out in the middle of the search: try again later.
-            None if limit < max_nodes && spent >= limit => Found::Later,
+            None if limit < max_nodes && spent >= limit => {
+                self.searches.refused_budget();
+                Found::Later
+            }
             None => Found::Missing,
         }
     }
@@ -1218,6 +1232,29 @@ impl Config {
         self.search_budget.store(1, Ordering::Relaxed);
         self.long_quiet.store(0, Ordering::Relaxed);
         matches!(self.find_path(zone, a, b, LONG_SEARCH), Found::Later)
+    }
+
+    /// One search with a chosen budget and `long_quiet`; returns whether a
+    /// path came back (tests of the search counters).
+    #[cfg(test)]
+    pub(crate) fn probe_search(
+        &self,
+        zone: u8,
+        a: (f32, f32),
+        b: (f32, f32),
+        max_nodes: usize,
+        budget: usize,
+        quiet: usize,
+    ) -> bool {
+        self.search_budget.store(budget, Ordering::Relaxed);
+        self.long_quiet.store(quiet, Ordering::Relaxed);
+        matches!(self.find_path(zone, a, b, max_nodes), Found::Path(_))
+    }
+
+    /// Searches, nodes, budget refusals and quiet refusals so far (tests).
+    #[cfg(test)]
+    pub(crate) fn search_counts(&self) -> [u64; 4] {
+        self.searches.snapshot()
     }
 
     /// Search nodes left in the current tick (tests).
@@ -1580,6 +1617,9 @@ struct Brain {
     zone_check: u64,
     /// Natural bots: fraction of a simulated kill (nobody watching).
     drift_kills: f64,
+    /// Last time a path search came back `Later` during its turn (load
+    /// measurements only).
+    path_wait_at: u64,
 }
 
 impl Brain {
@@ -1695,6 +1735,7 @@ impl Brain {
             safe_area: 0,
             zone_check: 0,
             drift_kills: 0.0,
+            path_wait_at: 0,
         }
     }
 }
@@ -1761,9 +1802,26 @@ pub(crate) struct Squad {
     /// Bot parties with a real player in them (`hunt_humans.rs`).
     held: HashSet<u32>,
     humans: humans::Favours,
+    /// Tick timing and the minute report (`hunt_load.rs`).
+    load: load::Load,
 }
 
 impl Squad {
+    /// Ends a tick's load timing as `tick_once` does (tests).
+    #[cfg(test)]
+    pub(crate) fn time_tick(&mut self, config: &Config, world: &World, now: u64) {
+        self.tick_done(config, world, now, std::time::Instant::now());
+    }
+    /// Ticks timed in the current minute (tests).
+    #[cfg(test)]
+    pub(crate) fn timed_ticks(&self) -> u64 {
+        self.load.ticks()
+    }
+    /// The minute lines written so far (tests print them).
+    #[cfg(test)]
+    pub(crate) fn load_lines(&self) -> &[String] {
+        &self.load.lines
+    }
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.present()
@@ -2570,6 +2628,7 @@ fn realize(
         safe_area: 0,
         zone_check: 0,
         drift_kills: 0.0,
+        path_wait_at: 0,
     };
     Ok((session, brain))
 }
@@ -2678,6 +2737,7 @@ pub(crate) fn spawn(
         clans: clanning::Book::default(),
         held: HashSet::new(),
         humans: humans::Favours::default(),
+        load: load::Load::default(),
     };
     let deps = Deps {
         catalog,
@@ -4174,6 +4234,7 @@ pub(crate) fn step(
     now: u64,
 ) -> Stepped {
     let mut stepped = Stepped::default();
+    let mut mark = std::time::Instant::now();
     config.search_budget.store(SEARCH_BUDGET, Ordering::Relaxed);
     let quiet = config.long_quiet.load(Ordering::Relaxed);
     config
@@ -4209,7 +4270,9 @@ pub(crate) fn step(
     // Sales of stalls first: a bot that logs out this tick leaves with them.
     squad.apply_sales(&mut social.lock().unwrap());
     // Plans, parties, logins and logouts.
+    squad.load.lap(load::INTAKE, &mut mark);
     let (added, removed) = squad.decide(config, deps, &closed, now);
+    squad.load.lap(load::DECIDE, &mut mark);
     {
         let mut hub = social.lock().unwrap();
         for id in removed {
@@ -4302,6 +4365,7 @@ pub(crate) fn step(
             }
         }
     }
+    squad.load.lap(load::DRIFT, &mut mark);
     stepped.active = active.len();
     let mut out = Vec::new();
     let mut forgotten = Vec::new();
@@ -4328,6 +4392,7 @@ pub(crate) fn step(
             })
             .collect();
         let struck = world.observe_bots(&observed, now);
+        squad.load.lap(load::VIEW, &mut mark);
         for (id, hits) in struck {
             let Some(brain) = squad.brains.get_mut(usize::from(id - HUNTER_FIRST)) else {
                 continue;
@@ -4402,6 +4467,7 @@ pub(crate) fn step(
                 reserved: &mut reserved,
                 counters: &mut squad.counters,
             };
+            let later = config.searches.later_total();
             brain.act(
                 config,
                 zone_view,
@@ -4411,7 +4477,11 @@ pub(crate) fn step(
                 &mut forgotten,
                 info.as_ref(),
             );
+            if config.searches.later_total() != later {
+                brain.path_wait_at = now;
+            }
         }
+        squad.load.lap(load::BRAINS, &mut mark);
         stepped.strikes = strikes.len();
         for (bot, mob, curse, at) in curses {
             // Malice is paid (mana, recast) when cast; the world applies the curse.
@@ -4476,6 +4546,7 @@ pub(crate) fn step(
             world.forget_bots(&forgotten);
         }
     }
+    squad.load.lap(load::STRIKES, &mut mark);
     // Heals restore hunters only (never a player); experience for the kills.
     for grant in buffs {
         let recipient = &mut squad.brains[usize::from(grant.target - HUNTER_FIRST)];
@@ -4550,6 +4621,7 @@ pub(crate) fn step(
             squad.counters.gate_coins += std::mem::take(&mut b.gate_coins);
         }
     }
+    squad.load.lap(load::PAY, &mut mark);
     let mut hub = social.lock().unwrap();
     for (i, session, look, level_up) in fresh {
         let id = squad.brains[i].id;
@@ -4598,6 +4670,8 @@ pub(crate) fn step(
     for (mob, max_hp, hp) in bars {
         hub.notify_mob_hp(mob, max_hp, hp);
     }
+    drop(hub);
+    squad.load.lap(load::PUBLISH, &mut mark);
     stepped
 }
 
@@ -4648,6 +4722,8 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         lobby.monsters.as_ref(),
         lobby.combat.as_ref(),
     ) {
+        let started = std::time::Instant::now();
+        let mut mark = started;
         let deps = tick_deps(lobby, catalog);
         if config.economy().is_none() {
             config.load_economy(&lobby.db.lock().unwrap(), catalog, Some(&lobby.merchants));
@@ -4662,9 +4738,12 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         squad.nat_exp = deps.exp_percent;
         squad.run_reset(config, lobby, now);
         squad.refresh_profiles(world, config, now);
+        squad.load.lap(load::PRE, &mut mark);
         step(world, &lobby.social, config, &deps, squad, now);
+        mark = std::time::Instant::now();
         squad.clan_tick(config, lobby, now);
         squad.human_tick(config, lobby, now);
+        squad.load.lap(load::SOCIAL, &mut mark);
         // Bots always autoloot: the boxes of their parties are
         // distributed within a tick of the drop.
         if let Some(book) = &world.loot {
@@ -4675,6 +4754,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
             squad.browse_stalls(config, lobby, now);
         }
         squad.upgrade_at_anvils(config, lobby, now);
+        squad.load.lap(load::TRADE, &mut mark);
         // Natural bots' rows are written soon after a logout or level
         // and every 15 s otherwise (the stopper ends the process
         // without a chance to flush); the seeded rows are written on
@@ -4689,6 +4769,8 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         } else if natural_due {
             save(lobby, config, squad, true);
         }
+        squad.load.lap(load::SAVE, &mut mark);
+        squad.tick_done(config, world, now, started);
     }
 }
 
