@@ -4503,8 +4503,8 @@ fn a_group_without_a_safe_spot_splits_and_a_lone_bot_takes_the_easiest_one() {
         ..mob(proto, level)
     };
     squad.natural_profiles(std::collections::HashMap::from([
-        (0, vec![hard(921, 60, 900.0)]),
-        (1, vec![hard(922, 60, 300.0)]),
+        (0, vec![hard(921, 32, 900.0)]),
+        (1, vec![hard(922, 32, 300.0)]),
     ]));
     squad.natural_party(&ids, now + 3_600_000);
     squad.natural_area_expired(ids[0]);
@@ -8769,7 +8769,7 @@ fn a_natural_priest_casts_malice_in_a_party_with_the_tables_mana_and_recast() {
 }
 
 #[test]
-fn a_natural_priest_never_grinds_alone_and_joins_the_natural_bots_of_its_area() {
+fn a_natural_priest_fights_alone_and_supports_its_party() {
     let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
         return;
     };
@@ -8780,14 +8780,18 @@ fn a_natural_priest_never_grinds_alone_and_joins_the_natural_bots_of_its_area() 
     log_natural_in(&env, &mut squad, &mut now, 1);
     let id = squad.natural_ids()[0];
     squad.make_priest_for_test(id, &rules);
-    squad.wake();
-    for _ in 0..60 {
-        run(&env, &mut squad, &mut now, 1);
-        let state = squad.probe().into_iter().find(|p| p.id == id).unwrap();
-        assert_ne!(state.state, "fight", "a lone priest does not fight");
-        assert_eq!(state.xp, 0);
-        assert!(squad.party_of_for_test(id).is_none());
-    }
+    let (world, _) = fixture_act(1).unwrap();
+    let mut target = world
+        .hunt_view(&[21])
+        .into_iter()
+        .find(|m| m.id == MONSTER)
+        .unwrap();
+    target.x = POST.x + 150;
+    target.z = POST.z;
+    assert!(
+        squad.choose_target_for_test(&env.config, id, &target, now),
+        "a lone priest selects a valid monster to fight"
+    );
     // Another natural bot of its area and nation: they party up.
     let Some(env) = natural_env(0, 3) else { return };
     let mut squad = env.spawn();
@@ -8814,6 +8818,15 @@ fn a_natural_priest_never_grinds_alone_and_joins_the_natural_bots_of_its_area() 
             "the priest found a party"
         );
     }
+    // Force a mixed party and verify that damage attacks never take over the
+    // priest's support role, even if the priest was fighting alone before.
+    let priest_nation = nation(ids[0]);
+    squad.set_nation_for_test(ids[1], priest_nation);
+    squad.force_party(&ids[..2]);
+    assert!(
+        !squad.choose_target_for_test(&env.config, ids[0], &target, now),
+        "a mixed-party priest does not claim a monster"
+    );
 }
 
 #[test]

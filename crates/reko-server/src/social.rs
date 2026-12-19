@@ -160,6 +160,10 @@ impl Hub {
         }
         Ok(true)
     }
+    pub(crate) fn watched_target(&self, viewer: u16) -> Option<u16> {
+        self.targets.get(&viewer).copied()
+    }
+
     pub fn watch_target(&mut self, viewer: u16, target: u16) {
         self.targets.insert(viewer, target);
     }

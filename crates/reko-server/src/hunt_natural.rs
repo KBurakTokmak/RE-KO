@@ -1646,12 +1646,14 @@ impl Squad {
             pool.retain(|(proto, _)| focus.contains(proto));
         }
         if pool.is_empty() {
+            self.brains[slot].note_empty_hunt(now);
             return;
         }
+        self.brains[slot].hunt_empty_since = None;
         // Death: a risk per hour that grows with the share of its health a
         // kill costs a member (the profile of the monsters), or with how far
         // the monsters stand above it before the world has been read.
-        let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+        let group = self.group_fighters(&members);
         let danger = self.profiles.get(&area).map(|kinds| {
             let rated: Vec<f64> = kinds
                 .iter()
@@ -1742,6 +1744,12 @@ impl Squad {
     /// the administrator's lower head count, the zone its level belongs in
     /// (through the gates) and now and then a trip to Moradon.
     pub(super) fn decide_natural(&mut self, config: &Config, slot: usize, now: u64) {
+        if self.brains[slot]
+            .hunt_avoid_area
+            .is_some_and(|(_, until)| now >= until)
+        {
+            self.brains[slot].hunt_avoid_area = None;
+        }
         // Quests are looked at every 20 s at most: a town trip for a finished
         // one (whatever town its NPC is in) and a visit to take new ones.
         if now >= self.brains[slot].quest_eval {
@@ -2330,6 +2338,9 @@ impl Brain {
         };
         if self.party.is_none()
             || self.malice_at > now
+            || self
+                .malice_target
+                .is_some_and(|(id, until)| id == target && now < until)
             || skill.info.mana > self.supplies.mana
             || distance > 12.0
             || self.rng.range(1, 100) > MALICE_PERCENT
@@ -2338,6 +2349,7 @@ impl Brain {
         }
         self.supplies.mana -= skill.info.mana;
         self.malice_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
+        self.malice_target = Some((target, now + seconds * 1000));
         self.next_swing = now + skill.info.cast_ms.max(500);
         self.serial = self.serial.wrapping_add(1).max(1);
         for stage in [1u8, 3] {
@@ -2364,7 +2376,17 @@ impl Brain {
     /// the skill table, with the table's own mana, cast time and recast time.
     pub(super) fn refit_kit(&mut self, config: &Config, class: u16, fighting: &str) {
         let archer = self.job == 2 && fighting == "archer";
-        let kit = builds::kit(config, class, self.level, &self.points, archer, self.job);
+        let mut kit = builds::kit(config, class, self.level, &self.points, archer, self.job);
+        for skill in kit.attacks.iter_mut().chain(kit.heals.iter_mut()) {
+            if let Some(old) = self
+                .skills
+                .iter()
+                .chain(&self.heals)
+                .find(|old| old.id == skill.id)
+            {
+                skill.ready_at = old.ready_at;
+            }
+        }
         self.skills = kit.attacks;
         self.heals = kit.heals;
         self.malice = kit.malice;
@@ -2426,6 +2448,7 @@ const SKILL_FACTOR: f64 = 1.2;
 pub(crate) fn rate(group: &[Fighter], mob: &PoolMob, xp_member: f64) -> Rating {
     let dps: f64 = group
         .iter()
+        .filter(|f| f.attack > 0.0 || f.spell > 0.0)
         .map(|f| {
             let physical = (f.attack * 200.0 / (mob.armor + 240.0)) * SKILL_FACTOR;
             physical.max(f.spell).max(1.0) * 0.9 / f.swing_s.max(0.3)
@@ -2506,6 +2529,22 @@ pub(crate) struct Candidate {
 }
 
 impl Squad {
+    fn group_fighters(&self, members: &[usize]) -> Vec<Fighter> {
+        let mixed = members.iter().any(|&m| self.brains[m].job != 4);
+        members
+            .iter()
+            .map(|&m| {
+                let b = &self.brains[m];
+                let mut fighter = b.fighter();
+                if mixed && b.job == 4 {
+                    fighter.attack = 0.0;
+                    fighter.spell = 0.0;
+                }
+                fighter
+            })
+            .collect()
+    }
+
     /// Reads the monsters of every natural area from the world (every five
     /// minutes): what they hit for and how many there are.
     pub(super) fn refresh_profiles(&mut self, world: &World, config: &Config, now: u64) {
@@ -2641,7 +2680,7 @@ impl Squad {
         members: &[usize],
         occ: &[usize],
     ) -> Vec<Candidate> {
-        let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+        let group = self.group_fighters(members);
         let (low, high) = group
             .iter()
             .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
@@ -2660,9 +2699,12 @@ impl Squad {
                 || occ
                     .get(i)
                     .is_some_and(|&o| o + size > config.area_cap(true))
-                || members
-                    .iter()
-                    .any(|&m| self.brains[m].banned_from(config, &a.name))
+                || members.iter().any(|&m| {
+                    self.brains[m].banned_from(config, &a.name)
+                        || self.brains[m]
+                            .hunt_avoid_area
+                            .is_some_and(|(area, _)| area == i)
+                })
                 || (config.terrain.has_zone(a.zone) && config.route_to_area(i, nation).is_empty())
             {
                 continue;
@@ -2736,8 +2778,14 @@ impl Squad {
         members: &[usize],
         occ: &[usize],
     ) -> Option<Candidate> {
-        let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+        let group = self.group_fighters(members);
         let size = members.len();
+        let cap = group
+            .iter()
+            .map(|f| f.level)
+            .min()
+            .unwrap_or(0)
+            .saturating_add(JUDGED_LEVEL_ABOVE);
         let mut best: Option<(f64, Candidate)> = None;
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
@@ -2745,13 +2793,22 @@ impl Squad {
                 || occ
                     .get(i)
                     .is_some_and(|&o| o + size > config.area_cap(true))
-                || members
-                    .iter()
-                    .any(|&m| self.brains[m].banned_from(config, &a.name))
+                || members.iter().any(|&m| {
+                    self.brains[m].banned_from(config, &a.name)
+                        || self.brains[m]
+                            .hunt_avoid_area
+                            .is_some_and(|(area, _)| area == i)
+                })
             {
                 continue;
             }
+            if config.terrain.has_zone(a.zone) && config.route_to_area(i, nation).is_empty() {
+                continue;
+            }
             for k in self.profiles.get(&i).into_iter().flatten() {
+                if k.level > cap {
+                    continue;
+                }
                 let danger = rate(&group, k, 0.0).danger;
                 if best.as_ref().is_none_or(|(d, _)| danger < *d) {
                     best = Some((
@@ -3313,7 +3370,7 @@ impl Squad {
                     .collect(),
                 None => vec![slot],
             };
-            let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+            let group = self.group_fighters(&members);
             let levels: Vec<String> = members
                 .iter()
                 .map(|&m| format!("{}j{}", self.brains[m].level, self.brains[m].job))

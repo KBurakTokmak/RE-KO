@@ -814,7 +814,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     town are handed in, then new eligible ones are taken, at most three at
     once, best first (a quest is only taken when some spot of its zones holds a
     monster it wants that is safe for the bot, `Brain::huntable`; in a party, and
-    always for a priest, which never hunts alone, any monster counts, see
+    also for a priest looking for a party, any monster counts, see
     `Brain::quest_huntable`; and when the
     bot has two or more levels left before it outgrows it): the Noah and the gear it would wear that the rewards
     are worth (gear by what a shop charges, at least 1,000), a tenth of the
@@ -967,12 +967,19 @@ It shares the movement, combat, party and support code of the seeded hunters
     death checks, mana, saved in a transaction, hub copy and refresh). A priest
     in a party with Malice casts it on its target about 15 % of its swings (real mana
     and recast); the world applies it as the same armour curse a player's Malice puts on a
-    monster. A lone natural priest never grinds: it waits, and `seat_lone_priests` joins
+    monster. A lone natural priest may fight; `seat_lone_priests` still joins
     it (never held back by the 5-minute party cooldown) to any natural party without players, with room and
     no priest in its zone and nation within twice the party level spread (it walks to the
     leader's area like a member), else forms one with the lone natural bots of its area.
     With no partner at all it waits where it is, idle, until its session ends and its day's
     budget drains; it logs out like any bot.
+  - Mixed natural parties: priests focus on healing, buffs, curses and following
+    damage dealers; solo priests fight. A rogue with active Wolf does not
+    repeatedly pay to cast it; a party Wolf paid for a player also reaches
+    nearby bot party members. Natural bots vary ready offensive skills where
+    possible. After a party dissolves, bots reassess their own hunting spot;
+    30 seconds without an eligible target prompts early reassessment and
+    temporarily avoids the old spot.
   - Gear (`NatData::gear`, `better_slot`): only items the real stats, class and level allow
     (a bot strips what it can no longer wear at login). Warriors choose one-handed
     or two-handed per seed (a two-hander sends a worn shield to the bag), one-handers

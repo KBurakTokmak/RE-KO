@@ -253,6 +253,8 @@ pub(super) struct Favours {
     next_topup: u64,
     /// Players in each held party, refreshed every tick.
     counts: HashMap<u32, usize>,
+    pub(super) fighters: HashSet<u32>,
+    pub(super) targets: HashMap<u32, u16>,
     /// What each player's party window shows: (leader, bots) by party.
     shown: HashMap<u32, (u16, Vec<u16>)>,
     /// Last time each player moved or attacked: (zone, x, z, next attack, ms).
@@ -386,7 +388,7 @@ impl Squad {
             }
         }
         self.humans_auto(config, hub, lobby, now);
-        self.humans_tasks(hub, lobby, db.as_deref(), now);
+        self.humans_tasks(config, hub, lobby, db.as_deref(), now);
         self.humans_rejoin(config, hub, now);
         if now >= self.humans.next_topup {
             self.humans.next_topup = now + 5_000;
@@ -607,6 +609,23 @@ impl Squad {
             .map(|&p| (p, hub.bot_link.humans_of(p).len()))
             .collect();
         self.held = held;
+        self.humans.fighters.clear();
+        self.humans.targets.clear();
+        for &party in &self.held {
+            for human in hub.bot_link.humans_of(party) {
+                if let Some(p) = hub.players.get(&human)
+                    && !matches!(p.s.character.class % 100, 4 | 11 | 12)
+                {
+                    self.humans.fighters.insert(party);
+                    if p.s.skills.hp > 0
+                        && !p.s.zone_loading
+                        && let Some(target) = hub.watched_target(human)
+                    {
+                        self.humans.targets.entry(party).or_insert(target);
+                    }
+                }
+            }
+        }
         for b in &mut self.brains {
             b.anchor = None;
             if b.back.is_some_and(|(p, until)| {
@@ -1390,6 +1409,9 @@ impl Squad {
         let b = &mut self.brains[slot];
         b.wolf_paid = None;
         let free = paid.is_some();
+        if !free && b.wolf_active(now) {
+            return;
+        }
         let Some(&player) = wanting.first() else {
             return;
         };
@@ -1468,6 +1490,7 @@ impl Squad {
     /// spell's cast time with the effect on the player.
     fn humans_tasks(
         &mut self,
+        config: &Config,
         hub: &mut Hub,
         lobby: &crate::lobby::Lobby,
         db: Option<&rusqlite::Connection>,
@@ -1512,7 +1535,7 @@ impl Squad {
                         || (b.x - f32::from(p.s.position.x)).hypot(b.z - f32::from(p.s.position.z))
                             <= metres(reach) + if task.free { 0.0 } else { 30.0 })
             });
-            if !alive(b) || !player_ok || !near {
+            if !alive(b) || !player_ok || !near || (spell.moral == 6 && party != Some(task.party)) {
                 if task.casting && !task.free {
                     b.supplies.refund(spell.mana);
                     let end = skill_end_packet(id, task.bot, task.player, -100, task.serial);
@@ -1550,6 +1573,9 @@ impl Squad {
             } else {
                 db.is_some_and(|db| give(hub, db, lobby, spell, task.bot, task.player).is_ok())
             };
+            if done && spell.moral == 6 && !task.free {
+                self.apply_paid_wolf(config, hub, task.bot, id, task.serial, now);
+            }
             if !done && !task.free {
                 self.brains[slot].supplies.refund(spell.mana);
             }

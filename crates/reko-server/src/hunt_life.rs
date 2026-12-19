@@ -183,6 +183,7 @@ pub(super) enum Back {
 /// What a hunter knows about a party member at the start of a tick.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Ally {
+    pub job: u8,
     pub covered: u8,
     pub heading: i16,
     pub id: u16,
@@ -204,9 +205,14 @@ pub(super) struct Ally {
 pub(super) struct PartyInfo {
     pub leader: u16,
     pub members: Vec<Ally>,
+    pub human_fighter: bool,
+    pub human_target: Option<u16>,
 }
 
 impl PartyInfo {
+    pub(super) fn has_fighter(&self) -> bool {
+        self.human_fighter || self.members.iter().any(|m| m.job != 4)
+    }
     pub(super) fn leader(&self) -> Option<&Ally> {
         self.members.iter().find(|m| m.id == self.leader)
     }
@@ -564,11 +570,19 @@ pub(super) fn relevel(
     brain.charisma = u16::from(session.character.stats[4]);
     let pursuit = brain.supplies.pursuit;
     let progress = brain.supplies.progress;
+    let active_buffs = brain.supplies.buffs;
     brain.supplies = support::Supplies::new(session.skills.max_mana);
+    if brain.natural() && brain.hp > 0 {
+        brain.supplies.buffs = active_buffs;
+    }
     brain.supplies.pursuit = pursuit;
     brain.supplies.progress = progress;
-    brain.max_hp = session.skills.max_hp;
+    brain.max_hp = session.skills.max_hp.saturating_add(brain.hp_buff());
     brain.hp = brain.max_hp;
+    if brain.natural() {
+        session.skills.max_hp = brain.max_hp;
+        session.skills.hp = brain.hp;
+    }
     if matches!(brain.state, State::Dead { .. }) {
         // A natural bot that lost a level to its death stays dead.
         brain.hp = 0;
@@ -605,6 +619,7 @@ pub(super) fn relevel(
 impl Brain {
     pub(super) fn ally(&self) -> Ally {
         Ally {
+            job: self.job,
             covered: self.covered(),
             heading: self.heading,
             id: self.id,
@@ -1297,8 +1312,16 @@ impl Squad {
         let b = &mut self.brains[slot];
         if b.natural() {
             b.safe_area = usize::MAX;
+            b.party_focus.clear();
             if choose {
                 b.area_until = now;
+                b.zone_check = 0;
+                b.huntable_at = 0;
+                b.quest_eval = 0;
+                b.hunt_empty_since = None;
+                if b.plan == Plan::Hunt {
+                    b.interrupt(now);
+                }
             }
         }
     }
@@ -1701,7 +1724,11 @@ impl Squad {
                 }
                 safe = spot.as_ref().map(|c| c.safe.clone());
                 pick = spot.map(|c| c.area);
-                if pick.is_none() {
+                if pick.is_none()
+                    && !members
+                        .iter()
+                        .any(|&m| self.brains[m].hunt_avoid_area.is_some())
+                {
                     pick = config.closest_area(zone, nation, lo, occ);
                     fallback = pick.is_some();
                 }
@@ -1720,7 +1747,13 @@ impl Squad {
             let Some(area) = pick else {
                 for &m in &members {
                     occ[self.brains[m].area] += 1;
-                    self.brains[m].area_until = now + 5 * 60_000;
+                    let b = &mut self.brains[m];
+                    b.area_until = now
+                        + if b.hunt_avoid_area.is_some() {
+                            15_000
+                        } else {
+                            5 * 60_000
+                        };
                 }
                 continue;
             };
@@ -1732,6 +1765,9 @@ impl Squad {
                 area != current && self.rng.range(1, 100) <= u64::from(s.town_visit_percent);
             for &m in &members {
                 let brain = &mut self.brains[m];
+                if brain.area != area {
+                    brain.hunt_empty_since = None;
+                }
                 brain.area = area;
                 brain.area_until = next_time;
                 brain.fallback_area = fallback;
@@ -2172,7 +2208,7 @@ impl Squad {
         self.counters.parties_formed += 1;
     }
 
-    /// A natural priest never grinds alone: it waits (see `Brain::choose`)
+    /// A natural priest prefers to join an available party
     /// and is never held back by the party cooldown. It joins any natural
     /// party of its zone and nation that has room, within twice the party
     /// level spread (it walks to the leader's area like any member), else
@@ -2291,6 +2327,8 @@ impl Squad {
                     id,
                     PartyInfo {
                         leader: party.leader,
+                        human_fighter: self.humans.fighters.contains(&id),
+                        human_target: self.humans.targets.get(&id).copied(),
                         members: party
                             .members
                             .iter()

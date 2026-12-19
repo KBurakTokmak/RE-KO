@@ -1486,6 +1486,12 @@ struct Brain {
     /// A party Wolf the bot just paid for and finished: the players of its party still
     /// owed it (the spell id), handed out by the favour path without a second payment.
     wolf_paid: Option<(u32, u64)>,
+    /// Repeated targetless hunting causes an early spot reassessment.
+    hunt_empty_since: Option<u64>,
+    hunt_avoid_area: Option<(usize, u64)>,
+    /// Most recent offensive skill and curse sent to a particular monster.
+    last_attack_skill: Option<u32>,
+    malice_target: Option<(u16, u64)>,
     /// Gear tier and plus bracket worn (`gear_key`).
     gear: u64,
     /// The roster row differs from the saved one.
@@ -1640,6 +1646,10 @@ impl Brain {
             gate_warps: 0,
             gate_coins: 0,
             wolf_paid: None,
+            hunt_empty_since: None,
+            hunt_avoid_area: None,
+            last_attack_skill: None,
+            malice_target: None,
             gear: 0,
             row_dirty: false,
             leveled: false,
@@ -1825,6 +1835,40 @@ impl Squad {
         let b = &self.brains[index];
         (b.zone, b.x, b.z)
     }
+    #[cfg(test)]
+    pub(crate) fn choose_target_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        mob: &MobView,
+        now: u64,
+    ) -> bool {
+        let views = self.party_views();
+        let b = &mut self.brains[Self::slot(id)];
+        b.level = mob.level;
+        b.zone = mob.zone;
+        b.area = config
+            .areas
+            .iter()
+            .position(|a| a.zone == mob.zone && a.protos.contains(&mob.prototype))
+            .unwrap();
+        b.hp = b.max_hp;
+        b.x = f32::from(mob.x);
+        b.z = f32::from(mob.z);
+        b.plan = Plan::Hunt;
+        b.state = State::Idle { until: now };
+        b.safe_area = usize::MAX;
+        b.anchor = None;
+        b.choose(
+            config,
+            &[mob],
+            &mut HashMap::new(),
+            now,
+            b.party.and_then(|p| views.get(&p)),
+        );
+        matches!(b.state, State::Fight { .. })
+    }
+
     #[cfg(test)]
     pub(crate) fn fighting_on(&self, mob: u16) -> usize {
         self.brains
@@ -2473,6 +2517,10 @@ fn realize(
         gate_warps: 0,
         gate_coins: 0,
         wolf_paid: None,
+        hunt_empty_since: None,
+        hunt_avoid_area: None,
+        last_attack_skill: None,
+        malice_target: None,
         gear,
         row_dirty: true,
         leveled: false,
@@ -2905,6 +2953,9 @@ impl Brain {
                         }
                         Found::Missing if config.terrain.has_zone(self.zone) => {
                             // No way found: do not search again at once.
+                            if self.party.is_none() {
+                                self.note_empty_hunt(now);
+                            }
                             self.pause_for(now, 10_000);
                             return;
                         }
@@ -3323,6 +3374,26 @@ impl Brain {
             return;
         }
         let step = f32::from(self.speed(s)) * tick;
+        let support_priest = self.support_priest(info) && self.plan == Plan::Hunt;
+        if support_priest && let State::Fight { mob } = self.state {
+            if let Some(cast) = self.cast.take() {
+                let packet = skill_end_packet(
+                    self.skills[cast.skill].id,
+                    self.id,
+                    mob,
+                    if cast.flown { -101 } else { -100 },
+                    cast.serial,
+                );
+                acts.out.push(Out {
+                    actor: self.id,
+                    target: Some(mob),
+                    packet,
+                });
+            }
+            release(claims, mob);
+            self.supplies.pursuit = None;
+            self.pause_for(now, 0);
+        }
         if self.support_step(config, now, info, acts) {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
@@ -3330,6 +3401,32 @@ impl Brain {
         if self.heal_step(config, info, now, acts) {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
+        }
+        if support_priest
+            && matches!(self.state, State::Idle { .. })
+            && now >= self.next_swing
+            && let Some(target) = info.and_then(|p| {
+                p.members
+                    .iter()
+                    .filter(|m| m.job != 4 && m.alive && m.zone == self.zone)
+                    .filter_map(|m| m.fighting)
+                    .chain(p.human_target)
+                    .filter_map(|id| view.iter().find(|m| m.id == id && m.hp > 0))
+                    .filter(|m| (f32::from(m.x) - self.x).hypot(f32::from(m.z) - self.z) <= 120.0)
+                    .min_by(|a, b| {
+                        (f32::from(a.x) - self.x)
+                            .hypot(f32::from(a.z) - self.z)
+                            .total_cmp(&(f32::from(b.x) - self.x).hypot(f32::from(b.z) - self.z))
+                    })
+            })
+        {
+            let distance =
+                (f32::from(target.x) - self.x).hypot(f32::from(target.z) - self.z) / 10.0;
+            if self.cast_malice(target.id, now, distance, acts) {
+                self.face(f32::from(target.x), f32::from(target.z), acts.out);
+                self.flush_motion(s, was_moving, now, acts.out);
+                return;
+            }
         }
         match self.state {
             State::Idle { until } => {
@@ -3372,8 +3469,8 @@ impl Brain {
         let Some(info) = info else {
             return false;
         };
-        if self.anvil_walk || self.anchor.is_some() {
-            // Anvil trips and walks to a player use their own route.
+        if self.anvil_walk || self.anchor.is_some() || self.support_priest(Some(info)) {
+            // Dedicated routes and priests following a fighter manage their own walk.
             return false;
         }
         if info.leader == self.id {
@@ -3458,6 +3555,9 @@ impl Brain {
                 .pursuit
                 .is_some_and(|(id, since)| id == mob && now.saturating_sub(since) >= 30_000);
         if stalled {
+            if self.party.is_none() {
+                self.note_empty_hunt(now);
+            }
             acts.counters.stall_recoveries += 1;
             self.avoid = Some((mob, now + AVOID_MS));
             self.supplies.pursuit = None;
@@ -3491,6 +3591,9 @@ impl Brain {
         };
         if self.cast.is_none() && distance > want + 0.6 {
             if !self.approach(config, target, want, now) {
+                if self.party.is_none() {
+                    self.note_empty_hunt(now);
+                }
                 release(claims, mob);
                 self.pause(config, now, true);
                 return;
@@ -3580,11 +3683,14 @@ impl Brain {
                 .unwrap_or(s.skill_chance_percent)
         };
         let pick = if now >= self.next_skill && self.rng.range(1, 100) <= u64::from(chance) {
-            let ready: Vec<usize> = (0..self.skills.len())
+            let mut ready: Vec<usize> = (0..self.skills.len())
                 .filter(|&i| {
                     self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
                 })
                 .collect();
+            if self.natural() && ready.len() > 1 {
+                ready.retain(|&i| Some(self.skills[i].id) != self.last_attack_skill);
+            }
             if self.natural() && !ready.is_empty() && self.rng.range(1, 100) <= 70 {
                 // A player reaches for its strongest ready skill.
                 let power = |i: usize| {
@@ -3653,6 +3759,7 @@ impl Brain {
             return;
         };
         let skill = self.skills[index];
+        self.last_attack_skill = Some(skill.id);
         self.supplies.mana -= skill.info.mana;
         let [m0, m1] = s.skill_multiplier;
         let mut factor = m0 + (m1 - m0) * self.rng.range(0, 1000) as f32 / 1000.0;
@@ -3787,6 +3894,26 @@ impl Brain {
         }
     }
 
+    fn support_priest(&self, info: Option<&life::PartyInfo>) -> bool {
+        self.natural() && self.job == 4 && info.is_some_and(|p| p.has_fighter())
+    }
+
+    /// A group or solo bot with no usable targets for half a minute tries a
+    /// different spot. The old spot is eligible again after two minutes.
+    pub(super) fn note_empty_hunt(&mut self, now: u64) {
+        if !self.natural() || self.plan != Plan::Hunt || self.anchor.is_some() {
+            return;
+        }
+        let since = *self.hunt_empty_since.get_or_insert(now);
+        if now.saturating_sub(since) < 30_000 {
+            return;
+        }
+        self.hunt_avoid_area = Some((self.area, now + 120_000));
+        self.hunt_empty_since = None;
+        self.area_until = now;
+        self.zone_check = 0;
+    }
+
     /// Picks the next thing to do after a pause: follow the plan, rest, fight
     /// (a party fights what its leader fights), walk to the area or wander.
     fn choose(
@@ -3802,11 +3929,6 @@ impl Brain {
             return;
         }
         if self.plan_step(config, now) {
-            return;
-        }
-        if self.natural() && self.job == 4 && self.party.is_none() {
-            // A natural priest never grinds alone: it waits for a party.
-            self.pause_for(now, 3_000);
             return;
         }
         let area = &config.areas[self.area];
@@ -3844,6 +3966,32 @@ impl Brain {
             return;
         }
         let here = self.at();
+        if self.support_priest(info) {
+            if let Some(ally) = info.and_then(|p| {
+                p.members
+                    .iter()
+                    .filter(|m| {
+                        m.id != self.id && m.job != 4 && m.alive && m.hunting && m.zone == self.zone
+                    })
+                    .min_by(|a, b| {
+                        (a.x - self.x)
+                            .hypot(a.z - self.z)
+                            .total_cmp(&(b.x - self.x).hypot(b.z - self.z))
+                    })
+            }) {
+                let apart = (ally.x - self.x).hypot(ally.z - self.z) / 10.0;
+                if apart > 60.0 && self.anchor.is_none() {
+                    self.route_path(config, now);
+                } else if apart > s.party_leash_m {
+                    self.follow(config, ally, slot, mates, now);
+                } else {
+                    self.pause_for(now, 750);
+                }
+            } else {
+                self.pause_for(now, 750);
+            }
+            return;
+        }
         if let Some(l) = leader.filter(|_| self.anchor.is_none()) {
             let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
             if l.resting {
@@ -3940,6 +4088,7 @@ impl Brain {
                 self.pause_for(now, 1_500);
             }
         } else {
+            self.note_empty_hunt(now);
             self.wander(config, now);
         }
     }
@@ -4273,6 +4422,7 @@ pub(crate) fn step(
                     continue;
                 }
                 if outcome.damage > 0 {
+                    brain.hunt_empty_since = None;
                     brain.supplies.progress = now;
                     brain.supplies.pursuit = Some((outcome.target, now));
                 }

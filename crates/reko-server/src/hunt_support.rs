@@ -169,7 +169,7 @@ pub(super) struct Supplies {
     regen_at: u64,
     pub(super) drink_at: u64,
     drink: Option<(Potion, u64)>,
-    buffs: [(u16, u64); 4],
+    pub(super) buffs: [(u16, u64); 4],
     channel: Option<Channel>,
     next_buff: u64,
     pub(super) progress: u64,
@@ -228,6 +228,10 @@ impl Brain {
         self.max_hp = self.max_hp.saturating_sub(self.supplies.buffs[HP].0);
         self.supplies = Supplies::new(mp);
     }
+    pub(super) fn wolf_active(&self, now: u64) -> bool {
+        self.supplies.buffs[WOLF].0 > 0 && now < self.supplies.buffs[WOLF].1
+    }
+
     pub(super) fn covered(&self) -> u8 {
         self.supplies
             .buffs
@@ -489,7 +493,12 @@ impl Brain {
             } else {
                 b.level <= u16::from(self.level)
             };
-            if !opened || b.mana > self.supplies.mana {
+            if !opened
+                || b.mana > self.supplies.mana
+                || (self.natural()
+                    && b.slot == WOLF
+                    && (self.wolf_active(now) || now < self.next_heal))
+            {
                 continue;
             }
             if let Some(ally) = group
@@ -526,6 +535,57 @@ impl Brain {
             && m.zone == self.zone
             && m.covered & (1 << b.slot) == 0
             && (m.x - self.x).hypot(m.z - self.z) <= b.range
+    }
+}
+
+impl Squad {
+    pub(super) fn apply_paid_wolf(
+        &mut self,
+        config: &Config,
+        hub: &mut Hub,
+        caster: u16,
+        skill: u32,
+        serial: u16,
+        now: u64,
+    ) {
+        let caster_slot = Self::slot(caster);
+        let b = &self.brains[caster_slot];
+        let class = class_for(b.nation, b.job, b.level);
+        let Some(spell) = config
+            .support
+            .buffs
+            .get(&class)
+            .and_then(|v| v.iter().find(|s| s.id == skill && s.slot == WOLF))
+            .copied()
+        else {
+            return;
+        };
+        let Some(party) = b.party.and_then(|id| self.parties.get(&id)) else {
+            return;
+        };
+        let targets: Vec<_> = party
+            .members
+            .iter()
+            .copied()
+            .filter(|&id| b.can_buff(&self.brains[Self::slot(id)].ally(), spell))
+            .collect();
+        let mut out = Vec::new();
+        for id in targets {
+            self.brains[Self::slot(id)].apply_buff(
+                Grant {
+                    caster,
+                    target: id,
+                    spell,
+                    serial,
+                },
+                now,
+                &mut out,
+                &mut self.counters,
+            );
+        }
+        for event in out {
+            hub.broadcast_visual(event.actor, event.target, None, &event.packet);
+        }
     }
 }
 
