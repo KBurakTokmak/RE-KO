@@ -3273,6 +3273,10 @@ mod tests {
             ..NatData::default()
         };
         assert!(rich.worth_the_risk(&econ, catalog, 110110001, &plan, cost));
+        // A long shot never pays for a bot that is not rich.
+        let long_shot = crate::upgrading::Plan { rate: 1, ..plan };
+        assert!(now > 0, "the sword has a market value");
+        assert!(!poor.worth_the_risk(&econ, catalog, 110110001, &long_shot, cost));
         // A certain attempt is always worth its strength.
         let sure = crate::upgrading::Plan {
             rate: 10_000,

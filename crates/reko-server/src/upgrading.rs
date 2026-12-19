@@ -398,7 +398,6 @@ pub(super) fn upgrade_notice_packet(message: &str, succeeded: bool) -> Vec<u8> {
     crate::chat::packet(channel, 0, u16::MAX, "", &bytes)
 }
 
-/// Whether an upgrade succeeds at this rate (in 10,000), as the anvil rolls it.
 /// The exact chance (0..=1) that `succeeds` passes: the roll's upper bound is
 /// itself drawn from 9000..=10000, so a rate is worth a little more than
 /// rate/10000.
@@ -410,6 +409,7 @@ pub(crate) fn success_chance(rate: u32, bonus: bool) -> f64 {
         / 1001.0
 }
 
+/// Whether an upgrade succeeds at this rate (in 10,000), as the anvil rolls it.
 pub(crate) fn succeeds(rate: u32, bonus: bool, seed: &mut u64) -> bool {
     let upper = crate::loot::roll(seed, 9000, 10000);
     crate::loot::roll(seed, 0, upper)
