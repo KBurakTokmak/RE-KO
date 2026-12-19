@@ -63,6 +63,8 @@ mod economy;
 pub(crate) fn upgrade_attempts() -> u64 {
     economy::UPGRADE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[path = "hunt_gates.rs"]
+mod gates;
 #[path = "hunt_humans.rs"]
 mod humans;
 #[path = "hunt_life.rs"]
@@ -529,6 +531,8 @@ pub(crate) struct Config {
     support: support::Book,
     /// Walkability of the hunting zones (empty without client files).
     pub(crate) terrain: Terrain,
+    /// The travel gates natural bots may use inside a zone.
+    gates: gates::Links,
     /// Town to area paths, computed once per area and nation.
     routes_cache: Mutex<RouteCache>,
     /// Path-search nodes left in this tick (reset by `step`).
@@ -672,6 +676,7 @@ impl Config {
             real: builds::real_skills(spells),
             support: support::Book::load(spells),
             terrain: Terrain::empty(),
+            gates: gates::Links::default(),
             routes_cache: Mutex::new(HashMap::new()),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
             long_quiet: AtomicUsize::new(0),
@@ -695,6 +700,7 @@ impl Config {
             zones
         };
         config.terrain = Terrain::load(&reko_common::game_dir(), &zones);
+        config.gates = gates::Links::load(db, &zones);
         Ok(Some(config))
     }
 
@@ -1468,6 +1474,18 @@ struct Brain {
     heals: Vec<Skill>,
     heal: Option<HealCast>,
     next_heal: u64,
+    /// The gate the bot walks to before it warps (`gates.rs`).
+    gate_hop: Option<gates::Hop>,
+    /// No gate before this time (the last try failed).
+    gate_off_until: u64,
+    /// Warped through a gate this tick: its claims are forgotten.
+    left_claims: bool,
+    /// Gate warps and fees paid since the last count (drained into `Counters`).
+    gate_warps: u32,
+    gate_coins: u64,
+    /// A party Wolf the bot just paid for and finished: the players of its party still
+    /// owed it (the spell id), handed out by the favour path without a second payment.
+    wolf_paid: Option<(u32, u64)>,
     /// Gear tier and plus bracket worn (`gear_key`).
     gear: u64,
     /// The roster row differs from the saved one.
@@ -1616,6 +1634,12 @@ impl Brain {
             heals: Vec::new(),
             heal: None,
             next_heal: 0,
+            gate_hop: None,
+            left_claims: false,
+            gate_off_until: 0,
+            gate_warps: 0,
+            gate_coins: 0,
+            wolf_paid: None,
             gear: 0,
             row_dirty: false,
             leveled: false,
@@ -2443,6 +2467,12 @@ fn realize(
         heals,
         heal: None,
         next_heal: 0,
+        gate_hop: None,
+        left_claims: false,
+        gate_off_until: 0,
+        gate_warps: 0,
+        gate_coins: 0,
+        wolf_paid: None,
         gear,
         row_dirty: true,
         leveled: false,
@@ -2770,6 +2800,7 @@ impl Brain {
 
     fn set_legs(&mut self, waypoints: &[Leg]) {
         self.follow_at = None;
+        self.gate_hop = None;
         self.seg_from = (self.x, self.z, f32::from(self.y));
         self.path = waypoints
             .iter()
@@ -2814,6 +2845,21 @@ impl Brain {
             .filter(|s| (s.0 - here.0).hypot(s.1 - here.1) <= town_radius);
         let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
         let later = |brain: &mut Self| brain.pause_for(now, config.settings.tick_ms);
+        // A natural bot may take a travel gate of the zone when that shortens
+        // the walk clearly (leaving the town start, or from anywhere in the zone).
+        if self.natural() {
+            let direct = Self::direct_walk(here, anchor, near_start, &cached);
+            match self.gate_choice(config, now, here, anchor, direct) {
+                gates::Choice::Use(hop) => {
+                    if self.walk_to_gate(config, now, hop, near_start.is_some()) {
+                        return;
+                    }
+                }
+                // The gate walk is not searched yet: walk the plain way this
+                // time rather than stand still (gate searches wait for budget).
+                gates::Choice::Later | gates::Choice::No => {}
+            }
+        }
         if let Some(start) = near_start {
             let limit = if (start.0 - here.0).hypot(start.1 - here.1) > 40.0 {
                 12_000
@@ -4336,6 +4382,12 @@ pub(crate) fn step(
         }
     }
     squad.urgent |= natural_level;
+    for b in &mut squad.brains {
+        if b.gate_warps > 0 {
+            squad.counters.gate_warps += std::mem::take(&mut b.gate_warps) as usize;
+            squad.counters.gate_coins += std::mem::take(&mut b.gate_coins);
+        }
+    }
     let mut hub = social.lock().unwrap();
     for (i, session, look, level_up) in fresh {
         let id = squad.brains[i].id;
@@ -4348,6 +4400,13 @@ pub(crate) fn step(
         }
         if level_up {
             hub.broadcast_visual(id, None, None, &packet);
+        }
+    }
+    // Bots that warped through a gate leave their claims (and chasing
+    // monsters) behind; forgotten with the next tick's list.
+    for brain in squad.brains.iter_mut() {
+        if std::mem::take(&mut brain.left_claims) {
+            squad.forget.push(brain.id);
         }
     }
     for &index in &active {

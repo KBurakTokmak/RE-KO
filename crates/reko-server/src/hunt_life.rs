@@ -239,6 +239,9 @@ pub(crate) struct Counters {
     pub transfers: usize,
     pub level_ups: usize,
     pub area_changes: usize,
+    /// Travel-gate warps of natural bots and the fees they paid.
+    pub gate_warps: usize,
+    pub gate_coins: u64,
     pub town_visits: usize,
     pub parties_formed: usize,
     pub heals: usize,
@@ -630,6 +633,9 @@ impl Brain {
         self.cast = None;
         self.heal = None;
         self.path.clear();
+        // A walk to a travel gate belongs to the old plan: the next arrival
+        // (town, exit) must not warp the bot.
+        self.gate_hop = None;
         self.chase_at = None;
         self.follow_at = None;
         if !matches!(self.state, State::Dead { .. } | State::Away) {
@@ -897,6 +903,11 @@ impl Brain {
 
     /// A walk planned by a plan ended.
     pub(super) fn arrive(&mut self, config: &Config, now: u64) {
+        // The walk to a travel gate ends: through it, and on to the spot.
+        if self.gate_hop.is_some() {
+            self.use_gate(config, now);
+            return;
+        }
         // The walk to an anvil ends: the upgrade is due (`Squad::upgrade_at_anvils`).
         // An unrelated plan clears the detour in interrupt(); a completed
         // anvil walk never counts as arrival at a different plan's destination.

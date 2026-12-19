@@ -1,0 +1,509 @@
+//! Natural bots use the travel gates of a zone like players do: to reach a
+//! far hunting spot of the zone they stand in, a bot may walk to the nearest
+//! gate, pay the fee, appear at the gate group's destination closest to the
+//! spot and walk on from there. Only destinations the player gate list offers
+//! the bot are used (same zone, its nation, the home-nation rule), and only
+//! when the walk is shortened clearly (`MIN_SAVING_M`). Seeded hunters and
+//! cross-zone travel are untouched.
+use super::*;
+
+/// The walking distance a gate must save (metres).
+pub(super) const MIN_SAVING_M: f32 = 300.0;
+/// A bot pays a fee only when it has this many times the fee, so a warp
+/// never spends the money it needs for potions and repairs.
+pub(super) const FEE_SHARE: u32 = 4;
+/// Whether `coins` may pay a gate fee of `fee`.
+pub(super) fn affords(coins: u32, fee: u32) -> bool {
+    u64::from(fee) * u64::from(FEE_SHARE) <= u64::from(coins)
+}
+/// How near the gate a bot must stand to use it (metres).
+const AT_GATE_M: f32 = 15.0;
+/// How long a bot that could not use a gate walks instead (ms).
+const OFF_MS: u64 = 10 * 60_000;
+
+/// A gate object (`K_OBJECTPOS` type 5), position in metres.
+#[derive(Clone, Debug)]
+pub(crate) struct Gate {
+    pub zone: u8,
+    pub x: f32,
+    pub z: f32,
+    /// Gate group (`ControlNpcID`): destinations with `id / 10 == group`.
+    pub group: u16,
+    /// Nation that may use it (0 both).
+    pub belong: u8,
+}
+
+/// A destination of a gate group inside the zone of the gate, in metres.
+#[derive(Clone, Debug)]
+pub(crate) struct Warp {
+    pub zone: u8,
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub coins: u32,
+    /// Nation the destination is offered to (0 both).
+    pub nation: u8,
+    pub id: u16,
+}
+
+/// Gates and same-zone destinations read once, and the walks from each
+/// destination to each area (cached; `None` when no way leads there).
+#[derive(Default)]
+pub(crate) struct Links {
+    gates: Vec<Gate>,
+    warps: Vec<Warp>,
+    routes: GateRoutes,
+}
+
+type GateRoutes = Mutex<HashMap<(usize, usize, u8), Option<Arc<Vec<Leg>>>>>;
+
+/// One planned use of a gate.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Hop {
+    /// The gate to walk to (metres).
+    pub gate: (f32, f32),
+    pub warp: usize,
+    pub area: usize,
+}
+
+pub(super) enum Choice {
+    Use(Hop),
+    Later,
+    No,
+}
+
+enum Via {
+    Path(Arc<Vec<Leg>>),
+    Later,
+    Never,
+}
+
+fn number(v: &serde_json::Value, key: &str) -> f32 {
+    v[key]
+        .as_str()
+        .and_then(|s| s.parse::<f32>().ok())
+        .or_else(|| v[key].as_f64().map(|n| n as f32))
+        .unwrap_or(0.0)
+}
+
+fn length(from: (f32, f32), legs: &[Leg]) -> f32 {
+    let mut at = from;
+    let mut total = 0.0;
+    for &(x, z, _) in legs {
+        total += (x - at.0).hypot(z - at.1);
+        at = (x, z);
+    }
+    total
+}
+
+impl Links {
+    /// Reads the gates and the destinations inside their own zone for the
+    /// zones with hunting areas. A save without the tables has none.
+    pub(super) fn load(db: &Connection, zones: &[u8]) -> Self {
+        let read = |table: &str| -> Vec<(i64, serde_json::Value)> {
+            let Ok(mut query) =
+                db.prepare("SELECT rule_id,data FROM world_reference_rules WHERE table_name=?1 ORDER BY rule_id")
+            else {
+                return Vec::new();
+            };
+            query
+                .query_map([table], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .filter_map(|(id, data)| Some((id, serde_json::from_str(&data).ok()?)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut links = Self::default();
+        for (id, v) in read("K_OBJECTPOS") {
+            let zone = (id / 100_000) as u8;
+            if number(&v, "Type") as u8 == 5 && zones.contains(&zone) {
+                links.gates.push(Gate {
+                    zone,
+                    x: number(&v, "PosX"),
+                    z: number(&v, "PosZ"),
+                    group: number(&v, "ControlNpcID") as u16,
+                    belong: number(&v, "Belong") as u8,
+                });
+            }
+        }
+        for (id, v) in read("HISTORICAL_WARP") {
+            let source = (id / 100_000) as u8;
+            if source == number(&v, "zone") as u8 && zones.contains(&source) {
+                links.warps.push(Warp {
+                    zone: source,
+                    x: number(&v, "x"),
+                    z: number(&v, "z"),
+                    radius: number(&v, "radius"),
+                    coins: number(&v, "coins") as u32,
+                    nation: number(&v, "nation") as u8,
+                    id: number(&v, "id") as u16,
+                });
+            }
+        }
+        links
+    }
+
+    /// The (gate, destination) pairs a character of `nation` may use in `zone`,
+    /// with the destination's index: the player gate list's rules (same zone
+    /// only, the gate's and the destination's nation, the home-nation rule).
+    fn options(&self, zone: u8, nation: u8) -> Vec<(&Gate, usize)> {
+        let home = crate::zone_rules::rule(zone).home_nation();
+        if home.is_some_and(|h| h != nation) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for gate in &self.gates {
+            if gate.zone != zone || gate.belong != 0 && gate.belong != nation {
+                continue;
+            }
+            for (i, w) in self.warps.iter().enumerate() {
+                if w.zone == zone
+                    && w.id / 10 == gate.group
+                    && (w.nation == 0 || w.nation == nation)
+                {
+                    out.push((gate, i));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Config {
+    /// Tests: gates `(zone, x, z, group, belong)` and destinations
+    /// `(zone, x, z, coins, nation, id)` instead of the save's.
+    #[cfg(test)]
+    pub(crate) fn set_gates_for_test(
+        &mut self,
+        gates: &[(u8, f32, f32, u16, u8)],
+        warps: &[(u8, f32, f32, u32, u8, u16)],
+    ) {
+        self.gates = Links {
+            gates: gates
+                .iter()
+                .map(|&(zone, x, z, group, belong)| Gate {
+                    zone,
+                    x,
+                    z,
+                    group,
+                    belong,
+                })
+                .collect(),
+            warps: warps
+                .iter()
+                .map(|&(zone, x, z, coins, nation, id)| Warp {
+                    zone,
+                    x,
+                    z,
+                    radius: 0.0,
+                    coins,
+                    nation,
+                    id,
+                })
+                .collect(),
+            routes: Mutex::new(HashMap::new()),
+        };
+    }
+
+    /// The walk from a destination to the area's anchor (cached; a search
+    /// over the terrain is budgeted like every other).
+    fn gate_route(&self, warp: usize, area: usize, nation: u8, anchor: (f32, f32)) -> Via {
+        let key = (warp, area, nation);
+        if let Some(cached) = self.gates.routes.lock().unwrap().get(&key) {
+            return cached.clone().map_or(Via::Never, Via::Path);
+        }
+        let w = &self.gates.warps[warp];
+        let path = if self.terrain.has_zone(w.zone) {
+            match self.find_path(w.zone, (w.x, w.z), anchor, LONG_SEARCH) {
+                Found::Path(p) => Some(Arc::new(
+                    p.into_iter()
+                        .map(|(x, z)| (x, z, None))
+                        .collect::<Vec<Leg>>(),
+                )),
+                Found::Missing => None,
+                Found::Later => return Via::Later,
+            }
+        } else {
+            Some(Arc::new(vec![(anchor.0, anchor.1, None)]))
+        };
+        self.gates.routes.lock().unwrap().insert(key, path.clone());
+        path.map_or(Via::Never, Via::Path)
+    }
+}
+
+#[cfg(test)]
+impl Config {
+    /// Gates and destinations of the save (reports).
+    pub(crate) fn gate_counts(&self) -> (usize, usize) {
+        (self.gates.gates.len(), self.gates.warps.len())
+    }
+}
+
+impl Brain {
+    /// Whether a gate beats walking to `anchor` of the area it heads to:
+    /// `direct` is what the plain walk covers (metres). Chooses the pair of
+    /// gate and destination with the shortest walk, by straight distances,
+    /// then confirms it with the walk over the terrain.
+    pub(super) fn gate_choice(
+        &self,
+        config: &Config,
+        now: u64,
+        here: (f32, f32),
+        anchor: (f32, f32),
+        direct: f32,
+    ) -> Choice {
+        let Some(nat) = self.nat.as_ref() else {
+            return Choice::No;
+        };
+        let area = &config.areas[self.area];
+        if now < self.gate_off_until || area.zone != self.zone || self.hp == 0 {
+            return Choice::No;
+        }
+        let links = &config.gates;
+        let mut best: Option<(f32, &Gate, usize)> = None;
+        for (gate, i) in links.options(self.zone, self.nation) {
+            let w = &links.warps[i];
+            if !affords(nat.coins, w.coins) {
+                continue;
+            }
+            let walk =
+                (gate.x - here.0).hypot(gate.z - here.1) + (anchor.0 - w.x).hypot(anchor.1 - w.z);
+            if best.is_none_or(|b| walk < b.0) {
+                best = Some((walk, gate, i));
+            }
+        }
+        let Some((estimate, gate, warp)) = best else {
+            return Choice::No;
+        };
+        if direct - estimate < MIN_SAVING_M {
+            return Choice::No;
+        }
+        match config.gate_route(warp, self.area, self.nation, anchor) {
+            Via::Never => Choice::No,
+            Via::Later => Choice::Later,
+            Via::Path(path) => {
+                let w = &links.warps[warp];
+                let walk = (gate.x - here.0).hypot(gate.z - here.1) + length((w.x, w.z), &path);
+                if direct - walk < MIN_SAVING_M {
+                    Choice::No
+                } else {
+                    Choice::Use(Hop {
+                        gate: (gate.x, gate.z),
+                        warp,
+                        area: self.area,
+                    })
+                }
+            }
+        }
+    }
+
+    /// The walk the plain route covers from `here` (metres): its legs from the
+    /// start when the bot stands at the town start, else the straight line.
+    pub(super) fn direct_walk(
+        here: (f32, f32),
+        anchor: (f32, f32),
+        start: Option<(f32, f32)>,
+        route: &[Leg],
+    ) -> f32 {
+        match start {
+            Some(start) => (start.0 - here.0).hypot(start.1 - here.1) + length(start, route),
+            None => (anchor.0 - here.0).hypot(anchor.1 - here.1),
+        }
+    }
+
+    /// Starts the walk to the gate of `hop`; false when it cannot (the plain
+    /// route then goes on). The warp happens on arrival (`use_gate`).
+    pub(super) fn walk_to_gate(&mut self, config: &Config, now: u64, hop: Hop, town: bool) -> bool {
+        let here = self.at();
+        if (hop.gate.0 - here.0).hypot(hop.gate.1 - here.1) <= 3.0 {
+            self.gate_hop = Some(hop);
+            self.use_gate(config, now);
+            return true;
+        }
+        let back = if town {
+            config.town_legs(self.zone, here, hop.gate, 12_000)
+        } else {
+            match config.find_path(self.zone, here, hop.gate, 12_000) {
+                Found::Path(p) => {
+                    life::Back::Legs(p.into_iter().map(|(x, z)| (x, z, None)).collect())
+                }
+                Found::Later => life::Back::Later,
+                Found::Missing => life::Back::No,
+            }
+        };
+        match back {
+            life::Back::Legs(legs) => {
+                self.set_legs(&legs);
+                self.gate_hop = Some(hop);
+                self.state = State::Walk;
+                self.packet_due = true;
+                true
+            }
+            life::Back::Later => {
+                self.pause_for(now, config.settings.tick_ms);
+                true
+            }
+            life::Back::No => {
+                self.gate_off_until = now + OFF_MS;
+                false
+            }
+        }
+    }
+
+    /// The bot stands at its gate: pays, appears at the destination (the
+    /// other bots and players see it leave and arrive, as after a respawn) and
+    /// walks on to its spot. Cannot pay or no way on: it walks the plain route.
+    pub(super) fn use_gate(&mut self, config: &Config, now: u64) {
+        let Some(hop) = self.gate_hop.take() else {
+            return;
+        };
+        let w = config.gates.warps[hop.warp].clone();
+        let area = &config.areas[hop.area];
+        let anchor = {
+            let cached = config.route_to_area(hop.area, self.nation);
+            cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z))
+        };
+        let route = match config.gate_route(hop.warp, hop.area, self.nation, anchor) {
+            Via::Path(path) => Some(path),
+            _ => None,
+        };
+        let coins = self.nat.as_ref().map_or(0, |n| n.coins);
+        let (x, z) = self.at();
+        let at_gate = (hop.gate.0 - x).hypot(hop.gate.1 - z) <= AT_GATE_M;
+        let (Some(route), true) = (
+            route,
+            at_gate && affords(coins, w.coins) && self.hp > 0 && self.zone == w.zone,
+        ) else {
+            self.gate_off_until = now + OFF_MS;
+            self.route_path(config, now);
+            return;
+        };
+        if let Some(nat) = self.nat.as_mut() {
+            nat.coins -= w.coins;
+        }
+        self.gate_warps += 1;
+        self.gate_coins += u64::from(w.coins);
+        self.row_dirty = true;
+        // Anywhere inside the destination's radius, as for a player.
+        let mut point = (w.x, w.z);
+        if w.radius > 0.0 {
+            let offset = |rng: &mut Rng| (rng.range(0, 2000) as f32 / 1000.0 - 1.0) * w.radius;
+            let candidate = (w.x + offset(&mut self.rng), w.z + offset(&mut self.rng));
+            if config.terrain.walkable(w.zone, candidate.0, candidate.1)
+                && config.terrain.connected(w.zone, (w.x, w.z), candidate)
+            {
+                point = candidate;
+            }
+        }
+        self.put(config, metres(point.0), metres(point.1));
+        self.respawned = true;
+        // Monsters that chased it, and its claims, stay behind.
+        self.left_claims = true;
+        self.dirty = true;
+        let mut legs: Vec<Leg> = route.iter().copied().collect();
+        let end = self.area_point(config, anchor);
+        if let Found::Path(leg) = config.find_path(self.zone, anchor, end, 20_000) {
+            legs.extend(leg.into_iter().map(|(x, z)| (x, z, None)));
+        }
+        self.set_legs(&legs);
+        self.state = State::Walk;
+        self.packet_due = true;
+    }
+}
+
+/// What a walk of one bot to its area did (tests).
+#[cfg(test)]
+pub(crate) struct Trip {
+    /// Where the bot stood right after the warp, in metres.
+    pub warped: Option<(f32, f32)>,
+    pub end: (f32, f32),
+    pub coins_before: u32,
+    pub coins_after: u32,
+}
+
+#[cfg(test)]
+impl Squad {
+    pub(crate) fn gate_warps_for_test(&self, id: u16) -> u32 {
+        self.brains[Self::slot(id)].gate_warps
+    }
+
+    /// Puts a bot at `from` (metres) and plans its way to `area`; then, if
+    /// `interrupt`, a new plan interrupts the walk; then the walk "ends" where
+    /// the bot stands (as `go_town` does when the bot is already near town).
+    /// Returns whether a gate trip was planned and the warps afterwards.
+    pub(crate) fn gate_interrupted_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        from: (f32, f32),
+        area: usize,
+        interrupt: bool,
+        now: u64,
+    ) -> (bool, u32) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.area = area;
+        b.zone = config.areas[area].zone;
+        b.plan = Plan::Hunt;
+        b.hp = b.max_hp.max(1);
+        b.gate_off_until = 0;
+        b.put(config, metres(from.0), metres(from.1));
+        b.route_path(config, now);
+        let planned = b.gate_hop.is_some();
+        if interrupt {
+            b.interrupt(now);
+        }
+        b.arrive(config, now);
+        (planned, b.gate_warps)
+    }
+
+    pub(crate) fn set_coins_for_test(&mut self, id: u16, coins: u32) {
+        if let Some(nat) = self.brains[Self::slot(id)].nat.as_mut() {
+            nat.coins = coins;
+        }
+    }
+
+    /// Puts a bot at `from` (metres), sends it to `area` the way a hunter
+    /// outside its area goes, and walks it until it stops.
+    pub(crate) fn gate_trip_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        from: (f32, f32),
+        area: usize,
+        now: u64,
+    ) -> Trip {
+        let b = &mut self.brains[Self::slot(id)];
+        let coins_before = b.nat.as_ref().map_or(0, |n| n.coins);
+        b.area = area;
+        b.zone = config.areas[area].zone;
+        b.plan = Plan::Hunt;
+        b.hp = b.max_hp.max(1);
+        b.gate_off_until = 0;
+        b.put(config, metres(from.0), metres(from.1));
+        b.route_path(config, now);
+        let step = f32::from(b.speed(&config.settings)) * config.settings.tick_ms as f32 / 1000.0;
+        let mut warped = None;
+        for _ in 0..50_000 {
+            if !matches!(b.state, State::Walk) {
+                break;
+            }
+            let before = b.gate_warps;
+            if b.walk(config, step) {
+                b.arrive(config, now);
+            }
+            if b.gate_warps != before {
+                warped = Some(b.at());
+            }
+        }
+        Trip {
+            warped,
+            end: b.at(),
+            coins_before,
+            coins_after: b.nat.as_ref().map_or(0, |n| n.coins),
+        }
+    }
+}

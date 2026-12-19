@@ -458,6 +458,26 @@ It shares the movement, combat, party and support code of the seeded hunters
   its items, quests and inn in point queries; the inn (192 slots) is allocated only
   for a bot that has used it, so a bench row is about a kilobyte (tens of
   thousands of rows load in seconds and tens of megabytes).
+- Wolf for party players: a natural rogue in a party with players keeps its
+  party Wolf up for them like a real party cast. Every living, loaded player of
+  the party in the zone and in the spell's radius that does not hold it gets it
+  through the favour path (transaction, `skills::save_in`, hub copy,
+  `skill_refresh`); players outside the party, out of range, dead or already
+  holding it are skipped. The rogue pays once: a Wolf it just cast for its bots
+  is handed to the players for free, otherwise it casts one for them.
+- Travel gates: a natural bot walking to a spot of the zone it stands in (from the
+  town start after a respawn, a visit or the inn, or from elsewhere in the zone)
+  compares the plain walk with walking to a gate, paying the fee, appearing at the
+  destination of that gate group closest to the spot, and walking on over the
+  terrain (`hunt_gates.rs`). Only what the player gate list offers its nation is
+  used (same-zone destinations, gate and destination nation, home-nation rule),
+  the fee comes out of its Noah (only when it holds four times the fee, so a
+  warp never takes its potion money; otherwise it walks), and the gate is
+  taken only when it saves at least 300 m. The warp is an instant move shown like
+  a respawn; it happens only at the gate (a new plan cancels the walk to it),
+  and the bot's claims stay behind. Each party member decides and pays for
+  itself, like players, so a poorer member may walk and catch up later. Cross-zone travel and seeded hunters are unchanged; warps and fees are
+  counted in `Counters` (`gate_warps`, `gate_coins`) and the natural simulation.
 - Stalls: a natural bot stands as a merchant in Moradon only. One that logs out
   elsewhere and carries goods first travels to Moradon with the usual zone change
   (`natural_logout`: a 60 % roll, then a transfer through its gate with

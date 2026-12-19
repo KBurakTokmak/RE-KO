@@ -3355,7 +3355,14 @@ fn lowering_the_natural_count_stops_logins_and_never_deletes_a_character() {
     run(&env, &mut squad, &mut now, 10);
     assert_eq!(squad.natural_names().len(), 2);
     env.config.set_natural_wanted(0);
-    run(&env, &mut squad, &mut now, 40);
+    // Every bot walks to an exit first; one already walking off to log out
+    // (its day may have ended at midnight) finishes that walk.
+    for _ in 0..20 {
+        run(&env, &mut squad, &mut now, 40);
+        if squad.natural_ids().is_empty() {
+            break;
+        }
+    }
     assert!(squad.natural_ids().is_empty());
     assert_eq!(squad.natural_names().len(), 2);
 }
@@ -8898,6 +8905,113 @@ fn natural_priests_heal_and_buff_the_players_of_their_party() {
     assert!(squad.tasks_for_test().is_empty(), "no heal for the dead");
 }
 
+/// Adds a player of its own (account, save row, hub copy) next to the test
+/// player; `party` joins the bot party. Returns its id.
+fn add_ally(env: &Env, name: &str, party: Option<u32>, dx: i16, hp: u16) -> u16 {
+    let mut s = crate::social::tests::player(&env.lobby, name, 1, 80);
+    s.position = env.session.position;
+    s.position.x = (i32::from(s.position.x) + i32::from(dx)) as u16;
+    s.skills.set_limits(100, 100);
+    s.skills.hp = hp;
+    s.zone_loading = false;
+    skills::save(&env.lobby.db.lock().unwrap(), name, 0, &s.skills).unwrap();
+    let mut hub = env.lobby.social.lock().unwrap();
+    hub.synchronize(name, &s);
+    if let Some(party) = party {
+        hub.bot_link.join_for_test(s.player_id, party);
+    }
+    s.player_id
+}
+
+fn has_wolf(env: &Env, id: u16) -> bool {
+    let hub = env.lobby.social.lock().unwrap();
+    hub.players[&id].s.skills.buffs.contains_key(&4)
+}
+
+#[test]
+fn a_natural_rogue_gives_wolf_to_the_players_in_range_of_its_party_and_pays_once() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    let at = env.session.position;
+    squad.natural_rogue_for_test(ids[0], 50, at);
+    // The other bots are no natural priests: only the rogue acts.
+    let near = add_ally(&env, "WolfNear", Some(pid), 20, 100);
+    let far = add_ally(&env, "WolfFar", Some(pid), 3000, 100);
+    let dead = add_ally(&env, "WolfDead", Some(pid), 20, 0);
+    let outsider = add_ally(&env, "WolfOut", None, 20, 100);
+    let mana = squad.mana_for_test(ids[0]);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.tasks_for_test(), vec![ids[0]], "only the rogue casts");
+    let wolf = squad.task_spells_for_test()[0][0];
+    let catalog = env.lobby.skills.as_ref().unwrap();
+    let spell = catalog.spells[&wolf].clone();
+    assert_eq!((spell.moral, spell.id % 1000), (6, 30), "the party Wolf");
+    finish(&env, &mut squad, &mut now);
+    assert!(has_wolf(&env, env.player) && has_wolf(&env, near));
+    assert!(!has_wolf(&env, far), "out of the radius");
+    assert!(!has_wolf(&env, dead), "dead");
+    assert!(!has_wolf(&env, outsider), "outside the party");
+    assert_eq!(
+        squad.mana_for_test(ids[0]),
+        mana - spell.mana,
+        "the rogue paid once for everyone"
+    );
+    // Saved and flagged, so the player's own task keeps it.
+    {
+        let db = env.lobby.db.lock().unwrap();
+        for (account, slot) in [("WolfNear", 0), ("test", env.session.character.slot)] {
+            assert!(
+                skills::load(&db, account, slot)
+                    .unwrap()
+                    .buffs
+                    .contains_key(&4)
+            );
+        }
+        let hub = env.lobby.social.lock().unwrap();
+        assert!(hub.skill_refresh.contains(&near) && hub.skill_refresh.contains(&env.player));
+        assert!(!hub.skill_refresh.contains(&far) && !hub.skill_refresh.contains(&outsider));
+    }
+    // Everyone holds it: nothing more is cast and no mana goes.
+    now += 5000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.tasks_for_test().is_empty());
+    assert_eq!(squad.mana_for_test(ids[0]), mana - spell.mana);
+}
+
+#[test]
+fn a_wolf_the_rogue_already_paid_for_its_bots_reaches_the_players_for_free() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, _pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    squad.natural_rogue_for_test(ids[0], 50, env.session.position);
+    let spell = {
+        let catalog = env.lobby.skills.as_ref().unwrap();
+        catalog
+            .spells
+            .values()
+            .find(|s| {
+                s.id / 1000 % 100 >= 7 && s.id % 1000 == 30 && s.moral == 6 && s.id / 1000 == 108
+            })
+            .map(|s| s.id)
+    };
+    let Some(spell) = spell else { return };
+    squad.wolf_paid_for_test(ids[0], spell, now);
+    let mana = squad.mana_for_test(ids[0]);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    finish(&env, &mut squad, &mut now);
+    assert!(has_wolf(&env, env.player));
+    assert_eq!(squad.mana_for_test(ids[0]), mana, "paid already");
+}
+
 #[test]
 fn a_lone_natural_priest_joins_an_existing_natural_party_with_room() {
     let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
@@ -10846,6 +10960,13 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
             println!("{line}");
         }
     }
+    println!(
+        "gate warps {}, fees paid {} ({} gates, {} destinations in the save)",
+        squad.counters().gate_warps,
+        squad.counters().gate_coins,
+        config.gate_counts().0,
+        config.gate_counts().1
+    );
     println!("UPGRADE attempts: {}", hunt_bot::upgrade_attempts());
     println!("stuck plans (most at one sample): {stuck_max}");
     assert_eq!(stuck_max, 0, "bots stuck in a visit or transfer");
@@ -10865,6 +10986,134 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 println!("GEAR {line}");
             }
         }
+    }
+}
+
+// ---- Travel gates ---------------------------------------------------------
+
+/// The natural area's spot (metres): where the area's route starts.
+fn gate_spot() -> (f32, f32) {
+    (f32::from(POST.x + 150) / 10.0, f32::from(POST.z) / 10.0)
+}
+
+/// One natural bot in the gate fixture; `warps` are `(x offset, coins,
+/// nation, group)` destinations next to the spot, the gate stands 10 m from
+/// where the far trips start (spot + 600 m east) and belongs to `belong`.
+fn gate_env(belong: u8, warps: &[(f32, u32, u8)]) -> Option<(Env, Squad, u64, u16)> {
+    let mut env = natural_env(0, 1)?;
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let spot = gate_spot();
+    let warps: Vec<_> = warps
+        .iter()
+        .enumerate()
+        .map(|(i, &(dx, coins, nation))| (21u8, spot.0 + dx, spot.1, coins, nation, 110 + i as u16))
+        .collect();
+    env.config
+        .set_gates_for_test(&[(21, spot.0 + 590.0, spot.1, 11, belong)], &warps);
+    Some((env, squad, now, id))
+}
+
+#[test]
+fn a_natural_bot_far_from_its_spot_pays_the_gate_and_walks_on_from_the_destination() {
+    let Some((env, mut squad, now, id)) = gate_env(0, &[(10.0, 5_000, 0), (200.0, 1_000, 0)])
+    else {
+        return;
+    };
+    let spot = gate_spot();
+    squad.set_coins_for_test(id, 20_000);
+    let area = squad.area_of(id);
+    let trip = squad.gate_trip_for_test(&env.config, id, (spot.0 + 600.0, spot.1), area, now);
+    let at = trip.warped.expect("it used the gate");
+    // The destination closest to the spot, not the cheapest.
+    assert!(
+        (at.0 - (spot.0 + 10.0)).abs() < 1.0 && (at.1 - spot.1).abs() < 1.0,
+        "{at:?}"
+    );
+    assert_eq!(trip.coins_after, trip.coins_before - 5_000);
+    assert!(
+        (trip.end.0 - spot.0).hypot(trip.end.1 - spot.1) <= 40.0,
+        "{:?}",
+        trip.end
+    );
+    assert_eq!(squad.gate_warps_for_test(id), 1);
+}
+
+#[test]
+fn a_gate_walk_that_is_interrupted_or_ends_away_from_the_gate_never_warps() {
+    let Some((env, mut squad, now, id)) = gate_env(0, &[(10.0, 5_000, 0)]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let area = squad.area_of(id);
+    // Starting 100 m past the gate: the gate is planned but not reached.
+    let from = (spot.0 + 700.0, spot.1);
+    for interrupt in [true, false] {
+        squad.set_coins_for_test(id, 20_000);
+        let (planned, warps) =
+            squad.gate_interrupted_for_test(&env.config, id, from, area, interrupt, now);
+        assert!(planned, "the far spot plans a gate trip");
+        assert_eq!(
+            warps, 0,
+            "interrupt {interrupt}: no warp away from the gate"
+        );
+        assert_eq!(squad.natural_data(id).coins, 20_000, "no fee paid");
+    }
+}
+
+#[test]
+fn a_natural_bot_walks_to_a_near_spot_when_it_is_broke_or_the_gate_is_not_its_nation() {
+    let Some((env, mut squad, now, id)) = gate_env(0, &[(10.0, 5_000, 0)]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let area = squad.area_of(id);
+    squad.set_coins_for_test(id, 20_000);
+    // A spot 100 m away saves nothing.
+    let near = squad.gate_trip_for_test(&env.config, id, (spot.0 + 100.0, spot.1), area, now);
+    assert!(near.warped.is_none() && near.coins_after == 20_000);
+    // Too poor: the fee would take more than a quarter of the coins.
+    squad.set_coins_for_test(id, 19_999);
+    let poor = squad.gate_trip_for_test(&env.config, id, (spot.0 + 600.0, spot.1), area, now);
+    assert!(poor.warped.is_none() && poor.coins_after == 19_999);
+    assert!(
+        (poor.end.0 - spot.0).hypot(poor.end.1 - spot.1) <= 40.0,
+        "it walked there"
+    );
+    // Four times the fee: affordable, three quarters kept.
+    squad.set_coins_for_test(id, 20_000);
+    let exact = squad.gate_trip_for_test(&env.config, id, (spot.0 + 600.0, spot.1), area, now);
+    assert!(exact.warped.is_some() && exact.coins_after == 15_000);
+    // A gate of the other nation, or a destination offered to the other
+    // nation only, is never used.
+    for kind in 0..2 {
+        // The bot's nation is only known once it exists: build, then edit.
+        let Some((mut env, mut squad, now, id)) = gate_env(0, &[(10.0, 0, 0)]) else {
+            return;
+        };
+        let other = 3 - squad.nation_of_for_test(id);
+        let spot = gate_spot();
+        let (belong, warp_nation) = if kind == 0 { (other, 0) } else { (0, other) };
+        env.config.set_gates_for_test(
+            &[(21, spot.0 + 590.0, spot.1, 11, belong)],
+            &[(21, spot.0 + 10.0, spot.1, 0, warp_nation, 110)],
+        );
+        squad.set_coins_for_test(id, 20_000);
+        let area = squad.area_of(id);
+        let trip = squad.gate_trip_for_test(&env.config, id, (spot.0 + 600.0, spot.1), area, now);
+        assert!(trip.warped.is_none(), "gate {belong} warp {warp_nation}");
+        // The same gate for the bot's own nation is used (the test is not vacuous).
+        let own = 3 - other;
+        env.config.set_gates_for_test(
+            &[(21, spot.0 + 590.0, spot.1, 11, own)],
+            &[(21, spot.0 + 10.0, spot.1, 0, own, 110)],
+        );
+        let ok = squad.gate_trip_for_test(&env.config, id, (spot.0 + 600.0, spot.1), area, now);
+        assert!(ok.warped.is_some(), "own nation");
+        assert_eq!(trip.coins_after, 20_000);
     }
 }
 

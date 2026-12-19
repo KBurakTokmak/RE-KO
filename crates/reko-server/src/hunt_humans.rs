@@ -235,6 +235,8 @@ struct Task {
     serial: u16,
     summon: bool,
     party: u32,
+    /// Already paid (a party Wolf the bot cast for its bots): no mana, no cast.
+    free: bool,
 }
 
 #[derive(Default)]
@@ -266,6 +268,7 @@ enum Want {
     Hp,
     Ac,
     Resist,
+    Wolf,
 }
 
 /// The best spell of a bot's class for a favour, by the skill points it needs.
@@ -296,6 +299,7 @@ fn spell_for(catalog: &skills::Catalog, b: &Brain, want: Want) -> Option<skills:
                         s.types == [4, 0]
                             && match want {
                                 Want::Swift => s.moral == 2 && category == 6 && s.id % 1000 == 10,
+                                Want::Wolf => s.moral == 6 && category == 4 && s.id % 1000 == 30,
                                 Want::Hp => s.moral == 4 && category == 1,
                                 Want::Ac => s.moral == 2 && category == 2,
                                 _ => s.moral == 2 && category == 8,
@@ -1184,6 +1188,7 @@ impl Squad {
             serial: self.brains[slot].serial,
             summon: kind == Kind::Teleport,
             party: pid,
+            free: false,
         });
     }
 
@@ -1214,7 +1219,7 @@ impl Squad {
             for slot in slots {
                 let b = &self.brains[slot];
                 if !b.natural()
-                    || b.job != 4
+                    || !matches!(b.job, 2 | 4)
                     || !alive(b)
                     || b.heal.is_some()
                     || b.cast.is_some()
@@ -1225,6 +1230,10 @@ impl Squad {
                     continue;
                 }
                 let (bot, bx, bz, zone, seed) = (b.id, b.x, b.z, b.zone, b.seed);
+                if b.job == 2 {
+                    self.rogue_wolf(slot, hub, catalog, pid, &humans, now, wall);
+                    continue;
+                }
                 let below = builds::heal_threshold(seed, &mut self.brains[slot].rng);
                 // The players it may look after: alive, loaded, in reach, and
                 // with no cast already on the way to them.
@@ -1317,9 +1326,142 @@ impl Squad {
                     serial,
                     summon: false,
                     party: pid,
+                    free: false,
                 });
             }
         }
+    }
+
+    /// A natural rogue keeps its party Wolf up for the players of its party,
+    /// like a real party cast: every living, loaded player of the party in
+    /// the zone and in the spell's radius gets it, the rogue pays once. When
+    /// its own cast for the bots of the party just finished, the players get
+    /// that cast for free; otherwise it casts one for them.
+    #[allow(clippy::too_many_arguments)]
+    fn rogue_wolf(
+        &mut self,
+        slot: usize,
+        hub: &Hub,
+        catalog: &skills::Catalog,
+        pid: u32,
+        humans: &[u16],
+        now: u64,
+        wall: u64,
+    ) {
+        let b = &self.brains[slot];
+        let (bot, bx, bz, zone) = (b.id, b.x, b.z, b.zone);
+        // Only a fresh cast counts (the rogue may have had no player to serve).
+        let paid = b
+            .wolf_paid
+            .filter(|&(_, at)| now < at + 10_000)
+            .map(|(id, _)| id);
+        let spell = match paid.and_then(|id| catalog.spells.get(&id)) {
+            Some(spell) => Some(spell.clone()),
+            None => spell_for(catalog, b, Want::Wolf),
+        };
+        let Some(spell) = spell else {
+            self.brains[slot].wolf_paid = None;
+            return;
+        };
+        let radius = catalog
+            .effects
+            .get(&(4, spell.id))
+            .map_or(0, |row| crate::combat::integer(row, 2).max(0));
+        let wanting: Vec<u16> = humans
+            .iter()
+            .copied()
+            .filter(|&h| !self.humans.tasks.iter().any(|t| t.player == h))
+            .filter(|&h| {
+                hub.players.get(&h).is_some_and(|p| {
+                    p.s.skills.hp > 0
+                        && !p.s.zone_loading
+                        && p.s.position.zone == zone
+                        && (bx - f32::from(p.s.position.x)).hypot(bz - f32::from(p.s.position.z))
+                            <= metres(radius as f32)
+                        && !p
+                            .s
+                            .skills
+                            .buffs
+                            .get(&4)
+                            .is_some_and(|buff| buff.until > wall)
+                })
+            })
+            .collect();
+        let b = &mut self.brains[slot];
+        b.wolf_paid = None;
+        let free = paid.is_some();
+        let Some(&player) = wanting.first() else {
+            return;
+        };
+        if !free && spell.mana > b.supplies.mana {
+            return;
+        }
+        b.serial = b.serial.wrapping_add(1).max(1);
+        b.next_heal = now + spell.cast_ms + 300;
+        let serial = b.serial;
+        self.humans.tasks.push(Task {
+            bot,
+            player,
+            spells: VecDeque::from([spell.id]),
+            // (The database is locked from the next tick on, see `human_tick`.)
+            at: now + 200,
+            casting: free,
+            serial,
+            summon: false,
+            party: pid,
+            free,
+        });
+    }
+
+    /// A party Wolf reaches every living, loaded player of the caster's party in
+    /// the zone and the spell's radius that does not hold it already; each is
+    /// saved like a single buff. The caster paid once, for the whole cast.
+    fn give_wolf(
+        &self,
+        hub: &mut Hub,
+        db: Option<&rusqlite::Connection>,
+        lobby: &crate::lobby::Lobby,
+        spell: &skills::Spell,
+        task: &Task,
+    ) -> bool {
+        let Some(db) = db else {
+            return false;
+        };
+        let Some(catalog) = lobby.skills.as_ref() else {
+            return false;
+        };
+        let radius = catalog
+            .effects
+            .get(&(4, spell.id))
+            .map_or(0, |row| crate::combat::integer(row, 2).max(0)) as f32;
+        let b = &self.brains[Self::slot(task.bot)];
+        let (bx, bz, zone) = (b.x, b.z, b.zone);
+        let wall = skills::now_ms();
+        let targets: Vec<u16> = hub
+            .bot_link
+            .humans_of(task.party)
+            .into_iter()
+            .filter(|h| {
+                hub.players.get(h).is_some_and(|p| {
+                    p.s.skills.hp > 0
+                        && !p.s.zone_loading
+                        && p.s.position.zone == zone
+                        && (bx - f32::from(p.s.position.x)).hypot(bz - f32::from(p.s.position.z))
+                            <= metres(radius)
+                        && !p
+                            .s
+                            .skills
+                            .buffs
+                            .get(&4)
+                            .is_some_and(|buff| buff.until > wall)
+                })
+            })
+            .collect();
+        let mut any = false;
+        for target in targets {
+            any |= give(hub, db, lobby, spell, task.bot, target).is_ok();
+        }
+        any
     }
 
     /// Casts the favours: start (mana, cast packet), then finish after the
@@ -1355,14 +1497,23 @@ impl Squad {
                     .get(&task.player)
                     .is_some_and(|p| p.s.skills.hp > 0 && !p.s.zone_loading);
             let b = &mut self.brains[slot];
+            // A party spell reaches as far as its effect radius.
+            let reach = if spell.moral == 6 {
+                catalog
+                    .effects
+                    .get(&(4, id))
+                    .map_or(0, |row| crate::combat::integer(row, 2).max(0)) as f32
+            } else {
+                f32::from(spell.range)
+            };
             let near = hub.players.get(&task.player).is_some_and(|p| {
                 p.s.position.zone == b.zone
                     && (task.summon
                         || (b.x - f32::from(p.s.position.x)).hypot(b.z - f32::from(p.s.position.z))
-                            <= metres(f32::from(spell.range)) + 30.0)
+                            <= metres(reach) + if task.free { 0.0 } else { 30.0 })
             });
             if !alive(b) || !player_ok || !near {
-                if task.casting {
+                if task.casting && !task.free {
                     b.supplies.refund(spell.mana);
                     let end = skill_end_packet(id, task.bot, task.player, -100, task.serial);
                     hub.broadcast_visual(task.bot, Some(task.player), None, &end);
@@ -1394,10 +1545,12 @@ impl Squad {
                 } else {
                     false
                 }
+            } else if spell.moral == 6 {
+                self.give_wolf(hub, db, lobby, spell, &task)
             } else {
                 db.is_some_and(|db| give(hub, db, lobby, spell, task.bot, task.player).is_ok())
             };
-            if !done {
+            if !done && !task.free {
                 self.brains[slot].supplies.refund(spell.mana);
             }
             task.spells.pop_front();
@@ -1532,6 +1685,21 @@ impl Squad {
         b.refit_kit(config, class, "wrath");
         b.supplies.max_mana = 3000;
         b.supplies.mana = 3000;
+    }
+    /// Makes a hunter a natural rogue of this level with the party Wolf.
+    pub(crate) fn natural_rogue_for_test(&mut self, id: u16, level: u8, at: Position) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.job = 2;
+        b.level = level;
+        b.nat = Some(Box::default());
+        b.x = f32::from(at.x);
+        b.z = f32::from(at.z);
+        b.supplies.max_mana = 3000;
+        b.supplies.mana = 3000;
+    }
+    /// Pretends the rogue just finished (and paid) a party Wolf for its bots.
+    pub(crate) fn wolf_paid_for_test(&mut self, id: u16, spell: u32, now: u64) {
+        self.brains[Self::slot(id)].wolf_paid = Some((spell, now));
     }
     pub(crate) fn tasks_for_test(&self) -> Vec<u16> {
         self.humans.tasks.iter().map(|t| t.bot).collect()

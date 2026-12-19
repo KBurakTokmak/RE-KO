@@ -442,6 +442,9 @@ impl Brain {
                     }
                 }
             }
+            if sent && c.spell.slot == WOLF && self.natural() {
+                self.wolf_paid = Some((c.spell.id, now));
+            }
             if !sent {
                 self.supplies.refund(c.spell.mana);
                 acts.out.push(Out {
