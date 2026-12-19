@@ -1283,6 +1283,13 @@ impl Squad {
             return;
         };
         let hunter = self.brains[slot].id;
+        if self.brains[slot].natural() {
+            // The party's judged monster list (party strength) does not hold
+            // for the bot alone: back to the plain window, and a solo spot
+            // is chosen soon.
+            self.brains[slot].safe_area = usize::MAX;
+            self.brains[slot].area_until = now;
+        }
         if !cooldown {
             // Out for supplies (or a trip): back to a party with a player.
             self.brains[slot].back = Some((id, now + humans::BACK_MS));

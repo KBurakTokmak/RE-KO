@@ -4219,8 +4219,9 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
         &mut env,
         proto,
         &[
-            TestQuest::kills(9751, 10, proto, 1, &[(better, 1)]),
-            TestQuest::kills(9752, 10, proto, 1, &[(QUEST_COINS, 50_000)]),
+            // (Two kills: one counted is started, not finished.)
+            TestQuest::kills(9751, 10, proto, 2, &[(better, 1)]),
+            TestQuest::kills(9752, 10, proto, 2, &[(QUEST_COINS, 50_000)]),
         ],
     );
     squad.natural_edit(id, |nat| {
@@ -4229,7 +4230,7 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
     });
     let catalog = env.lobby.combat.as_ref().unwrap();
     let check = |squad: &Squad, flag, castle| {
-        squad.gear_quest_for_test(&env.config, catalog, &character, id, flag, castle)
+        squad.gear_quest_for_test(&env.config, catalog, &character, id, flag, castle, None)
     };
     assert_eq!(
         check(&squad, 9751, true),
@@ -4242,6 +4243,14 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
         "Moradon's random gear"
     );
     assert_eq!(check(&squad, 9752, true), (false, false), "only Noah");
+    // A gear quest whose monsters no spot it can hunt holds is given up,
+    // even once started.
+    let none: &[u16] = &[u16::MAX];
+    assert_eq!(
+        squad.gear_quest_for_test(&env.config, catalog, &character, id, 9751, true, Some(none)),
+        (true, false),
+        "unhuntable gear quest dropped"
+    );
     // Once it wears the better piece the reward is no upgrade any more.
     squad.natural_edit(id, |nat| nat.equip[slot] = item_of(better, 1));
     assert_eq!(
@@ -11149,4 +11158,80 @@ fn bots_online_at_a_restart_come_back_within_the_first_manage_ticks() {
         online,
         "the save lists who is in the world"
     );
+}
+
+#[test]
+fn a_party_leader_judging_alone_does_not_count_its_own_party_as_another_group() {
+    let Some(mut env) = spots_env_with(&["Few", "Many"], 3) else {
+        return;
+    };
+    env.config.rewards.insert(941, 4000);
+    env.config.rewards.insert(942, 1000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 3 {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    assert!(ids.len() >= 3, "three bots logged in");
+    let (me, mate) = (ids[0], ids[1]);
+    for &id in &ids[..3] {
+        squad.natural_set_progress(id, 30, 0);
+        squad.natural_strength(id, 3000, 1500, 6000);
+    }
+    squad.natural_profiles(std::collections::HashMap::from([
+        (
+            0,
+            vec![hunt_bot::PoolMob {
+                count: 7,
+                ..mob(941, 30)
+            }],
+        ),
+        (
+            1,
+            vec![hunt_bot::PoolMob {
+                count: 30,
+                ..mob(942, 28)
+            }],
+        ),
+    ]));
+    // `me` and `mate` are one party at the better spot, `other` a solo group.
+    for &id in &ids[..3] {
+        squad.set_area_for_test(id, 0);
+    }
+    squad.natural_party(&[me, mate], u64::MAX);
+    // 7 monsters for two groups (the party and `other`), not three.
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 0);
+}
+
+#[test]
+fn a_natural_bot_leaving_a_party_loses_the_party_judged_safe_list() {
+    let Some(env) = spots_env_with(&["Here", "There"], 2) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 2 {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    assert!(ids.len() >= 2, "two bots logged in");
+    let (a, b) = (ids[0], ids[1]);
+    squad.natural_set_area(a, 0);
+    squad.natural_party(&[a, b], u64::MAX);
+    squad.set_safe_for_test(a, &[901]);
+    assert_eq!(squad.safe_here_for_test(a), Some(vec![901]));
+    squad.leave_for_test(a, now);
+    assert!(!squad.natural_in_party(a));
+    assert_eq!(squad.safe_here_for_test(a), None, "the plain window again");
 }

@@ -580,11 +580,13 @@ impl NatData {
                 let started = self.quest_started(d, q);
                 let unhuntable =
                     huntable.is_some_and(|h| !d.protos().iter().any(|p| h.contains(p)));
-                // A gear upgrade is worth its quest at any level.
+                // A gear upgrade is worth its quest at any level, but not
+                // one the bot cannot hunt (started or not): it would hold a
+                // quest slot for good.
                 let gear =
                     d.pays_gear() && (!self.gear_known || self.gear_quests.contains(&q.flag));
                 let reason = if gear {
-                    if !started && unhuntable {
+                    if unhuntable {
                         6
                     } else {
                         return false;
@@ -1151,8 +1153,9 @@ impl Squad {
     }
 
     /// Whether the bot would be offered quest `flag`, and whether it keeps
-    /// it once accepted, with its NPC moved to the bot's castle town or to
+    /// it once accepted and started, with its NPC moved to the bot's castle town or to
     /// Moradon (tests).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn gear_quest_for_test(
         &self,
         config: &Config,
@@ -1161,6 +1164,7 @@ impl Squad {
         id: u16,
         flag: u16,
         castle: bool,
+        huntable: Option<&[u16]>,
     ) -> (bool, bool) {
         let b = &self.brains[Self::slot(id)];
         let mut def = config
@@ -1194,10 +1198,14 @@ impl Squad {
             .iter()
             .any(|d| d.flag == flag);
         nat.accept_quest(flag);
+        // Started (a kill counted): only the gear rule can keep it then.
+        if let Some(q) = nat.quests.iter_mut().find(|q| q.flag == flag) {
+            q.counts[0] = 1;
+        }
         nat.note_gear_quests(&book, catalog, character, &who);
         let zones = Squad::natural_zones(b.nation, b.level);
         let kept = nat
-            .stale_quests(&book, who.job, who.nation, who.level, &zones, None)
+            .stale_quests(&book, who.job, who.nation, who.level, &zones, huntable)
             .is_empty();
         (offered, kept)
     }

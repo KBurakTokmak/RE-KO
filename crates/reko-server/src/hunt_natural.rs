@@ -2608,8 +2608,14 @@ impl Squad {
     /// out `members`.
     fn groups_per_area(&self, config: &Config, members: &[usize]) -> Vec<usize> {
         let mut seen: HashSet<(usize, bool, u32)> = HashSet::new();
+        // The members' own party is no other group.
+        let own: Vec<u32> = members
+            .iter()
+            .filter_map(|&m| self.brains[m].party)
+            .collect();
         for (slot, b) in self.brains.iter().enumerate() {
             if !b.natural()
+                || b.party.is_some_and(|p| own.contains(&p))
                 || matches!(b.state, State::Away)
                 || b.plan != Plan::Hunt
                 || members.contains(&slot)
