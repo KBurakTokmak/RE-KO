@@ -10656,6 +10656,11 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
         }
     }
     report(&squad, &format!("after {hours} h"));
+    if let Some(min) = std::env::var("SIM_SPOTS").ok().and_then(|v| v.parse().ok()) {
+        for line in squad.spot_report_for_test(config, min) {
+            println!("{line}");
+        }
+    }
     println!("UPGRADE attempts: {}", hunt_bot::upgrade_attempts());
     println!("stuck plans (most at one sample): {stuck_max}");
     assert_eq!(stuck_max, 0, "bots stuck in a visit or transfer");

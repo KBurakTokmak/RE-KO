@@ -638,7 +638,15 @@ It shares the movement, combat, party and support code of the seeded hunters
     accessory/rebirth/reverse checks, recipe selection by the anvil object, the
     `succeeds` roll, the recipe's Noah, the new item's durability, one item and
     no flag) serve both the anvil request and `Book::plan`, and a test compares
-    a player's result and Noah with a bot's on the same roll. A bot upgrades
+    a player's result and Noah with a bot's on the same roll. Each attempt
+    that can burn the item is weighed (`NatData::worth_the_risk`): the exact
+    chance of the roll (`upgrading::success_chance`, a little above
+    rate/10000) times the upgraded item's market value must cover the item's
+    value plus the attempt's cost, unless that loss is at most 5 % of the
+    bot's Noah (`UPGRADE_GAMBLE_PERCENT`, a rich bot tries either way); a
+    certain attempt only needs to make the item stronger. In a one-hour
+    simulation on a save copy this halved the attempts (640 to 308); before
+    it about 37 % of the live attempts burned the item. A bot upgrades
     only where a player could: a town with a type 8 anvil object and an anvil
     NPC (`Economy::anvils`; in the supplied data that is Moradon only), and it
     must stand within the player's range of the object (`upgrading::anvil_in_range`):

@@ -3225,6 +3225,101 @@ pub(crate) fn budget_for_day(now: u64, seed: u64) -> (u64, u64) {
 }
 
 #[cfg(test)]
+impl Squad {
+    /// For every online natural bot (party leader or solo) of `min_level` or
+    /// more: where it hunts and how its zone's spots score for its group, with
+    /// each monster kind's level window, danger and XP an hour (diagnostics).
+    pub(crate) fn spot_report_for_test(&self, config: &Config, min_level: u8) -> Vec<String> {
+        let mut out = Vec::new();
+        let occ = self.occupancy_of(config, true);
+        for slot in 0..self.brains.len() {
+            let b = &self.brains[slot];
+            if !b.natural()
+                || matches!(b.state, State::Away)
+                || b.level < min_level
+                || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
+            {
+                continue;
+            }
+            let members: Vec<usize> = match b.party {
+                Some(p) => self.parties[&p]
+                    .members
+                    .iter()
+                    .map(|&m| Self::slot(m))
+                    .collect(),
+                None => vec![slot],
+            };
+            let group: Vec<Fighter> = members.iter().map(|&m| self.brains[m].fighter()).collect();
+            let levels: Vec<String> = members
+                .iter()
+                .map(|&m| format!("{}j{}", self.brains[m].level, self.brains[m].job))
+                .collect();
+            let limit = if members.iter().any(|&m| self.brains[m].unsupplied(config)) {
+                DANGER_MAX * economy::UNSUPPLIED_DANGER
+            } else {
+                DANGER_MAX
+            };
+            let best = self.best_spot(config, b.nation, &[b.zone], &members, &occ);
+            out.push(format!(
+                "GROUP [{}] zone {} at '{}' best '{}' limit {limit:.2} plan {:?} hp {:?}",
+                levels.join(","),
+                b.zone,
+                config.areas[b.area].name,
+                best.as_ref()
+                    .map_or("-", |c| config.areas[c.area].name.as_str()),
+                b.plan,
+                group.iter().map(|f| f.max_hp as u32).collect::<Vec<_>>(),
+            ));
+            let (low, high) = group
+                .iter()
+                .fold((u8::MAX, 0u8), |(l, h), f| (l.min(f.level), h.max(f.level)));
+            let mut cands = self.candidates(config, b.nation, &[b.zone], &members, &occ);
+            cands.sort_by(|x, y| y.score.total_cmp(&x.score));
+            for c in cands.iter().take(6) {
+                out.push(format!(
+                    "  cand '{}' score {:.0} mobs {} occ {} wanted {}",
+                    config.areas[c.area].name, c.score, c.mobs, occ[c.area], c.wanted
+                ));
+            }
+            for (i, a) in config.areas.iter().enumerate() {
+                if a.zone != b.zone {
+                    continue;
+                }
+                let Some(kinds) = self.profiles.get(&i) else {
+                    continue;
+                };
+                let mut parts = Vec::new();
+                for k in kinds {
+                    if k.level + 8 < low {
+                        continue;
+                    }
+                    let window = k.level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
+                        && k.level.saturating_add(NATURAL_LEVEL_BELOW) >= high;
+                    let r = rate(&group, k, self.kill_xp(config, &group, k));
+                    parts.push(format!(
+                        "L{}x{} {}danger {:.2} xp/h {:.0}",
+                        k.level,
+                        k.count,
+                        if window { "" } else { "OUT-OF-WINDOW " },
+                        r.danger,
+                        r.xp_hour
+                    ));
+                }
+                if !parts.is_empty() {
+                    out.push(format!(
+                        "    area '{}' occ {}: {}",
+                        a.name,
+                        occ[i],
+                        parts.join("; ")
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

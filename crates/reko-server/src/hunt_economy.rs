@@ -41,6 +41,12 @@ const INN_SPARE: usize = 16;
 /// Largest share (percent) of the Noah it had when a visit's upgrading began
 /// that a bot spends on upgrades there (scrolls and the anvil's Noah).
 pub(super) const UPGRADE_PERCENT: u64 = 45;
+/// An attempt that can burn the item is made only when it pays on average
+/// (chance times the upgraded item's market value at least what the item is
+/// worth now plus the attempt's cost), or when a bot this rich can shrug off
+/// the loss: the item's value and the cost together at most this share
+/// (percent) of its Noah.
+pub(super) const UPGRADE_GAMBLE_PERCENT: u64 = 5;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
@@ -1032,15 +1038,42 @@ impl NatData {
                     }
                 };
                 let cost = scroll + coins;
-                (power_of(catalog, plan.upgraded) > power_of(catalog, item.id) && cost <= budget)
-                    .then_some(Step {
-                        plan,
-                        cost,
-                        tax,
-                        source,
-                    })
+                (power_of(catalog, plan.upgraded) > power_of(catalog, item.id)
+                    && cost <= budget
+                    && self.worth_the_risk(econ, catalog, item.id, &plan, cost))
+                .then_some(Step {
+                    plan,
+                    cost,
+                    tax,
+                    source,
+                })
             })
             .max_by_key(|s| (s.plan.rate, std::cmp::Reverse(s.plan.scroll)))
+    }
+
+    /// Risk and reward of one attempt, as a player would weigh them: the
+    /// chance (`upgrading::success_chance`), the upgraded item's market value
+    /// and what is lost on a failure (the item and the cost). An attempt that
+    /// cannot fail is always worth its strength; one that can is made when it
+    /// pays on average, or when the loss is small next to its Noah
+    /// (`UPGRADE_GAMBLE_PERCENT`).
+    fn worth_the_risk(
+        &self,
+        econ: &Economy,
+        catalog: &Catalog,
+        item: u32,
+        plan: &upgrading::Plan,
+        cost: u64,
+    ) -> bool {
+        let chance = upgrading::success_chance(plan.rate, false);
+        if chance >= 1.0 {
+            return true;
+        }
+        let now = econ.unit_value(catalog, item);
+        let after = econ.unit_value(catalog, plan.upgraded);
+        let at_stake = now.saturating_add(cost);
+        chance * after as f64 >= at_stake as f64
+            || at_stake.saturating_mul(100) <= u64::from(self.coins) * UPGRADE_GAMBLE_PERCENT
     }
 
     /// Whether it carries a scroll it may use (a sealed one is not).
@@ -2642,6 +2675,8 @@ mod tests {
 
     /// The Noah a test bot keeps (a stand-in for a potion kit).
     const RESERVE: u64 = 2_000;
+    /// A reserve that makes a bot rich enough to risk the test's cheap sword.
+    const RICH_RESERVE: u64 = 100_000;
 
     fn at(name: &str, zone: u8) -> Anvil<'_> {
         Anvil {
@@ -2668,6 +2703,10 @@ mod tests {
     /// of the test sword (cost 100 Noah and a 1,000 Noah scroll) at `rate`, and
     /// +2 to +3 at 3,000 (too unlikely for a bot to try).
     fn setup(rate: u32) -> Option<(crate::lobby::Lobby, Economy)> {
+        setup_rates(rate, 3000)
+    }
+
+    fn setup_rates(rate: u32, second: u32) -> Option<(crate::lobby::Lobby, Economy)> {
         let (lobby, _) = crate::world_service_tests::setup()?;
         let economy = {
             let db = lobby.db.lock().unwrap();
@@ -2678,7 +2717,7 @@ mod tests {
             .unwrap();
             for (index, row) in [
                 (100000, recipe(100000, 10001, rate, 100)),
-                (100001, recipe(100001, 10002, 3000, 100)),
+                (100001, recipe(100001, 10002, second, 100)),
             ] {
                 db.execute(
                     "INSERT INTO world_reference_rules VALUES('ITEM_UPGRADE',?1,?2)",
@@ -2760,9 +2799,14 @@ mod tests {
         // No shop sells the scroll, but the bot carries two: it pays only the
         // anvil's Noah (100 each) and tries the 30 % recipe too (no rate floor).
         econ.shops.clear();
+        // (Rich enough to take the 30 % risk: `UPGRADE_GAMBLE_PERCENT`.)
+        let carrier = Anvil {
+            reserve: RICH_RESERVE,
+            ..at("Carrier", 21)
+        };
         for seed in 0..40 {
             let mut b = NatData {
-                coins: RESERVE as u32 + 200,
+                coins: RICH_RESERVE as u32 + 200,
                 ..NatData::default()
             };
             b.equip[6] = sword(110110001);
@@ -2772,16 +2816,10 @@ mod tests {
                 count: 2,
                 flag: 0,
             };
-            assert!(b.upgrade_gear(
-                &econ,
-                catalog,
-                &at("Carrier", 21),
-                &mut Rng::new(seed),
-                None
-            ));
+            assert!(b.upgrade_gear(&econ, catalog, &carrier, &mut Rng::new(seed), None));
             // The first (certain) upgrade always happens; the second recipe
             // (30 %) follows with the second scroll and ends on +3 or burns.
-            assert_eq!(u64::from(b.coins), RESERVE, "both attempts paid");
+            assert_eq!(u64::from(b.coins), RICH_RESERVE, "both attempts paid");
             assert_eq!(b.count_of(379021000), 0);
             assert!(matches!(b.equip[6].id, 110110003 | 0), "{}", b.equip[6].id);
         }
@@ -2789,7 +2827,8 @@ mod tests {
 
     #[test]
     fn the_45_percent_cap_covers_all_attempts_and_slots_of_a_visit_and_the_trip_check() {
-        let Some((lobby, econ)) = setup(10_000) else {
+        // (Both recipes certain: the risk rule plays no part here.)
+        let Some((lobby, econ)) = setup_rates(10_000, 10_000) else {
             return;
         };
         let catalog = lobby.combat.as_ref().unwrap();
@@ -2813,18 +2852,14 @@ mod tests {
         assert_eq!((upgraded, bot.coins), (1, 1_900));
         // One slot, a chain: with 4,000 the cap is 1,800, so the second
         // attempt (+2 to +3, 1,100 more) does not fit; with 10,000 it does.
-        for (coins, id, left) in [(4_000, 110110002, 2_900), (10_000, 0, 0)] {
+        for (coins, id, left) in [(4_000, 110110002, 2_900), (10_000, 110110003, 7_800)] {
             let mut b = NatData {
                 coins,
                 ..NatData::default()
             };
             b.equip[6] = sword(110110001);
             b.upgrade_gear(&econ, catalog, &no_reserve, &mut Rng::new(1), None);
-            if id != 0 {
-                assert_eq!((b.equip[6].id, b.coins), (id, left));
-            } else {
-                assert!(b.coins <= coins - 2_200, "two attempts: {}", b.coins);
-            }
+            assert_eq!((b.equip[6].id, b.coins), (id, left));
         }
         // The trip check is the same figure: 2,300 gives a cap of 1,035 (no
         // trip), 2,500 a cap of 1,125 (a trip); the reserve can also forbid it.
@@ -3092,12 +3127,18 @@ mod tests {
             let seed = Rng::new(k).next();
             let (bag, coins, _, success) =
                 crate::upgrading::attempt_seeded(&lobby, "test", &s, &request, seed).unwrap();
+            // Rich enough to take the 50 % risk on the cheap sword
+            // (`UPGRADE_GAMBLE_PERCENT`), one attempt's Noah above the reserve.
             let mut bot = NatData {
-                coins: RESERVE as u32 + 1_100,
+                coins: RICH_RESERVE as u32 + 1_100,
                 ..NatData::default()
             };
             bot.equip[6] = sword(110110001);
-            assert!(bot.upgrade_gear(&econ, catalog, &at("Twin", 21), &mut Rng::new(k), None));
+            let twin = Anvil {
+                reserve: RICH_RESERVE,
+                ..at("Twin", 21)
+            };
+            assert!(bot.upgrade_gear(&econ, catalog, &twin, &mut Rng::new(k), None));
             // The same roll gives the same item (or the burn) ...
             assert_eq!(bag[0].id, bot.equip[6].id, "roll {k}");
             assert_eq!(bag[0].durability, bot.equip[6].durability, "roll {k}");
@@ -3105,7 +3146,7 @@ mod tests {
             // ... and the anvil's Noah is the same; the bot also paid the
             // scroll the player already owned.
             assert_eq!(1_000_000 - coins, 100);
-            assert_eq!(u64::from(bot.coins), RESERVE);
+            assert_eq!(u64::from(bot.coins), RICH_RESERVE);
             if success == 1 {
                 won += 1;
             } else {
@@ -3198,26 +3239,82 @@ mod tests {
     }
 
     #[test]
+    fn a_risky_upgrade_is_tried_only_when_it_pays_or_the_bot_can_afford_the_loss() {
+        let Some((lobby, econ)) = setup(5_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let plan = econ
+            .upgrades
+            .options(catalog, 110110001, econ.anvils.get(&21).unwrap())
+            .into_iter()
+            .find(|p| p.upgraded == 110110002)
+            .unwrap();
+        let (now, after) = (
+            econ.unit_value(catalog, 110110001),
+            econ.unit_value(catalog, 110110002),
+        );
+        let chance = crate::upgrading::success_chance(plan.rate, false);
+        let cost = 1_100;
+        let pays = chance * after as f64 >= (now + cost) as f64;
+        let poor = NatData {
+            coins: 3_000,
+            ..NatData::default()
+        };
+        // (Coins low enough that the loss is more than 5 % of them.)
+        assert!((now + cost) * 100 > 3_000 * UPGRADE_GAMBLE_PERCENT);
+        assert_eq!(
+            poor.worth_the_risk(&econ, catalog, 110110001, &plan, cost),
+            pays,
+            "a poor bot follows the odds: {chance:.2} x {after} against {now} + {cost}"
+        );
+        let rich = NatData {
+            coins: u32::try_from((now + cost) * 100 / UPGRADE_GAMBLE_PERCENT).unwrap(),
+            ..NatData::default()
+        };
+        assert!(rich.worth_the_risk(&econ, catalog, 110110001, &plan, cost));
+        // A certain attempt is always worth its strength.
+        let sure = crate::upgrading::Plan {
+            rate: 10_000,
+            ..plan
+        };
+        assert!(poor.worth_the_risk(&econ, catalog, 110110001, &sure, u64::MAX / 2));
+        // The anvil's real chance: 50 % is a little better than half.
+        let half = crate::upgrading::success_chance(5_000, false);
+        assert!((0.52..0.53).contains(&half), "{half}");
+        assert_eq!(crate::upgrading::success_chance(10_000, false), 1.0);
+        let high = crate::upgrading::success_chance(9_000, false);
+        assert!((0.94..0.95).contains(&high), "90 % can still fail: {high}");
+    }
+
+    #[test]
     fn a_failed_upgrade_destroys_the_item_and_the_rate_is_the_players() {
         let Some((lobby, econ)) = setup(5_000) else {
             return;
         };
         let catalog = lobby.combat.as_ref().unwrap();
         let (mut won, mut lost) = (0, 0);
+        // A bot rich enough to risk the cheap sword (`UPGRADE_GAMBLE_PERCENT`)
+        // with a large reserve, so that one attempt is all it may pay.
+        let reserve = 100_000;
+        let anvil = Anvil {
+            reserve,
+            ..at("Burn", 21)
+        };
         for seed in 0..60 {
             let mut bot = NatData {
-                coins: RESERVE as u32 + 1_100,
+                coins: reserve as u32 + 1_100,
                 ..NatData::default()
             };
             bot.equip[6] = sword(110110001);
-            bot.upgrade_gear(&econ, catalog, &at("Burn", 21), &mut Rng::new(seed), None);
+            bot.upgrade_gear(&econ, catalog, &anvil, &mut Rng::new(seed), None);
             // One attempt only (the dearer +3 recipe is not affordable).
             match bot.equip[6].id {
                 110110002 => won += 1,
                 0 => lost += 1,
                 other => panic!("unexpected item {other}"),
             }
-            assert_eq!(u64::from(bot.coins), RESERVE, "scroll and Noah are spent");
+            assert_eq!(u64::from(bot.coins), reserve, "scroll and Noah are spent");
         }
         assert!(won > 5 && lost > 5, "won {won}, lost {lost}");
         // The roll is the anvil's: a 40 % recipe wins 25-50 % of the time.
