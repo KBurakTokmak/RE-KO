@@ -545,6 +545,19 @@ It shares the movement, combat, party and support code of the seeded hunters
   walks every level and nation against the shipped spawns. Gear tiers end at 75
   (the last holds above). Natural-only homeland areas cover levels 49 to 66 where
   the seeded areas leave gaps (migration `055-hunt-bots-natural`).
+  Migration `062-natural-spots` adds natural-only spots (areas 1050
+  and up in `data/hunt-bots.json`): El Morad Skeleton Champions (level 35 to 41,
+  the five prototype 1103 spawns, radius 35 m) and 196 generated ones. The
+  generator took every ordinary monster with nine or more spawns in zones 1, 2, 21,
+  11 and 12 (not event spawns, level 80 at most), clustered the spawns not yet in
+  an area listing it (single linkage 60 m, at least four spawns), centred the area
+  on the cluster (radius = reach + 15 m within 25 to 120 m, neighbours within five
+  levels join, band min - 3 to max + 2) and dropped Moradon spots above level 28
+  (they would pull level 30+ bots out of their homeland) and five Moradon spots
+  cut off over the terrain. A generated spot never overlaps an earlier area
+  that lists one of its monsters (it is shrunk until it does not, and dropped
+  when under 15 m or four of its monsters remain), so no spawn is counted by
+  two spots. The rows are literal data; nothing is computed at migration time.
 - Places (`Squad::best_spot`, `rate`): the world is read every five minutes
   (`refresh_profiles`, every area including the seeded ones natural bots may use: per area and monster kind its health, armor, melee damage,
   delay, spawn count and respawn). A bot weighs every natural-open area of the

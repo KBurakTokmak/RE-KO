@@ -482,9 +482,9 @@ fn shipped_rules_load_with_the_owner_head_counts() {
         ])
     );
     // 34 seeded areas plus the natural-only ones (3 in Moradon, 2 per homeland
-    // for levels 58 to 66, 3 per Eslant).
-    assert_eq!(env.config.areas.len(), 50);
-    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 16);
+    // for levels 58 to 66, 3 per Eslant, and the generated spots of migration 062).
+    assert_eq!(env.config.areas.len(), 247);
+    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 213);
     for area in &env.config.areas {
         assert!(
             area.hunters.iter().sum::<usize>() <= 10,
@@ -703,9 +703,16 @@ fn areas_hold_only_eligible_prototypes_within_the_band() {
             assert_eq!(number(row, "regen_type"), 0, "area {rule}");
             assert!((lo - 5..=hi + 4).contains(&level), "{prototype} in {rule}");
         }
-        assert!(inside >= 10, "area {rule} holds only {inside} monsters");
+        // The seeded areas hold at least ten; the generated spots (migration 062)
+        // were cut from clusters of at least four spawns.
+        let least = if rule["natural"].as_bool() == Some(true) {
+            4
+        } else {
+            10
+        };
+        assert!(inside >= least, "area {rule} holds only {inside} monsters");
     }
-    assert_eq!(areas, 50);
+    assert_eq!(areas, 247);
 }
 
 #[test]
@@ -3473,13 +3480,14 @@ fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
         .filter(|(_, a)| a.natural)
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(naturals.len(), 16);
+    assert_eq!(naturals.len(), 213);
     for p in squad.probe() {
         assert!(
             !naturals.contains(&squad.area_of(p.id)),
             "{p:?} hunts in a natural-only area"
         );
     }
+    let mut cut_off = Vec::new();
     for &index in &naturals {
         let area = &env.config.areas[index];
         assert_eq!(area.hunters, [0, 0]);
@@ -3490,10 +3498,11 @@ fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
             if area.open(nation, true)
                 && let Err(why) = env.config.reachable(index, nation)
             {
-                panic!("{} is not reachable for nation {nation}: {why}", area.name);
+                cut_off.push(format!("{} (nation {nation}): {why}", area.name));
             }
         }
     }
+    assert!(cut_off.is_empty(), "not reachable: {cut_off:#?}");
 }
 
 #[test]
@@ -4187,7 +4196,7 @@ fn a_spot_with_under_three_monsters_a_group_is_left_to_groups_with_a_quest_there
 
 #[test]
 fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_is() {
-    let Some(mut env) = natural_env(0, 1) else {
+    let Some(mut env) = natural_env(0, 4) else {
         return;
     };
     with_economy(&mut env);
@@ -4195,25 +4204,7 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
-    log_natural_in(&env, &mut squad, &mut now, 1);
-    let id = squad.natural_ids()[0];
-    squad.natural_set_progress(id, 30, 0);
-    squad.set_place_for_test(id, 21, 30);
-    let character = character_of(&env, &squad, id);
-    let probe = squad.natural_data(id);
-    let Some((slot, old, better)) = [4usize, 10, 1, 12, 13].into_iter().find_map(|slot| {
-        let (low, high) = armour_pair(&env, &character, 30, slot, 5_000)?;
-        let mut bare = probe.clone();
-        bare.equip = Default::default();
-        bare.equip[slot] = item_of(low, 1);
-        bare.would_wear(env.lobby.combat.as_ref().unwrap(), &character, 30, high)
-            .then_some((slot, low, high))
-    }) else {
-        panic!("the catalog has a worn piece and a better one for some armour slot");
-    };
-    let slot = (0..14)
-        .find(|&s| env.lobby.combat.as_ref().unwrap().equip_slot(old, s))
-        .unwrap_or(slot);
+    let (id, character, slot, old, better) = bot_with_armour_pair(&env, &mut squad, &mut now);
     // Level 10 quests: twenty levels below the bot.
     with_quests(
         &mut env,
@@ -6752,6 +6743,44 @@ fn a_bot_that_took_a_quest_leaves_a_spot_without_its_monsters() {
     );
 }
 
+/// A natural bot of level 30 whose class has a worn armour piece and a
+/// better one worth at least 5,000 (some classes have none at that level):
+/// (bot, character, equipment slot, worn piece, better piece). Logs in
+/// four bots and takes the first that has such a pair.
+fn bot_with_armour_pair(
+    env: &Env,
+    squad: &mut Squad,
+    now: &mut u64,
+) -> (u16, crate::characters::Character, usize, u32, u32) {
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 4 {
+            break;
+        }
+        run(env, squad, now, 24);
+        *now += 11 * 60_000;
+    }
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    for id in squad.natural_ids() {
+        squad.natural_set_progress(id, 30, 0);
+        squad.set_place_for_test(id, 21, 30);
+        let character = character_of(env, squad, id);
+        let probe = squad.natural_data(id);
+        let found = [4usize, 10, 1, 12, 13].into_iter().find_map(|slot| {
+            let (low, high) = armour_pair(env, &character, 30, slot, 5_000)?;
+            let mut bare = probe.clone();
+            bare.equip = Default::default();
+            bare.equip[slot] = item_of(low, 1);
+            bare.would_wear(catalog, &character, 30, high)
+                .then_some((low, high))
+        });
+        if let Some((old, better)) = found {
+            let slot = (0..14).find(|&s| catalog.equip_slot(old, s)).unwrap();
+            return (id, character, slot, old, better);
+        }
+    }
+    panic!("none of the bots has a worn armour piece and a better one");
+}
+
 /// An item of the catalog that fits the slot, the character may wear at
 /// `level`, and the market values at `min_value` or more; the weakest and the
 /// strongest by defence.
@@ -6785,7 +6814,7 @@ fn armour_pair(
 
 #[test]
 fn a_quest_reward_piece_is_worn_and_the_replaced_one_goes_to_the_inn() {
-    let Some(mut env) = natural_env(0, 1) else {
+    let Some(mut env) = natural_env(0, 4) else {
         return;
     };
     with_economy(&mut env);
@@ -6794,26 +6823,8 @@ fn a_quest_reward_piece_is_worn_and_the_replaced_one_goes_to_the_inn() {
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
-    log_natural_in(&env, &mut squad, &mut now, 1);
-    let id = squad.natural_ids()[0];
-    squad.natural_set_progress(id, 30, 0);
-    squad.set_place_for_test(id, 21, 30);
-    let character = character_of(&env, &squad, id);
-    let probe = squad.natural_data(id);
-    let (old, better) = [4usize, 10, 1, 12, 13]
-        .into_iter()
-        .find_map(|slot| {
-            let (low, high) = armour_pair(&env, &character, 30, slot, 5_000)?;
-            let mut bare = probe.clone();
-            bare.equip = Default::default();
-            bare.equip[slot] = item_of(low, 1);
-            bare.would_wear(env.lobby.combat.as_ref().unwrap(), &character, 30, high)
-                .then_some((low, high))
-        })
-        .expect("the catalog has a worn piece and a better one for some armour slot");
-    let slot = (0..14)
-        .find(|&s| env.lobby.combat.as_ref().unwrap().equip_slot(old, s))
-        .unwrap();
+    let (id, character, slot, old, better) = bot_with_armour_pair(&env, &mut squad, &mut now);
+    let _ = &character;
     with_quests(
         &mut env,
         proto,

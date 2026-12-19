@@ -1174,11 +1174,12 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-9:]],
+        self.assertEqual([r for r, _ in self.shipped[-10:]],
                          ["053-merchant-bot-spots", "054-hunt-bots-lives",
                           "055-hunt-bots-natural", "056-natural-economy", "057-natural-quests",
                           "058-natural-clans", "059-natural-builds",
-                          "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names"])
+                          "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names",
+                          "062-natural-spots"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1191,6 +1192,17 @@ class DatabaseTests(unittest.TestCase):
             manager.hunt_bots(db, None)
             row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=1").fetchone()
             self.assertEqual(json.loads(row[0]), {"kind": "edited"})
+
+    def test_natural_spots_area_is_added_once(self):
+        with manager.connect(self.save) as db:
+            for _ in range(2):
+                manager.natural_spots(db, None)
+            rows = [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' ORDER BY rule_id")]
+            self.assertEqual(rows[0]["protos"], [1103])
+            self.assertTrue(all(r["kind"] == "area" and r["natural"] for r in rows))
+            self.assertEqual(len(rows), sum(1 for i, _ in manager.hunt_bot_rows() if 1050 <= i < 2000))
+            self.assertEqual(len({r["name"] for r in rows}), len(rows), "area names are unique")
 
     def test_natural_migration_adds_the_spots_column_to_an_older_table(self):
         with manager.connect(self.save) as db:
@@ -1289,7 +1301,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT spec FROM natural_bots WHERE job=1").fetchone()[0], "")
 
     def test_update_applies_the_hunt_bot_migration_once(self):
-        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-7:-1]):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-8:-2] + self.shipped[-1:]):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:

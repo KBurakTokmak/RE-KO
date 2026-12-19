@@ -1134,6 +1134,19 @@ def hunt_bots_quick_revive(db, template):
         db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
                    (json.dumps(settings, sort_keys=True), HUNT_BOT_BASES["settings"]))
 
+# Owner request: natural bots also hunt the five El Morad Skeleton champions (prototype 1103) and
+# every monster with nine or more spawns in a natural-bot zone (more bot spots). Adds the natural-only
+# area rows after the first 50 areas (ids 1050 and up; the list was generated once from the shipped
+# spawns, see docs/re/social.md). Existing and edited rows stay. Repeatable.
+NATURAL_SPOT_FIRST_AREA = HUNT_BOT_BASES["area"] + 50
+
+
+def natural_spots(db, template):
+    rows = [row for row in hunt_bot_rows()
+            if NATURAL_SPOT_FIRST_AREA <= row[0] < HUNT_BOT_BASES["route"]]
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
+
+
 # The old rule is retained so locally edited word lists and already migrated
 # databases are not overwritten, or renamed a second time.
 HUNT_NAMES_060 = ROOT / "data/hunt-bot-names-060.json"
@@ -1278,7 +1291,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('058-natural-clans', hunt_bots_natural_clans),
               ('059-natural-builds', hunt_bots_natural_builds),
               ('060-hunt-bots-quick-revive', hunt_bots_quick_revive),
-              ('061-hunt-bot-varied-names', hunt_bots_varied_names))
+              ('061-hunt-bot-varied-names', hunt_bots_varied_names),
+              ('062-natural-spots', natural_spots))
 
 
 def migrate_content(db, template=None):
