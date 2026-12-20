@@ -770,7 +770,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     pressure step it down again (`PotionTier`, runtime only, lost on restart).
     A drink uses the wanted grade or the best carried one below it, a dearer
     one only when nothing cheaper is left. A bot out of potions (or of
-    arrows) with 300 Noah or more leaves its party and goes to a town
+    arrows) with 300 Noah or more goes to a town (keeping its party, see "Trips keep the party")
     (`decide_natural`, at most one trip every 20 minutes); an archer without
     arrows fights as an assassin until it has bought more (also when it cannot
     afford them) and judges spots by 60 % of the usual danger limit
@@ -1225,6 +1225,20 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   it. Priests curse the focus. When the focus dies all members pick the lead's
   next target. The load line reports `targets per party` (distinct monsters per
   fighting party, 1.00 is perfect focus).
+- Trips keep the party (owner rule): a natural member that needs supplies, a
+  full bag emptied or a quest handed in at its own zone's town (`party_trip`) does
+  not leave its party. If enough members stay at the spot (alive, hunting, not on a
+  trip or visit, in the zone: at least the spot's `min_party` when it has one, or
+  more than half) only it goes, with the town command judged for itself alone
+  (`Brain::trip_member`, `sync_party_command`), refreshes and walks or gates back to
+  the spot; the others never wait for it and its trip never makes them walk.
+  Otherwise every member visits town and returns together. A member already on a
+  trip does not count as staying, so two trips in one tick cannot both rely on each
+  other. A leader on a trip passes the party's lead on; `field_lead` also takes the
+  first hunting fighter when the leader is dead, in town or not hunting. Trips to
+  another zone (quest NPC elsewhere, Eslant to Moradon) and parties with a player
+  still leave the party (it cannot come back soon). A member on such a trip takes the town command, never a walk to a field shop, and does not count as hunting until it is back at the spot. A full-bag trip comes at most once in ten minutes per member. The lead is not given back by the visit's end: the returning
+  member rejoins as a follower.
 - Party majority rule (owner): a party member of natural bots at its spot does not pick
   a monster (`Brain::party_gathered`, in `choose`) until more than half of the party
   stands at the spot (within the radius plus 8 m); only members that are alive and

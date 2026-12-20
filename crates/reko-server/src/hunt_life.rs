@@ -697,7 +697,9 @@ impl Brain {
                 State::Fight { mob } => Some(mob),
                 _ => None,
             },
-            hunting: self.plan == Plan::Hunt,
+            // A member on a trip of its own (walking back included) is no
+            // hunter of the party yet: nobody holds or waits for it.
+            hunting: self.plan == Plan::Hunt && !self.trip_member,
         }
     }
 
@@ -1576,9 +1578,21 @@ impl Squad {
 
     /// Decides once per party whether it uses the town command: only when
     /// every member present may (a zone that allows it, at least half HP, a
-    /// town start); otherwise the whole party walks or gates together.
+    /// town start); otherwise the whole party walks or gates together. A
+    /// member on a trip of its own (`trip_member`) is judged alone: it never
+    /// makes the others walk, and the others' verdict never binds it. Also
+    /// ends a trip member's trip once it stands at the spot again.
     pub(super) fn sync_party_command(&mut self, config: &Config) {
         let mut verdict: HashMap<u32, bool> = HashMap::new();
+        for b in &mut self.brains {
+            if b.trip_member && b.plan == Plan::Hunt {
+                let area = &config.areas[b.area];
+                let reach = metres(area.radius + SPOT_MARGIN_M);
+                if (b.x - metres(area.x)).hypot(b.z - metres(area.z)) <= reach {
+                    b.trip_member = false;
+                }
+            }
+        }
         for b in &self.brains {
             let Some(party) = b.party else {
                 continue;
@@ -1588,13 +1602,16 @@ impl Squad {
                 // living ones walk.
                 continue;
             }
+            if b.trip_member {
+                continue;
+            }
             let ok = b.town_command_allowed(config, config.areas[b.area].zone);
             *verdict.entry(party).or_insert(true) &= ok;
         }
         for b in &mut self.brains {
-            b.party_command = b
-                .party
-                .is_none_or(|p| verdict.get(&p).copied().unwrap_or(true));
+            b.party_command = b.trip_member
+                || b.party
+                    .is_none_or(|p| verdict.get(&p).copied().unwrap_or(true));
         }
     }
 
@@ -1766,6 +1783,7 @@ impl Squad {
             return;
         };
         let hunter = self.brains[slot].id;
+        self.brains[slot].trip_member = false;
         self.brains[slot].forget_party_wait();
         // (A bot out on a trip, `!cooldown`, keeps its area time: it goes back
         // to its party with a player, `back`, and must not wander off first.)
@@ -2048,6 +2066,7 @@ impl Squad {
                     let slot = Self::slot(m);
                     self.brains[slot].party = None;
                     self.brains[slot].party_cd = now + 5 * 60_000;
+                    self.brains[slot].trip_member = false;
                     self.forget_party_list(slot, now, true);
                 }
                 self.parties.remove(&id);
@@ -2263,6 +2282,7 @@ impl Squad {
         for slot in 0..self.brains.len() {
             let b = &self.brains[slot];
             if let (Some(p), Plan::Visit(_)) = (b.party, b.plan)
+                && !b.trip_member
                 && let Some(party) = self.parties.get(&p)
                 && party.leader != b.id
                 && party.members.contains(&party.leader)
@@ -3074,24 +3094,47 @@ impl Squad {
         }
     }
 
-    /// The member the others follow and fight beside. A natural priest
-    /// supports whoever fights and never leads the way into the spot, so a
-    /// party it leads follows its first fighter instead; otherwise the
-    /// priest stands by its fighters and they by it, and nobody hunts.
+    /// Whether a member takes part in the hunt at the spot now: alive,
+    /// hunting and not out on a trip of its own.
+    fn fielding(&self, id: u16) -> bool {
+        let b = &self.brains[Self::slot(id)];
+        b.plan == Plan::Hunt
+            && !b.trip_member
+            && b.hp > 0
+            && !matches!(b.state, State::Dead { .. } | State::Away)
+    }
+
+    /// The member the others follow and fight beside. A leader that is away
+    /// (in town, on a trip, dead) hands the lead to the first fighting
+    /// member; a party with nobody hunting keeps its leader. A natural
+    /// priest supports whoever fights and never leads the way into the
+    /// spot, so a party it leads follows its first fighter instead;
+    /// otherwise the priest stands by its fighters and they by it, and
+    /// nobody hunts.
     fn field_lead(&self, party: &Party) -> u16 {
         let priest = |id: u16| {
             let b = &self.brains[Self::slot(id)];
             b.natural() && b.job == 4
         };
-        if party.members.contains(&party.leader) && priest(party.leader) {
+        let mut lead = party.leader;
+        if !party.members.contains(&lead) || !self.fielding(lead) {
+            let out = |m: &u16| !self.fielding(*m);
+            let pool: Vec<u16> = party.members.iter().copied().filter(|m| !out(m)).collect();
+            if let Some(&first) = pool.iter().find(|&&m| !priest(m)).or_else(|| pool.first()) {
+                lead = first;
+            }
+        }
+        if party.members.contains(&lead) && priest(lead) {
+            // A fighter on a trip (walking back too) never leads.
             party
                 .members
                 .iter()
                 .copied()
-                .find(|&m| !priest(m))
-                .unwrap_or(party.leader)
+                .filter(|&m| !priest(m))
+                .find(|&m| self.fielding(m))
+                .unwrap_or(lead)
         } else {
-            party.leader
+            lead
         }
     }
 
@@ -3428,6 +3471,36 @@ impl Squad {
     pub(crate) fn field_lead_for_test(&self, id: u16) -> Option<u16> {
         let party = self.brains[Self::slot(id)].party?;
         self.parties.get(&party).map(|p| self.field_lead(p))
+    }
+
+    /// A natural bot's own-zone town trip decision (tests).
+    pub(crate) fn own_trip_for_test(&mut self, config: &Config, id: u16, now: u64) {
+        self.party_trip(config, Self::slot(id), now);
+    }
+
+    /// (visiting, trip member, party) of a hunter (tests).
+    pub(crate) fn trip_state_for_test(&self, id: u16) -> (bool, bool, Option<u32>) {
+        let b = &self.brains[Self::slot(id)];
+        (matches!(b.plan, Plan::Visit(_)), b.trip_member, b.party)
+    }
+
+    /// The party's nominal leader (tests).
+    pub(crate) fn party_leader_for_test(&self, id: u16) -> Option<u16> {
+        let party = self.brains[Self::slot(id)].party?;
+        self.parties.get(&party).map(|p| p.leader)
+    }
+
+    /// Ends a hunter's visit as the plan does (tests).
+    pub(crate) fn end_visit_for_test(&mut self, id: u16) {
+        self.brains[Self::slot(id)].plan = Plan::Hunt;
+    }
+
+    pub(crate) fn sync_party_command_for_test(&mut self, config: &Config) {
+        self.sync_party_command(config);
+    }
+
+    pub(crate) fn party_command_for_test(&self, id: u16) -> bool {
+        self.brains[Self::slot(id)].party_command
     }
 
     pub(crate) fn force_party(&mut self, ids: &[u16]) {

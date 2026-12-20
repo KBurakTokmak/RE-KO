@@ -1643,7 +1643,19 @@ impl Squad {
             .get(self.brains[slot].area)
             .is_some_and(|a| a.min_party > self.party_slots(slot).len())
             && !self.regrouping(slot);
-        let (stop, halted, level, zone, wait, follower, area_over, alone, crowded, restock) = {
+        let (
+            stop,
+            halted,
+            level,
+            zone,
+            wait,
+            follower,
+            area_over,
+            alone,
+            crowded,
+            restock,
+            bag_full,
+        ) = {
             let b = &self.brains[slot];
             let Some(nat) = b.nat.as_ref() else {
                 return;
@@ -1660,6 +1672,7 @@ impl Squad {
                 b.party.is_none(),
                 nat.used_slots() >= CROWDED || offer_due,
                 now >= b.supply_check && nat.coins >= 300 && b.unsupplied(config),
+                nat.used_slots() >= CROWDED,
             )
         };
         if stop {
@@ -1679,10 +1692,10 @@ impl Squad {
             && !wait
             && matches!(self.brains[slot].plan, Plan::Hunt)
         {
-            self.leave_party(slot, now, false);
             if target == zone {
-                self.set_plan(slot, Plan::Visit(None), now);
+                self.party_trip(config, slot, now);
             } else {
+                self.leave_party(slot, now, false);
                 self.set_plan(slot, Plan::Transfer, now);
                 let b = &mut self.brains[slot];
                 b.transfer_to = target;
@@ -1726,15 +1739,32 @@ impl Squad {
             return;
         }
         if restock && !wait && matches!(self.brains[slot].plan, Plan::Hunt) {
-            self.leave_party(slot, now, false);
             if zone == 11 || zone == 12 {
+                self.leave_party(slot, now, false);
                 self.set_plan(slot, Plan::Transfer, now);
                 let b = &mut self.brains[slot];
                 b.transfer_to = 21;
                 b.after = Some(zone);
             } else {
-                self.set_plan(slot, Plan::Visit(None), now);
+                self.party_trip(config, slot, now);
             }
+            return;
+        }
+        // A full bag in a party is emptied the same way: only this member
+        // goes (or the whole party, see `party_trip`).
+        if bag_full
+            && !alone
+            && !wait
+            && zone != 11
+            && zone != 12
+            && matches!(self.brains[slot].plan, Plan::Hunt)
+            && !self.held_party(self.brains[slot].party)
+            && now >= self.brains[slot].bag_check
+        {
+            // At most one such trip in ten minutes: what a visit cannot sell
+            // (kept items, a full inn) must not send the party back at once.
+            self.brains[slot].bag_check = now + 10 * 60_000;
+            self.party_trip(config, slot, now);
             return;
         }
         // With a player in its party it stays where the player hunts.
@@ -1777,6 +1807,90 @@ impl Squad {
         let b = &mut self.brains[slot];
         b.transfer_to = to;
         b.after = after;
+    }
+
+    /// A natural bot's trip to town in its own zone (supplies, a full bag, a
+    /// finished quest). Without a party, or in a party with a player, it
+    /// leaves the party as before. In a natural party it keeps its place:
+    /// when enough members stay at the spot (at least the spot's `min_party`
+    /// when it has one, or more than half of the party) only it goes, with the town command
+    /// judged for itself alone, and walks or gates back to the party;
+    /// otherwise the whole party goes, refreshes and returns together.
+    /// Members already on a visit or trip do not count as staying, so two
+    /// trips in one tick cannot both rely on the other one.
+    pub(super) fn party_trip(&mut self, config: &Config, slot: usize, now: u64) {
+        let Some(pid) = self.brains[slot].party else {
+            self.set_plan(slot, Plan::Visit(None), now);
+            return;
+        };
+        let Some(party) = self.parties.get(&pid) else {
+            self.leave_party(slot, now, false);
+            self.set_plan(slot, Plan::Visit(None), now);
+            return;
+        };
+        let members: Vec<u16> = party.members.clone();
+        if self.held_party(Some(pid))
+            || members
+                .iter()
+                .any(|&m| !self.brains[Self::slot(m)].natural())
+        {
+            self.leave_party(slot, now, false);
+            self.set_plan(slot, Plan::Visit(None), now);
+            return;
+        }
+        let id = self.brains[slot].id;
+        let zone = self.brains[slot].zone;
+        let staying = members
+            .iter()
+            .filter(|&&m| {
+                let o = &self.brains[Self::slot(m)];
+                m != id
+                    && o.plan == Plan::Hunt
+                    && !o.trip_member
+                    && o.hp > 0
+                    && !matches!(o.state, State::Dead { .. } | State::Away)
+                    && o.zone == zone
+            })
+            .count();
+        let min_party = config
+            .areas
+            .get(self.brains[slot].area)
+            .map_or(1, |a| a.min_party);
+        // Owner rule: the party goes on while the spot's minimum holds
+        // (`min_party` above one) or most of the party stays.
+        let enough = (min_party > 1 && staying >= min_party) || staying * 2 > members.len();
+        if enough {
+            // Only this member goes; if it led, the lead passes on.
+            self.brains[slot].trip_member = true;
+            if self.parties[&pid].leader == id {
+                let next = members
+                    .iter()
+                    .copied()
+                    .filter(|&m| {
+                        let o = &self.brains[Self::slot(m)];
+                        m != id
+                            && o.plan == Plan::Hunt
+                            && !o.trip_member
+                            && o.hp > 0
+                            && !matches!(o.state, State::Dead { .. } | State::Away)
+                    })
+                    .min_by_key(|&m| (self.brains[Self::slot(m)].job == 4, m));
+                if let Some(next) = next
+                    && let Some(party) = self.parties.get_mut(&pid)
+                {
+                    party.leader = next;
+                }
+            }
+            self.set_plan(slot, Plan::Visit(None), now);
+            return;
+        }
+        // Too few would stay: all go, and come back together.
+        for m in members {
+            let o = Self::slot(m);
+            if o == slot || self.brains[o].plan == Plan::Hunt {
+                self.set_plan(o, Plan::Visit(None), now);
+            }
+        }
     }
 
     /// A natural bot that finished its walk to the gate zone: it appears at the

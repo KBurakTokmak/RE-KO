@@ -1946,6 +1946,9 @@ struct Brain {
     /// Natural bots: next look at the stalls (ms) and the earliest next supply trip.
     trade_at: u64,
     supply_check: u64,
+    /// Natural bots in a party: the earliest next trip to empty a full bag
+    /// (a visit may not empty it: kept items, a full inn).
+    bag_check: u64,
     /// Base charisma of a natural bot (spell damage scales with it).
     charisma: u16,
     /// Monsters (prototypes) of its area a natural bot judged safe for its
@@ -1968,6 +1971,11 @@ struct Brain {
     /// Whether the party may use the town command (every member can);
     /// true without a party (`Squad::sync_party_command`).
     party_command: bool,
+    /// A natural party member out on a trip of its own (supplies, a full
+    /// bag, a quest) that keeps its party: set at the start of the trip,
+    /// cleared once it is back at the spot or leaves the party. It does not
+    /// count as staying, and the party never waits for it.
+    trip_member: bool,
     /// The point inside the area a walk to it ends at, kept (with its area
     /// and anchor) while the walk's searches finish; cleared by `set_legs`.
     walk_end: Option<WalkEnd>,
@@ -2090,6 +2098,7 @@ impl Brain {
             clan: 0,
             trade_at: 0,
             supply_check: 0,
+            bag_check: 0,
             charisma: 0,
             safe: Vec::new(),
             safe_area: 0,
@@ -2099,6 +2108,7 @@ impl Brain {
             walking_for: 0,
             field_visit: false,
             party_command: true,
+            trip_member: false,
             catch_goal: None,
             walk_end: None,
         }
@@ -3125,6 +3135,7 @@ fn realize(
         clan: 0,
         trade_at: 0,
         supply_check: 0,
+        bag_check: 0,
         charisma: u16::from(session.character.stats[4]),
         safe: Vec::new(),
         safe_area: 0,
@@ -3134,6 +3145,7 @@ fn realize(
         walking_for: 0,
         field_visit: false,
         party_command: true,
+        trip_member: false,
         catch_goal: None,
         walk_end: None,
     };
@@ -3310,6 +3322,7 @@ impl Brain {
         self.after = None;
         self.stall_trip = false;
         self.back = None;
+        self.trip_member = false;
         self.transfer_cd = now + natural::ZONE_STAY_MINUTES * 60_000;
         // A minute where it was brought before it thinks of its spot.
         self.state = State::Idle {

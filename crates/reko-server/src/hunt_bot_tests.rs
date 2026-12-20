@@ -6337,7 +6337,7 @@ fn natural_bot_tables_that_are_out_of_date_stop_the_bots_instead_of_starting_non
 }
 
 #[test]
-fn a_party_member_without_potions_leaves_its_party_for_a_shop() {
+fn a_party_too_small_to_go_on_without_a_member_without_potions_shops_together() {
     let Some(mut env) = natural_env(0, 2) else {
         return;
     };
@@ -6363,13 +6363,10 @@ fn a_party_member_without_potions_leaves_its_party_for_a_shop() {
         squad.allow_supply_trip(id);
     }
     run(&env, &mut squad, &mut now, 20);
-    assert!(
-        ids.iter()
-            .any(|&id| !squad.in_party(id) && squad.plan_of(id) == "visit"),
-        "someone went to a shop and left the party"
-    );
-    // The follower goes too (it cannot fight on without potions).
+    // Two cannot hold a party spot without the third: all of them refresh
+    // together and stay in the party.
     assert!(ids.iter().all(|&id| squad.plan_of(id) == "visit"));
+    assert!(ids.iter().all(|&id| squad.in_party(id)));
 }
 
 #[test]
@@ -13120,4 +13117,132 @@ fn shop_npcs_by_distance_from_the_town_start() {
             );
         }
     }
+}
+
+/// A party of `n` natural bots standing at the spot, `min_party` as given.
+fn trip_party(n: usize, min_party: usize) -> Option<(Env, Squad, Vec<u16>)> {
+    let mut env = natural_env_with(0, n, Some(n))?;
+    env.config.areas[0].min_party = min_party;
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..8 {
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    assert!(ids.len() >= n, "natural bots logged in: {}", ids.len());
+    let ids = ids[..n].to_vec();
+    let area = &env.config.areas[0];
+    for &id in &ids {
+        let slot = usize::from(id - HUNTER_FIRST);
+        squad.natural_set_area(id, 0);
+        squad.stand_for_test(slot);
+        squad.teleport(slot, at_metres(area.x), at_metres(area.z));
+    }
+    squad.force_party(&ids);
+    Some((env, squad, ids))
+}
+
+#[test]
+fn a_member_out_of_potions_goes_alone_and_keeps_its_party_when_enough_stay() {
+    let Some((env, mut squad, ids)) = trip_party(6, 4) else {
+        return;
+    };
+    let now = skills::now_ms();
+    let party = squad.party_of_for_test(ids[2]);
+    squad.own_trip_for_test(&env.config, ids[2], now);
+    assert_eq!(squad.trip_state_for_test(ids[2]), (true, true, party));
+    for &id in ids.iter().filter(|&&i| i != ids[2]) {
+        assert_eq!(
+            squad.trip_state_for_test(id),
+            (false, false, party),
+            "the other five keep hunting"
+        );
+    }
+    // A second member in the same tick: four stay, still enough.
+    squad.own_trip_for_test(&env.config, ids[3], now);
+    assert_eq!(squad.trip_state_for_test(ids[3]), (true, true, party));
+    // A third would leave three (below four, and not more than half): all go.
+    squad.own_trip_for_test(&env.config, ids[4], now);
+    for &id in &ids {
+        assert!(squad.trip_state_for_test(id).0, "everyone refreshes");
+        assert_eq!(squad.trip_state_for_test(id).2, party);
+    }
+    assert!(!squad.trip_state_for_test(ids[0]).1);
+}
+
+#[test]
+fn four_at_a_spot_for_four_lose_one_member_to_a_trip_alone_by_majority() {
+    let Some((env, mut squad, ids)) = trip_party(4, 4) else {
+        return;
+    };
+    let party = squad.party_of_for_test(ids[1]);
+    squad.own_trip_for_test(&env.config, ids[1], skills::now_ms());
+    assert_eq!(squad.trip_state_for_test(ids[1]), (true, true, party));
+    assert!(!squad.trip_state_for_test(ids[0]).0, "three of four stay");
+}
+
+#[test]
+fn a_trip_that_leaves_neither_the_minimum_nor_a_majority_sends_all() {
+    let Some((env, mut squad, ids)) = trip_party(2, 4) else {
+        return;
+    };
+    let now = skills::now_ms();
+    let party = squad.party_of_for_test(ids[1]);
+    squad.own_trip_for_test(&env.config, ids[1], now);
+    for &id in &ids {
+        assert_eq!(squad.trip_state_for_test(id), (true, false, party));
+    }
+}
+
+#[test]
+fn the_returning_member_is_back_in_the_same_party_and_judged_alone() {
+    let Some((env, mut squad, ids)) = trip_party(6, 4) else {
+        return;
+    };
+    let now = skills::now_ms();
+    let slot = |id: u16| usize::from(id - HUNTER_FIRST);
+    let party = squad.party_of_for_test(ids[2]);
+    squad.own_trip_for_test(&env.config, ids[2], now);
+    // In town with too little HP for the town command: the party's verdict
+    // for the others is unaffected, and the member is judged alone.
+    squad.set_hp(ids[2], 1);
+    squad.sync_party_command_for_test(&env.config);
+    assert!(
+        squad.party_command_for_test(ids[0]),
+        "the others still use the command"
+    );
+    // Visit over, far from the spot: still a trip member, same party.
+    squad.end_visit_for_test(ids[2]);
+    squad.teleport(slot(ids[2]), 10.0, 10.0);
+    squad.sync_party_command_for_test(&env.config);
+    assert_eq!(squad.trip_state_for_test(ids[2]), (false, true, party));
+    // Back at the spot: a full member again, party kept.
+    let area = &env.config.areas[0];
+    squad.teleport(slot(ids[2]), at_metres(area.x), at_metres(area.z));
+    squad.sync_party_command_for_test(&env.config);
+    assert_eq!(squad.trip_state_for_test(ids[2]), (false, false, party));
+}
+
+#[test]
+fn a_leader_on_a_trip_hands_the_field_lead_to_a_fighter() {
+    let Some((env, mut squad, ids)) = trip_party(6, 4) else {
+        return;
+    };
+    let now = skills::now_ms();
+    assert_eq!(squad.field_lead_for_test(ids[0]), Some(ids[0]));
+    // A leader in town (a plain visit): the first fighting member leads.
+    squad.visit_town_for_test(usize::from(ids[0] - HUNTER_FIRST));
+    assert_eq!(squad.field_lead_for_test(ids[1]), Some(ids[1]));
+    squad.end_visit_for_test(ids[0]);
+    assert_eq!(squad.field_lead_for_test(ids[1]), Some(ids[0]));
+    // Its own trip passes the party's leadership on.
+    squad.own_trip_for_test(&env.config, ids[0], now);
+    assert_eq!(squad.party_leader_for_test(ids[1]), Some(ids[1]));
+    assert_eq!(squad.field_lead_for_test(ids[2]), Some(ids[1]));
+}
+
+fn at_metres(value: f32) -> f32 {
+    value * 10.0
 }
