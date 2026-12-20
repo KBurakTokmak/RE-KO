@@ -569,7 +569,9 @@ pub(super) fn relevel(
     let pursuit = brain.supplies.pursuit;
     let progress = brain.supplies.progress;
     let active_buffs = brain.supplies.buffs;
+    let tier = brain.supplies.tier;
     brain.supplies = support::Supplies::new(session.skills.max_mana);
+    brain.supplies.tier = tier;
     if brain.natural() && brain.hp > 0 {
         brain.supplies.buffs = active_buffs;
     }

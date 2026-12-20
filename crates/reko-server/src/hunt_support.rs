@@ -39,14 +39,14 @@ impl Book {
         let mut book = Self::default();
         for spell in catalog.spells.values() {
             let id = spell.id;
-            if matches!(id,490011..=490014|490017..=490020)
+            if matches!(id,490011..=490014|490016..=490020)
                 && spell.types == [3, 0]
                 && spell.moral == 1
             {
                 let Some(row) = catalog.effects.get(&(3, id)) else {
                     continue;
                 };
-                let mp = id >= 490017;
+                let mp = id >= 490016;
                 if crate::combat::integer(row, 2) == if mp { 2 } else { 1 }
                     && crate::combat::integer(row, 3) > 0
                 {
@@ -175,7 +175,134 @@ pub(super) struct Supplies {
     pub(super) progress: u64,
     pub(super) pursuit: Option<(u16, u64)>,
     pub(super) pickup: Option<(Position, u64)>,
+    /// How far a natural bot has stepped up its potion grade (HP, MP).
+    pub(super) tier: PotionTier,
 }
+
+/// Cost-effective potions (owner rule): a natural bot drinks the cheapest
+/// grade that still matters for its pool and steps up one grade only under
+/// real pressure (four drinks back to back at the potion cooldown and still
+/// low), back down after `TIER_DECAY_MS` without pressure. Runtime state: it
+/// starts again at the base grade after a restart.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct PotionTier {
+    /// Grades above the base one, per kind (0 HP, 1 MP).
+    pub(super) up: [u8; 2],
+    last_drink: [u64; 2],
+    chain: [u8; 2],
+    pressure_at: [u64; 2],
+}
+
+/// Potions drunk and bought by natural bots: (what, level band, item) to
+/// count (simulation reports).
+#[cfg(test)]
+pub(crate) static POTION_LOG: std::sync::Mutex<
+    std::collections::BTreeMap<(&'static str, u8, u32), u64>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn log_potion(what: &'static str, level: u8, item: u32, count: u64) {
+    *POTION_LOG
+        .lock()
+        .unwrap()
+        .entry((what, level / 10 * 10, item))
+        .or_default() += count;
+}
+
+/// A potion must restore at least this share (percent) of its pool to matter:
+/// below it the bot would drink in a stream. With the pools of the natural
+/// bots (about 1,000 HP and 1,600 MP for mages at level 30-40) this puts
+/// mid levels on the third grade (Water of Grace, Potion of Sagacity); the
+/// sim report prints the grade per class and level.
+pub(super) const POTION_FLOOR_PERCENT: f64 = 18.0;
+/// The base grade is never above the third one (index 2: Grace, Sagacity):
+/// the fourth and fifth cost ten to thirty times as much per point, so they
+/// are for pressure only.
+const BASE_RUNG_CAP: usize = 2;
+/// Priests use Potion of Sagacity from this level (their spells are mana hungry).
+pub(super) const PRIEST_MP_FROM: u8 = 35;
+pub(super) const PRIEST_MP_ITEM: u32 = 389018000;
+/// Back-to-back drinks that count as pressure, grades a bot may step up, and
+/// how long without pressure before it steps down one grade.
+const PRESSURE_CHAIN: u8 = 4;
+pub(super) const MAX_TIER_UP: u8 = 1;
+pub(super) const TIER_DECAY_MS: u64 = 20 * 60_000;
+
+impl PotionTier {
+    /// A drink of kind `k` starts: back-to-back drinks that leave the bot low
+    /// (`low_after`: under half its pool even with this one) step the grade
+    /// up; one that brings it back up ends the chain.
+    fn drinking(&mut self, k: usize, now: u64, cooldown: u64, low_after: bool) {
+        let streak = now.saturating_sub(self.last_drink[k]) <= cooldown + 1_500;
+        self.last_drink[k] = now;
+        if !low_after {
+            self.chain[k] = 0;
+            return;
+        }
+        self.chain[k] = if streak { self.chain[k] + 1 } else { 1 };
+        if self.chain[k] >= PRESSURE_CHAIN {
+            self.chain[k] = 0;
+            self.pressure(k, now);
+        }
+    }
+    pub(super) fn pressure(&mut self, k: usize, now: u64) {
+        self.up[k] = (self.up[k] + 1).min(MAX_TIER_UP);
+        self.pressure_at[k] = now;
+    }
+    /// Steps a grade back down after a calm period.
+    fn settle(&mut self, now: u64) {
+        for k in 0..2 {
+            if self.up[k] > 0 && now.saturating_sub(self.pressure_at[k]) >= TIER_DECAY_MS {
+                self.up[k] -= 1;
+                self.pressure_at[k] = now;
+            }
+        }
+    }
+    /// A death after drinking in the last half minute is pressure on HP.
+    pub(super) fn died(&mut self, now: u64) {
+        if self.last_drink[0] != 0 && now.saturating_sub(self.last_drink[0]) <= 30_000 {
+            self.pressure(0, now);
+        }
+        // (One drink counts for one death at most.)
+        self.last_drink = [0; 2];
+        self.chain = [0; 2];
+    }
+}
+
+/// The potion grade (index into `options`, smallest restore first) a bot of
+/// `job` and `level` with a pool of `pool` points wants, `up` grades above the
+/// base: the cheapest per point restored among the potions that restore at
+/// least `POTION_FLOOR_PERCENT` of the pool (the dearer a grade, the dearer
+/// each point, so that is the smallest big enough one). A priest takes
+/// Potion of Sagacity for mana from `PRIEST_MP_FROM`. `price` is the shop
+/// price (0 when unknown).
+pub(super) fn wanted_rung(
+    options: &[(u32, u16)],
+    price: &dyn Fn(u32) -> u64,
+    pool: f64,
+    job: u8,
+    level: u8,
+    mp: bool,
+    up: u8,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    let sagacity = options
+        .iter()
+        .position(|(item, _)| *item == PRIEST_MP_ITEM)
+        .filter(|_| mp && job == 4 && level >= PRIEST_MP_FROM);
+    let base = sagacity.unwrap_or_else(|| {
+        let floor = pool * POTION_FLOOR_PERCENT / 100.0;
+        let per_point = |i: usize| price(options[i].0) as f64 / f64::from(options[i].1.max(1));
+        (0..options.len())
+            .filter(|&i| f64::from(options[i].1) >= floor)
+            .min_by(|&a, &b| per_point(a).total_cmp(&per_point(b)).then(a.cmp(&b)))
+            .unwrap_or(options.len() - 1)
+    });
+    Some((base.min(BASE_RUNG_CAP) + usize::from(up)).min(options.len() - 1))
+}
+
 impl Supplies {
     /// Drinking or channelling a party buff.
     pub(super) fn occupied(&self) -> bool {
@@ -226,7 +353,9 @@ impl Brain {
     }
     pub(super) fn reset_supplies(&mut self, mp: u16) {
         self.max_hp = self.max_hp.saturating_sub(self.supplies.buffs[HP].0);
+        let tier = self.supplies.tier;
         self.supplies = Supplies::new(mp);
+        self.supplies.tier = tier;
     }
     pub(super) fn wolf_active(&self, now: u64) -> bool {
         self.supplies.buffs[WOLF].0 > 0 && now < self.supplies.buffs[WOLF].1
@@ -335,6 +464,7 @@ impl Brain {
         counters: &mut Counters,
     ) {
         let s = &mut self.supplies;
+        s.tier.settle(now);
         if let Some((p, until)) = s.drink {
             if now >= until {
                 s.drink = None;
@@ -366,19 +496,62 @@ impl Brain {
         } else {
             s.max_mana - s.mana
         };
-        // A natural bot drinks only what it carries.
-        let bag = self.nat.as_ref().filter(|_| real).map(|n| n.bag);
-        let mut choices = book.drinks.iter().filter(|p| {
-            p.mp != hp
-                && bag.as_ref().is_none_or(|bag| {
-                    p.item != 0 && bag.iter().any(|i| i.id == p.item && i.count > 0)
-                })
-        });
+        // A natural bot drinks only what it carries, the cheap grade first:
+        // the wanted grade (`wanted_rung`) or the best carried one below it,
+        // a dearer one only when nothing cheaper is left.
+        let mp = !hp;
+        let carried = |item: u32| {
+            self.nat
+                .as_ref()
+                .filter(|_| real)
+                .is_none_or(|n| item != 0 && n.bag.iter().any(|i| i.id == item && i.count > 0))
+        };
+        let options = book.potions(mp);
+        let pool = if mp {
+            f64::from(s.max_mana)
+        } else {
+            f64::from(self.max_hp)
+        };
+        let want = if self.nat.is_some() && real {
+            wanted_rung(
+                &options,
+                &|_| 0,
+                pool,
+                self.job,
+                self.level,
+                mp,
+                s.tier.up[usize::from(mp)],
+            )
+            .unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let mut choices: Vec<&Potion> = book
+            .drinks
+            .iter()
+            .filter(|p| p.mp == mp && carried(p.item))
+            .collect();
+        if want != usize::MAX {
+            let amount = options.get(want).map_or(u16::MAX, |o| o.1);
+            let within = choices.iter().filter(|p| p.amount <= amount).count();
+            if within > 0 {
+                choices.truncate(within);
+            } else {
+                choices.truncate(1);
+            }
+        }
         if let Some(&p) = choices
-            .clone()
+            .iter()
             .find(|p| p.amount >= missing)
-            .or_else(|| choices.next_back())
+            .or_else(|| choices.last())
+            .copied()
         {
+            if self.nat.is_some() && real {
+                let low_after = f64::from(missing) - f64::from(p.amount) > pool * 0.5;
+                s.tier.drinking(usize::from(mp), now, p.cooldown, low_after);
+                #[cfg(test)]
+                log_potion("drunk", self.level, p.item, 1);
+            }
             s.drink_at = now + p.cooldown;
             s.drink = Some((p, now + p.cast));
             if let Some(nat) = self.nat.as_mut().filter(|_| real) {
@@ -771,6 +944,39 @@ impl Squad {
 }
 
 #[cfg(test)]
+impl Squad {
+    /// Pools and the base potion grade per class and level band of the
+    /// natural bots (simulation report).
+    pub(crate) fn potion_report_for_test(&self, config: &Config) -> Vec<String> {
+        let book = &config.support;
+        let mut rows: std::collections::BTreeMap<(u8, u8), Vec<(f64, f64)>> = Default::default();
+        for b in self.brains.iter().filter(|b| b.natural() && b.hp > 0) {
+            rows.entry((b.job, b.level / 10 * 10))
+                .or_default()
+                .push((f64::from(b.max_hp), f64::from(b.supplies.max_mana)));
+        }
+        let mut lines = Vec::new();
+        for ((job, band), pools) in rows {
+            let n = pools.len() as f64;
+            let hp = pools.iter().map(|p| p.0).sum::<f64>() / n;
+            let mp = pools.iter().map(|p| p.1).sum::<f64>() / n;
+            let grade = |mp_kind: bool, pool: f64, level: u8| {
+                let options = book.potions(mp_kind);
+                wanted_rung(&options, &|_| 0, pool, job, level, mp_kind, 0)
+                    .map_or(0, |i| options[i].0)
+            };
+            lines.push(format!(
+                "POTIONS job {job} level {band}+: {} bots, avg HP {hp:.0} -> {}, avg MP {mp:.0} -> {}",
+                pools.len(),
+                grade(false, hp, band + 5),
+                if job == 1 { 0 } else { grade(true, mp, band + 5) }
+            ));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -788,6 +994,145 @@ mod tests {
         assert_eq!(b.hp_buff(), 0);
     }
 
+    const LIFE: u32 = 389011000;
+    const LOVE: u32 = 389012000;
+    const GRACE: u32 = 389013000;
+    const FAVORS: u32 = 389014000;
+    const SPIRIT: u32 = 389016000;
+    const INTELLIGENCE: u32 = 389017000;
+    const SAGACITY: u32 = 389018000;
+    const WISDOM: u32 = 389019000;
+
+    #[test]
+    fn the_wanted_grade_is_the_cheapest_that_matters_and_steps_up_only_on_request() {
+        let Ok(catalog) = skills::Catalog::load(&reko_common::game_dir()) else {
+            return;
+        };
+        let book = Book::load(&catalog);
+        let item = |mp: bool, pool: f64, job: u8, level: u8, up: u8| {
+            let options = book.potions(mp);
+            wanted_rung(&options, &|_| 0, pool, job, level, mp, up).map(|i| options[i].0)
+        };
+        // A warrior's HP: Life for a small pool, Love, then Grace from about
+        // 1,000 points, and never Favors on its own however big the pool.
+        assert_eq!(item(false, 300.0, 1, 10, 0), Some(LIFE));
+        assert_eq!(item(false, 640.0, 1, 25, 0), Some(LOVE));
+        assert_eq!(item(false, 1275.0, 1, 46, 0), Some(GRACE));
+        assert_eq!(item(false, 9000.0, 1, 80, 0), Some(GRACE));
+        assert_eq!(item(false, 1275.0, 1, 46, 1), Some(FAVORS));
+        assert_eq!(item(false, 1275.0, 1, 46, 2), Some(FAVORS), "the top grade");
+        // Mana: Intelligence for a rogue, Sagacity for a mage's big pool.
+        assert_eq!(item(true, 60.0, 2, 5, 0), Some(SPIRIT));
+        assert_eq!(item(true, 680.0, 2, 33, 0), Some(INTELLIGENCE));
+        assert_eq!(item(true, 2194.0, 3, 45, 0), Some(SAGACITY));
+        assert_eq!(item(true, 2194.0, 3, 45, 1), Some(WISDOM));
+        // A priest takes Sagacity from level 35 whatever its pool, Wisdom
+        // only on pressure; below that level the pool decides.
+        assert_eq!(item(true, 700.0, 4, 34, 0), Some(INTELLIGENCE));
+        assert_eq!(item(true, 700.0, 4, 35, 0), Some(SAGACITY));
+        assert_eq!(item(true, 700.0, 4, 35, 1), Some(WISDOM));
+        // Without prices the order of the grades decides, with them the
+        // cheapest point among the grades big enough.
+        let options = book.potions(false);
+        let dear_life = |i: u32| if i == LIFE { 10_000 } else { 100 };
+        assert_eq!(
+            wanted_rung(&options, &dear_life, 300.0, 1, 10, false, 0).map(|i| options[i].0),
+            Some(GRACE),
+            "the price per point decides among the grades big enough (then the cap)"
+        );
+    }
+
+    #[test]
+    fn pressure_steps_a_grade_up_and_a_calm_period_steps_it_back_down() {
+        let mut tier = PotionTier::default();
+        // Drinks a cooldown apart (slow) are not pressure.
+        for n in 0..6 {
+            tier.drinking(0, n * 10_000, 2_000, true);
+        }
+        assert_eq!(tier.up, [0, 0]);
+        // Four back to back and still low are.
+        for n in 0..4 {
+            tier.drinking(0, 100_000 + n * 2_000, 2_000, true);
+        }
+        assert_eq!(tier.up, [1, 0]);
+        // The chain starts over: four more step up again, to the limit.
+        for n in 0..12 {
+            tier.drinking(0, 200_000 + n * 2_000, 2_000, true);
+        }
+        assert_eq!(tier.up[0], MAX_TIER_UP);
+        let at = 300_000;
+        tier.pressure(0, at);
+        tier.settle(at + TIER_DECAY_MS - 1);
+        assert_eq!(tier.up[0], MAX_TIER_UP);
+        tier.settle(at + TIER_DECAY_MS);
+        assert_eq!(tier.up[0], MAX_TIER_UP - 1);
+        tier.settle(at + 2 * TIER_DECAY_MS);
+        assert_eq!(tier.up[0], 0);
+        // A death right after drinking is pressure on health, one without is not.
+        let mut dead = PotionTier::default();
+        dead.drinking(0, 1_000, 2_000, true);
+        dead.died(20_000);
+        assert_eq!(dead.up, [1, 0]);
+        let mut sudden = PotionTier::default();
+        sudden.died(20_000);
+        assert_eq!(sudden.up, [0, 0]);
+        // One drink counts for one death at most.
+        dead.settle(20_000 + TIER_DECAY_MS);
+        dead.died(21_000 + TIER_DECAY_MS);
+        assert_eq!(dead.up, [0, 0], "the second death had no drink of its own");
+        // Drinks that bring the pool back over half are no pressure, however
+        // fast they come (a caster spending mana as it casts).
+        let mut caster = PotionTier::default();
+        for n in 0..12 {
+            caster.drinking(1, n * 2_000, 2_000, false);
+        }
+        assert_eq!(caster.up, [0, 0]);
+    }
+
+    #[test]
+    fn a_natural_bot_drinks_the_cheap_grade_first_and_the_dear_one_on_pressure() {
+        let Ok(catalog) = skills::Catalog::load(&reko_common::game_dir()) else {
+            return;
+        };
+        let book = Book::load(&catalog);
+        let bot = |up: u8, carried: &[(u32, u16)]| {
+            let mut b = Brain::vacant(HUNTER_FIRST);
+            b.job = 1;
+            b.level = 46;
+            b.max_hp = 1275;
+            b.hp = 100;
+            b.supplies = Supplies::new(100);
+            b.supplies.mana = 100;
+            b.supplies.tier.up[0] = up;
+            b.nat = Some(Box::default());
+            let nat = b.nat.as_mut().unwrap();
+            for (slot, &(id, count)) in carried.iter().enumerate() {
+                nat.bag[slot] = crate::starter::Item {
+                    id,
+                    durability: 1,
+                    count,
+                    flag: 0,
+                };
+            }
+            b
+        };
+        let drunk = |mut b: Brain| {
+            let mut counters = Counters::default();
+            b.drink(&book, true, 0, &mut Vec::new(), &mut counters);
+            b.supplies.drink.map(|(p, _)| p.item)
+        };
+        let both = [(FAVORS, 5), (GRACE, 5)];
+        assert_eq!(drunk(bot(0, &both)), Some(GRACE), "the cheap grade first");
+        assert_eq!(drunk(bot(1, &both)), Some(FAVORS), "pressure: the dear one");
+        assert_eq!(
+            drunk(bot(0, &[(FAVORS, 5)])),
+            Some(FAVORS),
+            "nothing cheaper left"
+        );
+        assert_eq!(drunk(bot(0, &[(LIFE, 5), (GRACE, 5)])), Some(GRACE));
+        assert_eq!(drunk(bot(0, &[])), None);
+    }
+
     #[test]
     fn drinks_share_a_timer_and_cannot_restore_dead_hunters() {
         let Ok(catalog) = skills::Catalog::load(&reko_common::game_dir()) else {
@@ -795,7 +1140,7 @@ mod tests {
         };
         let book = Book::load(&catalog);
         let mut counters = Counters::default();
-        assert_eq!(book.drinks.len(), 8);
+        assert_eq!(book.drinks.len(), 9);
         let mut b = Brain::vacant(HUNTER_FIRST);
         b.max_hp = 500;
         b.hp = 100;

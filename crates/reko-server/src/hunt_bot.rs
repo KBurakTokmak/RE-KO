@@ -126,6 +126,8 @@ pub(crate) use natural::NatData;
 #[cfg(test)]
 pub(crate) use quests::STATS as QUEST_STATS;
 #[cfg(test)]
+pub(crate) use support::POTION_LOG;
+#[cfg(test)]
 pub(crate) const MAX_NATURAL_LEVEL: u8 = natural::MAX_LEVEL;
 #[cfg(test)]
 pub(crate) use balance::{BANDS, SHARES, band_of, targets};
@@ -2006,6 +2008,35 @@ impl Squad {
         matches!(b.state, State::Fight { .. })
     }
 
+    /// A hit from `mob` on a bot in the given standing state (tests):
+    /// whether it fights back.
+    #[cfg(test)]
+    pub(crate) fn fight_back_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        mob: &MobView,
+        walking: bool,
+        now: u64,
+    ) -> bool {
+        let b = &mut self.brains[Self::slot(id)];
+        b.zone = mob.zone;
+        b.hp = b.max_hp;
+        b.x = f32::from(mob.x);
+        b.z = f32::from(mob.z);
+        b.plan = Plan::Hunt;
+        b.anchor = None;
+        b.state = if walking {
+            State::Walk
+        } else {
+            State::Idle {
+                until: now + 60_000,
+            }
+        };
+        b.fight_back(config, std::slice::from_ref(mob), mob.id, now, false);
+        matches!(b.state, State::Fight { mob: m } if m == mob.id)
+    }
+
     #[cfg(test)]
     pub(crate) fn fighting_on(&self, mob: u16) -> usize {
         self.brains
@@ -2938,11 +2969,43 @@ impl Brain {
         self.waited = 0;
     }
 
-    /// A resting hunter that is hit stands up and fights. Otherwise the hits
-    /// cancel its recovery and it rests (and its party waits) without end.
-    fn fight_back(&mut self, s: &Settings, mob: u16, now: u64) {
-        if self.hp > 0 && matches!(self.state, State::Rest) {
-            self.engage(s, mob, now);
+    /// A hunter that stands still and is hit fights back. A resting hunter
+    /// stands up (else its recovery is cancelled by every hit and it rests
+    /// without end). A natural bot also fights back while idle (waiting at its
+    /// spot, between fights, waiting for a path, waiting in town) against any
+    /// ordinary monster, whatever its level or spot: it hunts it like a
+    /// player would, then resumes. A walking or travelling bot keeps walking,
+    /// a merchant (stall pending or open) keeps its stall, a supporting priest keeps healing, and
+    /// rare bosses (not in the hunt view) are never fought.
+    fn fight_back(&mut self, config: &Config, view: &[MobView], mob: u16, now: u64, support: bool) {
+        if self.hp == 0 {
+            return;
+        }
+        if support {
+            // A supporting priest that is hit while resting stands up (to heal
+            // on), as every resting hunter did before it fought back.
+            if matches!(self.state, State::Rest) {
+                self.pause_for(now, 0);
+            }
+            return;
+        }
+        let standing = match self.state {
+            State::Rest => true,
+            // (A merchant on its way to stand, or standing, keeps its stall.)
+            State::Idle { .. } => {
+                self.natural()
+                    && !matches!(self.plan, Plan::Stall(_))
+                    && self.nat.as_ref().is_some_and(|n| n.stall.is_none())
+            }
+            _ => false,
+        };
+        if standing
+            && view
+                .iter()
+                .find(|m| m.id == mob && m.hp > 0 && m.zone == self.zone)
+                .is_some_and(|m| self.near_anchor(m))
+        {
+            self.engage(&config.settings, mob, now);
         }
     }
 
@@ -3257,6 +3320,9 @@ impl Brain {
     }
 
     fn die(&mut self, config: &Config, now: u64, out: &mut Vec<Out>, forgotten: &mut Vec<u16>) {
+        if self.natural() {
+            self.supplies.tier.died(now);
+        }
         self.reset_supplies(self.stats.mp);
         let [lo, hi] = config.settings.corpse_seconds;
         self.hp = 0;
@@ -4466,6 +4532,7 @@ pub(crate) fn step(
             .collect();
         let struck = world.observe_bots(&observed, now);
         squad.load.lap(load::VIEW, &mut mark);
+        let views = squad.party_views();
         for (id, hits) in struck {
             let Some(brain) = squad.brains.get_mut(usize::from(id - HUNTER_FIRST)) else {
                 continue;
@@ -4491,11 +4558,12 @@ pub(crate) fn step(
             if total > 0 {
                 brain.hurt((total * percent / 100).max(1) as u32);
                 if let Some(hit) = hits.iter().find(|hit| hit.amount > 0) {
-                    brain.fight_back(&config.settings, hit.npc, now);
+                    let support = brain.plan == Plan::Hunt
+                        && brain.support_priest(brain.party.and_then(|p| views.get(&p)));
+                    brain.fight_back(config, &view, hit.npc, now, support);
                 }
             }
         }
-        let views = squad.party_views();
         let mut by_zone: HashMap<u8, Vec<&MobView>> = HashMap::new();
         for m in &view {
             by_zone.entry(m.zone).or_default().push(m);

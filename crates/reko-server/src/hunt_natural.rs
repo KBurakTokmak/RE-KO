@@ -61,9 +61,48 @@ const MIN_FREE_RECOVERY: u64 = 50;
 /// Spawns a bot keeps busy: kills take seconds and respawns half a minute, so
 /// one monster each leaves most of them waiting.
 const MOBS_PER_BOT: f64 = 3.0;
-/// Monsters (of its judged kinds) a spot must hold for each group hunting
-/// there for a group without a quest there to choose it.
-const MOBS_PER_GROUP: f64 = 3.0;
+/// Bots a spot admits per monster (of its judged kinds) for a group without a
+/// quest there to choose it: the bots there after the group joins are at most
+/// this many for each monster. Big parties rarely fit that on the split spots
+/// of about five monsters (owner: a party handles them), so when nothing fits
+/// an empty spot takes one group up to `PARTY_ALONE_BOTS_PER_MOB`, then the
+/// biggest empty spot, then the least crowded (`best_spot`).
+const BOTS_PER_MOB: f64 = 1.0;
+const PARTY_ALONE_BOTS_PER_MOB: f64 = 1.5;
+
+/// Whether a spot of `mobs` monsters (0: unknown) with `occupied` bots on it
+/// admits a group of `size` (see `BOTS_PER_MOB`).
+fn spot_fits(mobs: u32, occupied: usize, size: usize) -> bool {
+    mobs == 0 || (occupied + size) as f64 <= f64::from(mobs) * BOTS_PER_MOB
+}
+
+/// Whether an empty spot of `mobs` monsters is big enough for a group of
+/// `size` standing alone on it.
+fn alone_fits(mobs: u32, occupied: usize, size: usize) -> bool {
+    occupied == 0 && size as f64 <= f64::from(mobs) * PARTY_ALONE_BOTS_PER_MOB
+}
+/// Owner target share (percent) of the natural bots per job: warrior, rogue,
+/// mage, priest. A new character takes the job furthest below it.
+const JOB_TARGET: [i64; 4] = [25, 33, 23, 19];
+
+/// The jobs (1 warrior .. 4 priest), the one whose share of `counts` (natural
+/// bots per job, logged in or not) is furthest below `JOB_TARGET` first; equal
+/// shortfalls are ordered by `jitter`.
+fn jobs_by_shortfall(counts: [usize; 4], jitter: u64) -> [u8; 4] {
+    let total = counts.iter().sum::<usize>() as i64;
+    let mut jobs = [1u8, 2, 3, 4];
+    jobs.sort_by_key(|&job| {
+        let at = usize::from(job) - 1;
+        // Target minus actual share, scaled by the total (integers).
+        let shortfall = JOB_TARGET[at] * total.max(1) - counts[at] as i64 * 100;
+        (
+            std::cmp::Reverse(shortfall),
+            (jitter ^ u64::from(job).wrapping_mul(0x9E37_79B9)) % 1013,
+        )
+    });
+    jobs
+}
+
 /// Largest wallet (as for players).
 pub(super) const MAX_COINS: u32 = 2_100_000_000;
 
@@ -1978,15 +2017,42 @@ impl Squad {
             .areas
             .iter()
             .position(|a| a.zone == 21 && a.natural && a.open(nation, true))?;
-        for _ in 0..8 {
+        // The job furthest below the owner target (of all natural bots, logged
+        // in or not); the race is weighted among the looks of that job. A job
+        // the nation has no valid look for, or kit of, gives way to the next.
+        let mut jobs = [0usize; 4];
+        for job in self
+            .brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| b.job)
+            .chain(self.nat_bench.iter().map(|i| i.job))
+        {
+            if (1..=4).contains(&job) {
+                jobs[usize::from(job) - 1] += 1;
+            }
+        }
+        let order = jobs_by_shortfall(jobs, rng.next());
+        let mut job_at = 0;
+        for _ in 0..12 {
             let name = nickname(&mut rng, &config.names, &self.names)?;
-            let looks: Vec<&Look> = config.looks.iter().filter(|l| l.nation == nation).collect();
-            let look = weighted_look(&looks, &mut rng)?;
+            let job = order[job_at % 4];
+            let looks: Vec<&Look> = config
+                .looks
+                .iter()
+                .filter(|l| l.nation == nation && l.job == job)
+                .collect();
+            let Some(look) = weighted_look(&looks, &mut rng) else {
+                job_at += 1;
+                continue;
+            };
             let class = class_for(nation, look.job, 1);
             if deps.creation.base_stats(look.race, class).is_none() {
+                job_at += 1;
                 continue;
             }
             let Ok(kit) = starters.kit(class) else {
+                job_at += 1;
                 continue;
             };
             let spec = match look.job {
@@ -2362,35 +2428,6 @@ impl Squad {
         u8::try_from(sum / group.len().max(1) as u32).unwrap_or(u8::MAX)
     }
 
-    /// Hunting groups (parties and solo natural bots) in each area, leaving
-    /// out `members`.
-    fn groups_per_area(&self, config: &Config, members: &[usize]) -> Vec<usize> {
-        let mut seen: HashSet<(usize, bool, u32)> = HashSet::new();
-        // The members' own party is no other group.
-        let own: Vec<u32> = members
-            .iter()
-            .filter_map(|&m| self.brains[m].party)
-            .collect();
-        for (slot, b) in self.brains.iter().enumerate() {
-            if !b.natural()
-                || b.party.is_some_and(|p| own.contains(&p))
-                || matches!(b.state, State::Away)
-                || b.plan != Plan::Hunt
-                || members.contains(&slot)
-                || b.area >= config.areas.len()
-            {
-                continue;
-            }
-            let key = b.party.map_or((false, u32::from(b.id)), |p| (true, p));
-            seen.insert((b.area, key.0, key.1));
-        }
-        let mut out = vec![0; config.areas.len()];
-        for (area, _, _) in seen {
-            out[area] += 1;
-        }
-        out
-    }
-
     /// A random number for the spot choice (a splitmix64 step of the seed).
     fn pick_roll(&self) -> u64 {
         let seed = self
@@ -2488,7 +2525,6 @@ impl Squad {
         let group = self.group_fighters(members);
         let level = Self::group_level(&group);
         let size = members.len();
-        let groups = self.groups_per_area(config, members);
         let mobs_of = |i: usize| -> u32 {
             self.profiles
                 .get(&i)
@@ -2514,11 +2550,10 @@ impl Squad {
             // Bands below the level rank first (0), then those above (1).
             let above = u8::from(a.level[1] >= level && a.level[0] > level);
             let rank = above * 128 + Config::band_gap(a, level).min(127);
-            let mobs = f64::from(mobs_of(i));
-            let room = occ
-                .get(i)
-                .is_none_or(|&o| o + size <= config.area_cap(true))
-                && (mobs == 0.0 || mobs / (groups[i] + 1) as f64 >= MOBS_PER_GROUP);
+            let occupied = occ.get(i).copied().unwrap_or(0);
+            let room = occupied + size <= config.area_cap(true)
+                && (spot_fits(mobs_of(i), occupied, size)
+                    || alone_fits(mobs_of(i), occupied, size));
             best.push((rank, i, room));
         }
         let roll = self.pick_roll();
@@ -2615,9 +2650,8 @@ impl Squad {
 
     /// A spot of `zones` for the group, chosen at random with the same chance
     /// for each suitable one (owner rule: an even spread over the spots).
-    /// Crowding only filters: a spot with fewer than `MOBS_PER_GROUP` of its
-    /// monsters for each group hunting there (this one included), and for a
-    /// solo bot one with fewer than `QUEST_SPOT_SHARE` of three monsters per
+    /// Crowding only filters: a spot that would hold more bots than
+    /// `spot_fits` allows once the group joins, and for a solo bot one with fewer than `QUEST_SPOT_SHARE` of three monsters per
     /// bot, is left to the groups with a quest there (unless no spot
     /// remains). A group with quests there chooses among the quest spots.
     pub(super) fn best_spot(
@@ -2637,12 +2671,25 @@ impl Squad {
             let bots = here + members.len() as f64;
             (f64::from(c.mobs) / (bots * MOBS_PER_BOT)).min(1.0)
         };
-        let groups = self.groups_per_area(config, members);
-        let enough = |c: &Candidate| {
-            c.mobs == 0 || f64::from(c.mobs) / (groups[c.area] + 1) as f64 >= MOBS_PER_GROUP
-        };
+        let occupied = |c: &Candidate| occ.get(c.area).copied().unwrap_or(0);
+        let enough = |c: &Candidate| spot_fits(c.mobs, occupied(c), members.len());
+        let alone = |c: &Candidate| alone_fits(c.mobs, occupied(c), members.len());
         if spots.iter().any(|c| enough(c) || c.wanted > 0) {
             spots.retain(|c| enough(c) || c.wanted > 0);
+        } else if spots.iter().any(alone) {
+            // A big party on a split spot: an empty one big enough for it.
+            spots.retain(alone);
+        } else if let Some(most) = spots
+            .iter()
+            .filter(|c| occupied(c) == 0)
+            .map(|c| c.mobs)
+            .max()
+        {
+            // No empty spot is big enough: the biggest empty one.
+            spots.retain(|c| occupied(c) == 0 && c.mobs == most);
+        } else if let Some(least) = spots.iter().map(occupied).min() {
+            // Every spot is taken: the least crowded ones, never a random one.
+            spots.retain(|c| occupied(c) == least);
         }
         if members.len() == 1
             && spots
@@ -3459,5 +3506,50 @@ mod tests {
         direct_damage_only(&mut skills);
         let kept: Vec<u32> = skills.iter().map(|s| s.id).collect();
         assert_eq!(kept, vec![1, 3, 4], "the DoT-only spell 2 is dropped");
+    }
+}
+
+#[cfg(test)]
+mod class_target_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_character_takes_the_job_furthest_below_the_owner_target() {
+        // Today's mix of 2,180 bots: rogues furthest under, warriors furthest over.
+        let today = [645, 575, 486, 474];
+        assert_eq!(jobs_by_shortfall(today, 0), [2, 3, 4, 1]);
+        // Exactly on target: any order, but all four jobs appear once.
+        let mut even = jobs_by_shortfall([250, 330, 230, 190], 7).to_vec();
+        even.sort_unstable();
+        assert_eq!(even, [1, 2, 3, 4]);
+        // An empty roster starts with the biggest target (rogue).
+        assert_eq!(jobs_by_shortfall([0; 4], 3)[0], 2);
+        // Filling by the rule converges to the target.
+        let mut counts = [0usize; 4];
+        for n in 0..2000u64 {
+            counts[usize::from(jobs_by_shortfall(counts, n)[0]) - 1] += 1;
+        }
+        let share: Vec<usize> = counts.iter().map(|c| c * 100 / 2000).collect();
+        assert_eq!(share, [25, 33, 23, 19]);
+    }
+
+    #[test]
+    fn a_spot_admits_a_group_by_bots_per_monster_and_big_parties_still_fit() {
+        // 21 monsters: six parties of six do not stand on it, 21 bots do.
+        assert!(spot_fits(21, 15, 6));
+        assert!(!spot_fits(21, 18, 6));
+        assert!(spot_fits(21, 20, 1));
+        assert!(!spot_fits(21, 21, 1));
+        // A split spot of five monsters: a party of up to seven may stand
+        // alone on it when nothing fits, never beside another group, and a
+        // party of eight is too big for a spot of two.
+        assert!(!spot_fits(5, 0, 7));
+        assert!(alone_fits(5, 0, 7));
+        assert!(!alone_fits(5, 0, 8));
+        assert!(!alone_fits(5, 3, 4));
+        assert!(!alone_fits(2, 0, 8));
+        assert!(!spot_fits(5, 3, 4));
+        // Monsters not known yet: no judgement.
+        assert!(spot_fits(0, 40, 8));
     }
 }

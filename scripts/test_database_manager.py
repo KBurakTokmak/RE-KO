@@ -1174,12 +1174,14 @@ class DatabaseTests(unittest.TestCase):
 
 
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
-        self.assertEqual([r for r, _ in self.shipped[-11:]],
-                         ["054-hunt-bots-lives",
+        names = [r for r, _ in self.shipped]
+        self.assertEqual(names[names.index("053-merchant-bot-spots"):],
+                         ["053-merchant-bot-spots", "054-hunt-bots-lives",
                           "055-hunt-bots-natural", "056-natural-economy", "057-natural-quests",
                           "058-natural-clans", "059-natural-builds",
                           "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names",
-                          "062-natural-spots", "063-owner-spots", "064-split-spots"])
+                          "062-natural-spots", "063-owner-spots", "064-split-spots",
+                          "065-natural-classes"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1368,6 +1370,72 @@ class DatabaseTests(unittest.TestCase):
         ids = [r for r, _ in after if base <= r < manager.HUNT_BOT_BASES["route"]]
         self.assertEqual(ids, sorted(c for v in plan.values() for c in v))
 
+    def test_natural_classes_reweights_looks_and_deletes_low_level_bots_once(self):
+        old = manager.NATURAL_LOOK_WEIGHTS_OLD
+        shipped = {i: json.loads(d) for i, d in manager.hunt_bot_rows() if 3000 <= i < 4000 and json.loads(d)["kind"] == "look"}
+        self.assertEqual(set(shipped), set(old))
+        for nation in (1, 2):
+            share = {}
+            for rule in shipped.values():
+                if rule["nation"] == nation:
+                    share[rule["job"]] = share.get(rule["job"], 0) + rule["weight"]
+            self.assertEqual(share, {1: 25, 2: 33, 3: 23, 4: 19}, "the owner target per nation")
+        with manager.connect(self.save) as db:
+            for rule_id, weight in old.items():
+                db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+                           (rule_id, json.dumps(dict(shipped[rule_id], weight=weight), sort_keys=True)))
+            # A locally edited row stays.
+            edited = dict(shipped[3001], weight=7)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE rule_id=3001", (json.dumps(edited, sort_keys=True),))
+            db.executescript("""
+                CREATE TABLE natural_bots (name TEXT PRIMARY KEY COLLATE NOCASE, job INTEGER, level INTEGER);
+                CREATE TABLE natural_bot_items (name TEXT COLLATE NOCASE, slot INTEGER);
+                CREATE TABLE natural_bot_inn (name TEXT COLLATE NOCASE, slot INTEGER);
+                CREATE TABLE natural_bot_quests (name TEXT COLLATE NOCASE, quest INTEGER);
+                CREATE TABLE natural_bot_pals (a TEXT COLLATE NOCASE, b TEXT COLLATE NOCASE, seconds INTEGER);
+                CREATE TABLE natural_bot_clans (name TEXT PRIMARY KEY COLLATE NOCASE, clan_id INTEGER, fame INTEGER);
+                CREATE TABLE clans (id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE clan_members (account TEXT, slot INTEGER, clan_id INTEGER, fame INTEGER);
+                CREATE TABLE character_friends (owner TEXT, friend TEXT COLLATE NOCASE);
+                INSERT INTO natural_bots VALUES ('Low1',1,5),('Low2',2,19),('Mid',3,20),('High',4,45),('Aide',1,30);
+                INSERT INTO natural_bot_items VALUES ('Low1',0),('Mid',0);
+                INSERT INTO natural_bot_inn VALUES ('Low2',0);
+                INSERT INTO natural_bot_quests VALUES ('Low1',9),('High',9);
+                INSERT INTO natural_bot_pals VALUES ('low1','mid',5),('high','mid',5);
+                INSERT INTO clans VALUES (1,'Alone'),(2,'Led'),(3,'Players');
+                -- Clan 1 ends with Low1; clan 2 passes the lead from Low2 to the assistant Aide;
+                -- clan 3 keeps a player when its last bot goes.
+                INSERT INTO natural_bot_clans VALUES ('Low1',1,1),('Low2',2,1),('Aide',2,2),('High',2,4),('Mid',3,1);
+                INSERT INTO clan_members VALUES ('acct',0,3,2);
+                INSERT INTO character_friends VALUES ('acct','low1'),('acct','High');
+            """)
+            for _ in range(2):
+                manager.natural_classes(db, None)
+            self.assertEqual([r[0] for r in db.execute("SELECT name FROM natural_bots ORDER BY name")], ["Aide", "High", "Mid"])
+            self.assertEqual(db.execute("SELECT count(*) FROM natural_bot_items WHERE name='Low1'").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM natural_bot_items").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM natural_bot_inn").fetchone()[0], 0)
+            self.assertEqual([r[0] for r in db.execute("SELECT quest FROM natural_bot_quests")], [9])
+            self.assertEqual([tuple(r) for r in db.execute("SELECT a,b FROM natural_bot_pals")], [("high", "mid")])
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM clans ORDER BY id")], [2, 3])
+            self.assertEqual({r[0]: r[1] for r in db.execute("SELECT name,fame FROM natural_bot_clans")},
+                             {"Aide": 1, "High": 4, "Mid": 1})
+            self.assertEqual([r[0] for r in db.execute("SELECT friend FROM character_friends")], ["High"])
+            rows = {r[0]: json.loads(r[1]) for r in db.execute(
+                "SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' ORDER BY rule_id")}
+            self.assertEqual(rows[3000]["weight"], 25)
+            self.assertEqual(rows[3001], edited, "an edited look row stays")
+            self.assertEqual(rows[3013]["weight"], 7)
+
+    def test_natural_classes_on_a_fresh_database_without_natural_tables(self):
+        with manager.connect(self.save) as db:
+            manager.hunt_bots(db, None)
+            manager.natural_classes(db, None)
+            manager.natural_classes(db, None)
+            self.assertEqual(db.execute(
+                "SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=3000").fetchone()[0],
+                dict(manager.hunt_bot_rows())[3000])
+
     def test_natural_migration_adds_the_spots_column_to_an_older_table(self):
         with manager.connect(self.save) as db:
             db.execute("CREATE TABLE natural_bots (name TEXT PRIMARY KEY, level INTEGER)")
@@ -1465,7 +1533,8 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT spec FROM natural_bots WHERE job=1").fetchone()[0], "")
 
     def test_update_applies_the_hunt_bot_migration_once(self):
-        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + self.shipped[-10:-4] + self.shipped[-3:]):
+        with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + tuple(
+                m for m in self.shipped if "055" <= m[0] < "065" and not m[0].startswith("061"))):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:

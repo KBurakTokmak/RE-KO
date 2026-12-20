@@ -146,6 +146,9 @@ pub(super) struct Pool {
     pub archer: bool,
     pub hp: f64,
     pub mp: f64,
+    pub level: u8,
+    /// Grades the bot has stepped up under pressure (HP, MP).
+    pub up: [u8; 2],
 }
 
 impl Pool {
@@ -155,6 +158,8 @@ impl Pool {
             archer: brain.job == 2 && brain.spec == "archer",
             hp: f64::from(brain.max_hp),
             mp: f64::from(brain.supplies.max_mana),
+            level: brain.level,
+            up: brain.supplies.tier.up,
         }
     }
 }
@@ -356,6 +361,11 @@ impl Economy {
             .copied()
             .unwrap_or(crate::castle_tax::NEUTRAL);
         Some(crate::castle_tax::adjust(unit, tariff))
+    }
+
+    /// The shop price of an item in a town (without the tariff).
+    pub(super) fn shop_price(&self, zone: u8, id: u32) -> Option<u64> {
+        self.shops.get(&zone)?.get(&id).copied()
     }
 
     /// Notes a surcharge a purchase paid (credited to the treasury by `refresh`).
@@ -812,8 +822,11 @@ impl NatData {
     }
 
     /// The potions (and arrows) a bot wants at the shops of `zone`, and how
-    /// many of each it lacks: the strongest potion that restores no more than
-    /// about 60 % of the pool (and is sold), else the weakest that is sold.
+    /// many of each it lacks: the cost-effective grade for its pool and level
+    /// (`support::wanted_rung`: the cheapest per point that still matters, a
+    /// grade higher only after real pressure), else the best sold grade below
+    /// it. A grade whose smallest kit (a third of the target) does not fit the
+    /// supply share of its Noah is skipped for a cheaper one.
     fn supply_wants(
         &self,
         econ: &Economy,
@@ -829,18 +842,31 @@ impl NatData {
             }
             let options = book.potions(mp);
             let size = if mp { pool.mp } else { pool.hp };
-            let sold: Vec<_> = options
-                .iter()
-                .filter(|(item, _)| econ.sells(zone, *item))
-                .collect();
-            let pick = sold
-                .iter()
-                .rev()
-                .find(|(_, amount)| f64::from(*amount) <= size * 0.6)
-                .or_else(|| sold.first());
-            let Some(&&(item, _)) = pick else {
+            let price = |item: u32| econ.shop_price(zone, item).unwrap_or(0);
+            let Some(want) = support::wanted_rung(
+                &options,
+                &price,
+                size,
+                pool.job,
+                pool.level,
+                mp,
+                pool.up[usize::from(mp)],
+            ) else {
                 continue;
             };
+            let sold = |i: usize| econ.sells(zone, options[i].0);
+            let budget = u64::from(self.coins) * SUPPLY_PERCENT / 100;
+            let affordable = |i: usize| price(options[i].0) * u64::from(target / 3) <= budget;
+            let pick = (0..=want)
+                .rev()
+                .filter(|&i| sold(i))
+                .find(|&i| affordable(i))
+                .or_else(|| (0..=want).find(|&i| sold(i)))
+                .or_else(|| (want + 1..options.len()).find(|&i| sold(i)));
+            let Some(pick) = pick else {
+                continue;
+            };
+            let item = options[pick].0;
             let have: u32 = options.iter().map(|(i, _)| self.count_of(*i)).sum();
             wants.push((item, target, have));
         }
@@ -960,6 +986,8 @@ impl NatData {
                 flag: 0,
             };
             if self.give(catalog, bought) {
+                #[cfg(test)]
+                support::log_potion("bought", brain.level, item, buy);
                 budget -= unit * buy;
                 self.pay(econ, zone, unit * buy, tax * buy);
             }
@@ -3071,6 +3099,79 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_stocks_the_cost_effective_grade_and_never_one_it_cannot_afford() {
+        let Some((_lobby, mut econ)) = setup(10_000) else {
+            return;
+        };
+        let spells = crate::skills::Catalog::load(&reko_common::game_dir()).unwrap();
+        let book = support::Book::load(&spells);
+        // The shop prices of the potions (the balance table) in Moradon.
+        let shop = econ.shops.entry(21).or_default();
+        for (id, price) in [
+            (389011000, 32),
+            (389012000, 120),
+            (389013000, 400),
+            (389014000, 5_250),
+            (389016000, 32),
+            (389017000, 120),
+            (389018000, 400),
+            (389019000, 5_250),
+            (389020000, 11_250),
+        ] {
+            shop.insert(id, price);
+        }
+        let pool = |job: u8, level: u8, hp: f64, mp: f64, up: u8| Pool {
+            job,
+            archer: false,
+            hp,
+            mp,
+            level,
+            up: [up, up],
+        };
+        let stock = |coins: u32, pool: &Pool| {
+            let bot = NatData {
+                coins,
+                ..NatData::default()
+            };
+            bot.supply_wants(&econ, &book, pool, 21)
+                .into_iter()
+                .map(|(item, _, _)| item)
+                .collect::<Vec<_>>()
+        };
+        // A level 46 warrior (1,275 HP): Water of Grace, no mana potion.
+        assert_eq!(
+            stock(1_000_000, &pool(1, 46, 1_275.0, 900.0, 0)),
+            [389013000]
+        );
+        // A level 46 priest: Grace and Potion of Sagacity, never Favors/Wisdom.
+        assert_eq!(
+            stock(1_000_000, &pool(4, 46, 1_260.0, 2_188.0, 0)),
+            [389013000, 389018000]
+        );
+        // Under pressure one grade higher, and no more than that.
+        assert_eq!(
+            stock(1_000_000, &pool(4, 46, 1_260.0, 2_188.0, 1)),
+            [389014000, 389019000]
+        );
+        // A mage at level 30 takes the grade its pool asks for.
+        assert_eq!(
+            stock(1_000_000, &pool(3, 30, 629.0, 1_641.0, 0)),
+            [389012000, 389018000]
+        );
+        // A bot that cannot pay a small kit of the grade (a third of the
+        // target within the supply share) takes a cheaper one.
+        assert_eq!(
+            stock(300, &pool(4, 46, 1_260.0, 2_188.0, 1)),
+            [389011000, 389016000]
+        );
+        assert_eq!(
+            stock(2_000, &pool(4, 46, 1_260.0, 2_188.0, 0)),
+            [389012000, 389017000],
+            "700 Noah of supply share: 5 Grace (2,000) or 3 Sagacity (1,200) do not fit"
+        );
+    }
+
+    #[test]
     fn the_trip_check_counts_the_restock_and_backs_off_and_the_reserve_is_a_full_kit() {
         let Some((lobby, econ)) = setup(10_000) else {
             return;
@@ -3083,6 +3184,8 @@ mod tests {
             archer: false,
             hp: 2_000.0,
             mp: 1_000.0,
+            level: 40,
+            up: [0, 0],
         };
         let bot = |coins: u32, potions: bool| {
             let mut b = NatData {

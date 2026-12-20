@@ -604,9 +604,14 @@ It shares the movement, combat, party and support code of the seeded hunters
   Harpy spots of both homelands; no upper limit), the area has room
   (`natural_per_area`), it is not closed by two deaths and it is reachable.
   The group picks one suitable spot at random, each with the same chance,
-  whatever its gear, the monsters' strength or pay. Crowding only filters
-  (`MOBS_PER_GROUP` monsters for each group there, and for a solo bot the
-  share of three monsters per bot, are left out when other spots remain). A group
+  whatever its gear, the monsters' strength or pay. Crowding only filters and
+  counts bots, not groups (`spot_fits`): a spot admits a group while the bots
+  there after it joins are at most one per monster of the spot (`BOTS_PER_MOB`),
+  so six parties of six no longer stand on 21 monsters. When no spot fits
+  that (a big party on the split spots of about five monsters, which the owner
+  says a party handles), an empty spot takes one group of up to 1.5 bots per
+  monster, else the biggest empty spot, else the least crowded; for a solo bot
+  the share of three monsters per bot also applies. A group
   with a quest for monsters of a suitable spot chooses among those spots
   whatever the crowd (a quest never overrides the bands: quests for monsters
   outside them are given up as unhuntable). With
@@ -638,6 +643,17 @@ It shares the movement, combat, party and support code of the seeded hunters
   6 to 8 members (`BIG_PARTY`) and its party grows to 8 by joiners; reaching six
   makes the leader choose a spot at once. The others use `party_size` (2 to 5)
   and priests keep `seat_lone_priests`. A bot stays solo only when nobody fits.
+- Class mix: the owner target for natural bots is warrior 25 %, rogue 33 %,
+  mage 23 %, priest 19 % (`JOB_TARGET`). A new character takes the job whose
+  share of all natural bots (logged in or resting) is furthest below it
+  (`jobs_by_shortfall`, a nation that has no look or kit for that job gives way
+  to the next) and the race is weighted among that job's `look` rows of its
+  nation. The look weights of `data/hunt-bots.json` give the same split per
+  nation (migration `065-natural-classes`, only rows still equal to the shipped
+  ones); seeded hunters share the rows and so follow the weights too when a
+  fresh roster is made (existing ones keep their identity). The same migration
+  deletes the natural bots below level 20 (all `natural_*` rows, their pairs and
+  friend entries; a clan loses the member as `hunt_clans` does).
 - Capacity: natural bots are counted apart from the seeded hunters and hold up
   to `natural_per_area` (default 40) per area, so a large `op bots natural` count
   spreads over all suited areas; the seeded limit (10) is unchanged.
@@ -671,8 +687,21 @@ It shares the movement, combat, party and support code of the seeded hunters
     drink uses one (`Brain::drink`), an archer's shot uses its arrows (a skill
     its listed number), and no potion means no drink, no arrow no shot. A
     visit buys up to 15 HP potions, 10 MP potions (not warriors) and 300
-    arrows (archers), the strongest potion that heals no more than 60 % of the
-    pool, spending at most 35 % of its Noah. A bot out of potions (or of
+    arrows (archers), spending at most 35 % of its Noah. The grade is the
+    cost-effective one (`support::wanted_rung`): the cheapest per point among
+    the potions that restore at least 18 % of the pool, never above the third
+    grade (Water of Grace, Potion of Sagacity), a priest takes Sagacity for
+    mana from level 35. Typical pools (HP warrior about 1,000 at level 30-40 and
+    1,300 at 45; mage MP 1,600-2,200) give Life below ~500 HP, Love to ~1,000,
+    Grace above; MP Spirit/Intelligence/Sagacity by pool. A grade whose small
+    kit (a third of the target) does not fit the supply share is skipped for a
+    cheaper one. Pressure steps one grade up (to Water of Favors, Potion of
+    Wisdom; never further): four drinks back to back at the potion cooldown
+    that each leave it under half its pool, or a death within 30 s of a drink
+    (one drink counts for one death); 20 minutes without
+    pressure step it down again (`PotionTier`, runtime only, lost on restart).
+    A drink uses the wanted grade or the best carried one below it, a dearer
+    one only when nothing cheaper is left. A bot out of potions (or of
     arrows) with 300 Noah or more leaves its party and goes to a town
     (`decide_natural`, at most one trip every 20 minutes); an archer without
     arrows fights as an assassin until it has bought more (also when it cannot
@@ -1152,7 +1181,12 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   boss, event and guard monsters are not hunted, so their rewards are unchanged. Monsters see
   hunters as targets (`World::observe_bots`): aggressive ones attack, passive
   ones fight back, and their damage (times `damage_taken_percent`) can kill a
-  hunter. A dead hunter shows `0x11`, then respawns at the town start after
+  hunter. A natural bot that stands still (idle at its spot, between fights,
+  waiting for a path or in town; not a stall, not walking or travelling, not a
+  priest supporting a party) and is hit by an ordinary monster fights back at
+  once, whatever the monster's level or spot (`Brain::fight_back`, the normal
+  claims and rewards follow); a resting hunter of any kind stands up and fights.
+  A rare boss is not in the hunt view and is never fought back. A dead hunter shows `0x11`, then respawns at the town start after
   `corpse_seconds` (1-2 s, owner decision: bots get up at once) and walks back. Rare-boss pool members are never fought.
   Guards ignore hunters.
 - Abstract mode (seeded hunters only): in a zone without a real player, seeded

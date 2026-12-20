@@ -353,6 +353,11 @@ fn shipped(act: u8) -> Option<Env> {
 /// One test area around the fixture monster with four Karus hunters that start
 /// next to it; `tune` edits the settings row.
 fn small(act: u8, tune: impl Fn(&mut Value)) -> Option<Env> {
+    small_with(act, tune, |_| {})
+}
+
+/// `small` with an edit of the whole rule list too (`any`).
+fn small_with(act: u8, tune: impl Fn(&mut Value), any: impl Fn(&mut Vec<Value>)) -> Option<Env> {
     let level = {
         let (world, _db) = fixture_act(act)?;
         world
@@ -388,6 +393,7 @@ fn small(act: u8, tune: impl Fn(&mut Value)) -> Option<Env> {
                 tune(rule);
             }
         }
+        any(rules);
     })?;
     // The fixture world is not Moradon: its monsters stand anywhere.
     env.config.terrain = Terrain::empty();
@@ -1440,9 +1446,18 @@ fn no_area_route_leg_crosses_a_collision_face_except_the_trusted_ones() {
 
 #[test]
 fn a_target_no_search_reaches_is_dropped_at_once_and_does_not_starve_the_others() {
-    let Some(env) = small(1, |rule| {
-        rule["hits_to_kill"] = serde_json::json!([3, 3]);
-    }) else {
+    let Some(env) = small_with(
+        1,
+        |rule| {
+            rule["hits_to_kill"] = serde_json::json!([3, 3]);
+        },
+        |rules| {
+            // Warriors only: an archer, mage or priest shoots or casts from
+            // where it stands and needs no path to the monster, so it would
+            // keep the claim legitimately.
+            rules.retain(|r| r["kind"] != "look" || r["job"].as_u64() == Some(1));
+        },
+    ) else {
         return;
     };
     place(&env.world, MONSTER, 150, 600);
@@ -9078,6 +9093,39 @@ fn a_natural_priest_casts_malice_in_a_party_with_the_tables_mana_and_recast() {
 }
 
 #[test]
+fn a_standing_natural_bot_fights_back_against_any_monster_but_a_walking_one_walks_on() {
+    let Some(env) = natural_env(0, 1) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let (world, _) = fixture_act(1).unwrap();
+    let mut target = world
+        .hunt_view(&[21])
+        .into_iter()
+        .find(|m| m.id == MONSTER)
+        .unwrap();
+    target.x = POST.x + 20;
+    target.z = POST.z;
+    // A level far outside any spot window: it still counts as an attacker.
+    target.level = 80;
+    assert!(
+        squad.fight_back_for_test(&env.config, id, &target, false, now),
+        "a standing bot fights the monster that hits it"
+    );
+    assert!(
+        !squad.fight_back_for_test(&env.config, id, &target, true, now),
+        "a walking bot keeps walking"
+    );
+    let gone = MobView { hp: 0, ..target };
+    assert!(
+        !squad.fight_back_for_test(&env.config, id, &gone, false, now),
+        "not against a monster the hunt view does not hold (boss, dead)"
+    );
+}
+
+#[test]
 fn a_natural_priest_fights_alone_and_supports_its_party() {
     let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
         return;
@@ -9715,8 +9763,18 @@ fn a_natural_reset_removes_every_natural_bot_and_their_clans_and_nothing_else() 
     };
     // One bot stands at a stall with goods; a player clan exists too.
     let item = pricey_item(&env);
-    stall_up(&env, &mut squad, ids[0], item, now);
-    run(&env, &mut squad, &mut now, 3);
+    // (Which classes can wear the item depends on the roster: the first bot
+    // that keeps it in its bag stands.)
+    let mut stand = None;
+    for &id in &ids {
+        stall_up(&env, &mut squad, id, item, now);
+        run(&env, &mut squad, &mut now, 3);
+        if env.lobby.social.lock().unwrap().stalls.contains_key(&id) {
+            stand = Some(id);
+            break;
+        }
+    }
+    let stand = stand.expect("a bot stands at a stall");
     assert!(squad.persist(&env.lobby.db.lock().unwrap(), &env.config));
     env.lobby
         .db
@@ -9743,12 +9801,7 @@ fn a_natural_reset_removes_every_natural_bot_and_their_clans_and_nothing_else() 
         .count();
     assert_eq!(seeded, 1);
     assert!(
-        env.lobby
-            .social
-            .lock()
-            .unwrap()
-            .stalls
-            .contains_key(&ids[0]),
+        env.lobby.social.lock().unwrap().stalls.contains_key(&stand),
         "the stall is open"
     );
 
@@ -11279,6 +11332,48 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     }
     report(&squad, &format!("after {hours} h"));
     println!("{}", squad.spread_report_for_test(config));
+    for line in squad.potion_report_for_test(config) {
+        println!("{line}");
+    }
+    {
+        // Potions drunk and bought per hour by level band, valued at shop prices.
+        let prices: std::collections::HashMap<u32, u64> = serde_json::from_str::<Value>(
+            &std::fs::read_to_string("../../config/item-balance.json").unwrap(),
+        )
+        .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["id"].as_u64().unwrap() as u32,
+                    i["price"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        let log = hunt_bot::POTION_LOG.lock().unwrap();
+        let mut bands: std::collections::BTreeMap<u8, [u64; 4]> = Default::default();
+        for (&(what, band, item), &count) in log.iter().filter(|(k, _)| k.2 / 1_000_000 == 389) {
+            let v = bands.entry(band).or_default();
+            let value = prices.get(&item).copied().unwrap_or(0) * count;
+            let slot = usize::from(what == "bought") * 2;
+            v[slot] += count;
+            v[slot + 1] += value;
+            println!(
+                "POTIONLOG {what} level {band}+ item {item}: {count} (x {} Noah)",
+                prices.get(&item).copied().unwrap_or(0)
+            );
+        }
+        for (band, v) in bands {
+            println!(
+                "POTIONSPEND level {band}+: drunk {} potions worth {} Noah/h, bought {} worth {} Noah/h",
+                v[0] as f64 / hours,
+                v[1] as f64 / hours,
+                v[2] as f64 / hours,
+                v[3] as f64 / hours
+            );
+        }
+    }
     for line in squad.load_lines() {
         println!("LOAD {line}");
     }

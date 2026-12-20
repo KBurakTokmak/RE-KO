@@ -1346,6 +1346,64 @@ def hunt_bots_varied_names(db, template):
     db.execute("DROP TABLE bot_name_changes")
 
 
+# Owner request: natural bots follow a class target (warrior 25 %, rogue 33 %, mage 23 %,
+# priest 19 %). The look rows (race and class pairs, ids 3000 and up) get the new weights, which
+# split each class over its races; a row is only changed while it still equals the shipped one.
+# The natural bots below level 20 are deleted so the share of the target classes recovers (the
+# owner approved it): every `natural_*` row of theirs, their clan membership (a leader's place
+# passes to an assistant, else the highest level; an empty clan without players ends, as in
+# `hunt_clans.rs`), their pairs and friend entries. Names are only reserved by these rows.
+# Repeatable.
+NATURAL_LOOK_WEIGHTS_OLD = {3000: 3, 3001: 3, 3002: 2, 3003: 2, 3004: 1, 3005: 1, 3006: 3,
+                            3007: 2, 3008: 2, 3009: 2, 3010: 2, 3011: 1, 3012: 2, 3013: 1}
+NATURAL_MIN_LEVEL = 20
+
+
+def natural_classes(db, template):
+    shipped = {rule_id: json.loads(data) for rule_id, data in hunt_bot_rows()
+               if HUNT_BOT_BASES["look"] <= rule_id < HUNT_BOT_BASES["gear"]}
+    for rule_id, old_weight in NATURAL_LOOK_WEIGHTS_OLD.items():
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        rule = shipped.get(rule_id)
+        if not row or not rule:
+            continue
+        current = json.loads(row[0])
+        if current == dict(rule, weight=old_weight):
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                       (json.dumps(rule, sort_keys=True), rule_id))
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "natural_bots" not in tables:
+        return
+    removed = [row[0] for row in db.execute(
+        "SELECT name FROM natural_bots WHERE level<? ORDER BY name COLLATE NOCASE", (NATURAL_MIN_LEVEL,))]
+    levels = {row[0].lower(): row[1] for row in db.execute("SELECT name,level FROM natural_bots")}
+    for name in removed:
+        if "natural_bot_clans" in tables and "clans" in tables:
+            membership = db.execute("SELECT clan_id,fame FROM natural_bot_clans WHERE name=?", (name,)).fetchone()
+            if membership:
+                clan, fame = membership
+                db.execute("DELETE FROM natural_bot_clans WHERE name=?", (name,))
+                rest = db.execute("SELECT name,fame FROM natural_bot_clans WHERE clan_id=?", (clan,)).fetchall()
+                if not rest:
+                    players = 0
+                    if "clan_members" in tables:
+                        players = db.execute("SELECT count(*) FROM clan_members WHERE clan_id=?", (clan,)).fetchone()[0]
+                    if players == 0:
+                        db.execute("DELETE FROM clans WHERE id=?", (clan,))
+                elif fame == 1:
+                    leader = min(rest, key=lambda m: (m[1] != 2, -levels.get(m[0].lower(), 0), m[0].lower()))
+                    db.execute("UPDATE natural_bot_clans SET fame=1 WHERE name=?", (leader[0],))
+        for table in ("natural_bot_items", "natural_bot_inn", "natural_bot_quests", "natural_bot_clans"):
+            if table in tables:
+                db.execute(f"DELETE FROM {table} WHERE name=?", (name,))
+        if "natural_bot_pals" in tables:
+            db.execute("DELETE FROM natural_bot_pals WHERE a=? OR b=?", (name, name))
+        if "character_friends" in tables:
+            db.execute("DELETE FROM character_friends WHERE friend=?", (name,))
+        db.execute("DELETE FROM natural_bots WHERE name=?", (name,))
+
+
 # Append new revisions in order; never rename/replay an already shipped revision.
 MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('003-combat-zone-population', combat_zones), ('004-transformations', transformations),
@@ -1398,7 +1456,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('061-hunt-bot-varied-names', hunt_bots_varied_names),
               ('062-natural-spots', natural_spots),
               ('063-owner-spots', owner_spots),
-              ('064-split-spots', split_spots))
+              ('064-split-spots', split_spots),
+              ('065-natural-classes', natural_classes))
 
 
 def migrate_content(db, template=None):
