@@ -674,6 +674,9 @@ pub(crate) struct Config {
     /// Every search finds no way (tests).
     #[cfg(test)]
     pub(crate) no_way: std::sync::atomic::AtomicBool,
+    /// A spot trip never takes the town command first (tests of the gates).
+    #[cfg(test)]
+    pub(crate) no_town_first: std::sync::atomic::AtomicBool,
 }
 
 /// Facts of one attack skill from the skill table.
@@ -809,6 +812,8 @@ impl Config {
             miss_first: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             no_way: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            no_town_first: std::sync::atomic::AtomicBool::new(false),
         };
         config.info = config.check(catalog, creation, spells)?;
         config.load_experience(db);
@@ -1899,6 +1904,14 @@ struct Brain {
     /// A natural priest's Malice (when opened): the skill and its curse
     /// (category, share of armour left, seconds).
     malice: Option<(Skill, (u8, u16, u64))>,
+    /// A natural mage's Absolute power (when opened): the skill and its buff
+    /// (category, damage percent, seconds); see `cast_power`.
+    power: Option<(Skill, (u8, u16, u64))>,
+    /// When Absolute power may be cast again, until when it lasts and the
+    /// zone it was cast in (a zone change ends it, as for a player).
+    power_at: u64,
+    power_until: u64,
+    power_zone: u8,
     /// Skill points spent per tree (natural bots; see `builds`).
     points: [u8; 9],
     /// When Malice may be cast again.
@@ -2092,6 +2105,10 @@ impl Brain {
             leveled: false,
             nat: None,
             malice: None,
+            power: None,
+            power_at: 0,
+            power_until: 0,
+            power_zone: 0,
             points: [0; 9],
             malice_at: 0,
             transfer_to: 0,
@@ -3032,6 +3049,7 @@ fn realize(
     let gear = gear_key(config, job, &spec, level);
     let (mut skills, mut heals) = carry_skills(config, job, &fighting, level, nation, rng);
     let mut malice = None;
+    let mut power = None;
     if ident.nat.is_some() {
         let kit = builds::kit(
             config,
@@ -3044,6 +3062,7 @@ fn realize(
         skills = kit.attacks;
         heals = kit.heals;
         malice = kit.malice;
+        power = kit.power;
     }
     let [lo, hi] = s.area_minutes;
     let brain = Brain {
@@ -3133,6 +3152,10 @@ fn realize(
         leveled: false,
         nat: natural_data,
         malice,
+        power,
+        power_at: 0,
+        power_until: 0,
+        power_zone: 0,
         points: session.progress.points,
         malice_at: 0,
         transfer_to: 0,
@@ -3725,7 +3748,11 @@ impl Brain {
                 Plain::Later => f32::NAN,
             };
             if !direct.is_nan() {
-                match self.gate_choice(config, now, here, anchor, direct, Some(self.area)) {
+                let choice = self.gate_choice(config, now, here, anchor, direct, Some(self.area));
+                if self.town_first(config, now, near_start, &cached, direct, &choice) {
+                    return;
+                }
+                match choice {
                     gates::Choice::Use(hop) => {
                         if self.walk_to_gate(config, now, hop, near_start.is_some()) {
                             return;
@@ -3753,6 +3780,85 @@ impl Brain {
                 self.packet_due = true;
             }
         }
+    }
+
+    /// A natural bot on its way to a spot of its own zone takes the town
+    /// command first, as a player does, when that beats walking from here:
+    /// the walk out from the town start along the cached route is shorter
+    /// than the plain walk (by 20 m, and the plain walk is over 100 m), or
+    /// the best gate here only warps it to town (owner report: a bot walked
+    /// to the Bellua gate to reach Luferson town). Under half HP it rests
+    /// first. Then the route is planned again from the town start (which may
+    /// take a gate of the town). True when it took the command or rests.
+    fn town_first(
+        &mut self,
+        config: &Config,
+        now: u64,
+        near_start: Option<(f32, f32)>,
+        cached: &[Leg],
+        direct: f32,
+        choice: &gates::Choice,
+    ) -> bool {
+        #[cfg(test)]
+        if config
+            .no_town_first
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        let area = &config.areas[self.area];
+        if near_start.is_some()
+            || cached.is_empty()
+            || (self.party.is_some() && !self.party_command)
+            || !self.town_command_place(config, area.zone)
+        {
+            return false;
+        }
+        let Some(route) = config.route(area.zone, self.nation) else {
+            return false;
+        };
+        let start = config.start_of(route);
+        let from_start = Self::legs_length(start, cached);
+        let gate_to_town = match choice {
+            gates::Choice::Use(hop) => {
+                let w = &config.gates.warps[hop.warp];
+                (w.x - start.0).hypot(w.z - start.1) <= 60.0
+            }
+            _ => false,
+        };
+        // A gate that does not land in town wins when even its straight
+        // walk (here to the gate, its exit to the spot) is not longer.
+        let gate_walk = match choice {
+            gates::Choice::Use(hop) if !gate_to_town => {
+                let w = &config.gates.warps[hop.warp];
+                let here = self.at();
+                let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
+                (hop.gate.0 - here.0).hypot(hop.gate.1 - here.1)
+                    + (anchor.0 - w.x).hypot(anchor.1 - w.z)
+            }
+            _ => f32::INFINITY,
+        };
+        if !gate_to_town
+            && !(direct > 100.0 && from_start + 20.0 < direct && from_start + 20.0 < gate_walk)
+        {
+            return false;
+        }
+        if self.rest_for_town(config, area.zone) {
+            return true;
+        }
+        // A member of the party is under half HP: all heal, then all take
+        // the command together (as `go_town`).
+        if self.party.is_some() && self.party_rest {
+            self.state = State::Rest;
+            return true;
+        }
+        if !self.town_command_allowed(config, area.zone) {
+            return false;
+        }
+        search::town_event(0);
+        self.town_return(config, start);
+        self.route_path(config, now);
+        true
     }
 
     /// The plain walk to an area's anchor and a point inside it, without a
@@ -4057,6 +4163,8 @@ impl Brain {
         self.zone = area.zone;
         self.put(config, metres(point.0), metres(point.1));
         self.hp = self.max_hp;
+        // Death ends the bot's own buffs.
+        self.power_until = 0;
         self.dirty = true;
         self.respawned = true;
         self.next_swing = now;
@@ -4513,7 +4621,10 @@ impl Brain {
         self.face(tx, tz, acts.out);
         if self.cast.is_some() {
             self.advance_cast(target, now, acts);
-        } else if now >= self.next_swing && !self.cast_malice(target.id, now, distance, acts) {
+        } else if now >= self.next_swing
+            && !self.cast_malice(target.id, now, distance, acts)
+            && !self.cast_power(now, acts)
+        {
             self.attack(config, target, now, distance, acts);
         }
     }
@@ -4724,7 +4835,7 @@ impl Brain {
             flown: false,
             impact_at: now + skill.info.cast_ms + flight,
             amount,
-            power: self.strike_power_spell((factor * 100.0) as u64, skill.info.magic),
+            power: self.spell_power((factor * 100.0) as u64, skill.info.magic, now),
             reach,
             serial: self.serial,
         });

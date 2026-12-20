@@ -9430,6 +9430,19 @@ fn a_natural_priest_casts_malice_in_a_party_with_the_tables_mana_and_recast() {
 }
 
 #[test]
+fn a_natural_mage_casts_absolute_power_with_the_scroll_and_a_stone_per_cast() {
+    let Some(env) = natural_env(0, 1) else {
+        panic!("the original assets are missing")
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.check_natural_power(&env.config, id, 1_000_000);
+}
+
+#[test]
 fn a_standing_natural_bot_fights_back_against_any_monster_but_a_walking_one_walks_on() {
     let Some(env) = natural_env(0, 1) else { return };
     let mut squad = env.spawn();
@@ -12209,7 +12222,42 @@ fn gate_env(belong: u8, warps: &[(f32, u32, u8)]) -> Option<(Env, Squad, u64, u1
         .collect();
     env.config
         .set_gates_for_test(&[(21, spot.0 + 590.0, spot.1, 11, belong)], &warps);
+    // The spot is next to the town start, where the town command beats any
+    // gate (`a_spot_trip_takes_the_town_command_instead_of_a_gate_to_town`):
+    // these tests check the gates themselves.
+    env.config
+        .no_town_first
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     Some((env, squad, now, id))
+}
+
+#[test]
+fn a_spot_trip_takes_the_town_command_instead_of_a_gate_to_town() {
+    let Some((env, mut squad, now, id)) = gate_env(0, &[(10.0, 5_000, 0)]) else {
+        return;
+    };
+    env.config
+        .no_town_first
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let spot = gate_spot();
+    squad.set_coins_for_test(id, 20_000);
+    let area = squad.area_of(id);
+    let trip = squad.gate_trip_for_test(&env.config, id, (spot.0 + 600.0, spot.1), area, now);
+    assert!(trip.warped.is_none(), "no gate: {:?}", trip.warped);
+    let from = (spot.0 + 600.0, spot.1);
+    let jumped = (trip.planned_at.0 - from.0).hypot(trip.planned_at.1 - from.1);
+    assert!(
+        jumped > 500.0,
+        "the town command put it at the town start at once: {:?}",
+        trip.planned_at
+    );
+    assert_eq!(squad.gate_warps_for_test(id), 0);
+    assert_eq!(trip.coins_after, trip.coins_before, "the command is free");
+    assert!(
+        (trip.end.0 - spot.0).hypot(trip.end.1 - spot.1) <= 40.0,
+        "walked on from the town start to the spot: {:?}",
+        trip.end
+    );
 }
 
 #[test]

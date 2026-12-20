@@ -53,7 +53,7 @@ pub(crate) struct Warp {
 #[derive(Default)]
 pub(crate) struct Links {
     gates: Vec<Gate>,
-    warps: Vec<Warp>,
+    pub(super) warps: Vec<Warp>,
     routes: GateRoutes,
 }
 
@@ -539,6 +539,9 @@ pub(crate) struct Trip {
     /// Where the bot stood right after the warp, in metres.
     pub warped: Option<(f32, f32)>,
     pub end: (f32, f32),
+    /// Where it stood right after planning the trip (the town start after
+    /// the town command).
+    pub planned_at: (f32, f32),
     pub coins_before: u32,
     pub coins_after: u32,
 }
@@ -603,6 +606,7 @@ impl Squad {
         b.gate_off_until = 0;
         b.put(config, metres(from.0), metres(from.1));
         b.route_path(config, now);
+        let planned_at = b.at();
         let step = f32::from(b.speed(&config.settings)) * config.settings.tick_ms as f32 / 1000.0;
         let mut warped = None;
         for _ in 0..50_000 {
@@ -620,6 +624,7 @@ impl Squad {
         Trip {
             warped,
             end: b.at(),
+            planned_at,
             coins_before,
             coins_after: b.nat.as_ref().map_or(0, |n| n.coins),
         }

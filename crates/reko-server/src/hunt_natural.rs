@@ -1212,6 +1212,7 @@ pub(super) fn fit(
         .with_spec(&brain.spec)
         .with_base(nat.gear.base);
     nat.strip_ineligible(catalog, &session.character, brain.level);
+    nat.grant_master_scroll(catalog, brain.job, brain.level);
     nat.equip_better(
         catalog,
         &session.character,
@@ -2435,6 +2436,67 @@ impl Squad {
 }
 
 impl Brain {
+    /// Absolute power adds its damage share of the caster's charisma to every
+    /// spell hit while it lasts (as the player rule in `mage::damage`).
+    pub(super) fn spell_power(
+        &self,
+        percent: u64,
+        spell: Option<crate::monsters::MagicDamage>,
+        now: u64,
+    ) -> Option<crate::monsters::Power> {
+        let mut power = self.strike_power_spell(percent, spell)?;
+        if now < self.power_until
+            && self.zone == self.power_zone
+            && let (Some(magic), Some((_, (_, share, _)))) = (power.magic.as_mut(), self.power)
+        {
+            magic.bonus = magic.bonus.saturating_add(
+                (u32::from(share.saturating_sub(100)) * u32::from(magic.charisma) / 100).min(32767)
+                    as u16,
+            );
+        }
+        Some(power)
+    }
+
+    /// A natural mage that has opened Absolute power (Master 2) keeps it up
+    /// while it fights, like a player: the scroll must be in the bag (never
+    /// consumed) and every cast uses up one Stone of Mage; without a stone,
+    /// or the scroll, the skill is skipped. It also keeps a quarter of its
+    /// mana for its spells. Returns whether it cast.
+    pub(super) fn cast_power(&mut self, now: u64, acts: &mut Acts) -> bool {
+        let Some((skill, (_, _, seconds))) = self.power else {
+            return false;
+        };
+        if self.job != 3
+            || self.power_at > now
+            || (now < self.power_until && self.zone == self.power_zone)
+            || self.supplies.mana < skill.info.mana
+            || u32::from(self.supplies.mana - skill.info.mana) * 4
+                < u32::from(self.supplies.max_mana)
+        {
+            return false;
+        }
+        let Some(nat) = self.nat.as_mut() else {
+            return false;
+        };
+        if nat.count_of(economy::MASTER_SCROLL) == 0 || !nat.take_item(economy::MAGE_STONE, 1) {
+            return false;
+        }
+        self.supplies.mana -= skill.info.mana;
+        self.power_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
+        self.power_until = now + seconds * 1000;
+        self.power_zone = self.zone;
+        self.next_swing = now + skill.info.cast_ms.max(500);
+        self.serial = self.serial.wrapping_add(1).max(1);
+        for stage in [1u8, 3] {
+            acts.out.push(Out {
+                actor: self.id,
+                target: Some(self.id),
+                packet: skill_packet(stage, skill.id, self.id, self.id, 4, self.serial),
+            });
+        }
+        true
+    }
+
     /// A natural priest in a party that has opened Malice casts it on its
     /// target from time to time, by the table's mana, cast time and recast
     /// time. Returns whether it cast.
@@ -2502,6 +2564,7 @@ impl Brain {
         self.skills = kit.attacks;
         self.heals = kit.heals;
         self.malice = kit.malice;
+        self.power = kit.power;
     }
 }
 

@@ -494,8 +494,14 @@ It shares the movement, combat, party and support code of the seeded hunters
   travel gate back to town where the command works); elsewhere (Eslant, event
   zones) it walks or takes a gate as before. Leaving the zone from the fields
   (a transfer) also takes the command first, then the way out from the town
-  start. Getting back out to the spot is unchanged: walk, or gate when
-  shorter. A party decides once by the zone (`Squad::sync_party_command`; dead
+  start. A trip to a spot of the bot's own zone takes the command first too
+  when the walk out from the town start is over 20 m shorter than the plain
+  walk (itself over 100 m) and than a gate's straight walk, or when the best
+  gate from where it stands only lands at the town start (owner report: a bot
+  walked to the Bellua gate to reach Luferson town); under half HP it rests
+  first, a party member only with the party's verdict and after the party has
+  healed (`Brain::town_first`). From the town start it walks out, or takes a
+  town gate when shorter. A party decides once by the zone (`Squad::sync_party_command`; dead
   members do not count): where the command works every member takes it, a hurt
   one after resting; elsewhere the whole party walks or takes a gate together.
   A supply trip (no potions or arrows) of a bot outside a party may instead
@@ -1125,9 +1131,18 @@ It shares the movement, combat, party and support code of the seeded hunters
     takes at most its level in points, as the player rule), then the second tree;
     from 61 the master tree takes points first up to `level - 60`. Master skills that
     need no scroll item (for example the priest's Helis) join the kit when opened; the
-    scroll-fed ones (the mage's second master skill, Absolute power, and the like) are
-    opened but not cast, since a bot carries no master scrolls (owner decision: bots use
-    basic skills only). The 70-80 skills a player opens by quest (Howling Sword, Hell
+    scroll-fed ones are not cast, except the mage's Absolute power (owner decision: only
+    mages use their Master 2 skill, the others' are useless for grinding). At level 62 a
+    natural mage gets the Absolute Power Scroll once (at load and on level-up, at the next
+    fit if the bag is full); it is an ownership requirement, never consumed, and with the
+    class stones (379059000..379066000 hold the four stones and the four Master 2
+    scrolls, `is_supply`) never sold, stored, stalled or traded.
+    The mage buys Stone of Mage with its potions at a town shop that sells it (topped up
+    to 40 below 20, only with the skill opened and the scroll carried), and `cast_power`
+    keeps the 30 s buff up while it fights (one stone per cast, the table's mana and
+    recast, a quarter of its mana kept for spells; no stone or no scroll, no cast): spell
+    hits add the buff's share of its charisma, as the player rule; death or a zone
+    change ends the buff. The 70-80 skills a player opens by quest (Howling Sword, Hell
     Blade, incineration, Superioris and the like) are open to a natural bot by its tree
     points alone, with no quest, unless they are scroll-fed (players in the party get
     Superioris and the like; fellow bots still get the older buff list). Trees: warrior attack/defence; rogue 70 %

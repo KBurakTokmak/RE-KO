@@ -435,6 +435,10 @@ pub(super) enum RealKind {
     Heal,
     /// The priest's Malice (the armour curse of the debuff tree).
     Malice,
+    /// The mage's Absolute power (Master 2): a self buff that raises spell
+    /// damage. Only a natural mage uses it, and only with the Master 2 scroll
+    /// in its bag (an ownership requirement) and a Stone of Mage per cast.
+    Power,
 }
 
 /// One skill of the skill table a natural bot may use once it has opened it.
@@ -446,7 +450,8 @@ pub(super) struct Real {
     pub need: u16,
     pub kind: RealKind,
     pub info: SkillInfo,
-    /// The curse of Malice (category, percent of armour left, seconds).
+    /// The curse of Malice (category, percent of armour left, seconds), or for
+    /// Absolute power the buff (category, damage percent, seconds).
     pub curse: Option<(u8, u16, u64)>,
 }
 
@@ -464,7 +469,9 @@ impl Real {
 /// Every plain attack, single-target heal and Malice of the skill table by
 /// class, with the table's own mana, cast time, recast time and damage. The
 /// 70 to 80 skills a player opens by quest are open to a natural bot by its
-/// tree points alone (owner decision); skills fed by scroll items stay out.
+/// tree points alone (owner decision); skills fed by scroll items stay out,
+/// except the mage's Absolute power (owner decision: only mages use their
+/// Master 2 skill, the other classes' are useless for grinding).
 pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
     let mut out: HashMap<u16, Vec<Real>> = HashMap::new();
     for spell in spells.spells.values() {
@@ -526,6 +533,31 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             ));
             (
                 RealKind::Malice,
+                SkillInfo {
+                    kind: 4,
+                    mana: spell.mana,
+                    cast_ms: spell.cast_ms,
+                    cooldown_ms: spell.cooldown_ms,
+                    flies: false,
+                    arrows: 1,
+                    heal: 0,
+                    magic: None,
+                    percent: 0,
+                },
+            )
+        } else if job == 3 && spell.id % 1000 == 802 && spell.moral == 1 && spell.types == [4, 0] {
+            // Absolute power: category 10, damage percent (column 9), seconds.
+            let Some(row) = first(4) else { continue };
+            if integer(row, 1) != 10 || spell.use_item != 379_065_000 {
+                continue;
+            }
+            curse = Some((
+                10u8,
+                integer(row, 9).clamp(100, 1000) as u16,
+                integer(row, 3).max(0) as u64,
+            ));
+            (
+                RealKind::Power,
                 SkillInfo {
                     kind: 4,
                     mana: spell.mana,
@@ -613,6 +645,9 @@ pub(super) struct Kit {
     pub attacks: Vec<Skill>,
     pub heals: Vec<Skill>,
     pub malice: Option<(Skill, (u8, u16, u64))>,
+    /// A mage's opened Absolute power and its buff (category, damage percent,
+    /// seconds).
+    pub power: Option<(Skill, (u8, u16, u64))>,
 }
 
 pub(super) fn kit(
@@ -637,6 +672,7 @@ fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> 
         attacks: Vec::new(),
         heals: Vec::new(),
         malice: None,
+        power: None,
     };
     for real in list {
         if !real.opened(level, points) {
@@ -651,6 +687,9 @@ fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> 
             RealKind::Heal => kit.heals.push(skill),
             RealKind::Malice => {
                 kit.malice = real.curse.map(|c| (skill, c));
+            }
+            RealKind::Power => {
+                kit.power = real.curse.map(|c| (skill, c));
             }
             RealKind::Attack => {
                 // A bow shoots, a blade or staff does not.
@@ -792,6 +831,96 @@ impl Squad {
         let again = (0..200).any(|_| b.cast_malice(5, now + 1000, 3.0, &mut acts));
         let paid = 100 - b.supplies.mana;
         (first, again, paid, acts.curses.len())
+    }
+
+    /// A natural mage with Absolute power opened: no scroll or no stone, no
+    /// cast; with both, one cast uses a stone and keeps the scroll, the buff
+    /// lasts its seconds and adds spell damage, the recast time blocks the
+    /// next one.
+    pub(crate) fn check_natural_power(&mut self, config: &Config, id: u16, now: u64) {
+        use crate::starter::Item;
+        let b = &mut self.brains[Self::slot(id)];
+        b.job = 3;
+        b.level = 62;
+        b.points = [0; 9];
+        b.points[8] = 2;
+        let class = class_for(b.nation, 3, 62);
+        let kit = kit(config, class, 62, &b.points, false, 3);
+        assert!(kit.power.is_some(), "opened by 2 master points");
+        b.power = kit.power;
+        b.nat = Some(Box::default());
+        b.supplies.max_mana = 2000;
+        b.supplies.mana = 2000;
+        let item = |id, count| Item {
+            id,
+            durability: 1,
+            count,
+            flag: 0,
+        };
+        let mut out = Vec::new();
+        let mut acts = Acts {
+            out: &mut out,
+            strikes: &mut Vec::new(),
+            curses: &mut Vec::new(),
+            skill_hits: &mut HashSet::new(),
+            heals: &mut Vec::new(),
+            buffs: &mut Vec::new(),
+            reserved: &mut Default::default(),
+            counters: &mut Default::default(),
+        };
+        // Stones without the scroll, and the scroll without stones: no cast.
+        b.nat.as_mut().unwrap().bag[0] = item(economy::MAGE_STONE, 5);
+        assert!(!b.cast_power(now, &mut acts), "no scroll");
+        b.nat.as_mut().unwrap().bag[0] = item(0, 0);
+        b.nat.as_mut().unwrap().bag[1] = item(economy::MASTER_SCROLL, 1);
+        assert!(!b.cast_power(now, &mut acts), "no stone");
+        assert_eq!(b.supplies.mana, 2000);
+        // Both: one cast, one stone, the scroll stays, mana by the table.
+        b.nat.as_mut().unwrap().bag[0] = item(economy::MAGE_STONE, 5);
+        b.nat.as_mut().unwrap().items_dirty = false;
+        let (skill, (_, share, seconds)) = b.power.unwrap();
+        assert_eq!((skill.id % 1000, skill.info.mana, seconds), (802, 240, 30));
+        assert!(b.cast_power(now, &mut acts));
+        let nat = b.nat.as_ref().unwrap();
+        assert_eq!(nat.count_of(economy::MAGE_STONE), 4);
+        assert_eq!(nat.count_of(economy::MASTER_SCROLL), 1);
+        assert!(nat.items_dirty, "the bag is saved");
+        assert_eq!(b.supplies.mana, 2000 - 240);
+        assert_eq!(acts.out.len(), 2, "the real cast stages are shown");
+        // Spell hits carry the buff while it lasts, and not after.
+        let magic = crate::monsters::MagicDamage {
+            element: 1,
+            first: 100,
+            over_time: 0,
+            duration: 0,
+            charisma: 0,
+            bonus: 0,
+            raw_over_time: false,
+            raw_first: false,
+        };
+        b.charisma = 200;
+        let bonus = |b: &Brain, at| {
+            b.spell_power(100, Some(magic), at)
+                .unwrap()
+                .magic
+                .unwrap()
+                .bonus
+        };
+        assert_eq!(
+            u32::from(bonus(b, now + 1)),
+            u32::from(share - 100) * 200 / 100
+        );
+        assert_eq!(bonus(b, now + seconds * 1000), 0);
+        // The buff and the recast time block the next cast.
+        b.supplies.mana = 2000;
+        assert!(!b.cast_power(now + 1_000, &mut acts));
+        assert!(!b.cast_power(now + 40_000, &mut acts), "recast not over");
+        assert!(b.cast_power(now + 61_000, &mut acts));
+        assert_eq!(b.nat.as_ref().unwrap().count_of(economy::MAGE_STONE), 3);
+        // Low mana: it keeps a quarter for its spells.
+        b.supplies.mana = 600;
+        assert!(!b.cast_power(now + 200_000, &mut acts));
+        assert_eq!(b.nat.as_ref().unwrap().count_of(economy::MAGE_STONE), 3);
     }
 
     /// Natural priests heal below their own 70-80 %, with the smallest
@@ -1851,5 +1980,20 @@ mod tests {
         // The mage's second master skill is opened by 2 master points at 62.
         let opened = skill_points(3, "fire", 62, 9)[8];
         assert!(opened >= 2 && spells.spells[&110802].required_points <= u16::from(opened));
+        // Only the mage keeps a scroll-fed Master 2 skill (Absolute power, a
+        // 30 s buff of 130 %); no other class carries one.
+        let mut points = [0u8; 9];
+        points[8] = 2;
+        let (skill, buff) = kit_of(&real[&110], 62, &points, false, 3).power.unwrap();
+        assert_eq!((skill.id, buff), (110802, (10, 130, 30)));
+        assert!(kit_of(&real[&110], 62, &[0; 9], false, 3).power.is_none());
+        for (class, job) in [(106u16, 1u8), (108, 2), (112, 4)] {
+            points[8] = 20;
+            assert!(
+                kit_of(&real[&class], 80, &points, false, job)
+                    .power
+                    .is_none()
+            );
+        }
     }
 }

@@ -88,9 +88,22 @@ const POTION_FAMILY: u32 = 389;
 const ARROW_FAMILY: u32 = 391;
 const ARROW: u32 = 391_010_000;
 
+/// A mage's Master 2 scroll (Absolute Power, an ownership requirement that a
+/// cast never consumes) and its class stone (one is used up per cast).
+pub(super) const MASTER_SCROLL: u32 = 379_065_000;
+pub(super) const MAGE_STONE: u32 = 379_061_000;
+/// Stones kept in the bag: topped up to the target once below the floor.
+const STONE_TARGET: u32 = 40;
+const STONE_FLOOR: u32 = 20;
+/// First level of the mage's Master 2 skill (see `builds::skill_points`).
+const MASTER_2_LEVEL: u8 = 62;
+
 /// Potions and arrows are supplies: they are carried, never sold or listed.
+/// So are the class stones and Master 2 scrolls (379059000..=379066000): a
+/// bot that holds them never sells, stores, stalls or trades them.
 pub(super) fn is_supply(id: u32) -> bool {
     matches!(id / 1_000_000, POTION_FAMILY | ARROW_FAMILY)
+        || (379_059_000..=379_066_000).contains(&id)
 }
 
 /// A piece of gear an NPC shop sells.
@@ -152,6 +165,8 @@ pub(super) struct Pool {
     pub level: u8,
     /// Grades the bot has stepped up under pressure (HP, MP).
     pub up: [u8; 2],
+    /// A mage that has opened Absolute power (Master 2): it uses stones.
+    pub stones: bool,
 }
 
 impl Pool {
@@ -163,6 +178,7 @@ impl Pool {
             mp: f64::from(brain.supplies.max_mana),
             level: brain.level,
             up: brain.supplies.tier.up,
+            stones: brain.job == 3 && brain.power.is_some(),
         }
     }
 }
@@ -489,6 +505,29 @@ impl NatData {
             .filter(|i| i.id / 1_000_000 == ARROW_FAMILY)
             .map(|i| u32::from(i.count))
             .sum()
+    }
+
+    /// Puts the mage's Master 2 scroll in the bag once it is level 62 and has
+    /// none (the bag or inn), a bot that has it keeps it. A full bag waits
+    /// for the next fit (after a town visit has sold things). Returns whether
+    /// it was given.
+    pub(super) fn grant_master_scroll(&mut self, catalog: &Catalog, job: u8, level: u8) -> bool {
+        if job != 3 || level < MASTER_2_LEVEL || self.held_units(MASTER_SCROLL) > 0 {
+            return false;
+        }
+        let Some((row, Some(ext))) = catalog.item(MASTER_SCROLL) else {
+            return false;
+        };
+        let durability = u16::try_from(integer(row, 19) + integer(ext, 12)).unwrap_or(0);
+        self.give(
+            catalog,
+            Item {
+                id: MASTER_SCROLL,
+                durability,
+                count: 1,
+                flag: 0,
+            },
+        )
     }
 
     /// Takes `n` of an item from the bag (all of it or nothing).
@@ -943,6 +982,15 @@ impl NatData {
         }
         if archer && econ.sells(zone, ARROW) {
             wants.push((ARROW, ARROW_TARGET, self.arrows()));
+        }
+        // Stones only for a skill that uses them, once the scroll is carried.
+        let stones = self.count_of(MAGE_STONE);
+        if pool.stones
+            && stones < STONE_FLOOR
+            && self.count_of(MASTER_SCROLL) > 0
+            && econ.sells(zone, MAGE_STONE)
+        {
+            wants.push((MAGE_STONE, STONE_TARGET, stones));
         }
         wants
     }
@@ -3362,6 +3410,7 @@ mod tests {
             mp,
             level,
             up: [up, up],
+            stones: false,
         };
         let stock = |coins: u32, pool: &Pool| {
             let bot = NatData {
@@ -3421,6 +3470,7 @@ mod tests {
             mp: 1_000.0,
             level: 40,
             up: [0, 0],
+            stones: false,
         };
         let bot = |coins: u32, potions: bool| {
             let mut b = NatData {
@@ -3903,5 +3953,116 @@ mod tests {
             .filter(|n| crate::upgrading::succeeds(4_000, false, &mut (n * 7919 + 13)))
             .count();
         assert!((500..=1_000).contains(&wins), "{wins}");
+    }
+
+    #[test]
+    fn a_mage_gets_the_master_2_scroll_once_and_never_sells_stores_or_stalls_it_or_the_stones() {
+        let Some((lobby, econ)) = setup(10_000) else {
+            panic!("the original assets are missing")
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            slot: 0,
+            name: "Mage".into(),
+            race: 3,
+            class: 110,
+            face: 0,
+            hair: 0,
+            stats: [60, 60, 255, 255, 60],
+        };
+        let mut bot = NatData::default();
+        bot.bag[0] = Item {
+            id: MAGE_STONE,
+            durability: 1,
+            count: 30,
+            flag: 0,
+        };
+        assert!(!bot.grant_master_scroll(catalog, 3, 61), "level 62 first");
+        assert!(!bot.grant_master_scroll(catalog, 1, 70), "mages only");
+        assert!(bot.grant_master_scroll(catalog, 3, 62));
+        assert!(!bot.grant_master_scroll(catalog, 3, 62), "once");
+        assert_eq!(bot.count_of(MASTER_SCROLL), 1);
+        // Sold, stored, stalled and traded: none of them touch the two.
+        bot.coins = 1_000;
+        let book =
+            support::Book::load(&crate::skills::Catalog::load(&reko_common::game_dir()).unwrap());
+        bot.dispose_with(Some(&econ), catalog, &ch, 70, &HashMap::new());
+        bot.tidy_supplies(catalog, &book);
+        bot.plan_stall(&econ, catalog, &ch, 70, 0, &mut Rng::new(3));
+        assert_eq!(bot.count_of(MASTER_SCROLL), 1);
+        assert_eq!(bot.count_of(MAGE_STONE), 30);
+        assert!(bot.inn.iter().all(|i| i.id == 0) && bot.stall.is_none());
+        assert!(is_supply(MASTER_SCROLL) && is_supply(MAGE_STONE));
+        // A full bag waits: the scroll comes when a slot is free.
+        let mut full = NatData::default();
+        for (n, slot) in full.bag.iter_mut().enumerate() {
+            *slot = Item {
+                id: 110_110_001 + n as u32,
+                durability: 1,
+                count: 1,
+                flag: 0,
+            };
+        }
+        assert!(!full.grant_master_scroll(catalog, 3, 80));
+        full.bag[5] = Item::default();
+        assert!(full.grant_master_scroll(catalog, 3, 80));
+    }
+
+    #[test]
+    fn a_mage_buys_stones_below_half_of_the_target_only_with_the_skill_and_the_scroll() {
+        let Some((lobby, mut econ)) = setup(10_000) else {
+            panic!("the original assets are missing")
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let spells = crate::skills::Catalog::load(&reko_common::game_dir()).unwrap();
+        let book = support::Book::load(&spells);
+        econ.shops.entry(21).or_default().insert(MAGE_STONE, 520);
+        assert!(stack_limit(catalog, MAGE_STONE) >= STONE_TARGET as u16);
+        let pool = |stones| Pool {
+            job: 3,
+            archer: false,
+            hp: 1_500.0,
+            mp: 3_000.0,
+            level: 62,
+            up: [0, 0],
+            stones,
+        };
+        let wants = |bot: &NatData, pool: &Pool, econ: &Economy| {
+            bot.supply_wants(econ, &book, pool, 21)
+                .into_iter()
+                .find(|w| w.0 == MAGE_STONE)
+        };
+        let mut bot = NatData {
+            coins: 1_000_000,
+            ..NatData::default()
+        };
+        assert_eq!(wants(&bot, &pool(true), &econ), None, "no scroll yet");
+        bot.bag[0] = Item {
+            id: MASTER_SCROLL,
+            durability: 1,
+            count: 1,
+            flag: 0,
+        };
+        assert_eq!(wants(&bot, &pool(true), &econ), Some((MAGE_STONE, 40, 0)));
+        assert_eq!(wants(&bot, &pool(false), &econ), None, "skill not opened");
+        assert!(
+            bot.missing_supplies(&econ, &book, &pool(true), 21)
+                .contains(&MAGE_STONE)
+        );
+        bot.bag[1] = Item {
+            id: MAGE_STONE,
+            durability: 1,
+            count: 20,
+            flag: 0,
+        };
+        assert_eq!(wants(&bot, &pool(true), &econ), None, "half is enough");
+        bot.bag[1].count = 19;
+        assert_eq!(wants(&bot, &pool(true), &econ), Some((MAGE_STONE, 40, 19)));
+        econ.shops.entry(21).or_default().remove(&MAGE_STONE);
+        assert_eq!(
+            wants(&bot, &pool(true), &econ),
+            None,
+            "the shop does not sell it"
+        );
     }
 }

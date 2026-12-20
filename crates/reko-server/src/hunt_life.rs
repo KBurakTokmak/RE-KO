@@ -1058,7 +1058,7 @@ impl Brain {
     /// Whether the town command works for this bot now, as it does for a
     /// player: the zone allows it, the bot is alive with at least half its HP
     /// and the zone has a town start for its nation.
-    fn town_command_allowed(&self, config: &Config, route_zone: u8) -> bool {
+    pub(super) fn town_command_allowed(&self, config: &Config, route_zone: u8) -> bool {
         self.town_command_place(config, route_zone)
             && self.hp > 0
             && u32::from(self.hp) * 2 >= u32::from(self.max_hp)
@@ -1066,7 +1066,7 @@ impl Brain {
 
     /// Whether the zone allows the town command here (its HP aside: a player
     /// below half HP rests or drinks first, then uses it).
-    fn town_command_place(&self, config: &Config, route_zone: u8) -> bool {
+    pub(super) fn town_command_place(&self, config: &Config, route_zone: u8) -> bool {
         route_zone == self.zone
             && crate::zone_rules::rule(self.zone).town_scroll
             && config.route(self.zone, self.nation).is_some()
@@ -1075,7 +1075,7 @@ impl Brain {
     /// A natural bot that could use the town command but has under half its
     /// HP rests until it may (true: it rests), as a player would rather than
     /// walking all the way.
-    fn rest_for_town(&mut self, config: &Config, route_zone: u8) -> bool {
+    pub(super) fn rest_for_town(&mut self, config: &Config, route_zone: u8) -> bool {
         if self.natural()
             && self.hp > 0
             && u32::from(self.hp) * 2 < u32::from(self.max_hp)
@@ -1147,7 +1147,7 @@ impl Brain {
 
     /// The town command a stuck player uses: back at the town start at once.
     /// Monsters that chased it, and its claims, stay behind.
-    fn town_return(&mut self, config: &Config, start: (f32, f32)) {
+    pub(super) fn town_return(&mut self, config: &Config, start: (f32, f32)) {
         self.gate_hop = None;
         // Anywhere within a few metres of the start, as players land spread
         // around it, never all on one point.
