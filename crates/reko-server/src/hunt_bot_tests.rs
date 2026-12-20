@@ -3593,7 +3593,7 @@ fn natural_play_time_is_a_daily_budget_that_resets_at_midnight() {
         let (day, budget) = hunt_bot::budget_for_day(3 * 86_400_000 + 5, seed);
         assert_eq!(day, 3);
         assert!(
-            (6 * 3_600_000..=8 * 3_600_000).contains(&budget),
+            (10 * 3_600_000..=12 * 3_600_000).contains(&budget),
             "{budget}"
         );
     }
@@ -3607,6 +3607,13 @@ fn natural_play_time_is_a_daily_budget_that_resets_at_midnight() {
         nat.start_day(now + 86_400_000, 3),
         "midnight starts a new one"
     );
+    // A budget from the old 6 to 8 hours is raised the same day, the hours
+    // played kept.
+    nat.budget_ms = 7 * 3_600_000;
+    nat.played_ms = 6 * 3_600_000;
+    assert!(!nat.start_day(now + 86_400_000 + 60_000, 4), "the same day");
+    assert!(nat.budget_ms >= 10 * 3_600_000);
+    assert_eq!(nat.played_ms, 6 * 3_600_000);
 }
 
 #[test]

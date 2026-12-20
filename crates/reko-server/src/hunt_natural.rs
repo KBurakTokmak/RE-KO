@@ -26,7 +26,7 @@ pub(super) const INN_SLOTS: usize = 192;
 pub(super) const MAX_LEVEL: u8 = 80;
 pub(super) const DAY_MS: u64 = 86_400_000;
 /// A natural bot plays this many hours a day at most (random per bot and day).
-const BUDGET_HOURS: [u64; 2] = [6, 8];
+const BUDGET_HOURS: [u64; 2] = [10, 12];
 /// Minutes of one login session (it ends earlier when the day's budget does).
 const SESSION_MINUTES: [u64; 2] = [60, 180];
 /// Minutes between two sessions of one day.
@@ -608,12 +608,18 @@ impl NatData {
     /// Starts today's budget when the day changed (returns whether it did).
     pub(super) fn new_day(&mut self, now: u64, rng: &mut Rng) -> bool {
         let today = now / DAY_MS;
+        let [lo, hi] = BUDGET_HOURS;
+        if self.day == today && self.budget_ms >= lo * 3_600_000 {
+            return false;
+        }
         if self.day == today && self.budget_ms > 0 {
+            // A budget from before the longer play days: raised today, the
+            // hours played kept.
+            self.budget_ms = rng.range(lo * 3_600_000, hi * 3_600_000);
             return false;
         }
         self.day = today;
         self.played_ms = 0;
-        let [lo, hi] = BUDGET_HOURS;
         self.budget_ms = rng.range(lo * 3_600_000, hi * 3_600_000);
         true
     }

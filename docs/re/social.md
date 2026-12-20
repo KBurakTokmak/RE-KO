@@ -399,7 +399,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   online count is limited to the 1,000 ids. There is no cap on the table: a natural
   bot is one `natural_bots` row (no lobby account), and a new level-1 character
   is made whenever the Moradon band is short and no rested or due account fits,
-  so the shape holds however long the server runs (a bot plays only 6 to 8 hours
+  so the shape holds however long the server runs (a bot plays only 10 to 12 hours
   a day, so the table grows over the months).
 
   | Band | Levels | End-state share |
@@ -613,7 +613,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   disconnected ends or capped 80,000-node searches over a connected route
   (18 per hour); search nodes were about 11 million an hour, so path search
   was never the main load.
-- Play budget: each bot plays 6 to 8 hours a day (random per bot and UTC day,
+- Play budget (owner: raised from 6–8 h so bots reach higher levels): each bot
+  plays 10 to 12 hours a day (random per bot and UTC day,
   stored), in sessions of 1 to 3 hours with 20 to 60 minute breaks; when the
   budget is spent it logs out and returns 0 to 16 hours after the next midnight.
   Hook (tier 2): the choice between logging out and standing as a merchant
