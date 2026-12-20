@@ -3588,32 +3588,81 @@ fn natural_items_are_worn_sold_and_stacked_by_the_player_rules() {
 }
 
 #[test]
-fn natural_play_time_is_a_daily_budget_that_resets_at_midnight() {
+fn natural_play_time_is_a_daily_budget_that_resets_at_the_bots_own_midnight() {
+    let day = hunt_bot::DAY_MS;
+    let [lo, hi] = hunt_bot::BUDGET_HOURS;
     for seed in 0..50 {
-        let (day, budget) = hunt_bot::budget_for_day(3 * 86_400_000 + 5, seed);
-        assert_eq!(day, 3);
+        let (own, budget) = hunt_bot::budget_for_day(3 * day + 5, seed);
+        assert_eq!(own, 3);
         assert!(
-            (10 * 3_600_000..=12 * 3_600_000).contains(&budget),
+            (lo * 3_600_000..=hi * 3_600_000).contains(&budget),
             "{budget}"
         );
     }
+    // About 16 hours of play a day, leaving room for the rest.
+    assert_eq!((lo + hi) / 2, 16);
     let mut nat = hunt_bot::NatData::default();
-    let now = 5 * 86_400_000 + 10 * 3_600_000;
+    let now = 5 * day + 10 * 3_600_000;
     assert!(nat.start_day(now, 1), "the first day starts a budget");
     assert!(!nat.start_day(now + 3_600_000, 2), "the same day keeps it");
-    let left = nat.time_left();
-    assert!(left >= 6 * 3_600_000);
-    assert!(
-        nat.start_day(now + 86_400_000, 3),
-        "midnight starts a new one"
-    );
-    // A budget from the old 6 to 8 hours is raised the same day, the hours
-    // played kept.
-    nat.budget_ms = 7 * 3_600_000;
+    assert!(nat.time_left() >= lo * 3_600_000 - 1);
+    assert!(nat.start_day(now + day, 3), "midnight starts a new one");
+    // A budget from the old 10 to 12 hours is raised the same day, the hours
+    // played kept (and a UTC day number of the old rows counts as today).
+    nat.budget_ms = 11 * 3_600_000;
     nat.played_ms = 6 * 3_600_000;
-    assert!(!nat.start_day(now + 86_400_000 + 60_000, 4), "the same day");
-    assert!(nat.budget_ms >= 10 * 3_600_000);
+    nat.offset = day / 4;
+    nat.day = (now + day) / day;
+    assert!(!nat.start_day(now + day + 60_000, 4), "the same day");
+    assert!(nat.budget_ms >= lo * 3_600_000);
     assert_eq!(nat.played_ms, 6 * 3_600_000);
+    assert_eq!(nat.day, (now + day + 60_000 + day / 4) / day);
+}
+
+#[test]
+fn every_bot_has_its_own_stable_day_spread_over_the_24_hours() {
+    let day = hunt_bot::DAY_MS;
+    assert_eq!(hunt_bot::day_offset("Alpha"), hunt_bot::day_offset("alpha"));
+    // Fixed hash (not Rust's randomized one): the same in every run.
+    assert_eq!(hunt_bot::day_offset("Alpha"), hunt_bot::day_offset("Alpha"));
+    assert_ne!(hunt_bot::day_offset("Alpha"), hunt_bot::day_offset("Bravo"));
+    let names: Vec<String> = (0..4_800).map(|i| format!("Bot{i}x")).collect();
+    let mut hours = [0usize; 24];
+    for name in &names {
+        let off = hunt_bot::day_offset(name);
+        assert!(off < day);
+        hours[(off * 24 / day) as usize] += 1;
+    }
+    for (hour, count) in hours.iter().enumerate() {
+        assert!((140..=260).contains(count), "hour {hour}: {count} of 200");
+    }
+    // The day boundary differs between names: at one instant the day numbers
+    // of many bots are not all equal.
+    let now = 7 * day + 12 * 3_600_000;
+    let days: std::collections::HashSet<u64> = names
+        .iter()
+        .map(|n| (now + hunt_bot::day_offset(n)) / day)
+        .collect();
+    assert_eq!(days.len(), 2, "some bots are a day ahead");
+    // A bot's own next day starts within 24 h and at its own boundary.
+    let mut nat = hunt_bot::NatData {
+        offset: hunt_bot::day_offset("Alpha"),
+        ..Default::default()
+    };
+    nat.start_day(now, 1);
+    assert_eq!(nat.day, (now + nat.offset) / day);
+}
+
+#[test]
+fn the_stall_cap_leaves_the_grinders_their_ids() {
+    for wanted in [0usize, 1, 500, 800, 1_000] {
+        let cap = hunt_bot::rest_cap(wanted);
+        assert!(wanted + cap <= crate::bots::NATURAL_MAX, "{wanted} {cap}");
+    }
+    assert_eq!(hunt_bot::rest_cap(1_000), 500);
+    assert_eq!(hunt_bot::rest_cap(800), 700);
+    // The admin count never exceeds 1,000 whatever the id capacity is.
+    assert_eq!(crate::bots::NATURAL_WANTED_MAX, 1_000);
 }
 
 #[test]
@@ -3653,9 +3702,15 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
         .find(|i| i.name == name)
         .expect("it waits on the bench")
         .clone();
-    let midnight = (now / 86_400_000 + 1) * 86_400_000;
-    assert!(ident.next_login >= midnight, "not before the next day");
-    assert!(ident.next_login <= midnight + 17 * 3_600_000);
+    // Its own next day plus up to 30 minutes.
+    let offset = hunt_bot::day_offset(&name);
+    let own = ((now + offset) / 86_400_000 + 1) * 86_400_000 - offset;
+    assert!(ident.next_login >= own, "not before its next day");
+    assert!(
+        ident.next_login <= own + hunt_bot::NEXT_DAY_JITTER_MINUTES * 60_000,
+        "{} {own}",
+        ident.next_login
+    );
     assert!(
         !env.lobby
             .social
@@ -3684,7 +3739,7 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
         .unwrap();
     let fresh = again.nat.unwrap();
     assert!(fresh.played_ms < 60_000, "with a fresh budget");
-    assert_eq!(fresh.day, now / 86_400_000);
+    assert_eq!(fresh.day, (now + hunt_bot::day_offset(&name)) / 86_400_000);
 }
 
 #[test]
@@ -10184,6 +10239,8 @@ fn a_stall_is_planned_in_moradon_only() {
         nat.bag = bag_without_supplies(&env);
         nat.bag[0] = item;
         nat.stall = None;
+        // (Stalls are the day's rest: the day's play is spent.)
+        nat.played_ms = nat.budget_ms;
         squad.exit_visit_stalls_for_test(&env.config, catalog, &character, id, zone, now)
     };
     assert!(offer(&mut squad, 21), "a stall in Moradon");
@@ -10787,6 +10844,8 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
         // would depend on the names the other tests reserved.)
         nat.coins = 0;
         nat.equip = Default::default();
+        // (Stalls are the day's rest: the day's play is spent.)
+        squad.natural_spend_budget(id);
         squad.natural_logout_for_test(&env.config, id, now);
     }
     let travelling: Vec<u16> = ids
@@ -10808,11 +10867,22 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
             .find(|p| p.id == id)
             .map_or("gone", |p| p.plan)
     };
-    for _ in 0..4_000 {
-        if travelling
-            .iter()
-            .all(|&id| state(&squad, id) != "transfer" && state(&squad, id) != "logout")
-        {
+    // (Ids are login slots: a bot that logged out may leave its id to a new
+    // one, so the travellers are known by name.)
+    let names: Vec<String> = travelling
+        .iter()
+        .map(|&id| squad.name_of_for_test(id))
+        .collect();
+    let same = |squad: &Squad, k: usize| squad.name_of_for_test(travelling[k]) == names[k];
+    for _ in 0..16_000 {
+        // (A spent bot does its town business, a visit, before its stall.)
+        if (0..travelling.len()).all(|k| {
+            !same(&squad, k)
+                || !matches!(
+                    state(&squad, travelling[k]),
+                    "transfer" | "logout" | "visit"
+                )
+        }) {
             break;
         }
         run(&env, &mut squad, &mut now, 1);
@@ -10824,8 +10894,8 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
     // job, which depends on the names other tests reserved) logged out there
     // with nothing to list.
     let mut standing = 0;
-    for &id in &travelling {
-        if state(&squad, id) == "stall" {
+    for (k, &id) in travelling.iter().enumerate() {
+        if same(&squad, k) && state(&squad, id) == "stall" {
             standing += 1;
             let p = hunter_at(&env, id);
             let (plaza, radius) = Config::plaza_for_test();
@@ -10836,17 +10906,125 @@ fn a_bot_logging_out_outside_moradon_travels_there_and_stands_at_a_stall() {
             let hub = env.lobby.social.lock().unwrap();
             assert!(crate::merchant::stall_lines(&hub, id).is_some());
         } else {
-            let name = squad.name_of_for_test(id);
+            let name = names[k].clone();
             let ident = squad
                 .benched()
                 .iter()
                 .find(|i| i.name == name)
-                .expect("it logged out");
+                .unwrap_or_else(|| panic!("it logged out: {}", state(&squad, id)));
             assert_eq!(ident.zone, 21, "it logged out in Moradon");
             assert!(ident.nat.as_ref().unwrap().stall.is_none());
         }
     }
     assert!(standing >= 1, "some bot stands at a stall");
+}
+
+/// A bot whose day's play time is spent always stands as a merchant for its
+/// rest (no roll), until its own next day starts; one with nothing to sell
+/// logs out until then.
+#[test]
+fn a_spent_bot_with_goods_stands_as_a_merchant_until_its_next_day() {
+    let Some(mut env) = natural_env(0, 8) else {
+        return;
+    };
+    with_economy(&mut env);
+    let spots = {
+        let db = env.lobby.db.lock().unwrap();
+        crate::merchant_bot::stall_spots(&db, 21)
+    };
+    env.config.stall_spots = spots;
+    env.config.thresholds = vec![1_000_000; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = level_naturals(&env, &mut squad, &mut now, &[30; 8]);
+    let item = pricey_item(&env);
+    let started = now;
+    let (with_goods, without) = ids.split_at(6);
+    for &id in &ids {
+        let nation = squad.nation_of_for_test(id);
+        squad.set_place_for_test(id, nation, 30);
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.coins = 0;
+        nat.equip = Default::default();
+        if with_goods.contains(&id) {
+            nat.bag[0] = item;
+        }
+        squad.natural_spend_budget(id);
+        squad.natural_logout_for_test(&env.config, id, now);
+    }
+    for &id in with_goods {
+        assert_eq!(
+            plan_of(&squad, id),
+            "transfer",
+            "a spent bot with goods always goes to stand at a stall"
+        );
+    }
+    for &id in without {
+        assert_eq!(
+            plan_of(&squad, id),
+            "visit",
+            "nothing to sell: its town business first, then it leaves"
+        );
+    }
+    // The town business (a visit of 3 to 8 minutes) comes before the stall.
+    for _ in 0..6 {
+        run(&env, &mut squad, &mut now, 4_000);
+    }
+    let day = hunt_bot::DAY_MS;
+    let mut standing = 0;
+    for &id in with_goods {
+        if plan_of(&squad, id) != "stall" {
+            continue;
+        }
+        standing += 1;
+        let nat = squad.natural_data(id);
+        let own = ((started + nat.offset) / day + 1) * day - nat.offset;
+        let until = nat.stall.as_ref().expect("a stall").until;
+        assert!(
+            (own..=own + hunt_bot::NEXT_DAY_JITTER_MINUTES * 60_000).contains(&until),
+            "the stall lasts until the bot's next day: {until} {own}"
+        );
+    }
+    assert!(standing >= 1, "some bot stands at a stall");
+    // Those without goods wait on the bench until their own next day.
+    for &id in without {
+        let name = squad.name_of_for_test(id);
+        let ident = squad.benched().iter().find(|i| i.name == name).cloned();
+        let Some(ident) = ident else { continue };
+        let nat = ident.nat.as_ref().unwrap();
+        let own = ((started + nat.offset) / day + 1) * day - nat.offset;
+        assert!(ident.next_login >= own);
+        assert!(
+            ident.next_login <= own + hunt_bot::NEXT_DAY_JITTER_MINUTES * 60_000,
+            "{} {own}",
+            ident.next_login
+        );
+    }
+    // After the rest the stall closes and the bot plays its new day.
+    let stand: Vec<(String, u64)> = with_goods
+        .iter()
+        .filter(|&&id| plan_of(&squad, id) == "stall")
+        .map(|&id| {
+            let nat = squad.natural_data(id);
+            (squad.name_of_for_test(id), nat.stall.unwrap().until)
+        })
+        .collect();
+    let latest = stand.iter().map(|s| s.1).max().unwrap();
+    now = latest + 1;
+    run(&env, &mut squad, &mut now, 10);
+    for (name, _) in &stand {
+        let ident = squad
+            .natural_idents(&env.config)
+            .into_iter()
+            .find(|i| &i.name == name)
+            .unwrap();
+        let nat = ident.nat.unwrap();
+        assert_eq!(nat.day, (now + nat.offset) / day, "a new day started");
+        assert!(nat.played_ms < 60_000, "with a fresh budget");
+        assert!(nat.stall.is_none(), "the stall closed");
+    }
 }
 
 /// A free hunter near the player, with the player level matched to it.
@@ -11199,6 +11377,7 @@ fn bots_on_a_stall_trip_are_not_counted_online_and_nobody_else_is_sent_home() {
             nat.bag = bag_without_supplies(&env);
             nat.bag[0] = item;
         }
+        squad.natural_spend_budget(id);
         squad.natural_logout_for_test(&env.config, id, now);
         if plan_of(&squad, id) == "transfer" {
             travelling += 1;
@@ -11301,7 +11480,7 @@ fn a_stall_brought_back_after_a_restart_starts_the_days_budget_afresh() {
     let id = again.natural_ids()[0];
     assert_eq!(again.plan_of(id), "stall");
     let nat = again.natural_data(id);
-    assert_eq!(nat.day, later / 86_400_000, "today's budget");
+    assert_eq!(nat.day, (later + nat.offset) / 86_400_000, "today's budget");
     assert!(nat.played_ms < 60_000);
 }
 

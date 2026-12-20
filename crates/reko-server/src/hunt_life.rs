@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 
 /// Seconds a natural bot stands in town on a supply or quest stop.
 const NATURAL_TOWN_SECONDS: [u64; 2] = [20, 50];
+/// Minutes a natural bot whose day's play is spent spends in town (selling,
+/// other stalls, anvil) before it logs out or stands at its stall.
+const REST_VISIT_MINUTES: [u64; 2] = [3, 8];
 
 // ---- Roster table --------------------------------------------------------
 
@@ -1254,7 +1257,10 @@ impl Brain {
                 self.refit |= self.nat.is_some();
                 // Natural bots shop and hand in at once: a short stop. The
                 // seeded hunters keep the configured `town_minutes`.
-                let until = if self.nat.is_some() {
+                let until = if self.nat.is_some() && self.rest_visit {
+                    let [lo, hi] = REST_VISIT_MINUTES;
+                    now + self.rng.range(lo, hi) * 60_000
+                } else if self.nat.is_some() {
                     now + self
                         .rng
                         .range(NATURAL_TOWN_SECONDS[0], NATURAL_TOWN_SECONDS[1])
@@ -1305,6 +1311,13 @@ impl Brain {
                 if now >= until {
                     self.row_dirty = true;
                     self.field_visit = false;
+                    if std::mem::take(&mut self.rest_visit) {
+                        // The town business is done: out (or to its stall).
+                        self.after = None;
+                        self.plan = Plan::Logout;
+                        self.pause(config, now, false);
+                        return true;
+                    }
                     if let Some(next) = self.after.take() {
                         // A natural bot's trip to Moradon is over: back through the gate.
                         self.plan = Plan::Transfer;
@@ -1904,6 +1917,11 @@ impl Squad {
 
     pub(super) fn set_plan(&mut self, slot: usize, plan: Plan, now: u64) {
         let brain = &mut self.brains[slot];
+        if matches!(plan, Plan::Hunt | Plan::Shelter) {
+            // Back to play (or sheltering): no longer the day's rest.
+            brain.rest_visit = false;
+            brain.stall_trip = false;
+        }
         brain.plan = plan;
         brain.done = None;
         brain.forget_party_wait();

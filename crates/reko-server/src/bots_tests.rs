@@ -30,20 +30,21 @@ fn generate(seed: u64, count: usize) -> Vec<String> {
 
 #[test]
 fn id_ranges_fit_below_the_monster_ids_and_do_not_overlap() {
-    assert_eq!((FIRST_ID, MAX_BOTS), (8640, 1360));
-    assert_eq!(MERCHANT_FIRST, 8640);
-    assert_eq!(HUNTER_FIRST, 8750);
-    assert_eq!(NATURAL_FIRST, 9000);
+    assert_eq!((FIRST_ID, MAX_BOTS), (8140, 1860));
+    assert_eq!(MERCHANT_FIRST, 8140);
+    assert_eq!(HUNTER_FIRST, 8250);
+    assert_eq!(NATURAL_FIRST, 8500);
     // Three consecutive ranges: merchants, seeded hunters, natural bots.
     assert_eq!(
         MERCHANT_FIRST as usize + MERCHANT_MAX,
         HUNTER_FIRST as usize
     );
     assert_eq!(HUNTER_FIRST as usize + HUNTER_MAX, NATURAL_FIRST as usize);
-    assert_eq!(NATURAL_MAX, 1_000);
+    assert_eq!(NATURAL_MAX, 1_500);
+    assert_eq!(NATURAL_WANTED_MAX, 1_000);
     assert_eq!(NATURAL_FIRST as usize + NATURAL_MAX, 10_000);
-    assert!(is_bot_id(8640) && is_bot_id(9999));
-    assert!(!is_bot_id(8639) && !is_bot_id(10_000));
+    assert!(is_bot_id(8140) && is_bot_id(9999));
+    assert!(!is_bot_id(8139) && !is_bot_id(10_000));
 }
 
 #[test]

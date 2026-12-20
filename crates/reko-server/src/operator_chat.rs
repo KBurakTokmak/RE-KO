@@ -309,7 +309,7 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
             Some(config) => (
                 config.full_count(),
                 config.wanted(),
-                crate::bots::NATURAL_MAX,
+                crate::bots::NATURAL_WANTED_MAX,
                 config.natural_wanted(),
             ),
             None => (0, 0, 0, 0),
@@ -363,7 +363,10 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
             .as_ref()
             .map(crate::merchant_bot::capacity),
         Kind::Hunter => lobby.hunt_bots.as_ref().map(|config| config.full_count()),
-        Kind::Natural => lobby.hunt_bots.as_ref().map(|_| crate::bots::NATURAL_MAX),
+        Kind::Natural => lobby
+            .hunt_bots
+            .as_ref()
+            .map(|_| crate::bots::NATURAL_WANTED_MAX),
     };
     let Some(max) = max else {
         return format!("The {} bots are not available on this server.", kind.key()).into_bytes();
@@ -422,7 +425,7 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
                 config.set_natural_wanted(count);
             }
             format!(
-                "Natural bots set to {count} (max {max}); this many natural bots stay online (level-1 characters are made for Moradon, higher accounts rest and return), each playing at most 10 to 12 hours a day."
+                "Natural bots set to {count} (max {max}); this many natural bots stay online (level-1 characters are made for Moradon, higher accounts rest and return), each playing about 16 hours a day and standing as a merchant for the rest."
             )
         }
     };

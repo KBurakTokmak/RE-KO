@@ -24,15 +24,37 @@ pub(super) const SQL: &str = include_str!("hunt_natural.sql");
 pub(super) const INN_SLOTS: usize = 192;
 /// Level cap of a natural bot (the level table has 80 rows).
 pub(super) const MAX_LEVEL: u8 = 80;
-pub(super) const DAY_MS: u64 = 86_400_000;
-/// A natural bot plays this many hours a day at most (random per bot and day).
-const BUDGET_HOURS: [u64; 2] = [10, 12];
+pub(crate) const DAY_MS: u64 = 86_400_000;
+/// A natural bot plays this many hours a day at most (random per bot and day);
+/// the rest of its day it stands as an AFK merchant (when it has goods).
+/// About 16 h of play, 3 to 4 sessions with short breaks, leaves 5 to 8 h.
+pub(crate) const BUDGET_HOURS: [u64; 2] = [15, 17];
 /// Minutes of one login session (it ends earlier when the day's budget does).
-const SESSION_MINUTES: [u64; 2] = [60, 180];
+pub(crate) const SESSION_MINUTES: [u64; 2] = [180, 360];
 /// Minutes between two sessions of one day.
-const RELOGIN_MINUTES: [u64; 2] = [20, 60];
-/// A bot whose budget is spent comes back this long after the next midnight (UTC).
-const NEXT_DAY_DELAY_HOURS: u64 = 16;
+const RELOGIN_MINUTES: [u64; 2] = [10, 30];
+/// A bot whose budget is spent comes back at the start of its own next day,
+/// plus up to this many minutes.
+pub(crate) const NEXT_DAY_JITTER_MINUTES: u64 = 30;
+
+/// Less play time than this left in a day is no session: the bot rests.
+pub(super) const MIN_SESSION_MS: u64 = 10 * 60_000;
+
+/// The offset of a bot's day from the UTC day (ms, below `DAY_MS`): a stable
+/// hash of its name (FNV-1a, then an avalanche step), so the bots' days start
+/// spread evenly over the 24 hours and never change between runs.
+pub(crate) fn day_offset(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.to_ascii_lowercase().bytes() {
+        h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    h % DAY_MS
+}
 /// Share of the area changes of a homeland bot that go to Moradon through the gate first.
 const TRIP_PERCENT: u64 = 6;
 /// Minutes such a bot stays in Moradon.
@@ -113,8 +135,12 @@ pub(crate) struct NatData {
     pub coins: u32,
     pub bag: [Item; 28],
     pub equip: [Item; 14],
-    /// UTC day number the budget below belongs to.
+    /// The bot's own day number (`(now + offset) / DAY_MS`) the budget below
+    /// belongs to.
     pub day: u64,
+    /// Where the bot's day starts relative to the UTC day (`day_offset` of its
+    /// name); derived at load and creation, never saved.
+    pub offset: u64,
     /// Time the bot may play on that day (ms).
     pub budget_ms: u64,
     pub played_ms: u64,
@@ -287,6 +313,7 @@ pub(super) fn load(
             nat: Some(Box::new(NatData {
                 coins: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
                 day: ms(19)?,
+                offset: day_offset(&r.get::<_, String>(0)?),
                 budget_ms: ms(20)?,
                 played_ms: ms(21)?,
                 spots: NatData::spots_from(&r.get::<_, String>(22)?),
@@ -590,8 +617,9 @@ pub(crate) fn hand_conflicts(
 
 impl NatData {
     /// A new character: the starter kit and Noah, nothing else.
-    pub(super) fn starter(kit: Vec<(u8, Item)>, now: u64, rng: &mut Rng) -> Self {
+    pub(super) fn starter(kit: Vec<(u8, Item)>, name: &str, now: u64, rng: &mut Rng) -> Self {
         let mut nat = Self {
+            offset: day_offset(name),
             coins: crate::starter::STARTER_COINS,
             items_dirty: true,
             ..Self::default()
@@ -607,14 +635,21 @@ impl NatData {
 
     /// Starts today's budget when the day changed (returns whether it did).
     pub(super) fn new_day(&mut self, now: u64, rng: &mut Rng) -> bool {
-        let today = now / DAY_MS;
+        let today = self.today(now);
         let [lo, hi] = BUDGET_HOURS;
         if self.day == today && self.budget_ms >= lo * 3_600_000 {
             return false;
         }
-        if self.day == today && self.budget_ms > 0 {
-            // A budget from before the longer play days: raised today, the
-            // hours played kept.
+        // A budget from before the longer play days (and, before the days were
+        // per bot, a UTC day number): raised today, the hours played kept, so
+        // an upgrade neither wipes nor doubles the day.
+        // (Budgets are never below `lo` now, so a smaller one is an old row.)
+        let legacy_today = self.day == now / DAY_MS;
+        if (self.day == today || legacy_today)
+            && self.budget_ms > 0
+            && self.budget_ms < lo * 3_600_000
+        {
+            self.day = today;
             self.budget_ms = rng.range(lo * 3_600_000, hi * 3_600_000);
             return false;
         }
@@ -626,6 +661,22 @@ impl NatData {
 
     pub(super) fn left_ms(&self) -> u64 {
         self.budget_ms.saturating_sub(self.played_ms)
+    }
+
+    /// The bot's own day number at `now`.
+    pub(super) fn today(&self, now: u64) -> u64 {
+        (now + self.offset) / DAY_MS
+    }
+
+    /// When the bot's next day starts after `now` (ms).
+    pub(super) fn next_day_start(&self, now: u64) -> u64 {
+        (self.today(now) + 1) * DAY_MS - self.offset
+    }
+
+    /// Whether its play time of today is used up (it rests until its next
+    /// day): too little is left for a session (`MIN_SESSION_MS`).
+    pub(super) fn spent(&self, now: u64) -> bool {
+        self.day == self.today(now) && self.budget_ms > 0 && self.left_ms() < MIN_SESSION_MS
     }
 
     /// Puts coins and items in the bag the way a pickup does (stacks, free
@@ -1357,7 +1408,7 @@ impl Config {
     pub(crate) fn natural_wanted(&self) -> usize {
         self.natural_wanted
             .load(std::sync::atomic::Ordering::Relaxed)
-            .min(bots::NATURAL_MAX)
+            .min(bots::NATURAL_WANTED_MAX)
     }
 
     /// The zone a natural bot of this nation and level belongs in: Eslant from
@@ -1587,7 +1638,8 @@ impl Squad {
         }
     }
 
-    /// Counts today's play and starts a new day's budget at midnight (UTC).
+    /// Counts today's play and starts a new day's budget at the bot's own
+    /// day start (`day_offset`).
     pub(super) fn natural_clock(&mut self, now: u64, dt: u64) {
         for b in self
             .brains
@@ -1957,6 +2009,9 @@ impl Squad {
             b.transfer_cd = now + 10 * 60_000;
             b.after = None;
             b.plan = Plan::Hunt;
+            // No way to Moradon: no stall trip (a spent bot then logs out
+            // where it is, `natural_logout`).
+            b.stall_trip = false;
             b.interrupt(now);
             return false;
         };
@@ -1991,7 +2046,12 @@ impl Squad {
         brain.sold_at_exit = false;
         brain.plan = if walk_out {
             brain.stall_trip = true;
-            Plan::Logout
+            // A spent bot does its town business first (`rest_visit`).
+            if brain.rest_visit {
+                Plan::Visit(None)
+            } else {
+                Plan::Logout
+            }
         } else if trip {
             let [lo, hi] = TRIP_MINUTES;
             Plan::Visit(Some(now + rng.range(lo, hi) * 60_000))
@@ -2023,15 +2083,20 @@ impl Squad {
         self.brains[slot].nat = None;
         self.brains[slot].anvil_due = false;
         self.brains[slot].stall_trip = false;
+        self.brains[slot].rest_visit = false;
         self.brains[slot].sold_at_exit = false;
         self.counters.logouts += 1;
         let mut rng = Rng::new(self.rng.next());
         if let Some(nat) = ident.nat.as_mut() {
             nat.stall = None;
-            nat.new_day(now, &mut rng);
-            ident.next_login = if nat.left_ms() < 60_000 {
-                let hours = rng.range(0, NEXT_DAY_DELAY_HOURS);
-                (now / DAY_MS + 1) * DAY_MS + hours * 3_600_000 + rng.range(0, 3_600_000)
+            let rolled = nat.new_day(now, &mut rng);
+            ident.next_login = if nat.spent(now) {
+                // Its own next day plus a little jitter.
+                nat.next_day_start(now) + rng.range(0, NEXT_DAY_JITTER_MINUTES * 60_000)
+            } else if rolled {
+                // A rest stall that ended in the new day: the jitter was in
+                // the stall's length, so it plays again now.
+                now
             } else {
                 let [lo, hi] = RELOGIN_MINUTES;
                 now + rng.range(lo, hi) * 60_000
@@ -2226,7 +2291,7 @@ impl Squad {
                 born: now,
                 resume: false,
                 dirty: true,
-                nat: Some(Box::new(NatData::starter(kit, now, &mut rng))),
+                nat: Some(Box::new(NatData::starter(kit, &name, now, &mut rng))),
             };
             reserve(&name);
             self.names.insert(name.to_ascii_lowercase());

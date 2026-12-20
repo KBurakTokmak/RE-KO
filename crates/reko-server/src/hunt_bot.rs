@@ -146,6 +146,8 @@ pub(crate) use support::POTION_LOG;
 #[cfg(test)]
 pub(crate) const MAX_NATURAL_LEVEL: u8 = natural::MAX_LEVEL;
 #[cfg(test)]
+pub(crate) use balance::rest_cap;
+#[cfg(test)]
 pub(crate) use balance::{BANDS, SHARES, band_of, targets};
 #[cfg(test)]
 pub(crate) use builds::GearPref;
@@ -154,7 +156,10 @@ pub(crate) use natural::hand_conflicts;
 #[cfg(test)]
 pub(crate) use natural::power as item_power;
 #[cfg(test)]
-pub(crate) use natural::{PoolMob, budget_for_day, fighting_build, load_for_test, save_for_test};
+pub(crate) use natural::{
+    BUDGET_HOURS, DAY_MS, NEXT_DAY_JITTER_MINUTES, PoolMob, budget_for_day, day_offset,
+    fighting_build, load_for_test, save_for_test,
+};
 
 /// Creates the runtime tables of both rosters.
 pub(crate) fn initialize_roster(db: &Connection) -> rusqlite::Result<()> {
@@ -1931,6 +1936,9 @@ struct Brain {
     gear_due: Option<u8>,
     /// A town visit left the worn gear for the squad's anvil step.
     anvil_due: bool,
+    /// A natural bot whose day's play is spent does its town business (selling,
+    /// other stalls, anvil) before it logs out or stands at its stall.
+    rest_visit: bool,
     /// Gear checks left in which an anvil trip is not taken (a trip or a
     /// visit at an anvil found nothing to upgrade).
     anvil_backoff: u8,
@@ -2090,6 +2098,7 @@ impl Brain {
             party_focus: Vec::new(),
             gear_due: None,
             anvil_due: false,
+            rest_visit: false,
             anvil_backoff: 0,
             anvil_walk: false,
             stall_walk: false,
@@ -3127,6 +3136,7 @@ fn realize(
         party_focus: Vec::new(),
         gear_due: None,
         anvil_due: false,
+        rest_visit: false,
         anvil_backoff: 0,
         anvil_walk: false,
         stall_walk: false,
@@ -3321,6 +3331,7 @@ impl Brain {
         // Earlier travel plans end here, and it stays in this zone a while.
         self.after = None;
         self.stall_trip = false;
+        self.rest_visit = false;
         self.back = None;
         self.trip_member = false;
         self.transfer_cd = now + natural::ZONE_STAY_MINUTES * 60_000;

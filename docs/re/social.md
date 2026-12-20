@@ -270,11 +270,11 @@ and its name is free again. Hunters scale every zone's head count down to the
 setting (`Config::targets`, largest remainders); extra hunters walk to town and
 log out without retiring (`parked`), stay on the bench and log in again first
 when the count rises; new ones log in at most three per 5 s manage tick. Bots live in `Hub.bots`, never in `Hub.players`.
-Ids 8640 to 9999 are reserved for server-only bots (`bots.rs`: merchants
-8640 to 8749, seeded hunters 8750 to 8999, natural bots 9000 to 9999;
+Ids 8140 to 9999 are reserved for server-only bots (`bots.rs`: merchants
+8140 to 8249, seeded hunters 8250 to 8499, natural bots 8500 to 9999;
 `Session::new` refuses them). Each population has its own range, count and
 names (a removed bot's name is released), so resizing one never moves another.
-Player IDs are handed out below 8640. A restart resets the connection ID
+Player IDs are handed out below 8140. A restart resets the connection ID
 counter. If a crowd reaches 1,000 IDs in one view, the server uses individual
 user-in and user-out packets in place of the region list. Region detail replies
 are split before they exceed the client's signed frame length.
@@ -362,8 +362,8 @@ and character creation and renaming refuse it while the server runs.
 
 ### Natural bots
 
-A third population, `op bots natural <n>` (0 on a new save, at most 1,000, ids 9000
-to 9999, runtime table `bot_counts` kind `natural`). A natural bot is a server-only
+A third population, `op bots natural <n>` (0 on a new save, at most 1,000 playing, ids 8500
+to 9999 (1,500: the rest hold bots resting at stalls), runtime table `bot_counts` kind `natural`). A natural bot is a server-only
 character that lives like a new player instead of wearing invented gear: it
 starts at level 1 in Moradon with only the ordinary starter kit and Noah
 (`starter::Catalog::kit`, `starter::STARTER_COINS`) and has only what it earns.
@@ -396,10 +396,10 @@ It shares the movement, combat, party and support code of the seeded hunters
   of bots online, the accounts (table rows) may outnumber it, and every manage
   tick (5 s) a director keeps the online levels in a stable shape so every level
   range has life. Ids belong to a login slot, not to an account, so only the
-  online count is limited to the 1,000 ids. There is no cap on the table: a natural
+  online count is limited to the 1,500 ids (at most 1,000 grind; resting bots may hold only the ids the grinders leave free, see the play budget). There is no cap on the table: a natural
   bot is one `natural_bots` row (no lobby account), and a new level-1 character
   is made whenever the Moradon band is short and no rested or due account fits,
-  so the shape holds however long the server runs (a bot plays only 10 to 12 hours
+  so the shape holds however long the server runs (a bot plays only about 16 hours
   a day, so the table grows over the months).
 
   | Band | Levels | End-state share |
@@ -443,7 +443,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   and not already leaving are chosen; the usual logout (`start_logout`) then
   applies (party left, town walk, selling, optional stall). A rested account keeps
   its level, items and day budget, and logs in on another day or after its rest
-  (20-60 minutes, or the next day when its budget is spent) when its band needs it.
+  (10-30 minutes, or its own next day when its budget is spent) when its band needs it.
   Bots at a stall, walking out or travelling to Moradon for a stall do not count
   as online for the bands. A stall restored after a restart starts the day's
   budget afresh like any login. `op bots natural 0` makes everyone stop (nothing
@@ -513,7 +513,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   gear and quest trips always use the command.
 - Stalls: a natural bot stands as a merchant in Moradon only. One that logs out
   elsewhere and carries goods first travels to Moradon with the usual zone change
-  (`natural_logout`: a 60 % roll, then a transfer through its gate with
+  (`natural_logout`: only when its day's budget is spent, then a transfer through its gate with
   `stall_trip` set); there it walks to town, sells, lists its goods
   (`town_visit` plans the stall without a second roll) and takes a stall spot
   as below. Without goods, in a party with a player, after a failed arrival or
@@ -613,10 +613,32 @@ It shares the movement, combat, party and support code of the seeded hunters
   disconnected ends or capped 80,000-node searches over a connected route
   (18 per hour); search nodes were about 11 million an hour, so path search
   was never the main load.
-- Play budget (owner: raised from 6–8 h so bots reach higher levels): each bot
-  plays 10 to 12 hours a day (random per bot and UTC day,
-  stored), in sessions of 1 to 3 hours with 20 to 60 minute breaks; when the
-  budget is spent it logs out and returns 0 to 16 hours after the next midnight.
+- Play budget (owner: 16 hours a day, the rest as an AFK merchant): each bot
+  plays 15 to 17 hours a day (random per bot and day, stored), in sessions of
+  3 to 6 hours with 10 to 30 minute breaks (about 3 to 4 sessions, so the day
+  holds 16 h of play, about an hour of breaks and 5 to 8 hours of rest). A
+  bot's day does not start at UTC midnight: each bot has a fixed offset of
+  `0..24 h` from a stable hash of its name (`day_offset`, derived, not saved;
+  `play_day` is the bot's own day number), so the days start spread evenly over
+  the 24 hours instead of all bots grinding and resting together. When the
+  budget is spent (less than 10 minutes left) the bot rests until the start of
+  its own next day plus 0 to 30 minutes. The rest is town time, not play: the
+  bot first does a town visit of 3 to 8 minutes (`rest_visit`: selling, buying
+  from other stalls and upgrade scrolls, the anvil, all through the existing
+  visit, `browse_stalls` and `upgrade_at_anvils` paths), then a bot with
+  sellable goods always stands as a merchant for the remaining rest (a bot
+  outside Moradon walks there first, then does the visit), the stall ends at
+  its next day and the bot logs in for it at once; a bot with nothing to sell
+  logs out after the visit until then. A break between two sessions of the
+  day is a plain logout, never a stall (stalls are the day's rest only, so
+  breaks do not eat into it). A bot that goes back to hunting or shelter
+  drops the rest flags (`set_plan`). With `op bots natural 0` the natural
+  stalls close. Resting bots do not
+  count as grinding, but hold ids: they may be at most 1,500 minus the wanted
+  count, and a bot beyond that logs out instead of standing (a stall that is
+  over the cap closes). Rows from before per-bot days (a budget under 15 h with
+  a UTC day number of today) keep the hours already played and get the longer
+  budget (a bot whose own day already moved on may lose part of that one day).
   Hook (tier 2): the choice between logging out and standing as a merchant
   (`decide_natural`).
 - Level cap 80 (the level table's last row). Every level of both nations up to
@@ -894,9 +916,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     inn charges none for items), shared stacks as in the real one. Valuable
     spares go in; wearable ones come out at the next visit; a stall takes up to
     twelve of the dearest out. A full inn leaves the item in the bag.
-  - Offline merchant: when a bot's play time ends or its session ends, 60 % of
-    the time (when it has something worth listing) it stands at a stall in
-    town for 45 to 150 minutes (`Plan::Stall`, row columns `stall_until` and
+  - Offline merchant: when a bot's day's play time is spent and it has
+    something worth listing, it stands at a stall in Moradon until its next day
+    (see Play budget; `Plan::Stall`, row columns `stall_until` and
     `stall_prices`, as `slot:item:price`, the item id is checked when the stall
     opens) instead of logging out; the stall time is not play time and
     the bot is not simulated while it stands. Listings come only from its bag

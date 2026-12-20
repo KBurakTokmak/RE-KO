@@ -60,7 +60,6 @@ const ARROW_TARGET: u32 = 300;
 pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// Share of the bots that stop playing and have something to sell that stand
 /// as merchants (percent) and the minutes they stand.
-pub(super) const MERCHANT_PERCENT: u64 = 60;
 const STALL_MINUTES: [u64; 2] = [45, 150];
 /// Centre of the open round plaza of the Moradon market, in decimetres: the
 /// middle of the largest wall-free disc of the client collision map.
@@ -1549,8 +1548,16 @@ impl NatData {
         }
         let [lo, hi] = STALL_MINUTES;
         self.items_dirty = true;
+        // A bot whose play time is spent stands until its next day starts
+        // (plus its login jitter); any other stands the usual while.
+        let until = if self.spent(now) {
+            self.next_day_start(now)
+                + rng.range(0, super::natural::NEXT_DAY_JITTER_MINUTES * 60_000)
+        } else {
+            now + rng.range(lo, hi) * 60_000
+        };
         Some(StallRec {
-            until: now + rng.range(lo, hi) * 60_000,
+            until,
             prices: lines
                 .into_iter()
                 .map(|(_, slot, price)| (slot, self.bag[slot].id, price))
@@ -1657,7 +1664,7 @@ pub(super) fn town_visit(
             && brain.zone == 21
             && brain.sold_at_exit
             && nat.stall.is_none()
-            && (brain.stall_trip || brain.rng.range(1, 100) <= MERCHANT_PERCENT)
+            && (brain.stall_trip || nat.spent(now))
         {
             nat.stall = nat.plan_stall(econ, catalog, character, level, now, &mut brain.rng);
         }
@@ -2360,6 +2367,21 @@ impl Squad {
     /// their rows were written, so the rows always hold what is listed), and
     /// ends the stall of a bot whose stall is gone (sold out) or empty.
     pub(super) fn run_stalls(&mut self, config: &Config, hub: &mut Hub, now: u64) {
+        // Bots resting without a grinder's place beyond the cap (the ids the
+        // grinders leave free) close their stall and log out: resting bots
+        // never keep grinders from logging in (e.g. after a higher count).
+        // With no natural bots wanted (`op bots natural 0`) their stalls close.
+        let cap = if config.natural_wanted() == 0 {
+            0
+        } else {
+            Self::natural_rest_cap(config)
+        };
+        let mut resting = self
+            .brains
+            .iter()
+            .skip(HUNTER_MAX)
+            .filter(|b| Self::natural_resting(b))
+            .count();
         for slot in 0..self.brains.len() {
             if self.brains[slot].stall_pick && self.brains[slot].stall_open {
                 self.place_stall(config, hub, slot);
@@ -2396,7 +2418,8 @@ impl Squad {
                     continue;
                 };
                 let lines = nat.stall_lines();
-                if lines.is_empty() {
+                if lines.is_empty() || (resting > cap && (cap > 0 || slot >= HUNTER_MAX)) {
+                    resting -= 1;
                     b.done = Some(Done::Logout);
                     continue;
                 }
@@ -2409,7 +2432,11 @@ impl Squad {
                 merchant::open_natural(hub, b.id, &lines, advert.as_bytes());
                 continue;
             }
-            if now >= until || !hub.stalls.contains_key(&b.id) {
+            let over = resting > cap && (cap > 0 || slot >= HUNTER_MAX);
+            if now >= until || !hub.stalls.contains_key(&b.id) || over {
+                if b.done.is_none() {
+                    resting = resting.saturating_sub(1);
+                }
                 b.done = Some(Done::Logout);
             }
         }

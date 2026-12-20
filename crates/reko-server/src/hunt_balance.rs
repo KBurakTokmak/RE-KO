@@ -123,6 +123,11 @@ pub(crate) fn targets(count: usize, have: &[usize; BANDS]) -> [usize; BANDS] {
     out
 }
 
+/// The ids left for bots that do not grind when `wanted` natural bots grind.
+pub(crate) fn rest_cap(wanted: usize) -> usize {
+    bots::NATURAL_MAX.saturating_sub(wanted)
+}
+
 impl Squad {
     /// Whether a benched account has play time for a session: its day's budget
     /// is not used up (an account of an earlier day starts a fresh one).
@@ -130,7 +135,7 @@ impl Squad {
         ident
             .nat
             .as_ref()
-            .is_some_and(|n| n.day != now / natural::DAY_MS || n.left_ms() >= 10 * 60_000)
+            .is_some_and(|n| n.day != n.today(now) || n.left_ms() >= natural::MIN_SESSION_MS)
     }
 
     /// The natural bots' head count per level band: keeps `op bots natural`
@@ -162,7 +167,7 @@ impl Squad {
             present += 1;
             // Bots leaving, standing at a stall or on their way to Moradon for
             // one are not grinding.
-            if !matches!(b.plan, Plan::Logout | Plan::Stall(_)) && !b.stall_trip {
+            if !matches!(b.plan, Plan::Logout | Plan::Stall(_)) && !b.stall_trip && !b.rest_visit {
                 online[band_of(b.level)] += 1;
                 grinding += 1;
             }
@@ -210,7 +215,10 @@ impl Squad {
                 .as_ref()
                 .and_then(|n| n.stall.as_ref())
                 .is_some_and(|s| s.until > now);
-            if stalled && present < bots::NATURAL_MAX {
+            // Resting bots may fill only the ids the grinders leave free.
+            let room =
+                present < bots::NATURAL_MAX && present - grinding < Self::natural_rest_cap(config);
+            if stalled && room {
                 // The day's budget rolls over here too (a restart may have
                 // brought the stall back on a later day); only this row is
                 // marked, never the whole bench.
@@ -222,7 +230,7 @@ impl Squad {
                 }
             }
             if stalled
-                && present < bots::NATURAL_MAX
+                && room
                 && let Some(session) = self.login_natural(config, deps, index, now)
             {
                 added.push(session);
@@ -479,20 +487,64 @@ impl Squad {
         }
     }
 
+    /// Most natural bots that may be online without grinding (leaving, on the
+    /// way to a stall, or standing at one): the ids that the wanted count of
+    /// grinders leaves free, so resting bots never keep a grinder from logging in.
+    pub(super) fn natural_rest_cap(config: &Config) -> usize {
+        rest_cap(config.natural_wanted())
+    }
+
+    /// Whether a natural bot is online without grinding (as `balance_natural` counts).
+    pub(super) fn natural_resting(b: &Brain) -> bool {
+        b.natural()
+            && !matches!(b.state, State::Away)
+            && (matches!(b.plan, Plan::Logout | Plan::Stall(_)) || b.stall_trip || b.rest_visit)
+    }
+
+    /// Whether one more natural bot may rest at a stall (see `natural_rest_cap`).
+    fn natural_stall_room(&self, config: &Config) -> bool {
+        self.brains
+            .iter()
+            .skip(HUNTER_MAX)
+            .filter(|b| Self::natural_resting(b))
+            .count()
+            < Self::natural_rest_cap(config)
+    }
+
     /// A natural bot's own logout. One that has goods and is not in Moradon
     /// may first travel to Moradon to stand at a stall there (stalls are in
     /// Moradon only); the others walk to the town of their zone and leave.
+    ///
+    /// A bot whose day's play time is spent always stands as a merchant for
+    /// its rest (until its next day); another one does so by chance. Either
+    /// way the walk to Moradon only starts while there is room: the bots that
+    /// do not grind may hold at most `NATURAL_MAX` minus the wanted count of
+    /// the ids, so they can never keep a grinder from logging in.
     pub(super) fn natural_logout(&mut self, config: &Config, slot: usize, now: u64) {
+        let room = self.natural_stall_room(config);
         let b = &self.brains[slot];
+        let spent = b.nat.as_ref().is_some_and(|n| n.spent(now));
         let trip = b.zone != 21
-            && now >= b.transfer_cd
+            && room
+            && (spent || now >= b.transfer_cd)
             && !self.held_party(b.party)
             && config.economy().is_some()
             && b.nat.as_ref().is_some_and(|n| {
                 n.stall.is_none() && n.bag.iter().any(|i| i.id != 0 && !economy::is_supply(i.id))
             })
-            && self.brains[slot].rng.range(1, 100) <= economy::MERCHANT_PERCENT;
+            // Stalls are the day's rest only (owner): a break between two
+            // sessions of the day is a short logout, no stall.
+            && spent;
         if !trip {
+            // A spent bot first does its town business (selling, other
+            // stalls, the anvil) as a visit, then logs out; one with goods
+            // stands at a stall (`rest_visit`).
+            if spent && config.economy().is_some() && !self.holds_logout(slot, now) {
+                self.leave_party(slot, now, false);
+                self.brains[slot].rest_visit = true;
+                self.set_plan(slot, Plan::Visit(None), now);
+                return;
+            }
             self.start_logout(slot, false, now);
             return;
         }
@@ -502,6 +554,7 @@ impl Squad {
         b.transfer_to = 21;
         b.after = None;
         b.stall_trip = true;
+        b.rest_visit = spent;
     }
 }
 
