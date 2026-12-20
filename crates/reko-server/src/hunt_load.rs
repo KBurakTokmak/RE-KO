@@ -164,6 +164,10 @@ pub(super) struct Activity {
     pub path_wait: u32,
     pub dead: u32,
     pub stall: u32,
+    /// Natural parties with a member fighting, and the distinct monsters
+    /// those parties fight (focus: one each).
+    pub parties_fighting: u32,
+    pub party_targets: u32,
     /// Idle at the spot by reason: no eligible monster in view, all eligible
     /// ones claimed by others, eligible ones no way leads to (or avoided),
     /// and eligible free reachable ones (between two fights).
@@ -180,6 +184,13 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    /// Distinct monsters per fighting party (1.0 is perfect focus).
+    fn targets_per_party(&self) -> f32 {
+        if self.parties_fighting == 0 {
+            return 0.0;
+        }
+        self.party_targets as f32 / self.parties_fighting as f32
+    }
     fn simulated(&self) -> u32 {
         self.walking
             + self.fighting
@@ -431,6 +442,7 @@ impl Load {
             natural_simulated = a.simulated(),
             walking = a.walking,
             fighting = a.fighting,
+            targets_per_fighting_party = format!("{:.2}", a.targets_per_party()),
             resting = a.resting,
             idle_at_spot = a.idle_spot,
             idle_at_spot_reason = %idle,
@@ -448,7 +460,7 @@ impl Load {
         );
         #[cfg(test)]
         self.lines.push(format!(
-            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] why [{why}] killed [{deaths}] bosses [{bosses}] none-spots [{worst}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {} | walking for [{walking_for}] started [{started}] avg {walk_avg_m} m [{avg_by}] gate warps {gate_warps} [{gate_text}] later async {later_async} misses [{misses}]",
+            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} (targets per party {:.2}) resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] why [{why}] killed [{deaths}] bosses [{bosses}] none-spots [{worst}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {} | walking for [{walking_for}] started [{started}] avg {walk_avg_m} m [{avg_by}] gate warps {gate_warps} [{gate_text}] later async {later_async} misses [{misses}]",
             self.ticks,
             ms(u64::from(self.max_us)),
             d[0],
@@ -460,6 +472,7 @@ impl Load {
             a.simulated(),
             a.walking,
             a.fighting,
+            a.targets_per_party(),
             a.resting,
             a.idle_spot,
             a.idle_off_area,
@@ -524,7 +537,24 @@ impl Squad {
             }
         }
         a.gate_warps = self.counters.gate_warps as u64;
-        let views = self.party_views();
+        let mut views = self.party_views();
+        for info in views.values_mut() {
+            info.set_focus(&view, None);
+        }
+        for info in views.values() {
+            let mut targets: Vec<u16> = info
+                .members
+                .iter()
+                .filter(|m| m.alive && m.hunting && self.brains[Self::slot(m.id)].natural())
+                .filter_map(|m| m.fighting)
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            if !targets.is_empty() {
+                a.parties_fighting += 1;
+                a.party_targets += targets.len() as u32;
+            }
+        }
         for b in &self.brains {
             if matches!(b.state, State::Away) || !b.natural() {
                 continue;
@@ -588,6 +618,15 @@ impl Squad {
                     let open: Vec<&&MobView> = mobs
                         .iter()
                         .filter(|m| {
+                            // The party's focus and its mates' targets are not
+                            // held by the per-monster limit (`Brain::choose`).
+                            let party_mob = info.is_some_and(|i| {
+                                i.focus == Some(m.id)
+                                    || i.members
+                                        .iter()
+                                        .any(|a| a.alive && a.hunting && a.fighting == Some(m.id))
+                            });
+                            let limit = if party_mob { u8::MAX } else { limit };
                             Some(m.id) != avoided
                                 && b.eligible(config, m, &claims, limit)
                                 && near_leader(m)

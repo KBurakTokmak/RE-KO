@@ -1211,6 +1211,20 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   its own region; the trusted diagonal stair from the lower town to the
   raised market (8.7 to 13.5 m) follows the collision mesh and is walked in
   both directions for town and anvil trips.
+- Party focus (owner: "focusing is always best", any number of members may
+  attack one monster; a fast kill halves the damage the party takes):
+  `PartyInfo::set_focus` picks one target per party every tick: a player's
+  target, else the field lead's, else the monster most members fight (ties: the
+  lowest health percent), else none and the lead chooses (nearest). Members
+  choose the focus first and it never counts against the per-monster limit
+  (that cap, `party_bots_per_mob`, only holds strangers off); a member fighting
+  another monster switches to it when it is within 30 m
+  (`Brain::switch_to_focus`, not for bots following a player). `fight_back` does
+  not pull a member off to its attacker while a focus within 30 m exists (the
+  attacker is fought after the focus dies); without a focus the attacker becomes
+  it. Priests curse the focus. When the focus dies all members pick the lead's
+  next target. The load line reports `targets per party` (distinct monsters per
+  fighting party, 1.00 is perfect focus).
 - Party majority rule (owner): a party member of natural bots at its spot does not pick
   a monster (`Brain::party_gathered`, in `choose`) until more than half of the party
   stands at the spot (within the radius plus 8 m); only members that are alive and

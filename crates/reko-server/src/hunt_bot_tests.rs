@@ -1837,7 +1837,7 @@ fn hunters_party_up_focus_one_monster_and_dissolve_when_the_time_ends() {
         "same zone and nation"
     );
     assert!(
-        (2..=3).contains(&most),
+        most == 4,
         "a party puts more hunters on one monster than the solo limit of one ({most})"
     );
     hub_has_no_hunter_party(&env);
@@ -1863,6 +1863,226 @@ fn hunters_party_up_focus_one_monster_and_dissolve_when_the_time_ends() {
         1
     );
     assert!(squad.probe().iter().all(|p| p.party.is_none()));
+}
+
+/// Clones the test monster into `count` more with the same hit points, side by
+/// side, and returns all ids (tests of a party's focus).
+fn crowd(env: &Env, count: u16, hp: u32) -> Vec<u16> {
+    place(&env.world, MONSTER, 150, hp);
+    let mut ids = vec![MONSTER];
+    let mut inner = env.world.inner.lock().unwrap();
+    let first = inner.mobs[&MONSTER].clone();
+    for i in 1..count {
+        let mut mob = first.clone();
+        mob.id = 13_000 + i;
+        mob.position.z += i * 30;
+        inner.mobs.insert(mob.id, mob);
+        ids.push(13_000 + i);
+    }
+    ids
+}
+
+fn party_env(size: u8, per_mob: u8) -> Option<Env> {
+    small_with(
+        1,
+        |r| {
+            r["party_percent"] = serde_json::json!(100);
+            r["party_size"] = serde_json::json!([size, size]);
+            r["max_bots_per_mob"] = serde_json::json!(1);
+            r["party_bots_per_mob"] = serde_json::json!(per_mob);
+            r["hits_to_kill"] = serde_json::json!([400, 400]);
+            r["miss_percent"] = serde_json::json!(0);
+        },
+        |rules| {
+            for r in rules.iter_mut().filter(|r| r["kind"] == "area") {
+                r["hunters"] = serde_json::json!([size, 0]);
+            }
+        },
+    )
+}
+
+#[test]
+fn a_party_of_four_with_three_monsters_in_view_attacks_one_monster() {
+    let Some(env) = party_env(4, 2) else { return };
+    crowd(&env, 3, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let (mut sampled, mut most) = (0, 0);
+    for tick in 0..160 {
+        run(&env, &mut squad, &mut now, 1);
+        if tick < 60 {
+            continue;
+        }
+        let mut targets = squad.fight_targets();
+        most = most.max(targets.len());
+        targets.sort_unstable();
+        targets.dedup();
+        assert!(
+            targets.len() <= 1,
+            "tick {tick}: the party scatters {targets:?}"
+        );
+        sampled += 1;
+    }
+    assert!(sampled > 0);
+    assert!(most >= 3, "the party fights together ({most})");
+}
+
+#[test]
+fn a_party_member_on_another_monster_switches_to_the_focus() {
+    let Some(env) = party_env(4, 2) else { return };
+    let ids = crowd(&env, 3, 1_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 80);
+    let focus = *squad.fight_targets().first().expect("the party fights");
+    let other = *ids.iter().find(|&&m| m != focus).unwrap();
+    // A follower (the leader's own target is the focus).
+    let (leader, _) = squad.party_of(squad.party_ids()[0]).unwrap();
+    let member = squad
+        .probe()
+        .iter()
+        .map(|p| p.id)
+        .find(|&id| id != leader && squad.fight_targets_of(id) == Some(focus))
+        .unwrap();
+    squad.set_fight_for_test(&env.config, member, other, now);
+    run(&env, &mut squad, &mut now, 2);
+    assert_eq!(squad.fight_targets_of(member), Some(focus));
+}
+
+#[test]
+fn eight_party_members_can_all_attack_one_monster() {
+    let Some(env) = party_env(8, 4) else { return };
+    crowd(&env, 3, 5_000_000);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let mut most = 0;
+    for tick in 0..200 {
+        run(&env, &mut squad, &mut now, 1);
+        let targets = squad.fight_targets();
+        most = most.max(targets.len());
+        let mut distinct = targets.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if tick >= 100 {
+            assert!(
+                distinct.len() <= 1,
+                "tick {tick}: one monster for all: {targets:?}"
+            );
+        }
+    }
+    assert!(
+        most >= 7,
+        "eight members, more than the cap of four ({most})"
+    );
+}
+
+#[test]
+fn a_party_member_hit_by_another_monster_stays_with_the_focus() {
+    let Some(env) = natural_env(0, 4) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 4);
+    let ids = squad.natural_ids();
+    squad.force_party(&ids);
+    let (world, _) = fixture_act(1).unwrap();
+    let mut a = world
+        .hunt_view(&[21])
+        .into_iter()
+        .find(|m| m.id == MONSTER)
+        .unwrap();
+    a.x = POST.x + 20;
+    a.z = POST.z;
+    let b = MobView {
+        id: 13_001,
+        x: a.x + 30,
+        ..a.clone()
+    };
+    let view = [a.clone(), b.clone()];
+    assert_eq!(
+        squad.fight_back_focus_for_test(
+            &env.config,
+            ids[1],
+            &view,
+            b.id,
+            Some(a.id),
+            now,
+            100,
+            None,
+            false
+        ),
+        Some(a.id),
+        "the focus is within reach: the attacker waits, the focus is taken at once"
+    );
+    assert_eq!(
+        squad.fight_back_focus_for_test(
+            &env.config,
+            ids[1],
+            &view,
+            b.id,
+            None,
+            now,
+            100,
+            None,
+            false
+        ),
+        Some(b.id),
+        "without a focus the attacker becomes it"
+    );
+    let far = MobView {
+        x: a.x + 900,
+        ..a.clone()
+    };
+    let view = [far.clone(), b.clone()];
+    assert_eq!(
+        squad.fight_back_focus_for_test(
+            &env.config,
+            ids[1],
+            &view,
+            b.id,
+            Some(far.id),
+            now,
+            100,
+            None,
+            false
+        ),
+        Some(b.id),
+        "a focus out of reach does not leave a member undefended"
+    );
+    let view = [a.clone(), b.clone()];
+    assert_eq!(
+        squad.fight_back_focus_for_test(
+            &env.config,
+            ids[1],
+            &view,
+            b.id,
+            Some(a.id),
+            now,
+            100,
+            Some(a.id),
+            false
+        ),
+        Some(b.id),
+        "a focus the member avoids does not stop it defending itself"
+    );
+    assert_eq!(
+        squad.fight_back_focus_for_test(
+            &env.config,
+            ids[1],
+            &view,
+            b.id,
+            Some(a.id),
+            now,
+            20,
+            None,
+            true
+        ),
+        Some(b.id),
+        "a hurt resting member fights its attacker instead of standing up and sitting down"
+    );
 }
 
 #[test]

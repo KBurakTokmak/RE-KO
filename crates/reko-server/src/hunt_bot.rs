@@ -494,6 +494,9 @@ const AVOID_MS: u64 = 20_000;
 const PARTY_WAIT_MS: u64 = 4 * 60_000;
 /// Metres around a spot's centre that count as being at the spot.
 const SPOT_MARGIN_M: f32 = 8.0;
+/// How far (decimetres) a party member still turns to its party's focus
+/// target, leaving its own fight or ignoring an attacker.
+const FOCUS_REACH: f32 = 300.0;
 
 /// Result of a budgeted path search.
 enum Found {
@@ -2117,6 +2120,8 @@ pub(crate) struct Squad {
     /// Logged-out hunters waiting to come back.
     bench: Vec<Identity>,
     parties: BTreeMap<u32, life::Party>,
+    /// Each party's focus of the last tick (keeps ties from flipping).
+    focus_prev: HashMap<u32, u16>,
     next_party: u32,
     next_manage: u64,
     /// Next save of the roster (ms).
@@ -2350,7 +2355,7 @@ impl Squad {
                 until: now + 60_000,
             }
         };
-        b.fight_back(config, std::slice::from_ref(mob), mob.id, now, false);
+        b.fight_back(config, std::slice::from_ref(mob), mob.id, now, false, None);
         matches!(b.state, State::Fight { mob: m } if m == mob.id)
     }
 
@@ -2367,6 +2372,66 @@ impl Squad {
             }
         }
         (lo, hi)
+    }
+    /// The monsters the hunters fight, one entry per fighter (tests).
+    #[cfg(test)]
+    pub(crate) fn fight_targets(&self) -> Vec<u16> {
+        self.brains
+            .iter()
+            .filter_map(|b| b.fighting_mob())
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn fight_targets_of(&self, id: u16) -> Option<u16> {
+        self.brains[Self::slot(id)].fighting_mob()
+    }
+    /// Makes a hunter fight `mob` at once, whatever it did (tests).
+    #[cfg(test)]
+    pub(crate) fn set_fight_for_test(&mut self, config: &Config, id: u16, mob: u16, now: u64) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.engage(&config.settings, mob, now);
+    }
+    /// A hit from `attacker` on a bot standing in a party whose focus is
+    /// `focus`: the monster it fights afterwards (tests).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fight_back_focus_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        view: &[MobView],
+        attacker: u16,
+        focus: Option<u16>,
+        now: u64,
+        hp_percent: u16,
+        avoid: Option<u16>,
+        resting: bool,
+    ) -> Option<u16> {
+        let b = &mut self.brains[Self::slot(id)];
+        let m = view.iter().find(|m| m.id == attacker).unwrap();
+        b.zone = m.zone;
+        b.level = m.level;
+        b.area = config
+            .areas
+            .iter()
+            .position(|a| a.zone == m.zone && a.protos.contains(&m.prototype))
+            .unwrap();
+        b.safe_area = usize::MAX;
+        b.hp = (u32::from(b.max_hp) * u32::from(hp_percent) / 100) as u16;
+        b.x = f32::from(m.x);
+        b.z = f32::from(m.z);
+        b.plan = Plan::Hunt;
+        b.anchor = None;
+        b.avoid = avoid.map(|id| (id, now + 60_000));
+        b.state = if resting {
+            State::Rest
+        } else {
+            State::Idle {
+                until: now + 60_000,
+            }
+        };
+        b.fight_back(config, view, attacker, now, false, focus);
+        b.fighting_mob()
     }
     #[cfg(test)]
     pub(crate) fn fighting_on(&self, mob: u16) -> usize {
@@ -3153,6 +3218,7 @@ pub(crate) fn spawn(
         turn: 0,
         bench: rows,
         parties: BTreeMap::new(),
+        focus_prev: HashMap::new(),
         next_party: 1,
         next_manage: now + 5_000,
         next_save: now + config.settings.save_seconds * 1000,
@@ -3298,6 +3364,33 @@ impl Brain {
         self.dirty = true;
     }
 
+    /// The monster this hunter fights, if any.
+    #[cfg(test)]
+    pub(super) fn fighting_mob(&self) -> Option<u16> {
+        match self.state {
+            State::Fight { mob } => Some(mob),
+            _ => None,
+        }
+    }
+
+    /// Whether this party member can take the party's focus `m` now: in
+    /// reach, not avoided, a way leads there and it is an eligible target
+    /// (the checks of `choose`, without the claim limit).
+    fn can_take_focus(&self, config: &Config, m: &MobView, now: u64) -> bool {
+        m.hp > 0
+            && m.zone == self.zone
+            && (f32::from(m.x) - self.x).hypot(f32::from(m.z) - self.z) <= FOCUS_REACH
+            && self
+                .avoid
+                .is_none_or(|(id, until)| id != m.id || now >= until)
+            && config.terrain.connected(
+                self.zone,
+                self.at(),
+                (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0),
+            )
+            && self.eligible(config, m, &HashMap::new(), u8::MAX)
+    }
+
     /// Turns to a monster: a side and distance of its own, then the swings.
     fn engage(&mut self, s: &Settings, mob: u16, now: u64) {
         self.angle = self.rng.range(0, 6283) as f32 / 1000.0;
@@ -3389,7 +3482,20 @@ impl Brain {
     /// player would, then resumes. A walking or travelling bot keeps walking,
     /// a merchant (stall pending or open) keeps its stall, a supporting priest keeps healing, and
     /// rare bosses (not in the hunt view) are never fought.
-    fn fight_back(&mut self, config: &Config, view: &[MobView], mob: u16, now: u64, support: bool) {
+    ///
+    /// A party member with a focus target within reach (`FOCUS_REACH`) does
+    /// not turn on its attacker: it stays on (or returns to) the party's
+    /// focus, and the attacker is fought after the focus dies. Without a
+    /// focus the attacker becomes it.
+    fn fight_back(
+        &mut self,
+        config: &Config,
+        view: &[MobView],
+        mob: u16,
+        now: u64,
+        support: bool,
+        focus: Option<u16>,
+    ) {
         if self.hp == 0 {
             return;
         }
@@ -3411,6 +3517,27 @@ impl Brain {
             }
             _ => false,
         };
+        // A healthy hunting member that can take the focus goes for it (a
+        // standing one at once, not through `choose`, which may still hold
+        // it); one that cannot (hurt, avoided, ineligible, out of reach, on
+        // its way elsewhere) defends itself.
+        if self.party.is_some()
+            && self.anchor.is_none()
+            && self.plan == Plan::Hunt
+            && u32::from(self.hp) * 100
+                >= u32::from(self.max_hp) * config.settings.rest_below_percent
+            && let Some(f) = focus.filter(|&f| {
+                f != mob
+                    && view
+                        .iter()
+                        .any(|m| m.id == f && self.can_take_focus(config, m, now))
+            })
+        {
+            if standing {
+                self.engage(&config.settings, f, now);
+            }
+            return;
+        }
         if standing
             && view
                 .iter()
@@ -4111,6 +4238,13 @@ impl Brain {
             self.supplies.pursuit = None;
             self.pause_for(now, 0);
         }
+        if let State::Fight { mob } = self.state
+            && !support_priest
+            && self.switch_to_focus(config, view, claims, mob, now, info, acts)
+        {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
+        }
         if self.support_step(config, now, info, acts) {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
@@ -4123,17 +4257,28 @@ impl Brain {
             && matches!(self.state, State::Idle { .. })
             && now >= self.next_swing
             && let Some(target) = info.and_then(|p| {
-                p.members
-                    .iter()
-                    .filter(|m| m.job != 4 && m.alive && m.zone == self.zone)
-                    .filter_map(|m| m.fighting)
-                    .chain(p.human_target)
-                    .filter_map(|id| view.iter().find(|m| m.id == id && m.hp > 0))
-                    .filter(|m| (f32::from(m.x) - self.x).hypot(f32::from(m.z) - self.z) <= 120.0)
-                    .min_by(|a, b| {
-                        (f32::from(a.x) - self.x)
-                            .hypot(f32::from(a.z) - self.z)
-                            .total_cmp(&(f32::from(b.x) - self.x).hypot(f32::from(b.z) - self.z))
+                let reach = |m: &&&MobView| {
+                    (f32::from(m.x) - self.x).hypot(f32::from(m.z) - self.z) <= 120.0
+                };
+                // The party's focus first, else the nearest mate's target.
+                p.focus
+                    .and_then(|id| view.iter().find(|m| m.id == id && m.hp > 0))
+                    .filter(reach)
+                    .or_else(|| {
+                        p.members
+                            .iter()
+                            .filter(|m| m.job != 4 && m.alive && m.zone == self.zone)
+                            .filter_map(|m| m.fighting)
+                            .chain(p.human_target)
+                            .filter_map(|id| view.iter().find(|m| m.id == id && m.hp > 0))
+                            .filter(reach)
+                            .min_by(|a, b| {
+                                (f32::from(a.x) - self.x)
+                                    .hypot(f32::from(a.z) - self.z)
+                                    .total_cmp(
+                                        &(f32::from(b.x) - self.x).hypot(f32::from(b.z) - self.z),
+                                    )
+                            })
                     })
             })
         {
@@ -4750,7 +4895,9 @@ impl Brain {
         } else {
             leader.map_or((self.x, self.z), |l| (l.x, l.z))
         };
-        let focus = leader.and_then(|l| l.fighting);
+        let focus = info
+            .and_then(|i| i.focus)
+            .or_else(|| leader.and_then(|l| l.fighting));
         // Assist another nearby party member when the leader's target is
         // unavailable. Still respect the ordinary area and claim checks.
         let priority = |id| {
@@ -4769,7 +4916,16 @@ impl Brain {
         let quest = self.focus();
         let mut candidates: Vec<&&MobView> = view
             .iter()
-            .filter(|m| Some(m.id) != avoided && self.eligible(config, m, claims, limit))
+            .filter(|m| {
+                // The party's own focus and its mates' targets never count
+                // against the per-monster limit (that cap is for strangers).
+                let limit = if info.is_some() && priority(m.id) <= 1 {
+                    u8::MAX
+                } else {
+                    limit
+                };
+                Some(m.id) != avoided && self.eligible(config, m, claims, limit)
+            })
             .filter(|m| {
                 self.anchor.is_some()
                     || leader.is_none()
@@ -4823,6 +4979,55 @@ impl Brain {
             self.note_empty_hunt(now);
             self.wander(config, now);
         }
+    }
+
+    /// A party member fighting another monster turns to the party's focus
+    /// target when it is within `FOCUS_REACH` (owner rule: focus always).
+    /// Its old claim is released and any spell or arrow in the air is
+    /// cancelled. A bot that follows a player (anchored) is not moved: the
+    /// player's target already leads its choice.
+    #[allow(clippy::too_many_arguments)]
+    fn switch_to_focus(
+        &mut self,
+        config: &Config,
+        view: &[&MobView],
+        claims: &mut HashMap<u16, u8>,
+        mob: u16,
+        now: u64,
+        info: Option<&life::PartyInfo>,
+        acts: &mut Acts,
+    ) -> bool {
+        let Some(focus) = info.and_then(|i| i.focus).filter(|&f| f != mob) else {
+            return false;
+        };
+        if self.anchor.is_some() || self.party.is_none() || self.plan != Plan::Hunt {
+            return false;
+        }
+        let Some(target) = view
+            .iter()
+            .find(|m| m.id == focus && self.can_take_focus(config, m, now))
+        else {
+            return false;
+        };
+        if let Some(cast) = self.cast.take() {
+            acts.out.push(Out {
+                actor: self.id,
+                target: Some(mob),
+                packet: skill_end_packet(
+                    self.skills[cast.skill].id,
+                    self.id,
+                    mob,
+                    if cast.flown { -101 } else { -100 },
+                    cast.serial,
+                ),
+            });
+        }
+        release(claims, mob);
+        *claims.entry(target.id).or_default() += 1;
+        self.path.clear();
+        self.supplies.pursuit = None;
+        self.engage(&config.settings, target.id, now);
+        true
     }
 
     fn walk_to_pickup(&mut self, config: &Config, now: u64) -> bool {
@@ -5062,7 +5267,14 @@ pub(crate) fn step(
             .collect();
         let struck = world.observe_bots(&observed, now);
         squad.load.lap(load::VIEW, &mut mark);
-        let views = squad.party_views();
+        let mut views = squad.party_views();
+        for (id, info) in &mut views {
+            info.set_focus(&view, squad.focus_prev.get(id).copied());
+        }
+        squad.focus_prev = views
+            .iter()
+            .filter_map(|(&id, i)| i.focus.map(|f| (id, f)))
+            .collect();
         for (id, hits) in struck {
             let Some(brain) = squad.brains.get_mut(usize::from(id - HUNTER_FIRST)) else {
                 continue;
@@ -5114,7 +5326,11 @@ pub(crate) fn step(
                 if let Some(hit) = hits.iter().find(|hit| hit.amount > 0) {
                     let support = brain.plan == Plan::Hunt
                         && brain.support_priest(brain.party.and_then(|p| views.get(&p)));
-                    brain.fight_back(config, &view, hit.npc, now, support);
+                    let focus = brain
+                        .party
+                        .and_then(|p| views.get(&p))
+                        .and_then(|i| i.focus);
+                    brain.fight_back(config, &view, hit.npc, now, support, focus);
                 }
             }
         }

@@ -207,9 +207,55 @@ pub(super) struct PartyInfo {
     pub members: Vec<Ally>,
     pub human_fighter: bool,
     pub human_target: Option<u16>,
+    /// The monster the whole party attacks (`set_focus`).
+    pub focus: Option<u16>,
 }
 
 impl PartyInfo {
+    /// Picks the party's one focus target (owner rule: a party always
+    /// attacks the same monster, so it dies fast and the damage taken is
+    /// halved): a player's target, else the field lead's, else the monster
+    /// most members fight (ties: the lowest health percent). None when
+    /// nobody fights yet, then the lead chooses. Only live monsters count.
+    pub(super) fn set_focus(&mut self, view: &[MobView], previous: Option<u16>) {
+        let live = |id: u16| view.iter().find(|m| m.id == id && m.hp > 0);
+        let focus = self.human_target.and_then(live).map(|m| m.id).or_else(|| {
+            self.leader()
+                .filter(|l| l.alive && l.hunting)
+                .and_then(|l| l.fighting)
+                .and_then(live)
+                .map(|m| m.id)
+        });
+        self.focus = focus.or_else(|| {
+            let mut votes: Vec<(u16, u32)> = Vec::new();
+            for m in self.members.iter().filter(|m| m.alive && m.hunting) {
+                let Some(id) = m.fighting.and_then(live).map(|m| m.id) else {
+                    continue;
+                };
+                match votes.iter_mut().find(|v| v.0 == id) {
+                    Some(v) => v.1 += 1,
+                    None => votes.push((id, 1)),
+                }
+            }
+            let percent = |id: u16| {
+                live(id).map_or(100, |m| u64::from(m.hp) * 100 / u64::from(m.max_hp.max(1)))
+            };
+            // The last tick's focus stays while it is among the best-voted.
+            let top = votes.iter().map(|v| v.1).max().unwrap_or(0);
+            if let Some(p) = previous.filter(|p| votes.iter().any(|v| v.0 == *p && v.1 == top)) {
+                return Some(p);
+            }
+            votes
+                .into_iter()
+                .min_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then(percent(a.0).cmp(&percent(b.0)))
+                        .then(a.0.cmp(&b.0))
+                })
+                .map(|v| v.0)
+        });
+    }
+
     pub(super) fn has_fighter(&self) -> bool {
         self.human_fighter || self.members.iter().any(|m| m.job != 4)
     }
@@ -3060,6 +3106,7 @@ impl Squad {
                         leader: self.field_lead(party),
                         human_fighter: self.humans.fighters.contains(&id),
                         human_target: self.humans.targets.get(&id).copied(),
+                        focus: None,
                         members: party
                             .members
                             .iter()
