@@ -713,6 +713,8 @@ impl Squad {
             );
             let at = (leader.x, leader.z);
             let spot = (!held_only).then_some(area);
+            // A natural party takes a priest only within its priest cap.
+            let no_priest = natural && self.priests_in_party(pid) >= life::priest_cap(size + 1);
             let recruit = (0..self.brains.len())
                 .filter(|&slot| {
                     let b = &self.brains[slot];
@@ -724,6 +726,7 @@ impl Squad {
                         && b.zone == zone
                         && nations_ok(zone, b.nation, nation)
                         && b.natural() == natural
+                        && !(no_priest && b.job == 4)
                         && b.level.abs_diff(level) <= s.party_level_spread
                         && spot.map_or_else(
                             || (b.x - at.0).hypot(b.z - at.1) <= ANCHOR,

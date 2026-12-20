@@ -11839,6 +11839,7 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     }
     report(&squad, &format!("after {hours} h"));
     println!("{}", squad.spread_report_for_test(config));
+    println!("{}", squad.priest_party_report_for_test());
     for line in squad.potion_report_for_test(config) {
         println!("{line}");
     }
@@ -13245,4 +13246,153 @@ fn a_leader_on_a_trip_hands_the_field_lead_to_a_fighter() {
 
 fn at_metres(value: f32) -> f32 {
     value * 10.0
+}
+
+#[test]
+fn the_priest_cap_is_one_up_to_six_members_and_two_at_seven_and_eight() {
+    let priest_cap = Squad::priest_cap_for_test;
+    assert_eq!((2..=6).map(priest_cap).collect::<Vec<_>>(), [1; 5]);
+    assert_eq!((7..=8).map(priest_cap).collect::<Vec<_>>(), [2; 2]);
+}
+
+/// Natural bots of one nation (a fighter job except where `priests` lists
+/// their index), levels 1, with the natural spot a party-only one.
+fn priest_squad(
+    count: usize,
+    priests: &[usize],
+) -> Option<(Env, Squad, Vec<u16>, u64, CreationRules)> {
+    let rules = CreationRules::load(&reko_common::game_dir()).ok()?;
+    let mut env = natural_env_with(0, count, Some(20))?;
+    env.config.areas[0].min_party = 4;
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+        if squad.natural_ids().len() >= count {
+            break;
+        }
+    }
+    let ids = squad.natural_ids();
+    assert_eq!(ids.len(), count, "natural bots logged in");
+    let nation = |squad: &Squad, i: u16| {
+        squad
+            .probe()
+            .into_iter()
+            .find(|p| p.id == i)
+            .unwrap()
+            .nation
+    };
+    // One nation for all (they party only with their own), set before the
+    // jobs since `make_priest_for_test` picks the race from it.
+    let first = nation(&squad, ids[0]);
+    for &id in &ids {
+        squad.set_nation_for_test(id, first);
+    }
+    for (k, &id) in ids.iter().enumerate() {
+        if priests.contains(&k) {
+            squad.make_for_test(id, 4, 1);
+            squad.make_priest_for_test(id, &rules);
+        } else {
+            squad.make_for_test(id, 1, 1);
+        }
+    }
+    Some((env, squad, ids, now, rules))
+}
+
+#[test]
+fn an_existing_party_over_its_priest_cap_sheds_the_last_priests_until_consistent() {
+    // Seven members with four priests: two leave (cap 2 for seven), then the
+    // five left hold two (cap 1 for five): one more leaves.
+    let Some((env, mut squad, ids, now, _)) = priest_squad(7, &[1, 2, 3, 4]) else {
+        return;
+    };
+    squad.force_party(&ids);
+    squad.form_parties_for_test(&env.config, now);
+    assert_eq!(
+        squad.party_members_for_test(ids[0]),
+        [ids[0], ids[1], ids[5], ids[6]],
+        "the first priest stays, the ones that joined last left"
+    );
+    for k in [2, 3, 4] {
+        assert_eq!(squad.party_of_for_test(ids[k]), None);
+    }
+    // A party at its cap is left alone: seven with two priests.
+    let Some((env, mut squad, ids, now, _)) = priest_squad(7, &[1, 6]) else {
+        return;
+    };
+    squad.force_party(&ids);
+    squad.form_parties_for_test(&env.config, now);
+    assert_eq!(
+        squad.party_members_for_test(ids[0]),
+        ids,
+        "a 7th priest may stay"
+    );
+}
+
+#[test]
+fn a_party_of_four_takes_no_second_priest_and_priests_alone_form_no_party() {
+    let Some((env, mut squad, ids, now, _)) = priest_squad(6, &[3, 4, 5]) else {
+        return;
+    };
+    squad.force_party(&ids[..4]);
+    squad.form_parties_for_test(&env.config, now);
+    for k in [4, 5] {
+        let party = squad.party_of_for_test(ids[k]);
+        assert!(
+            party.is_none() || party != squad.party_of_for_test(ids[0]),
+            "a second priest does not join the party of four"
+        );
+    }
+    assert_eq!(
+        squad.party_members_for_test(ids[0]),
+        &ids[..4],
+        "the party of four is unchanged"
+    );
+    // Only priests: no party.
+    let Some((env, mut squad, ids, now, _)) = priest_squad(3, &[0, 1, 2]) else {
+        return;
+    };
+    squad.form_parties_for_test(&env.config, now);
+    for &id in &ids {
+        assert_eq!(squad.party_of_for_test(id), None, "priests stay solo");
+    }
+}
+
+#[test]
+fn two_small_parties_with_a_priest_each_merge_and_shed_the_extra_priest() {
+    let Some((env, mut squad, ids, now, _)) = priest_squad(4, &[1, 3]) else {
+        return;
+    };
+    squad.force_party(&ids[..2]);
+    squad.force_party(&ids[2..]);
+    squad.form_parties_for_test(&env.config, now);
+    assert_eq!(
+        squad.party_of_for_test(ids[0]),
+        squad.party_of_for_test(ids[2]),
+        "they merge to grow towards the spot's size"
+    );
+    // The next pass sheds the later priest: four members, one priest.
+    squad.form_parties_for_test(&env.config, now);
+    let party = squad.party_of_for_test(ids[0]);
+    assert!(party.is_some());
+    assert_eq!(
+        squad.party_of_for_test(ids[1]),
+        party,
+        "the first priest stays"
+    );
+    assert_ne!(squad.party_of_for_test(ids[3]), party, "the second is shed");
+    // One priest only: they merge.
+    let Some((env, mut squad, ids, now, _)) = priest_squad(4, &[1]) else {
+        return;
+    };
+    squad.force_party(&ids[..2]);
+    squad.force_party(&ids[2..]);
+    squad.form_parties_for_test(&env.config, now);
+    assert_eq!(
+        squad.party_of_for_test(ids[0]),
+        squad.party_of_for_test(ids[2]),
+        "a merge within the cap goes ahead"
+    );
 }

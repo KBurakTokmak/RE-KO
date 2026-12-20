@@ -271,6 +271,12 @@ pub(super) struct Party {
     pub until: u64,
 }
 
+/// Most priests a natural party of `size` members takes (owner rule): one up
+/// to six members, two at seven or eight; the rest are attackers.
+pub(super) const fn priest_cap(size: usize) -> usize {
+    if size >= 7 { 2 } else { 1 }
+}
+
 /// What the stepping code needs besides the hunters and the world.
 pub(crate) struct Deps<'a> {
     pub catalog: &'a Catalog,
@@ -1798,7 +1804,24 @@ impl Squad {
         if let Some(party) = self.parties.get_mut(&id) {
             party.members.retain(|&m| m != hunter);
             if party.leader == hunter {
-                party.leader = party.members.first().copied().unwrap_or(0);
+                // A member in the field leads, a fighter first.
+                let brains = &self.brains;
+                let fielding = |m: u16| {
+                    let b = &brains[Self::slot(m)];
+                    b.plan == Plan::Hunt
+                        && !b.trip_member
+                        && b.hp > 0
+                        && !matches!(b.state, State::Dead { .. } | State::Away)
+                };
+                let job = |m: u16| brains[Self::slot(m)].job;
+                party.leader = party
+                    .members
+                    .iter()
+                    .copied()
+                    .find(|&m| fielding(m) && job(m) != 4)
+                    .or_else(|| party.members.iter().copied().find(|&m| fielding(m)))
+                    .or_else(|| party.members.first().copied())
+                    .unwrap_or(0);
             }
         }
     }
@@ -2676,6 +2699,48 @@ impl Squad {
         }
     }
 
+    /// Priests (job 4) among the members of the party `id`.
+    pub(super) fn priests_in_party(&self, id: u32) -> usize {
+        self.parties.get(&id).map_or(0, |p| {
+            p.members
+                .iter()
+                .filter(|&&m| self.brains[Self::slot(m)].job == 4)
+                .count()
+        })
+    }
+
+    /// Natural parties of bots only that hold more priests than `priest_cap`
+    /// allows (a group that grew before the rule): the priests that joined
+    /// last leave (party cooldown, they may join a party with room for a
+    /// priest later) until the party is within its cap for the size it then
+    /// has. Parties with a player are never touched.
+    fn shed_extra_priests(&mut self, now: u64) {
+        let ids: Vec<u32> = self.parties.keys().copied().collect();
+        for id in ids {
+            if self.held.contains(&id) || self.humans_in(id) != 0 {
+                continue;
+            }
+            while let Some(party) = self.parties.get(&id) {
+                if !party
+                    .members
+                    .iter()
+                    .all(|&m| self.brains[Self::slot(m)].natural())
+                    || self.priests_in_party(id) <= priest_cap(party.members.len())
+                {
+                    break;
+                }
+                let last = party
+                    .members
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&m| self.brains[Self::slot(m)].job == 4)
+                    .expect("a priest");
+                self.leave_party(Self::slot(last), now, true);
+            }
+        }
+    }
+
     /// Natural bots always try to hunt in a party (owner rule; the seeded
     /// hunters keep `party_percent`). One pass: every solo natural bot that
     /// is hunting (not in town, at a stall, logging out, away or dead), off
@@ -2686,10 +2751,13 @@ impl Squad {
     /// of bots whose level has party-only spots aim at `BIG_PARTY`; one that
     /// cannot get that big yet forms smaller and grows by joiners. A bot
     /// stays solo only when nobody fits. Parties with a player (`held`) are
-    /// never touched.
+    /// never touched. A party takes at most `priest_cap` priests (one up to
+    /// six members, two at seven and eight; attackers fill first) and sheds
+    /// extra ones; priests alone never form a party.
     pub(super) fn form_natural_parties(&mut self, config: &Config, now: u64) {
         let s = &config.settings;
         let spread = s.party_level_spread;
+        self.shed_extra_priests(now);
         let mut solos: Vec<usize> = Vec::new();
         for i in 0..self.brains.len() {
             let b = &self.brains[i];
@@ -2751,6 +2819,8 @@ impl Squad {
                     || la.level.abs_diff(lb.level) > spread
                     || total > natural::BIG_PARTY[1]
                 {
+                    // (Two priests may merge: the next pass sheds the extra
+                    // one, so small parties still grow to their spot's size.)
                     continue;
                 }
                 let moving = self.parties.remove(&b).expect("party").members;
@@ -2807,9 +2877,12 @@ impl Squad {
             let best = open
                 .iter()
                 .enumerate()
-                .filter(|(_, (_, leader, room))| {
+                .filter(|(_, (id, leader, room))| {
                     let l = &self.brains[*leader];
                     *room > 0
+                        && (self.brains[i].job != 4
+                            || self.priests_in_party(*id)
+                                < priest_cap(self.parties[id].members.len() + 1))
                         && l.zone == zone
                         && humans::nations_ok(zone, l.nation, nation)
                         && l.level.abs_diff(level) <= spread
@@ -2903,6 +2976,14 @@ impl Squad {
                         big && !config.party_only_band(self.brains[i].nation, self.brains[i].level);
                     (fit, !priest_missing, !mate, self.rng.range(0, 1000))
                 });
+                // Priests only within `priest_cap` for the size so far, and
+                // attackers fill first (a second priest is a 7th or 8th
+                // member when nobody else is left).
+                let fits = |this: &Self, members: &[usize], i: usize| {
+                    this.brains[i].job != 4
+                        || members.iter().filter(|&&m| this.brains[m].job == 4).count()
+                            < priest_cap(members.len() + 1)
+                };
                 let mut rest = Vec::new();
                 for i in near {
                     if members.len() >= size {
@@ -2913,15 +2994,22 @@ impl Squad {
                         .any(|&m| self.brains[m].job == self.brains[i].job)
                     {
                         rest.push(i);
-                    } else {
+                    } else if fits(self, &members, i) {
                         members.push(i);
                     }
                 }
+                rest.sort_by_key(|&i| self.brains[i].job == 4);
                 for i in rest {
                     if members.len() >= size {
                         break;
                     }
-                    members.push(i);
+                    if fits(self, &members, i) {
+                        members.push(i);
+                    }
+                }
+                // (Priests alone never form a party.)
+                if members.iter().all(|&m| self.brains[m].job == 4) {
+                    members.truncate(1);
                 }
                 if members.len() < 2 {
                     group.retain(|&i| i != anchor);
@@ -3520,6 +3608,49 @@ impl Squad {
                 until: u64::MAX,
             },
         );
+    }
+
+    pub(crate) fn priest_cap_for_test(size: usize) -> usize {
+        priest_cap(size)
+    }
+
+    /// Priests per natural party, and how many natural priests are solo or
+    /// partied (simulation report).
+    pub(crate) fn priest_party_report_for_test(&self) -> String {
+        let mut per = std::collections::BTreeMap::new();
+        for id in self.parties.keys() {
+            let p = &self.parties[id];
+            if p.members
+                .iter()
+                .all(|&m| self.brains[Self::slot(m)].natural())
+            {
+                *per.entry((p.members.len().min(8), self.priests_in_party(*id)))
+                    .or_insert(0usize) += 1;
+            }
+        }
+        let live = |b: &&Brain| b.natural() && b.job == 4 && !matches!(b.state, State::Away);
+        let all = self.brains.iter().filter(live).count();
+        let solo = self
+            .brains
+            .iter()
+            .filter(live)
+            .filter(|b| b.party.is_none())
+            .count();
+        format!("PRIESTS (size, priests): parties {per:?}; natural priests {all}, solo {solo}")
+    }
+
+    /// One party formation pass (tests).
+    pub(crate) fn form_parties_for_test(&mut self, config: &Config, now: u64) {
+        self.form_natural_parties(config, now);
+    }
+
+    /// The members of a hunter's party, in joining order (tests).
+    pub(crate) fn party_members_for_test(&self, id: u16) -> Vec<u16> {
+        self.brains[Self::slot(id)]
+            .party
+            .and_then(|p| self.parties.get(&p))
+            .map(|p| p.members.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn bench_names(&self) -> Vec<String> {

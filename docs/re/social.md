@@ -711,6 +711,18 @@ It shares the movement, combat, party and support code of the seeded hunters
   (`fallback_spot`, never `min_party` above its size) and keeps looking for a
   party in the next pass. The others use `party_size` (2 to 5)
   and priests keep `seat_lone_priests`. A bot stays solo only when nobody fits.
+- Priest cap (owner rule): a natural party takes one priest up to six members and
+  two at seven or eight (`priest_cap`); the rest are attackers, so the 7th or
+  8th seat is a priest only when no attacker is found. Joins, new parties and
+  `top_up_parties` respect it; two small parties with a priest each still merge
+  (so they grow to their spot's size) and the next pass sheds the extra priest.
+  Attackers fill first, and priests alone never
+  form a party (they stay solo and fight alone). A natural party without a player
+  that holds too many (`shed_extra_priests`, start of `form_natural_parties`) loses
+  the priests that joined last, each with the party cooldown, until it is within the
+  cap for its smaller size (a party of seven at a six-member spot that loses a
+  member can so drop to five and must move). A leader leaving hands the lead to a
+  member in the field, a fighter first. Parties with a player are never touched.
 - Class mix: the owner target for natural bots is warrior 25 %, rogue 33 %,
   mage 23 %, priest 19 % (`JOB_TARGET`). A new character takes the job whose
   share of all natural bots (logged in or resting) is furthest below it
