@@ -922,6 +922,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     inn charges none for items), shared stacks as in the real one. Valuable
     spares go in; wearable ones come out at the next visit; a stall takes up to
     twelve of the dearest out. A full inn leaves the item in the bag.
+    Stall-worthy stacks wait in the inn too (stalls stand only at the day's
+    rest), and potions off the bot's HP and MP ladders (dropped kinds it never
+    drinks) go to the inn, or to the NPC when it is full (`tidy_supplies`).
+    A solo bot's full-bag trip runs at most every 10 minutes (`bag_check`),
+    so a bag a visit cannot empty never keeps it in town (owner report: bots
+    stood at the Luferson town start for minutes, visiting again and again).
   - Offline merchant: when a bot's day's play time is spent and it has
     something worth listing, it stands at a stall in Moradon until its next day
     (see Play budget; `Plan::Stall`, row columns `stall_until` and

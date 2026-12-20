@@ -6604,6 +6604,18 @@ fn quest_flags(squad: &Squad, id: u16, state: u8) -> Vec<u16> {
     out
 }
 
+/// Bag and inn together (a potion it does not drink waits in the inn,
+/// `tidy_supplies`).
+fn have_all(squad: &Squad, id: u16, item: u32) -> u32 {
+    let nat = squad.natural_data(id);
+    nat.bag
+        .iter()
+        .chain(nat.inn.iter())
+        .filter(|i| i.id == item)
+        .map(|i| u32::from(i.count))
+        .sum()
+}
+
 fn have(squad: &Squad, id: u16, item: u32) -> u32 {
     squad
         .natural_data(id)
@@ -6860,7 +6872,7 @@ fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(quest_flags(&squad, id, 2), vec![9501], "one-time: done");
     assert_eq!(have(&squad, id, SCROLL), 0, "the items were handed in");
-    assert_eq!(have(&squad, id, POTION), 5, "the reward item");
+    assert_eq!(have_all(&squad, id, POTION), 5, "the reward item");
     assert_eq!(squad.coins_of(id), coins + 25_000);
     assert_eq!(squad.xp_of(id), xp + 400);
     // Again: nothing more is paid and the quest is not offered again.
@@ -6897,9 +6909,14 @@ fn a_repeatable_quest_is_offered_again_and_a_full_bag_delays_the_turn_in() {
     assert_eq!(quest_flags(&squad, id, 1), vec![114, 9601]);
     squad.quest_kill_for_test(&env.config, id, proto);
     assert_eq!(quest_counts(&squad, id, 114)[0], 1);
-    // A bag full of potions (supplies are never sold): 9601 cannot be handed
-    // in yet, the Noah quest can, and being repeatable it is taken again at once.
-    squad.nat_mut(id).bag = [item_of(POTION, 9999); 28];
+    // A bag full of potions it drinks (supplies are never sold): 9601 cannot
+    // be handed in yet, the Noah quest can, and being repeatable it is taken
+    // again at once.
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let drunk = squad
+        .tidy_supplies_for_test(&env.config, catalog, id)
+        .unwrap_or(POTION);
+    squad.nat_mut(id).bag = [item_of(drunk, 9999); 28];
     let coins = squad.coins_of(id);
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(squad.coins_of(id), coins + 5_000, "paid once");
@@ -6910,7 +6927,7 @@ fn a_repeatable_quest_is_offered_again_and_a_full_bag_delays_the_turn_in() {
     squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(quest_flags(&squad, id, 2), vec![9601]);
-    assert_eq!(have(&squad, id, POTION), 3);
+    assert_eq!(have_all(&squad, id, POTION), 3);
 }
 
 #[test]
@@ -7785,9 +7802,11 @@ fn a_bot_sells_the_stack_beyond_ten_to_an_npc_and_keeps_ten() {
     let (mut nat, character) = stack_nat(catalog, id, 6, 8);
     nat.dispose(None, catalog, &character, 5);
     assert_eq!(nat.held_for_test(id), 10);
-    assert_eq!(nat.inn[0].count, 4, "4 of the 8 in the inn went");
     assert!(nat.inn_dirty);
-    assert_eq!(nat.bag[0].count, 6);
+    // 4 of the 8 in the inn went; the 6 of the bag wait in the inn for the
+    // day's stall (the bag keeps room for loot).
+    assert_eq!(nat.bag[0].id, 0);
+    assert_eq!(nat.inn.iter().map(|i| u32::from(i.count)).sum::<u32>(), 10);
     // Quest needs come on top of the ten.
     let (mut nat, character) = stack_nat(catalog, id, 30, 0);
     nat.keep = vec![(id, 12)];
@@ -13629,5 +13648,47 @@ fn two_small_parties_with_a_priest_each_merge_and_shed_the_extra_priest() {
         squad.party_of_for_test(ids[0]),
         squad.party_of_for_test(ids[2]),
         "a merge within the cap goes ahead"
+    );
+}
+
+#[test]
+fn dropped_potions_a_bot_does_not_use_leave_its_bag_at_a_town_visit() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let Some(ladder) = squad.tidy_supplies_for_test(&env.config, catalog, id) else {
+        return;
+    };
+    let other = [389_065_000u32, 389_011_000, 389_012_000]
+        .into_iter()
+        .find(|&p| p != ladder && catalog.item(p).is_some());
+    let Some(other) = other else {
+        return;
+    };
+    let stack = |item: u32| crate::starter::Item {
+        id: item,
+        durability: 0,
+        count: 3,
+        flag: 0,
+    };
+    {
+        let nat = squad.nat_mut(id);
+        nat.bag = [crate::starter::Item::default(); 28];
+        nat.bag[0] = stack(ladder);
+        nat.bag[1] = stack(other);
+    }
+    squad.tidy_supplies_for_test(&env.config, catalog, id);
+    let nat = squad.natural_data(id);
+    assert_eq!(nat.bag[0].id, ladder, "a potion of its ladder stays");
+    assert_eq!(nat.bag[1].id, 0, "another kind leaves the bag");
+    assert!(
+        nat.inn.iter().any(|i| i.id == other),
+        "into the inn while it has room"
     );
 }

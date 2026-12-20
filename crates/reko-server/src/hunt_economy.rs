@@ -704,6 +704,37 @@ impl NatData {
         sold
     }
 
+    /// Supplies it does not use (potions off its HP and MP ladders, e.g.
+    /// dropped ones of other kinds) go to the inn, or to the NPC when the inn
+    /// is full, so a bag of loose potion kinds never stays full.
+    pub(super) fn tidy_supplies(&mut self, catalog: &Catalog, book: &support::Book) {
+        let used: HashSet<u32> = book
+            .potions(false)
+            .into_iter()
+            .chain(book.potions(true))
+            .map(|(id, _)| id)
+            .collect();
+        for index in 0..self.bag.len() {
+            let item = self.bag[index];
+            if item.id == 0
+                || item.sealed()
+                || item.id / 1_000_000 != POTION_FAMILY
+                || used.contains(&item.id)
+            {
+                continue;
+            }
+            if self.store(catalog, index) {
+                continue;
+            }
+            let value = npc_payout(catalog, &item);
+            self.coins = u32::try_from(u64::from(self.coins) + value)
+                .unwrap_or(MAX_COINS)
+                .min(MAX_COINS);
+            self.bag[index] = Item::default();
+            self.items_dirty = true;
+        }
+    }
+
     /// `dispose`, with the upgrade scrolls (item, count) the bot's planned
     /// anvil attempts need: they are kept even above `STACK_KEEP`.
     pub(crate) fn dispose_with(
@@ -741,7 +772,15 @@ impl NatData {
                 // What is left of a stall-worthy stack, or of the scrolls the
                 // planned upgrade uses, is kept (`sell_stack_excess` already
                 // sold what is beyond the cap); cheap stacks a stall would not
-                // pay more for go to the NPC as before.
+                // pay more for go to the NPC as before. A stall-worthy stack
+                // waits in the inn for the day's stall (`plan_stall` takes it
+                // out), so the bag keeps room for loot.
+                // (Quest items stay in the bag: a quest counts the bag.)
+                if !scrolls.contains_key(&item.id)
+                    && !self.keep.iter().any(|&(id, _)| id == item.id)
+                {
+                    self.store(catalog, index);
+                }
                 continue;
             }
             let value = npc_payout(catalog, &item);
@@ -1627,6 +1666,7 @@ pub(super) fn town_visit(
     };
     let planned = scrolls(&nat, brain);
     nat.dispose_with(econ, catalog, character, level, &planned);
+    nat.tidy_supplies(catalog, &config.support);
     if let Some(econ) = econ {
         nat.shop_supplies(econ, catalog, &config.support, brain);
         if nat.shop_gear(econ, catalog, character, level, brain.zone, archer) {
@@ -2726,6 +2766,18 @@ impl Squad {
             econ.gear.len(),
             b.gear_due
         )
+    }
+
+    /// Tidies a bot's supplies as a town visit does; the HP ladder's first
+    /// potion (tests).
+    pub(crate) fn tidy_supplies_for_test(
+        &mut self,
+        config: &Config,
+        catalog: &Catalog,
+        id: u16,
+    ) -> Option<u32> {
+        self.nat_mut(id).tidy_supplies(catalog, &config.support);
+        config.support.potions(false).first().map(|p| p.0)
     }
 
     pub(crate) fn nat_mut(&mut self, id: u16) -> &mut NatData {

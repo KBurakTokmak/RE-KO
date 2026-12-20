@@ -1845,9 +1845,16 @@ impl Squad {
         };
         let go = match best {
             Some(best) if best != zone => Some((best, None)),
-            _ if crowded && alone && !matches!(self.brains[slot].plan, Plan::Visit(_)) => {
+            _ if crowded
+                && alone
+                && now >= self.brains[slot].bag_check
+                && !matches!(self.brains[slot].plan, Plan::Visit(_)) =>
+            {
                 // A full bag is emptied at an NPC in a town: the town of its
-                // zone, or Moradon for a bot in Eslant (which has none).
+                // zone, or Moradon for a bot in Eslant (which has none). At
+                // most every 10 minutes: a bag the visit cannot empty never
+                // keeps the bot in town.
+                self.brains[slot].bag_check = now + 10 * 60_000;
                 if zone == 11 || zone == 12 {
                     Some((21, Some(zone)))
                 } else {
