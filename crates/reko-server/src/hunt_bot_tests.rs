@@ -4608,7 +4608,7 @@ fn a_party_is_placed_by_its_average_level_where_its_lowest_member_alone_would_no
 }
 
 #[test]
-fn a_spot_with_under_three_monsters_a_group_is_left_to_groups_with_a_quest_there() {
+fn a_full_spot_is_left_to_every_group_but_one_with_a_gear_quest_there_and_a_quest_needs_room() {
     let Some(mut env) = spots_env_with(&["Few", "Many"], 3) else {
         return;
     };
@@ -4654,8 +4654,98 @@ fn a_spot_with_under_three_monsters_a_group_is_left_to_groups_with_a_quest_there
         squad.set_area_for_test(id, 0);
     }
     assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 1);
-    // A bot with a quest for those monsters still goes.
+    // A quest for those monsters does not lift the capacity rule: a spot
+    // that is full for everyone stays full for a quest too.
     squad.natural_edit(me, |nat| nat.targets = vec![941]);
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 1);
+    // With room (one other group: 7 monsters take a second group) the quest
+    // brings it there again, though the other spot is just as open.
+    squad.set_area_for_test(others[1], 1);
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 0);
+}
+
+#[test]
+fn only_a_gear_upgrade_quest_may_join_a_full_spot() {
+    let Some(mut env) = spots_env_with(&["Few", "Many"], 3) else {
+        return;
+    };
+    with_economy(&mut env);
+    {
+        // The quest NPC stands in Moradon and in the castle town.
+        let db = env.lobby.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS world_merchants (
+             id INTEGER PRIMARY KEY,prototype INTEGER NOT NULL,appearance INTEGER NOT NULL,name TEXT NOT NULL,
+             selling_group INTEGER NOT NULL,nation INTEGER NOT NULL,level INTEGER NOT NULL,kind INTEGER NOT NULL,
+             zone INTEGER NOT NULL,x INTEGER NOT NULL,z INTEGER NOT NULL,y INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO world_merchants VALUES(11002,13009,0,'Q1',0,0,1,34,1,1,1,0);
+             INSERT INTO world_merchants VALUES(11003,13009,0,'Q2',0,0,1,34,21,1,1,0);",
+        )
+        .unwrap();
+    }
+    with_quests(
+        &mut env,
+        941,
+        &[
+            // Two castle town item quests: one is no upgrade for the bot (not
+            // in `gear_quests`), the other is (marked below).
+            TestQuest {
+                zone: 1,
+                ..TestQuest::kills(9801, 30, 941, 5, &[(SCROLL, 1)])
+            },
+            TestQuest {
+                zone: 1,
+                ..TestQuest::kills(9802, 30, 941, 5, &[(SCROLL, 1)])
+            },
+        ],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= 3 {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    assert!(ids.len() >= 3, "three bots logged in");
+    let (me, others) = (ids[0], &ids[1..3]);
+    squad.set_area_for_test(me, 1);
+    for &id in &ids[..3] {
+        squad.natural_set_progress(id, 30, 0);
+        squad.natural_strength(id, 3000, 1500, 6000);
+    }
+    squad.natural_profiles(std::collections::HashMap::from([
+        (
+            0,
+            vec![hunt_bot::PoolMob {
+                count: 7,
+                ..mob(941, 30)
+            }],
+        ),
+        (
+            1,
+            vec![hunt_bot::PoolMob {
+                count: 30,
+                ..mob(942, 28)
+            }],
+        ),
+    ]));
+    // Two other groups on the 7 monsters: full.
+    for &id in others {
+        squad.set_area_for_test(id, 0);
+    }
+    // A castle item quest that is no upgrade (gear known) ranks only among
+    // the spots with room.
+    squad.set_quest_for_test(me, 9801, &[941], false);
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 1);
+    // The same quest with the gear notes not yet made counts as no gear.
+    squad.natural_edit(me, |nat| nat.gear_known = false);
+    assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 1);
+    // A gear-upgrade quest there may join the full spot.
+    squad.set_quest_for_test(me, 9802, &[941], true);
     assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 0);
 }
 

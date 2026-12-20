@@ -540,6 +540,35 @@ impl NatData {
         self.targets = targets;
     }
 
+    /// The monsters that matter for the active quests that pay a gear upgrade
+    /// (`gear_quests`; until a visit has looked, none: an unknown reward must
+    /// not let a group past a full spot after a restart).
+    /// A spot holding one is open to such a group however crowded (owner rule).
+    pub(super) fn gear_targets(&self, book: &Book, job: u8, nation: u8) -> Vec<u16> {
+        let mut targets = Vec::new();
+        for q in self.quests.iter().filter(|q| q.state == 1) {
+            let Some(d) = book.find(q.flag, job, nation) else {
+                continue;
+            };
+            if !(d.pays_gear() && self.gear_known && self.gear_quests.contains(&q.flag)) {
+                continue;
+            }
+            for (g, (protos, need)) in d.kills.iter().enumerate() {
+                if q.counts[g] < *need {
+                    targets.extend(protos.iter().copied());
+                }
+            }
+            for (item, need, from) in &d.items {
+                if self.count_of(*item) < *need {
+                    targets.extend(from.iter().copied());
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
     /// Whether the bot has done part of an accepted quest (a kill counted or
     /// a wanted item in the bag).
     fn quest_started(&self, d: &Def, q: &BotQuest) -> bool {
@@ -1127,6 +1156,20 @@ impl Squad {
             .unwrap_or_default();
         out.sort_by_key(|q| q.flag);
         out
+    }
+
+    /// Gives the bot one accepted quest and the monsters it wants, noted as a
+    /// gear-upgrade quest or not (tests).
+    pub(crate) fn set_quest_for_test(&mut self, id: u16, flag: u16, targets: &[u16], gear: bool) {
+        let nat = self.brains[Self::slot(id)].nat.as_mut().unwrap();
+        nat.quests = vec![BotQuest {
+            flag,
+            state: 1,
+            counts: [0; 4],
+        }];
+        nat.targets = targets.to_vec();
+        nat.gear_known = true;
+        nat.gear_quests = if gear { vec![flag] } else { Vec::new() };
     }
 
     /// Whether the bot would go to town for its quests now (tests).

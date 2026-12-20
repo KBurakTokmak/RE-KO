@@ -729,8 +729,11 @@ It shares the movement, combat, party and support code of the seeded hunters
   every spot is taken the ones with the fewest groups are chosen; for a solo
   bot the share of three monsters per bot also applies. A group
   with a quest for monsters of a suitable spot chooses among those spots
-  whatever the crowd (a quest never overrides the bands: quests for monsters
-  outside them are given up as unhuntable). With
+  that have room (a quest never overrides the bands, and an XP or Noah quest
+  never overrides the capacity rule: a full spot is skipped for it; owner rule:
+  only a gear-upgrade quest, `NatData::gear_quests`, may take a group to a full
+  spot, however many are there; quests for monsters outside the bands are given
+  up as unhuntable). With
   no suitable spot the group falls back (`fallback_spot`) to the band closest
   below its level (else above), ignoring the crowd and never a spot a smaller
   group may not choose; a party with no suitable spot splits. All monsters of a
@@ -1045,7 +1048,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Spots: a spot whose safe monsters include one of the bot's quest targets
     (`NatData::targets`: kill targets not yet done and droppers of items not
     yet collected) scores three times higher and, while any such spot exists,
-    is the only kind chosen (`best_spot`); taking a quest whose monsters are
+    is the only kind chosen among the spots with room (`best_spot`; a spot
+    `spot_fits` refuses is skipped even for an XP or Noah quest, while a
+    gear-upgrade quest's spot stays open to any number, owner rule); taking a quest whose monsters are
     elsewhere ends the stay in the current spot. A bot hunting alone there then
     attacks those monsters first (a party hunts what any member's
     quest wants), and any other safe monster when none of

@@ -162,8 +162,9 @@ pub(crate) struct NatData {
     /// announcements; never stored in the save.
     pub anvil_results: Vec<(u32, u32, bool)>,
     /// The active quests whose reward is a gear upgrade for it (`gear_quest`),
-    /// as its last town visit found; until a visit has looked (`gear_known`,
-    /// after a restart), every quest that pays gear counts. Never saved.
+    /// as noted at login and at each town visit. Until then (`gear_known`)
+    /// keeping a quest counts every quest that pays gear, while the spot
+    /// choice counts none (`gear_targets`). Never saved.
     pub gear_quests: Vec<u16>,
     pub gear_known: bool,
     pub coins: u32,
@@ -1256,6 +1257,7 @@ pub(super) fn fit(
         }
     }
     let pool = economy::Pool::of(brain);
+    let who = brain.who();
     let Some(nat) = brain.nat.as_mut() else {
         return Ok(false);
     };
@@ -1274,6 +1276,13 @@ pub(super) fn fit(
         brain.level,
         brain.job == 2 && brain.spec == "archer",
     );
+    // Which quests pay an upgrade is known from the login on, not only after
+    // the first town visit (`gear_targets` lets only those past a full spot).
+    if !nat.gear_known
+        && let Some(book) = config.quests()
+    {
+        nat.note_gear_quests(book, catalog, &session.character, &who);
+    }
     // A shop of a town it may be in sells a piece it would wear and it can
     // pay for: a town trip is due (looked at every 15 minutes at most; Eslant
     // has no shops).
@@ -2704,6 +2713,8 @@ pub(crate) struct Candidate {
     pub mobs: u32,
     /// Members whose active quests want a safe monster of the area.
     pub wanted: usize,
+    /// Of those, the members whose quest there pays a gear upgrade.
+    pub gear_wanted: usize,
 }
 
 impl Squad {
@@ -2837,6 +2848,19 @@ impl Squad {
         let mut out = Vec::new();
         // Spots a rare boss stands near: used only when nothing else suits.
         let mut marked = Vec::new();
+        // Each member's gear-quest monsters, worked out once for all areas.
+        let gear: Vec<Vec<u16>> = members
+            .iter()
+            .map(|&m| {
+                let b = &self.brains[m];
+                match (b.nat.as_ref(), config.quests()) {
+                    (Some(n), Some(book)) if !n.targets.is_empty() => {
+                        n.gear_targets(book, b.job, b.nation)
+                    }
+                    _ => Vec::new(),
+                }
+            })
+            .collect();
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
@@ -2876,11 +2900,21 @@ impl Squad {
                         .is_some_and(|n| n.targets.iter().any(|t| safe.contains(t)))
                 })
                 .count();
+            // Those whose quest there pays a gear upgrade (owner rule: they
+            // may join a full spot, any number of them).
+            let gear_wanting = if wanting == 0 {
+                0
+            } else {
+                gear.iter()
+                    .filter(|g| g.iter().any(|t| safe.contains(t)))
+                    .count()
+            };
             let candidate = Candidate {
                 area: i,
                 safe,
                 mobs,
                 wanted: wanting,
+                gear_wanted: gear_wanting,
             };
             if self.boss_areas.iter().any(|&(area, _)| area == i) {
                 marked.push(candidate);
@@ -2987,6 +3021,7 @@ impl Squad {
             safe,
             mobs,
             wanted: 0,
+            gear_wanted: 0,
         })
     }
 
@@ -3045,9 +3080,14 @@ impl Squad {
     /// A spot of `zones` for the group, chosen at random with the same chance
     /// for each suitable one (owner rule: an even spread over the spots).
     /// Crowding only filters: a spot `spot_fits` refuses (another group with
-    /// fewer than `MOBS_PER_GROUP` monsters each), and for a solo bot one with fewer than `QUEST_SPOT_SHARE` of three monsters per
-    /// bot, is left to the groups with a quest there (unless no spot
-    /// remains). A group with quests there chooses among the quest spots.
+    /// fewer than `MOBS_PER_GROUP` monsters each) is skipped for every
+    /// group, unless no spot has room (then the fewest groups); only a member
+    /// with a gear-upgrade quest there (`gear_wanted`, owner rule) may join a
+    /// full spot, an XP or Noah quest only ranks among the spots with room. For a
+    /// solo bot a spot with fewer than `QUEST_SPOT_SHARE` of three monsters
+    /// per bot is left to the groups with a quest there (unless none remains).
+    /// Among the spots with room, a group with quests there chooses among the
+    /// quest spots.
     pub(super) fn best_spot(
         &self,
         config: &Config,
@@ -3067,8 +3107,14 @@ impl Squad {
         };
         let groups = self.groups_per_area(config, members);
         let enough = |c: &Candidate| spot_fits(c.mobs, groups[c.area]);
-        if spots.iter().any(|c| enough(c) || c.wanted > 0) {
-            spots.retain(|c| enough(c) || c.wanted > 0);
+        // A gear-upgrade quest spot also passes the share rule (owner rule).
+        let share = |c: &Candidate| if c.gear_wanted > 0 { 1.0 } else { share(c) };
+        // Owner rule: only a gear-upgrade quest lifts the capacity rule (50
+        // bots may crowd a spot for one); other quests rank among the spots
+        // with room below.
+        let open = |c: &Candidate| enough(c) || c.gear_wanted > 0;
+        if spots.iter().any(open) {
+            spots.retain(open);
         } else if let Some(least) = spots.iter().map(|c| groups[c.area]).min() {
             // Every spot is taken: the ones with the fewest groups, never a
             // random one.
