@@ -604,14 +604,13 @@ It shares the movement, combat, party and support code of the seeded hunters
   Harpy spots of both homelands; no upper limit), the area has room
   (`natural_per_area`), it is not closed by two deaths and it is reachable.
   The group picks one suitable spot at random, each with the same chance,
-  whatever its gear, the monsters' strength or pay. Crowding only filters and
-  counts bots, not groups (`spot_fits`): a spot admits a group while the bots
-  there after it joins are at most one per monster of the spot (`BOTS_PER_MOB`),
-  so six parties of six no longer stand on 21 monsters. When no spot fits
-  that (a big party on the split spots of about five monsters, which the owner
-  says a party handles), an empty spot takes one group of up to 1.5 bots per
-  monster, else the biggest empty spot, else the least crowded; for a solo bot
-  the share of three monsters per bot also applies. A group
+  whatever its gear, the monsters' strength or pay. Crowding only filters
+  (`spot_fits`, owner rule): an empty spot takes any one group, a party of
+  eight on five monsters included (the spots are made for that, and a hard
+  spot may need only three), and another group joins only while the spot has
+  three monsters for every group (a second group from six monsters). When
+  every spot is taken the ones with the fewest groups are chosen; for a solo
+  bot the share of three monsters per bot also applies. A group
   with a quest for monsters of a suitable spot chooses among those spots
   whatever the crowd (a quest never overrides the bands: quests for monsters
   outside them are given up as unhuntable). With

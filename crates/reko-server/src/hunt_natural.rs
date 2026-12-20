@@ -61,25 +61,16 @@ const MIN_FREE_RECOVERY: u64 = 50;
 /// Spawns a bot keeps busy: kills take seconds and respawns half a minute, so
 /// one monster each leaves most of them waiting.
 const MOBS_PER_BOT: f64 = 3.0;
-/// Bots a spot admits per monster (of its judged kinds) for a group without a
-/// quest there to choose it: the bots there after the group joins are at most
-/// this many for each monster. Big parties rarely fit that on the split spots
-/// of about five monsters (owner: a party handles them), so when nothing fits
-/// an empty spot takes one group up to `PARTY_ALONE_BOTS_PER_MOB`, then the
-/// biggest empty spot, then the least crowded (`best_spot`).
-const BOTS_PER_MOB: f64 = 1.0;
-const PARTY_ALONE_BOTS_PER_MOB: f64 = 1.5;
+/// Monsters a spot needs for each group hunting it (owner rule): an empty
+/// spot takes any one group, a party of eight on five monsters included (the
+/// spots are made for that; a hard spot may need only three), and a second
+/// group only joins a spot of six monsters or more.
+const MOBS_PER_GROUP: u32 = 3;
 
-/// Whether a spot of `mobs` monsters (0: unknown) with `occupied` bots on it
-/// admits a group of `size` (see `BOTS_PER_MOB`).
-fn spot_fits(mobs: u32, occupied: usize, size: usize) -> bool {
-    mobs == 0 || (occupied + size) as f64 <= f64::from(mobs) * BOTS_PER_MOB
-}
-
-/// Whether an empty spot of `mobs` monsters is big enough for a group of
-/// `size` standing alone on it.
-fn alone_fits(mobs: u32, occupied: usize, size: usize) -> bool {
-    occupied == 0 && size as f64 <= f64::from(mobs) * PARTY_ALONE_BOTS_PER_MOB
+/// Whether a spot of `mobs` monsters (0: unknown) with `groups` hunting
+/// groups on it admits one more group.
+fn spot_fits(mobs: u32, groups: usize) -> bool {
+    mobs == 0 || groups == 0 || mobs as usize >= (groups + 1) * MOBS_PER_GROUP as usize
 }
 /// Owner target share (percent) of the natural bots per job: warrior, rogue,
 /// mage, priest. A new character takes the job furthest below it.
@@ -2428,6 +2419,35 @@ impl Squad {
         u8::try_from(sum / group.len().max(1) as u32).unwrap_or(u8::MAX)
     }
 
+    /// Hunting groups (parties and solo natural bots) in each area, leaving
+    /// out `members`.
+    fn groups_per_area(&self, config: &Config, members: &[usize]) -> Vec<usize> {
+        let mut seen: HashSet<(usize, bool, u32)> = HashSet::new();
+        // The members' own party is no other group.
+        let own: Vec<u32> = members
+            .iter()
+            .filter_map(|&m| self.brains[m].party)
+            .collect();
+        for (slot, b) in self.brains.iter().enumerate() {
+            if !b.natural()
+                || b.party.is_some_and(|p| own.contains(&p))
+                || matches!(b.state, State::Away)
+                || b.plan != Plan::Hunt
+                || members.contains(&slot)
+                || b.area >= config.areas.len()
+            {
+                continue;
+            }
+            let key = b.party.map_or((false, u32::from(b.id)), |p| (true, p));
+            seen.insert((b.area, key.0, key.1));
+        }
+        let mut out = vec![0; config.areas.len()];
+        for (area, _, _) in seen {
+            out[area] += 1;
+        }
+        out
+    }
+
     /// A random number for the spot choice (a splitmix64 step of the seed).
     fn pick_roll(&self) -> u64 {
         let seed = self
@@ -2530,6 +2550,7 @@ impl Squad {
                 .get(&i)
                 .map_or(0, |kinds| kinds.iter().map(|k| k.count).sum())
         };
+        let groups = self.groups_per_area(config, members);
         // (rank, area, has room)
         let mut best: Vec<(u8, usize, bool)> = Vec::new();
         for (i, a) in config.areas.iter().enumerate() {
@@ -2551,9 +2572,7 @@ impl Squad {
             let above = u8::from(a.level[1] >= level && a.level[0] > level);
             let rank = above * 128 + Config::band_gap(a, level).min(127);
             let occupied = occ.get(i).copied().unwrap_or(0);
-            let room = occupied + size <= config.area_cap(true)
-                && (spot_fits(mobs_of(i), occupied, size)
-                    || alone_fits(mobs_of(i), occupied, size));
+            let room = occupied + size <= config.area_cap(true) && spot_fits(mobs_of(i), groups[i]);
             best.push((rank, i, room));
         }
         let roll = self.pick_roll();
@@ -2650,8 +2669,8 @@ impl Squad {
 
     /// A spot of `zones` for the group, chosen at random with the same chance
     /// for each suitable one (owner rule: an even spread over the spots).
-    /// Crowding only filters: a spot that would hold more bots than
-    /// `spot_fits` allows once the group joins, and for a solo bot one with fewer than `QUEST_SPOT_SHARE` of three monsters per
+    /// Crowding only filters: a spot `spot_fits` refuses (another group with
+    /// fewer than `MOBS_PER_GROUP` monsters each), and for a solo bot one with fewer than `QUEST_SPOT_SHARE` of three monsters per
     /// bot, is left to the groups with a quest there (unless no spot
     /// remains). A group with quests there chooses among the quest spots.
     pub(super) fn best_spot(
@@ -2671,25 +2690,14 @@ impl Squad {
             let bots = here + members.len() as f64;
             (f64::from(c.mobs) / (bots * MOBS_PER_BOT)).min(1.0)
         };
-        let occupied = |c: &Candidate| occ.get(c.area).copied().unwrap_or(0);
-        let enough = |c: &Candidate| spot_fits(c.mobs, occupied(c), members.len());
-        let alone = |c: &Candidate| alone_fits(c.mobs, occupied(c), members.len());
+        let groups = self.groups_per_area(config, members);
+        let enough = |c: &Candidate| spot_fits(c.mobs, groups[c.area]);
         if spots.iter().any(|c| enough(c) || c.wanted > 0) {
             spots.retain(|c| enough(c) || c.wanted > 0);
-        } else if spots.iter().any(alone) {
-            // A big party on a split spot: an empty one big enough for it.
-            spots.retain(alone);
-        } else if let Some(most) = spots
-            .iter()
-            .filter(|c| occupied(c) == 0)
-            .map(|c| c.mobs)
-            .max()
-        {
-            // No empty spot is big enough: the biggest empty one.
-            spots.retain(|c| occupied(c) == 0 && c.mobs == most);
-        } else if let Some(least) = spots.iter().map(occupied).min() {
-            // Every spot is taken: the least crowded ones, never a random one.
-            spots.retain(|c| occupied(c) == least);
+        } else if let Some(least) = spots.iter().map(|c| groups[c.area]).min() {
+            // Every spot is taken: the ones with the fewest groups, never a
+            // random one.
+            spots.retain(|c| groups[c.area] == least);
         }
         if members.len() == 1
             && spots
@@ -3534,22 +3542,16 @@ mod class_target_tests {
     }
 
     #[test]
-    fn a_spot_admits_a_group_by_bots_per_monster_and_big_parties_still_fit() {
-        // 21 monsters: six parties of six do not stand on it, 21 bots do.
-        assert!(spot_fits(21, 15, 6));
-        assert!(!spot_fits(21, 18, 6));
-        assert!(spot_fits(21, 20, 1));
-        assert!(!spot_fits(21, 21, 1));
-        // A split spot of five monsters: a party of up to seven may stand
-        // alone on it when nothing fits, never beside another group, and a
-        // party of eight is too big for a spot of two.
-        assert!(!spot_fits(5, 0, 7));
-        assert!(alone_fits(5, 0, 7));
-        assert!(!alone_fits(5, 0, 8));
-        assert!(!alone_fits(5, 3, 4));
-        assert!(!alone_fits(2, 0, 8));
-        assert!(!spot_fits(5, 3, 4));
+    fn a_spot_admits_any_one_group_and_a_second_from_six_monsters() {
+        // Empty: any group, a party of eight on five or even two monsters.
+        assert!(spot_fits(5, 0));
+        assert!(spot_fits(2, 0));
+        // A second group only from six monsters, a third from nine.
+        assert!(!spot_fits(5, 1));
+        assert!(spot_fits(6, 1));
+        assert!(!spot_fits(8, 2));
+        assert!(spot_fits(9, 2));
         // Monsters not known yet: no judgement.
-        assert!(spot_fits(0, 40, 8));
+        assert!(spot_fits(0, 9));
     }
 }
