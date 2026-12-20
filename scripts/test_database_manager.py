@@ -1181,7 +1181,7 @@ class DatabaseTests(unittest.TestCase):
                           "058-natural-clans", "059-natural-builds",
                           "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names",
                           "062-natural-spots", "063-owner-spots", "064-split-spots",
-                          "065-natural-classes", "066-party-spots"])
+                          "065-natural-classes", "066-party-spots", "067-death-knight-spots"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1361,7 +1361,7 @@ class DatabaseTests(unittest.TestCase):
                     manager.split_spots(db, None)
                 ids = sorted(r[0] for r in db.execute(
                     "SELECT rule_id FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id>=? AND rule_id<?",
-                    (base, manager.HUNT_BOT_BASES["route"])))
+                    (base, manager.HUNT_UNCOVERED_FIRST)))
                 stale = [i for i in ids if i < base + 271]
                 self.assertEqual(stale, [], f"stale spots of {path.name} remain")
                 self.assertEqual(ids, sorted(c for v in plan.values() for c in v if not areas[c - base].get("removed")))
@@ -1375,8 +1375,32 @@ class DatabaseTests(unittest.TestCase):
                 manager.split_spots(db, None)
             after = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' ORDER BY rule_id").fetchall()
         self.assertEqual(before, after)
-        ids = [r for r, _ in after if base <= r < manager.HUNT_BOT_BASES["route"]]
+        ids = [r for r, _ in after if base <= r < manager.HUNT_UNCOVERED_FIRST]
         self.assertEqual(ids, sorted(c for v in plan.values() for c in v if not areas[c - base].get("removed")))
+
+    def test_death_knight_spots_are_added_once_keep_edits_and_leave_earlier_ids(self):
+        areas = [r for r in json.loads(manager.HUNT_BOTS.read_text(encoding="utf-8"))["rules"] if r["kind"] == "area"]
+        first = manager.HUNT_UNCOVERED_FIRST
+        new = areas[first - manager.HUNT_BOT_BASES["area"]:]
+        self.assertEqual([r["name"] for r in new], ["Luferson Death Knight 2", "Luferson Death Knight 3", "Luferson Death Knight 4"])
+        self.assertEqual(len({r["name"] for r in areas if not r.get("removed")}),
+                         sum(1 for r in areas if not r.get("removed")), "live names are unique")
+        for rule in new:
+            self.assertTrue(rule["natural"] and rule["hunters"] == [0, 0] and not rule.get("removed"))
+            self.assertEqual(rule["nation"], {1: 1, 2: 2, 21: 0, 11: 1, 12: 2}[rule["zone"]])
+            self.assertEqual(rule.get("min_party", 1) >= 4, rule["level"][0] >= 40, rule["name"])
+        with manager.connect(self.save) as db:
+            manager.hunt_bots(db, None)
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id>=?", (first,))
+            for _ in range(2):
+                manager.death_knight_spots(db, None)
+            rows = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id>=? AND rule_id<?",
+                              (first, manager.HUNT_BOT_BASES["route"])).fetchall()
+            self.assertEqual([r for r, _ in rows], list(range(first, first + 3)))
+            db.execute("UPDATE world_reference_rules SET data='{\"kind\":\"edited\"}' WHERE table_name='HUNT_BOT' AND rule_id=?", (first,))
+            manager.death_knight_spots(db, None)
+            self.assertEqual(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=? AND table_name='HUNT_BOT'", (first,)).fetchone()[0],
+                             '{"kind":"edited"}')
 
     def _party_plan(self):
         plan = json.loads(manager.HUNT_PARTY_066.read_text(encoding="utf-8"))

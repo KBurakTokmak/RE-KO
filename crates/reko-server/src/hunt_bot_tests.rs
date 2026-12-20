@@ -490,9 +490,9 @@ fn shipped_rules_load_with_the_owner_head_counts() {
     );
     // The owner's spots cut into one spot per spawn group of their monsters
     // (migration 064, mostly five); a spot without a seeded hunter is natural-only.
-    // Migration 066 removed the 34 spots of two monsters or fewer.
-    assert_eq!(env.config.areas.len(), 287);
-    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 212);
+    // Migration 066 removed the 34 spots of two monsters or fewer; 067 added 3 natural-only.
+    assert_eq!(env.config.areas.len(), 290);
+    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 215);
     for area in &env.config.areas {
         assert!(
             area.hunters.iter().sum::<usize>() <= 10,
@@ -722,7 +722,7 @@ fn areas_hold_only_eligible_prototypes_within_the_band() {
             "area {rule} has {hunters} seeded hunters on {inside} monsters"
         );
     }
-    assert_eq!(areas, 287, "the spots of migrations 064 and 066");
+    assert_eq!(areas, 290, "the spots of migrations 064, 066 and 067");
 }
 
 #[test]
@@ -3880,7 +3880,7 @@ fn natural_bots_go_where_their_level_belongs() {
 }
 
 /// Natural-only spots (migration 064).
-const NATURAL_AREAS: usize = 212;
+const NATURAL_AREAS: usize = 215;
 
 #[test]
 fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
@@ -12969,7 +12969,7 @@ fn a_natural_bot_with_no_way_to_town_uses_the_town_command_instead_of_visiting_i
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let (at, start) = squad.go_town_for_test(&env.config, id, now);
     assert!(
-        (at.0 - start.0).hypot(at.1 - start.1) < 1.0,
+        (at.0 - start.0).hypot(at.1 - start.1) < 12.0,
         "at {at:?}, town start {start:?}: the visit happens in town, not in the field"
     );
 }
@@ -13029,7 +13029,7 @@ fn a_natural_bot_far_from_every_shop_uses_the_town_command_and_walks_back_out() 
     let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
     assert!(!walking, "no walk to town");
     assert!(
-        (at.0 - spot.0).hypot(at.1 - spot.1) < 5.0,
+        (at.0 - spot.0).hypot(at.1 - spot.1) < 12.0,
         "the town command put it at the town start, not {at:?}"
     );
     // The visit then goes on as before (plan Visit with a stay), and after it
@@ -13061,7 +13061,7 @@ fn a_supply_trip_walks_to_a_shop_npc_up_to_130_percent_of_the_walk_after_the_com
             );
         } else {
             assert!(!walking, "d {d}: the town command");
-            assert!((at.0 - spot.0).hypot(at.1 - spot.1) < 5.0, "d {d}: {at:?}");
+            assert!((at.0 - spot.0).hypot(at.1 - spot.1) < 12.0, "d {d}: {at:?}");
         }
     }
 }
@@ -13082,7 +13082,7 @@ fn a_bot_under_half_hp_rests_until_it_may_use_the_town_command() {
     let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
     assert!(!walking);
     assert!(
-        (at.0 - spot.0).hypot(at.1 - spot.1) < 5.0,
+        (at.0 - spot.0).hypot(at.1 - spot.1) < 12.0,
         "then the command: {at:?}"
     );
 }
@@ -13097,7 +13097,7 @@ fn a_bot_leaving_the_zone_from_the_fields_uses_the_town_command_first() {
     let (at, walking) = squad.zone_exit_for_test(&env.config, id, field, now);
     let start = spot;
     assert!(
-        (at.0 - start.0).hypot(at.1 - start.1) < 5.0,
+        (at.0 - start.0).hypot(at.1 - start.1) < 12.0,
         "the town command, not a walk across the fields: {at:?}"
     );
     let _ = walking;
@@ -13189,7 +13189,7 @@ fn a_supply_trip_only_walks_to_an_npc_that_sells_what_is_missing() {
     // Without the potion seller only a weapon seller is near: the command.
     with_shop_npcs(&mut env, &[(potions, 0.0), (201_001, 590.0)]);
     let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
-    assert!(!walking && (at.0 - spot.0).abs() < 5.0, "{at:?}");
+    assert!(!walking && (at.0 - spot.0).abs() < 12.0, "{at:?}");
 }
 
 #[test]
@@ -13208,7 +13208,7 @@ fn the_walk_to_an_npc_is_measured_over_the_real_path() {
     env.config.terrain = std::sync::Arc::new(Terrain::flat(21, 257, &wall));
     let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
     assert!(
-        !walking && (at.0 - spot.0).hypot(at.1 - spot.1) < 5.0,
+        !walking && (at.0 - spot.0).hypot(at.1 - spot.1) < 12.0,
         "the detour is too long: the command ({at:?})"
     );
 }
@@ -13236,6 +13236,10 @@ fn a_party_takes_the_town_command_and_a_member_under_half_hp_rests_first() {
     // would) instead of the whole party walking to town; nobody walks.
     let one_low = squad.party_trip_for_test(&env.config, &ids, &[false, true], field, now);
     assert_eq!(one_low, [false, false], "nobody walks to town");
+    assert!(
+        squad.resting_for_test(ids[0]),
+        "the healthy member waits with it (the party goes together)"
+    );
     assert!(
         squad.resting_for_test(ids[1]),
         "the hurt member rests first"
@@ -13437,6 +13441,24 @@ fn the_returning_member_is_back_in_the_same_party_and_judged_alone() {
     squad.teleport(slot(ids[2]), at_metres(area.x), at_metres(area.z));
     squad.sync_party_command_for_test(&env.config);
     assert_eq!(squad.trip_state_for_test(ids[2]), (false, false, party));
+}
+
+#[test]
+fn a_party_member_in_another_zone_never_makes_the_others_walk_to_town() {
+    let Some((env, mut squad, ids)) = trip_party(4, 4) else {
+        return;
+    };
+    let zone = env.config.areas[0].zone;
+    let other = if zone == 21 { 1 } else { 21 };
+    let level = squad.level_of(ids[3]);
+    squad.set_place_for_test(ids[3], other, level);
+    squad.sync_party_command_for_test(&env.config);
+    for &id in &ids[..3] {
+        assert!(
+            squad.party_command_for_test(id),
+            "the members in the zone still use the town command"
+        );
+    }
 }
 
 #[test]

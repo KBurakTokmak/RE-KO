@@ -477,6 +477,29 @@ impl Brain {
             nat.coins -= w.coins;
         }
         search::gate_event(8);
+        // (Town-bound warps at info: a bot should take the town command
+        // instead; the usual warps back to a spot at debug.)
+        if self.plan != Plan::Hunt {
+            tracing::info!(
+                bot = self.name,
+                plan = ?self.plan,
+                from = ?(x.round(), z.round()),
+                to = ?(w.x.round(), w.z.round()),
+                warp = w.id,
+                "natural bot used a travel gate off a hunt"
+            );
+        }
+        tracing::debug!(
+            bot = self.name,
+            plan = ?self.plan,
+            party = ?self.party,
+            hp = self.hp,
+            max_hp = self.max_hp,
+            from = ?(x.round(), z.round()),
+            to = ?(w.x.round(), w.z.round()),
+            warp = w.id,
+            "natural bot used a travel gate"
+        );
         self.gate_warps += 1;
         self.gate_coins += u64::from(w.coins);
         self.row_dirty = true;

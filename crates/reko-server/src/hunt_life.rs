@@ -835,7 +835,10 @@ impl Brain {
     /// Returns false when the walk could not be planned yet.
     pub(super) fn go_town(&mut self, config: &Config, now: u64) -> bool {
         let area = &config.areas[self.area];
-        let Some(route) = config.route(area.zone, self.nation) else {
+        // A natural bot goes to the town of the zone it stands in (its spot
+        // may be in another one, e.g. right after a zone change).
+        let town_zone = if self.natural() { self.zone } else { area.zone };
+        let Some(route) = config.route(town_zone, self.nation) else {
             if self.natural() {
                 // No way out of the area to route: the visit is done where it stands.
                 self.arrive(config, now);
@@ -855,10 +858,20 @@ impl Brain {
         // is no more than 130 % of the walk back after the command
         // (`supply_npc`).
         self.field_visit = false;
-        if self.party_command && self.rest_for_town(config, area.zone) {
+        if self.party_command && self.rest_for_town(config, town_zone) {
             return true;
         }
-        if self.natural() && self.party_command && self.town_command_allowed(config, area.zone) {
+        if self.natural()
+            && self.party_command
+            && self.party_rest
+            && self.town_command_place(config, town_zone)
+        {
+            // A party member is under half its HP: the party heals and then
+            // takes the town command together (owner rule).
+            self.state = State::Rest;
+            return true;
+        }
+        if self.natural() && self.party_command && self.town_command_allowed(config, town_zone) {
             // A party keeps together: it takes the command, never a walk to
             // a shop one member chose alone.
             if self.plan == Plan::Visit(None) && self.party.is_none() {
@@ -898,6 +911,21 @@ impl Brain {
                 }
                 Back::No => {}
             }
+        }
+        if self.natural() && config.terrain.has_zone(self.zone) {
+            search::town_event(2);
+            tracing::info!(
+                bot = self.name,
+                zone = self.zone,
+                area_zone = area.zone,
+                town_zone,
+                plan = ?self.plan,
+                party = ?self.party,
+                party_command = self.party_command,
+                hp = self.hp,
+                max_hp = self.max_hp,
+                "natural bot walks to town"
+            );
         }
         // Back along the way of the area the hunter stands in (it may not have
         // reached the area it was sent to); far from every area, a search.
@@ -1121,7 +1149,21 @@ impl Brain {
     /// Monsters that chased it, and its claims, stay behind.
     fn town_return(&mut self, config: &Config, start: (f32, f32)) {
         self.gate_hop = None;
-        self.put(config, metres(start.0), metres(start.1));
+        // Anywhere within a few metres of the start, as players land spread
+        // around it, never all on one point.
+        let mut at = start;
+        for _ in 0..8 {
+            let mut offset = || (self.rng.range(0, 1600) as f32 / 100.0) - 8.0;
+            let p = (start.0 + offset(), start.1 + offset());
+            if !config.terrain.has_zone(self.zone)
+                || (config.terrain.walkable(self.zone, p.0, p.1)
+                    && config.terrain.connected(self.zone, start, p))
+            {
+                at = p;
+                break;
+            }
+        }
+        self.put(config, metres(at.0), metres(at.1));
         self.respawned = true;
         self.left_claims = true;
         self.dirty = true;
@@ -1677,7 +1719,10 @@ impl Squad {
     /// makes the others walk, and the others' verdict never binds it. Also
     /// ends a trip member's trip once it stands at the spot again.
     pub(super) fn sync_party_command(&mut self, config: &Config) {
-        let mut verdict: HashMap<u32, bool> = HashMap::new();
+        // (Per party and zone: a member elsewhere, e.g. on a trip to another
+        // zone, never makes the others walk.)
+        let mut verdict: HashMap<(u32, u8), bool> = HashMap::new();
+        let mut hurt: HashSet<(u32, u8)> = HashSet::new();
         for b in &mut self.brains {
             if b.trip_member && b.plan == Plan::Hunt {
                 let area = &config.areas[b.area];
@@ -1700,13 +1745,22 @@ impl Squad {
                 continue;
             }
             // (A member under half HP rests first, then takes it too.)
-            let ok = b.town_command_place(config, config.areas[b.area].zone);
-            *verdict.entry(party).or_insert(true) &= ok;
+            let ok = b.town_command_place(config, b.zone);
+            *verdict.entry((party, b.zone)).or_insert(true) &= ok;
+            // Under half its HP, or still resting on its town trip until its
+            // rest threshold: the party goes to town together after it.
+            let resting = matches!(b.state, State::Rest)
+                && matches!(b.plan, Plan::Visit(_) | Plan::Logout | Plan::Shelter)
+                && u32::from(b.hp) * 100 < u32::from(b.max_hp) * config.settings.rest_until_percent;
+            if u32::from(b.hp) * 2 < u32::from(b.max_hp) || resting {
+                hurt.insert((party, b.zone));
+            }
         }
         for b in &mut self.brains {
+            b.party_rest = !b.trip_member && b.party.is_some_and(|p| hurt.contains(&(p, b.zone)));
             b.party_command = b.trip_member
                 || b.party
-                    .is_none_or(|p| verdict.get(&p).copied().unwrap_or(true));
+                    .is_none_or(|p| verdict.get(&(p, b.zone)).copied().unwrap_or(true));
         }
     }
 

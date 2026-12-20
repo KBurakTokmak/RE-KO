@@ -1979,6 +1979,14 @@ struct Brain {
     /// Whether the party may use the town command (every member can);
     /// true without a party (`Squad::sync_party_command`).
     party_command: bool,
+    /// A member of its party in the zone is under half its HP: the party
+    /// heals before going to town together (`Squad::sync_party_command`).
+    party_rest: bool,
+    /// Since when the natural bot stands idle on a town visit (the
+    /// once-a-minute sample; 0 while it does not), and whether that was
+    /// logged (a visit takes well under a minute).
+    town_idle_since: u64,
+    town_idle_logged: bool,
     /// A natural party member out on a trip of its own (supplies, a full
     /// bag, a quest) that keeps its party: set at the start of the trip,
     /// cleared once it is back at the spot or leaves the party. It does not
@@ -2117,6 +2125,9 @@ impl Brain {
             walking_for: 0,
             field_visit: false,
             party_command: true,
+            party_rest: false,
+            town_idle_since: 0,
+            town_idle_logged: false,
             trip_member: false,
             catch_goal: None,
             walk_end: None,
@@ -3155,6 +3166,9 @@ fn realize(
         walking_for: 0,
         field_visit: false,
         party_command: true,
+        party_rest: false,
+        town_idle_since: 0,
+        town_idle_logged: false,
         trip_member: false,
         catch_goal: None,
         walk_end: None,
@@ -4381,6 +4395,7 @@ impl Brain {
         }
         if let (Some(at), Some(leader)) = (self.follow_at, info.leader())
             && leader.alive
+            && leader.hunting
             && leader.zone == self.zone
             && (leader.x - at.0).hypot(leader.z - at.1) / 10.0 > s.party_leash_m
         {

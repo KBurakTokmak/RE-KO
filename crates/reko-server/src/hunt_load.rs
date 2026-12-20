@@ -402,9 +402,10 @@ impl Load {
             .collect::<Vec<_>>()
             .join(" ");
         let gate_text = format!(
-            "{gate_text} town_commands {} town_npc_walks {}",
+            "{gate_text} town_commands {} town_npc_walks {} town_walks {}",
             search::TOWN_N[0].load(Ordering::Relaxed),
-            search::TOWN_N[1].load(Ordering::Relaxed)
+            search::TOWN_N[1].load(Ordering::Relaxed),
+            search::TOWN_N[2].load(Ordering::Relaxed)
         );
         let misses = format!(
             "disconnected {} capped_long {} capped_short {} other {}",
@@ -508,6 +509,57 @@ impl Squad {
         }
         let activity = self.activity(config, world, now);
         self.load.report(config, &activity, now);
+        self.note_long_town_idles(now);
+    }
+
+    /// Logs once each natural bot that has stood idle on a town visit for
+    /// three minutes or more (a visit takes 20 to 50 s, a rest visit 3 to 8
+    /// minutes), with what could hold it there.
+    fn note_long_town_idles(&mut self, now: u64) {
+        for b in self.brains.iter_mut() {
+            let idle_visit = b.natural()
+                && matches!(b.state, State::Idle { .. })
+                && matches!(b.plan, Plan::Visit(_));
+            if !idle_visit {
+                b.town_idle_since = 0;
+                b.town_idle_logged = false;
+                continue;
+            }
+            if b.town_idle_since == 0 {
+                b.town_idle_since = now;
+                continue;
+            }
+            let limit = if b.rest_visit { 9 * 60_000 } else { 3 * 60_000 };
+            if now - b.town_idle_since >= limit && !b.town_idle_logged {
+                b.town_idle_logged = true;
+                let until = match b.plan {
+                    Plan::Visit(Some(until)) => until as i64 - now as i64,
+                    _ => -1,
+                };
+                tracing::info!(
+                    bot = b.name,
+                    zone = b.zone,
+                    at = ?(b.x / 10.0, b.z / 10.0),
+                    idle_s = (now - b.town_idle_since) / 1000,
+                    plan = ?b.plan,
+                    visit_left_ms = until,
+                    idle_left_ms = match b.state {
+                        State::Idle { until } => until as i64 - now as i64,
+                        _ => 0,
+                    },
+                    party = ?b.party,
+                    party_rest = b.party_rest,
+                    trip_member = b.trip_member,
+                    rest_visit = b.rest_visit,
+                    anvil_due = b.anvil_due,
+                    anvil_walk = b.anvil_walk,
+                    after = ?b.after,
+                    hp = b.hp,
+                    max_hp = b.max_hp,
+                    "natural bot idle in town for minutes"
+                );
+            }
+        }
     }
 
     /// Classifies the natural bots (the once-a-minute sample).

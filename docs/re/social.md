@@ -680,7 +680,13 @@ It shares the movement, combat, party and support code of the seeded hunters
   centre inside the radius, respawn at most 120 s; their seeded hunters went to
   spots of the same zone and nation with room, never more hunters than monsters,
   per-nation totals unchanged) and gave every spot whose band starts at level 40
-  or later `min_party` 4 (six-member spots stay six; 118 rows). `min_party` binds
+  or later `min_party` 4 (six-member spots stay six; 118 rows). Migration
+  `067-death-knight-spots` added three natural-only spots for the Luferson Death
+  Knight groups that had none (1154/1138, 1186/1215, 1234/1146; band and
+  `min_party` of Luferson Death Knight Hall) after quest bots crowded the one
+  Death Knight spot. The spot list is curated by the owner (see AGENTS.md):
+  each spot, its level band and its party size are chosen by hand, and spawn
+  groups without a spot are mostly left out on purpose (not fit for grinding). `min_party` binds
   the natural bots only (`pick_area`): seeded hunters rotate, transfer and log in
   to any spot. A check of all 321 spots
   against the live world found every spot's own spawns inside its radius (none

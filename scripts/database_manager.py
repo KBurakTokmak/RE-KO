@@ -1289,6 +1289,21 @@ def party_spots(db, template):
                        (json.dumps(rule, sort_keys=True), rule_id))
 
 
+# Owner request: about 22 natural bots, most on Death Knight quests, crowded the one Luferson Death
+# Knight spot while three other Death Knight spawn groups of Luferson had no spot. Three natural-only
+# spots are appended for them (ids 1592 to 1594, band and `min_party` of the Luferson Death Knight
+# Hall spot), so quest crowds spread. The owner keeps the spot list curated: other spawn groups
+# without a spot are left out on purpose. Only missing rows are inserted, so local edits stay.
+# Repeatable.
+HUNT_UNCOVERED_FIRST = HUNT_BOT_BASES["area"] + 592
+
+
+def death_knight_spots(db, template):
+    rows = [row for row in hunt_bot_rows()
+            if HUNT_UNCOVERED_FIRST <= row[0] < HUNT_UNCOVERED_FIRST + 3]
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
+
+
 # The old rule is retained so locally edited word lists and already migrated
 # databases are not overwritten, or renamed a second time.
 HUNT_NAMES_060 = ROOT / "data/hunt-bot-names-060.json"
@@ -1496,7 +1511,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('063-owner-spots', owner_spots),
               ('064-split-spots', split_spots),
               ('065-natural-classes', natural_classes),
-              ('066-party-spots', party_spots))
+              ('066-party-spots', party_spots),
+              ('067-death-knight-spots', death_knight_spots))
 
 
 def migrate_content(db, template=None):

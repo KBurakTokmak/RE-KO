@@ -299,8 +299,9 @@ pub(super) fn gate_event(k: usize) {
     GATE_N[k].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Town trips of natural bots (all time): by town command, walk to a shop NPC.
-pub(super) static TOWN_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Town trips of natural bots: the town command, a walk to a field shop NPC,
+/// a walk (or gate) to town where the command was not used.
+pub(super) static TOWN_N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(super) fn town_event(k: usize) {
     TOWN_N[k].fetch_add(1, Ordering::Relaxed);
