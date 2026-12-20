@@ -13760,3 +13760,177 @@ fn potion_family_items_a_bot_does_not_drink_are_sold_from_bag_and_inn() {
         assert!(nat.coins > coins, "the gems paid");
     }
 }
+
+/// Puts the bot's own day so that `elapsed` ms of it have run at `now`.
+fn set_day_elapsed(nat: &mut hunt_bot::NatData, now: u64, elapsed: u64) {
+    nat.offset = (elapsed + hunt_bot::DAY_MS - now % hunt_bot::DAY_MS) % hunt_bot::DAY_MS;
+    nat.day = (now + nat.offset) / hunt_bot::DAY_MS;
+}
+
+/// The play budget is also a window of the bot's own day: past its hours it is
+/// spent whatever it played, and a benched account does not log in until the
+/// next day (a not yet rolled day is judged by the shortest budget).
+#[test]
+fn a_bot_past_its_play_window_is_spent_and_a_benched_one_does_not_log_in() {
+    hunt_bot::use_play_window();
+    let hour = 3_600_000u64;
+    let now = 40 * hunt_bot::DAY_MS + 5 * hour;
+    let mut nat = hunt_bot::NatData {
+        budget_ms: 16 * hour,
+        played_ms: hour,
+        ..Default::default()
+    };
+    set_day_elapsed(&mut nat, now, 10 * hour);
+    assert_eq!(nat.elapsed_at(now), 10 * hour);
+    assert!(!nat.spent_at(now));
+    assert_eq!(nat.window_left_at(now), 6 * hour);
+    // 16 h into its day the window is closed: spent with 15 h of play left.
+    assert!(nat.spent_at(now + 6 * hour));
+    assert!(nat.spent_at(now + 7 * hour));
+    // Seconds short of a session the window is already shut.
+    assert!(nat.spent_at(now + 6 * hour - 5 * 60_000));
+    assert!(!nat.spent_at(now + 6 * hour - 20 * 60_000));
+    // A day that changed is a new budget, not spent.
+    assert!(!nat.spent_at(now + 15 * hour));
+    // Benched accounts: the same, and an unrolled old day uses the shortest budget.
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let deps = hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: Some(&env.starters),
+    };
+    assert!(squad.make_natural_for_test(&env.config, &deps, now));
+    let mut ident = squad.benched().last().unwrap().clone();
+    let nat = ident.nat.as_mut().unwrap();
+    nat.budget_ms = 16 * hour;
+    nat.played_ms = hour;
+    set_day_elapsed(nat, now, 10 * hour);
+    assert!(Squad::rested_for_test(&ident, now));
+    assert!(!Squad::rested_for_test(&ident, now + 6 * hour));
+    assert!(!Squad::rested_for_test(&ident, now + 7 * hour));
+    // Stored day is yesterday: today's budget is not rolled yet.
+    let nat = ident.nat.as_mut().unwrap();
+    nat.day -= 1;
+    let today_start = now - 10 * hour;
+    assert!(Squad::rested_for_test(&ident, today_start + 5 * 60_000));
+    assert!(Squad::rested_for_test(&ident, today_start + 14 * hour));
+    assert!(!Squad::rested_for_test(
+        &ident,
+        today_start + 15 * hour - 5 * 60_000
+    ));
+    assert!(!Squad::rested_for_test(&ident, today_start + 20 * hour));
+}
+
+/// A session never runs past the end of the bot's play window.
+#[test]
+fn a_natural_session_ends_with_the_play_window() {
+    hunt_bot::use_play_window();
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let hour = 3_600_000u64;
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let deps = hunt_bot::Deps {
+        catalog: env.lobby.combat.as_ref().unwrap(),
+        creation: &env.creation,
+        exp_percent: 100,
+        coin_percent: 100,
+        starters: Some(&env.starters),
+    };
+    assert!(squad.make_natural_for_test(&env.config, &deps, now));
+    let name = squad.benched().last().unwrap().name.clone();
+    // Two hours of the window are left (sessions are 3 to 6 hours).
+    let window_end = now + 2 * hour;
+    squad.bench_edit_for_test(|_, ident| {
+        if ident.name == name {
+            let nat = ident.nat.as_mut().unwrap();
+            nat.budget_ms = 16 * hour;
+            nat.played_ms = 0;
+            set_day_elapsed(nat, now, 14 * hour);
+            ident.next_login = 0;
+        } else {
+            ident.next_login = now + 30 * hunt_bot::DAY_MS;
+        }
+    });
+    let mut found = None;
+    for _ in 0..30 {
+        run(&env, &mut squad, &mut now, 20);
+        found = squad
+            .natural_idents(&env.config)
+            .into_iter()
+            .find(|i| i.name == name && !squad.benched().iter().any(|b| b.name == name));
+        if found.is_some() {
+            break;
+        }
+    }
+    let ident = found.expect("the account logged in");
+    assert!(ident.session_end > 0);
+    assert!(
+        ident.session_end <= window_end,
+        "{} {window_end}",
+        ident.session_end
+    );
+}
+
+/// A bot online with goods whose window closes (not its played hours) stops
+/// and stands at a stall in Moradon until its own next day.
+#[test]
+fn a_bot_whose_play_window_closes_stands_as_a_merchant() {
+    let Some(mut env) = natural_env(0, 6) else {
+        return;
+    };
+    with_economy(&mut env);
+    let spots = {
+        let db = env.lobby.db.lock().unwrap();
+        crate::merchant_bot::stall_spots(&db, 21)
+    };
+    env.config.stall_spots = spots;
+    env.config.thresholds = vec![1_000_000; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    let ids = level_naturals(&env, &mut squad, &mut now, &[30; 6]);
+    let item = pricey_item(&env);
+    let started = now;
+    for &id in &ids {
+        let nation = squad.nation_of_for_test(id);
+        squad.set_place_for_test(id, nation, 30);
+        let nat = squad.nat_mut(id);
+        nat.bag = bag_without_supplies(&env);
+        nat.bag[0] = item;
+        nat.coins = 0;
+        nat.equip = Default::default();
+        nat.budget_ms = 16 * 3_600_000;
+        nat.played_ms = 3_600_000;
+        // 17.5 h into its own day: past any budget, with hours of play left.
+        set_day_elapsed(nat, now, 17 * 3_600_000 + 1_800_000);
+    }
+    hunt_bot::use_play_window();
+    for _ in 0..8 {
+        run(&env, &mut squad, &mut now, 4_000);
+    }
+    let day = hunt_bot::DAY_MS;
+    let mut standing = 0;
+    for &id in &ids {
+        if squad.probe().iter().find(|p| p.id == id).map(|p| p.plan) != Some("stall") {
+            continue;
+        }
+        standing += 1;
+        let nat = squad.natural_data(id);
+        let own = ((started + nat.offset) / day + 1) * day - nat.offset;
+        let until = nat.stall.as_ref().expect("a stall").until;
+        assert!(
+            (own..=own + hunt_bot::NEXT_DAY_JITTER_MINUTES * 60_000).contains(&until),
+            "{until} {own}"
+        );
+    }
+    assert!(standing >= 1, "some bot stands at a stall");
+}

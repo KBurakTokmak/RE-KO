@@ -129,13 +129,28 @@ pub(crate) fn rest_cap(wanted: usize) -> usize {
 }
 
 impl Squad {
-    /// Whether a benched account has play time for a session: its day's budget
-    /// is not used up (an account of an earlier day starts a fresh one).
+    /// Whether a benched account may play now: today's budget is not used up
+    /// and the play window of its own day is still open. An account of an
+    /// earlier day starts a fresh budget at login, not yet rolled, so it is
+    /// judged against the shortest budget: it logs in only while the day has
+    /// run less than that, minus a session.
     fn rested(ident: &Identity, now: u64) -> bool {
-        ident
-            .nat
-            .as_ref()
-            .is_some_and(|n| n.day != n.today(now) || n.left_ms() >= natural::MIN_SESSION_MS)
+        ident.nat.as_ref().is_some_and(|n| {
+            // (A budget below the shortest is an old row: `new_day` raises it
+            // at login, so it is judged like an unrolled day.)
+            if n.day == n.today(now) && n.budget_ms >= natural::BUDGET_HOURS[0] * 3_600_000 {
+                n.left_ms() >= natural::MIN_SESSION_MS
+                    && n.window_left(now) >= natural::MIN_SESSION_MS
+            } else {
+                natural::window_open_for_new_day(n.offset, now)
+            }
+        })
+    }
+
+    /// `rested` for tests.
+    #[cfg(test)]
+    pub(crate) fn rested_for_test(ident: &Identity, now: u64) -> bool {
+        Self::rested(ident, now)
     }
 
     /// The natural bots' head count per level band: keeps `op bots natural`

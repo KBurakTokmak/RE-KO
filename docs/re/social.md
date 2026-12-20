@@ -622,13 +622,28 @@ It shares the movement, combat, party and support code of the seeded hunters
 - Play budget (owner: 16 hours a day, the rest as an AFK merchant): each bot
   plays 15 to 17 hours a day (random per bot and day, stored), in sessions of
   3 to 6 hours with 10 to 30 minute breaks (about 3 to 4 sessions, so the day
-  holds 16 h of play, about an hour of breaks and 5 to 8 hours of rest). A
+  holds about 15 to 16 h of play with an hour of breaks inside it, and 7 to 9
+  hours of rest). A
   bot's day does not start at UTC midnight: each bot has a fixed offset of
   `0..24 h` from a stable hash of its name (`day_offset`, derived, not saved;
   `play_day` is the bot's own day number), so the days start spread evenly over
-  the 24 hours instead of all bots grinding and resting together. When the
-  budget is spent (less than 10 minutes left) the bot rests until the start of
-  its own next day plus 0 to 30 minutes. The rest is town time, not play: the
+  the 24 hours instead of all bots grinding and resting together. The budget
+  is also a window of the bot's own day: it plays only in the first budget
+  hours after its day starts, and the hours after that are its rest (and its
+  stall hours). There are more accounts than online places (the director keeps
+  only the wanted count playing), so a played-hours counter alone would never
+  run out for a bot that is often benched and nobody would ever stand at a
+  stall; the window makes every bot rest at its own time whatever it played.
+  When the budget is spent or the window has less than 10 minutes left
+  (`NatData::spent`) the bot rests until the start of
+  its own next day plus 0 to 30 minutes. Online bots stop when less than 10
+  minutes of the window are left (a session never runs past it), and a benched
+  account does not log in outside its window, except to reopen a stall it
+  still holds (`Squad::rested`; an account whose stored day is an older one,
+  not yet rolled, or whose budget is an old short one, is judged by the
+  shortest budget, 15 h). A new account is only made with a name whose day
+  still has its window open, so it can play at once. Only bots that are online
+  when their window closes stand at a stall; a benched one simply rests. The rest is town time, not play: the
   bot first does a town visit of 3 to 8 minutes (`rest_visit`: selling, buying
   from other stalls and upgrade scrolls, the anvil, all through the existing
   visit, `browse_stalls` and `upgrade_at_anvils` paths), then a bot with

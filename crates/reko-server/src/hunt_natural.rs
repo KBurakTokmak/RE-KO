@@ -25,9 +25,14 @@ pub(super) const INN_SLOTS: usize = 192;
 /// Level cap of a natural bot (the level table has 80 rows).
 pub(super) const MAX_LEVEL: u8 = 80;
 pub(crate) const DAY_MS: u64 = 86_400_000;
-/// A natural bot plays this many hours a day at most (random per bot and day);
-/// the rest of its day it stands as an AFK merchant (when it has goods).
-/// About 16 h of play, 3 to 4 sessions with short breaks, leaves 5 to 8 h.
+/// A natural bot plays this many hours a day at most (random per bot and day).
+/// The budget is also a window of the bot's own day: it plays only in the first
+/// that many hours after its day starts (`day_offset`), and rests, standing as
+/// an AFK merchant when it has goods, until its next day. With more accounts
+/// than online places a bot is often benched, so a played-hours counter alone
+/// would never run out and nobody would ever stand at a stall.
+/// The breaks between its 3 to 4 sessions fall inside the window; the rest
+/// of the day (7 to 9 h) is its rest.
 pub(crate) const BUDGET_HOURS: [u64; 2] = [15, 17];
 /// Minutes of one login session (it ends earlier when the day's budget does).
 pub(crate) const SESSION_MINUTES: [u64; 2] = [180, 360];
@@ -39,6 +44,35 @@ pub(crate) const NEXT_DAY_JITTER_MINUTES: u64 = 30;
 
 /// Less play time than this left in a day is no session: the bot rests.
 pub(super) const MIN_SESSION_MS: u64 = 10 * 60_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests build bots at arbitrary clock times, where the name-hash day
+    /// offset would put some of them outside their play window at random:
+    /// the window is ignored unless a test turns it on (`use_play_window`).
+    pub(crate) static WINDOW_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the play window is ignored (tests only, see `WINDOW_OFF`).
+pub(super) fn window_off() -> bool {
+    #[cfg(test)]
+    if WINDOW_OFF.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
+/// Whether a bot whose own day starts at `offset` may begin a day of play at
+/// `now`: its day has run less than the shortest budget, less a session.
+pub(super) fn window_open_for_new_day(offset: u64, now: u64) -> bool {
+    window_off() || (now + offset) % DAY_MS + MIN_SESSION_MS <= BUDGET_HOURS[0] * 3_600_000
+}
+
+/// Turns the play window on for the calling test thread (see `WINDOW_OFF`).
+#[cfg(test)]
+pub(crate) fn use_play_window() {
+    WINDOW_OFF.with(|w| w.set(false));
+}
 
 /// The offset of a bot's day from the UTC day (ms, below `DAY_MS`): a stable
 /// hash of its name (FNV-1a, then an avalanche step), so the bots' days start
@@ -673,10 +707,31 @@ impl NatData {
         (self.today(now) + 1) * DAY_MS - self.offset
     }
 
-    /// Whether its play time of today is used up (it rests until its next
-    /// day): too little is left for a session (`MIN_SESSION_MS`).
+    /// How long the bot's own day has run at `now` (ms).
+    pub(super) fn day_elapsed(&self, now: u64) -> u64 {
+        (now + self.offset) % DAY_MS
+    }
+
+    /// What is left of today's play window (the first `budget_ms` of the bot's
+    /// own day). A bot whose stored day is not today has a new day coming (a
+    /// full window).
+    pub(super) fn window_left(&self, now: u64) -> u64 {
+        if window_off() {
+            return u64::MAX;
+        }
+        if self.day != self.today(now) {
+            return self.budget_ms.max(BUDGET_HOURS[0] * 3_600_000);
+        }
+        self.budget_ms.saturating_sub(self.day_elapsed(now))
+    }
+
+    /// Whether its play of today is over (it rests until its next day): too
+    /// little play time (`MIN_SESSION_MS`) or too little of the day's play
+    /// window is left for a session.
     pub(super) fn spent(&self, now: u64) -> bool {
-        self.day == self.today(now) && self.budget_ms > 0 && self.left_ms() < MIN_SESSION_MS
+        self.day == self.today(now)
+            && self.budget_ms > 0
+            && (self.left_ms() < MIN_SESSION_MS || self.window_left(now) < MIN_SESSION_MS)
     }
 
     /// Puts coins and items in the bag the way a pickup does (stacks, free
@@ -1729,7 +1784,10 @@ impl Squad {
             };
             let allowed = self.nat_allowed.contains(&b.name.to_ascii_lowercase());
             (
-                nat.played_ms >= nat.budget_ms || now >= b.session_end || !allowed,
+                nat.played_ms >= nat.budget_ms
+                    || now >= b.session_end
+                    || !allowed
+                    || nat.spent(now),
                 !allowed,
                 b.level,
                 b.zone,
@@ -2253,6 +2311,12 @@ impl Squad {
         let mut job_at = 0;
         for _ in 0..12 {
             let name = nickname(&mut rng, &config.names, &self.names)?;
+            // A new account whose own day is already past its play window
+            // could not log in until its next day (`Squad::rested`), and
+            // Moradon would stay short: another name is tried.
+            if !window_open_for_new_day(day_offset(&name), now) {
+                continue;
+            }
             let job = order[job_at % 4];
             let looks: Vec<&Look> = config
                 .looks
@@ -2370,7 +2434,11 @@ impl Squad {
         let nat = ident.nat.as_mut()?;
         let [lo, hi] = SESSION_MINUTES;
         let length = rng.range(lo, hi) * 60_000;
-        ident.session_end = now + length.min(nat.left_ms()).max(60_000);
+        ident.session_end = now
+            + length
+                .min(nat.left_ms())
+                .min(nat.window_left(now))
+                .max(60_000);
         if ident.born == 0 {
             ident.born = now;
         }
@@ -3553,6 +3621,18 @@ impl NatData {
 
     pub(crate) fn time_left(&self) -> u64 {
         self.left_ms()
+    }
+
+    pub(crate) fn spent_at(&self, now: u64) -> bool {
+        self.spent(now)
+    }
+
+    pub(crate) fn window_left_at(&self, now: u64) -> u64 {
+        self.window_left(now)
+    }
+
+    pub(crate) fn elapsed_at(&self, now: u64) -> u64 {
+        self.day_elapsed(now)
     }
 }
 

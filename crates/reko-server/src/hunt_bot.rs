@@ -164,7 +164,7 @@ pub(crate) use natural::power as item_power;
 #[cfg(test)]
 pub(crate) use natural::{
     BUDGET_HOURS, DAY_MS, NEXT_DAY_JITTER_MINUTES, PoolMob, budget_for_day, day_offset,
-    fighting_build, load_for_test, save_for_test,
+    fighting_build, load_for_test, save_for_test, use_play_window,
 };
 
 /// Creates the runtime tables of both rosters.
