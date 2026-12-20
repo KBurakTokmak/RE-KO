@@ -1467,8 +1467,8 @@ fn a_target_no_search_reaches_is_dropped_at_once_and_does_not_starve_the_others(
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
-    // A hunter picks the monster, fails once (a pause of up to 4 s follows a
-    // pick) and then leaves it alone for 20 s.
+    // A hunter picks the monster, fails once (a ready beat of up to 1 s
+    // follows) and then leaves it alone for 20 s.
     for tick in 0..18 {
         now += 500;
         env.world.tick(now);
@@ -1479,6 +1479,22 @@ fn a_target_no_search_reaches_is_dropped_at_once_and_does_not_starve_the_others(
             assert_eq!(squad.fighting(), 0, "tick {tick}: the claim is released");
         }
     }
+}
+
+#[test]
+fn a_hunter_ready_for_the_next_monster_waits_half_a_second_to_one() {
+    let Some(env) = small(1, |_| {}) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let (lo, hi) = squad.ready_pause_range(&env.config);
+    let min = 500;
+    assert!(lo >= min, "never shorter than the shipped minimum ({lo})");
+    assert!(hi > lo + 200, "the waits are jittered ({lo}..{hi})");
+    assert!(
+        hi <= min + 500,
+        "never a long pause with a monster in view ({hi})"
+    );
 }
 
 #[test]

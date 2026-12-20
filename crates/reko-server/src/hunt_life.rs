@@ -997,7 +997,9 @@ impl Brain {
             }
             Plan::Transfer => self.done = Some(Done::Transfer),
         }
-        self.pause(config, now, false);
+        // Arriving at the hunting spot: pick the first monster without a long wait.
+        let ready = self.plan == Plan::Hunt;
+        self.pause(config, now, ready);
     }
 
     /// A decision after a pause for a hunter whose plan is not plain hunting,

@@ -193,8 +193,8 @@ struct Settings {
     /// Skills a hunter carries (the highest of its level).
     #[serde(default = "default_skills_per_hunter")]
     skills_per_hunter: [u32; 2],
-    /// Share of the pauses after a kill that last the full `pause_ms` range
-    /// (the others are short).
+    /// Unused since pauses after a kill are always short (kept so saved
+    /// settings still load).
     #[serde(default = "default_long_pause")]
     long_pause_percent: u32,
     level_below: u8,
@@ -2037,6 +2037,20 @@ impl Squad {
         matches!(b.state, State::Fight { mob: m } if m == mob.id)
     }
 
+    /// The longest and shortest wait of 400 "ready" pauses (after a kill, a
+    /// rest or arriving at the spot), in ms (tests).
+    #[cfg(test)]
+    pub(crate) fn ready_pause_range(&mut self, config: &Config) -> (u64, u64) {
+        let (mut lo, mut hi) = (u64::MAX, 0);
+        for _ in 0..400 {
+            self.brains[0].pause(config, 0, true);
+            if let State::Idle { until } = self.brains[0].state {
+                lo = lo.min(until);
+                hi = hi.max(until);
+            }
+        }
+        (lo, hi)
+    }
     #[cfg(test)]
     pub(crate) fn fighting_on(&self, mob: u16) -> usize {
         self.brains
@@ -3231,12 +3245,15 @@ impl Brain {
         self.path.clear();
     }
 
-    /// Waits a natural while: after a kill mostly a short one.
-    fn pause(&mut self, config: &Config, now: u64, after_kill: bool) {
+    /// Waits a natural while. `ready` (after a kill, a rest, or arriving at the
+    /// spot to hunt) is a short, jittered beat of `pause_ms[0]` plus up to
+    /// half a second: the next monster is picked at once when one is free.
+    /// Otherwise (nothing to do) the pause takes the whole `pause_ms` range.
+    fn pause(&mut self, config: &Config, now: u64, ready: bool) {
         let s = &config.settings;
         let [lo, hi] = s.pause_ms;
-        let wait = if after_kill && self.rng.range(1, 100) > u64::from(s.long_pause_percent) {
-            self.rng.range(lo, (lo + 700).min(hi))
+        let wait = if ready {
+            self.rng.range(lo, (lo + 500).min(hi))
         } else {
             self.rng.range(lo, hi)
         };
@@ -3646,7 +3663,7 @@ impl Brain {
             State::Rest => {
                 self.regen_for(s, tick, 1.0);
                 if u32::from(self.hp) * 100 >= u32::from(self.max_hp) * s.rest_until_percent {
-                    self.pause(config, now, false);
+                    self.pause(config, now, true);
                 }
             }
             State::Walk => {
@@ -4289,7 +4306,8 @@ impl Brain {
                 self.follow(config, &l, slot, mates, now);
             } else {
                 // Close enough: stand loose and look again in a moment.
-                self.pause_for(now, 1_500);
+                let wait = self.rng.range(600, 1_000);
+                self.pause_for(now, wait);
             }
         } else {
             self.note_empty_hunt(now);

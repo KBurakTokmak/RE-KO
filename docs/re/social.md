@@ -1144,7 +1144,12 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   raised market (8.7 to 13.5 m) follows the collision mesh and is walked in
   both directions for town and anvil trips.
 - Behaviour: a 500 ms task. A hunter keeps the level drawn from its area band.
-  Idle (0.5 to 4 s, mostly short after a kill), rest below 40 % HP, else the
+  Idle (a ready beat of 0.5 to 1 s, jittered, after a kill, a rest or any
+  walk that ends on a hunt (the spot, a wander leg, a follow), so the next
+  free monster is picked at once; the full 0.5 to 4 s only when nothing was
+  to do; a party follower with its leader close looks again after 0.6 to
+  1 s; a solo bot with no target wanders and moves to another spot after
+  30 s), rest below 40 % HP, else the
   nearest reachable monster of the area within 5 levels below to 4 above that
   carries at most one other hunter; otherwise a short wander leg. Contested
   monsters are fought too; hunters compete for rewards (see below). Melee
