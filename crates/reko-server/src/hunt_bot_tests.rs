@@ -396,7 +396,7 @@ fn small_with(act: u8, tune: impl Fn(&mut Value), any: impl Fn(&mut Vec<Value>))
         any(rules);
     })?;
     // The fixture world is not Moradon: its monsters stand anywhere.
-    env.config.terrain = Terrain::empty();
+    env.config.terrain = std::sync::Arc::new(Terrain::empty());
     Some(env)
 }
 
@@ -2170,7 +2170,7 @@ fn duo(act: u8, tune: impl Fn(&mut Value) + 'static) -> Option<Env> {
             }
         }
     })?;
-    env.config.terrain = Terrain::empty();
+    env.config.terrain = std::sync::Arc::new(Terrain::empty());
     Some(env)
 }
 
@@ -2348,7 +2348,7 @@ fn homeland(act: u8) -> Option<Env> {
             }
         }
     })?;
-    env.config.terrain = Terrain::empty();
+    env.config.terrain = std::sync::Arc::new(Terrain::empty());
     Some(env)
 }
 
@@ -2492,7 +2492,7 @@ fn a_war_lockout_sends_hunters_to_town_and_they_resume_when_it_opens() {
 /// returns its centre in decimetres.
 fn block_the_post(env: &mut Env) -> (f32, f32) {
     let (bx, bz) = (f32::from(POST.x) / 10.0 + 60.0, f32::from(POST.z) / 10.0);
-    env.config.terrain = Terrain::flat(21, 257, &[(bx, bz, 6.0)]);
+    env.config.terrain = std::sync::Arc::new(Terrain::flat(21, 257, &[(bx, bz, 6.0)]));
     (bx * 10.0, bz * 10.0)
 }
 
@@ -3106,7 +3106,7 @@ fn natural_env_with(seeded: usize, natural: usize, per_area: Option<usize>) -> O
             }
         }
     })?;
-    env.config.terrain = Terrain::empty();
+    env.config.terrain = std::sync::Arc::new(Terrain::empty());
     env.config.thresholds = vec![1_000_000; 100];
     env.config.rewards.insert(prototype, 500);
     env.config.set_natural_wanted(natural);
@@ -9810,7 +9810,7 @@ fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
 /// The real Moradon collision map (the fixture world has none); `false` when
 /// the client files are missing.
 fn moradon_terrain(env: &mut Env) -> bool {
-    env.config.terrain = Terrain::load(&reko_common::game_dir(), &[21]);
+    env.config.terrain = std::sync::Arc::new(Terrain::load(&reko_common::game_dir(), &[21]));
     env.config.terrain.has_zone(21)
 }
 
@@ -11395,6 +11395,8 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     .unwrap();
     config.set_wanted(0);
     config.set_natural_wanted(natural);
+    // Long searches run in the worker pool, as live (`SIM_SYNC=1`: on the tick).
+    config.set_async_search(std::env::var("SIM_SYNC").is_err());
     let mut world = World::load(&game).unwrap();
     world.social = Some(lobby.social.clone());
     {
@@ -11702,6 +11704,20 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
             "SEARCHLOG failed {failed} (long {failed_long}) of {}",
             rows.iter().map(|(_, v)| v.0).sum::<u64>()
         );
+        for (k, v) in rows.iter().take(12) {
+            println!(
+                "SEARCHLOG top zone {} ({},{}) to ({},{}) cap {} found {}: {} searches {} nodes",
+                k.0,
+                k.1 * 20,
+                k.2 * 20,
+                k.3 * 20,
+                k.4 * 20,
+                k.5,
+                k.6,
+                v.0,
+                v.1
+            );
+        }
         rows.retain(|(k, _)| !k.6 && k.5 >= 80_000);
         for (k, v) in rows.iter().take(25) {
             println!(
@@ -11863,6 +11879,76 @@ fn a_natural_bot_walks_to_a_near_spot_when_it_is_broke_or_the_gate_is_not_its_na
         assert!(ok.warped.is_some(), "own nation");
         assert_eq!(trip.coins_after, 20_000);
     }
+}
+
+#[test]
+fn a_gate_is_used_when_a_wall_leaves_no_plain_walk() {
+    let Some((mut env, mut squad, now, id)) = gate_env(0, &[(10.0, 5_000, 0)]) else {
+        return;
+    };
+    let spot = gate_spot();
+    // A wall of blocked squares across the whole test zone between the far
+    // start and the spot: no plain walk exists, the gate is the only way.
+    let wall: Vec<(f32, f32, f32)> = (0..103)
+        .map(|n| (spot.0 + 300.0, 5.0 + 10.0 * n as f32, 6.0))
+        .collect();
+    env.config.terrain = std::sync::Arc::new(Terrain::flat(21, 257, &wall));
+    squad.set_coins_for_test(id, 20_000);
+    let area = squad.area_of(id);
+    let from = (spot.0 + 600.0, spot.1);
+    assert!(!env.config.terrain.connected(21, from, spot), "walled off");
+    let trip = squad.gate_trip_for_test(&env.config, id, from, area, now);
+    assert!(trip.warped.is_some(), "no plain way: the gate is used");
+    assert_eq!(trip.coins_after, trip.coins_before - 5_000);
+    assert!(
+        (trip.end.0 - spot.0).hypot(trip.end.1 - spot.1) <= 40.0,
+        "{:?}",
+        trip.end
+    );
+}
+
+#[test]
+fn long_searches_run_in_the_pool_and_a_stale_result_is_dropped() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    // An open field with a wall that has a gap far to the south: the way is long.
+    let wall: Vec<(f32, f32, f32)> = (0..30)
+        .map(|n| (500.0, 5.0 + 10.0 * n as f32, 6.0))
+        .collect();
+    env.config.terrain = std::sync::Arc::new(Terrain::flat(21, 257, &wall));
+    let (a, b) = ((400.0, 100.0), (600.0, 100.0));
+    let expected = env.config.find_path_for_test(21, a, b, 1_000_000);
+    let Some(expected) = expected else {
+        panic!("the field is connected: a way exists")
+    };
+    assert!(expected.len() >= 2, "a detour, not a straight line");
+    env.config.set_async_search(true);
+    // The first ask queues the search.
+    assert!(env.config.find_path_later_for_test(21, a, b));
+    // Later asks take the finished path: the same one the tick would find.
+    let mut got = None;
+    for _ in 0..2_000 {
+        match env.config.find_path_for_test(21, a, b, 1_000_000) {
+            Some(p) => {
+                got = Some(p);
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    assert_eq!(got.as_ref(), Some(&expected));
+    // A result nobody asks for again is dropped; one just used stays.
+    assert_eq!(env.config.pool_held(), 1);
+    env.config
+        .expire_searches_for_test(std::time::Duration::from_secs(3_600));
+    assert_eq!(env.config.pool_held(), 1);
+    env.config
+        .expire_searches_for_test(std::time::Duration::ZERO);
+    assert_eq!(env.config.pool_held(), 0);
+    // A walk between two other places is a new search, not the old answer.
+    assert!(env.config.find_path_later_for_test(21, b, a));
+    env.config.set_async_search(false);
 }
 
 // ---- Hands: a bow or two-hander leaves the other hand empty -------------
@@ -12482,4 +12568,336 @@ fn a_natural_bot_with_no_way_to_town_uses_the_town_command_instead_of_visiting_i
         (at.0 - start.0).hypot(at.1 - start.1) < 1.0,
         "at {at:?}, town start {start:?}: the visit happens in town, not in the field"
     );
+}
+
+#[test]
+fn a_walk_keeps_one_end_inside_the_area_until_it_starts() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let anchor = gate_spot();
+    let mut changed = false;
+    for _ in 0..10 {
+        let [first, second, third] = squad.area_end_for_test(&env.config, id, anchor);
+        assert_eq!(first, second, "retries of one walk ask the same ends");
+        changed |= third != first;
+    }
+    assert!(changed, "a new walk picks a new end");
+}
+
+// ---- Town trips: the town command, or a shop NPC close by ----------------
+
+const POTION_SHOP: u32 = 253_000;
+
+/// A natural bot in the field that needs supplies, with the zone's shop NPCs
+/// `npcs` (x offsets from the spot, which is also the town start).
+fn supply_env(npcs: &[f32]) -> Option<(Env, Squad, u64, u16)> {
+    let mut env = natural_env(0, 1)?;
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let spot = gate_spot();
+    let spots: Vec<_> = npcs
+        .iter()
+        .map(|&dx| (21u8, spot.0 + dx, spot.1, POTION_SHOP, 0u8))
+        .collect();
+    env.config.set_shop_spots_for_test(&spots);
+    Some((env, squad, now, id))
+}
+
+#[test]
+fn a_natural_bot_far_from_every_shop_uses_the_town_command_and_walks_back_out() {
+    // The only shop stands in town (the town start): 600 m of walking there
+    // and back against none after the command.
+    let Some((env, mut squad, now, id)) = supply_env(&[10.0]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+    assert!(!walking, "no walk to town");
+    assert!(
+        (at.0 - spot.0).hypot(at.1 - spot.1) < 5.0,
+        "the town command put it at the town start, not {at:?}"
+    );
+    // The visit then goes on as before (plan Visit with a stay), and after it
+    // the bot walks (or takes a gate) back to its spot.
+    assert_eq!(squad.plan_of(id), "visit");
+    let (end, _) = squad.back_to_spot_for_test(&env.config, id, now);
+    assert!((end.0 - spot.0).hypot(end.1 - spot.1) <= 45.0, "{end:?}");
+}
+
+#[test]
+fn a_supply_trip_walks_to_a_shop_npc_up_to_130_percent_of_the_walk_after_the_command() {
+    // Bot 600 m east of the town start. A shop NPC `d` metres west of the bot:
+    // A walks 2d, B (command, then the walk from the start to the NPC and from
+    // the NPC to the bot) 600 m, so the cut-off is d = 390.
+    for (d, walks) in [(60.0, true), (380.0, true), (400.0, false)] {
+        let Some((env, mut squad, now, id)) = supply_env(&[600.0 - d]) else {
+            return;
+        };
+        let spot = gate_spot();
+        let field = (spot.0 + 600.0, spot.1);
+        let (at, walking, end) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+        if walks {
+            assert!(walking, "d {d}: walks to the NPC");
+            assert!((at.0 - field.0).abs() < 1.0, "d {d}: stays in the field");
+            let end = end.expect("a destination");
+            assert!(
+                (end.0 - (spot.0 + 600.0 - d)).abs() < 2.0,
+                "d {d}: ends at the NPC, not {end:?}"
+            );
+        } else {
+            assert!(!walking, "d {d}: the town command");
+            assert!((at.0 - spot.0).hypot(at.1 - spot.1) < 5.0, "d {d}: {at:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bot_that_may_not_use_the_town_command_still_walks() {
+    // Below half HP the command is refused (as for a player): it walks.
+    let Some((env, mut squad, now, id)) = supply_env(&[10.0]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, true);
+    assert!(
+        walking && (at.0 - field.0).abs() < 1.0,
+        "walks to town: {at:?}"
+    );
+}
+
+/// Loads the economy with shop NPCs `(selling group, x offset from the spot)`
+/// standing at the spot's z (Moradon).
+fn with_shop_npcs(env: &mut Env, npcs: &[(u32, f32)]) {
+    let spot = gate_spot();
+    let merchants: Vec<crate::shops::Merchant> = npcs
+        .iter()
+        .enumerate()
+        .map(|(n, &(group, dx))| {
+            crate::shops::merchant(crate::population::Spawn {
+                id: 200 + n as u16,
+                monster: false,
+                position: Position {
+                    zone: 21,
+                    x: ((spot.0 + dx) * 10.0) as u16,
+                    z: (spot.1 * 10.0) as u16,
+                    y: 0,
+                },
+                prototype: 1,
+                appearance: 0,
+                name: "Shop".into(),
+                kind: 21,
+                group,
+                nation: 0,
+                level: 1,
+                size: 100,
+                weapons: [0, 0],
+                direction: 0,
+                bounds: [0; 4],
+                hp: 1,
+                armor: 0,
+                resistance: [0; 6],
+                respawn_ms: 0,
+                regen_type: 0,
+                move_type: 0,
+                route: None,
+            })
+        })
+        .collect();
+    let db = env.lobby.db.lock().unwrap();
+    db.execute(
+        "DELETE FROM world_reference_rules WHERE table_name='MERCHANT_BOT'",
+        [],
+    )
+    .unwrap();
+    let rules: Value = serde_json::from_str(MERCHANT_RULES).unwrap();
+    for (index, rule) in rules["rules"].as_array().unwrap().iter().enumerate() {
+        db.execute(
+            "INSERT INTO world_reference_rules VALUES('MERCHANT_BOT',?1,?2)",
+            rusqlite::params![index, rule.to_string()],
+        )
+        .unwrap();
+    }
+    env.config
+        .load_economy(&db, env.lobby.combat.as_ref().unwrap(), Some(&merchants));
+}
+
+#[test]
+fn a_supply_trip_only_walks_to_an_npc_that_sells_what_is_missing() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let Some(potions) = env
+        .config
+        .potion_group_for_test(env.lobby.combat.as_ref().unwrap())
+    else {
+        return;
+    };
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    // A town potion shop at the start, a weapon seller 10 m from the bot and
+    // a potion seller 60 m from it: the potion seller is the one it walks to.
+    with_shop_npcs(
+        &mut env,
+        &[(potions, 0.0), (201_001, 590.0), (potions, 540.0)],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let (_, walking, end) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+    let end = end.expect("a walk");
+    assert!(walking && (end.0 - (spot.0 + 540.0)).abs() < 2.0, "{end:?}");
+    // Without the potion seller only a weapon seller is near: the command.
+    with_shop_npcs(&mut env, &[(potions, 0.0), (201_001, 590.0)]);
+    let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+    assert!(!walking && (at.0 - spot.0).abs() < 5.0, "{at:?}");
+}
+
+#[test]
+fn the_walk_to_an_npc_is_measured_over_the_real_path() {
+    let Some((mut env, mut squad, now, id)) = supply_env(&[540.0]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    // A wall between the bot and the NPC 60 m away: the straight line says
+    // walk (120 m there and back), the way round is far longer than 130 % of
+    // the 600 m back from the town start.
+    let wall: Vec<(f32, f32, f32)> = (0..30)
+        .map(|n| (spot.0 + 570.0, 5.0 + 10.0 * n as f32, 6.0))
+        .collect();
+    env.config.terrain = std::sync::Arc::new(Terrain::flat(21, 257, &wall));
+    let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+    assert!(
+        !walking && (at.0 - spot.0).hypot(at.1 - spot.1) < 5.0,
+        "the detour is too long: the command ({at:?})"
+    );
+}
+
+#[test]
+fn a_party_uses_the_town_command_only_when_every_member_can() {
+    let Some(env) = natural_env(0, 2) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    squad.make_party_for_test(&env.config, &ids, now);
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    let all_ok = squad.party_trip_for_test(&env.config, &ids, &[false, false], field, now);
+    assert_eq!(
+        all_ok,
+        [false, false],
+        "every member may: all use the command"
+    );
+    // One member below half HP may not: the whole party walks together.
+    let one_low = squad.party_trip_for_test(&env.config, &ids, &[false, true], field, now);
+    assert_eq!(one_low, [true, true], "the party walks together");
+}
+
+#[test]
+fn a_walk_to_a_field_npc_is_a_supply_visit_only() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let Some(potions) = env
+        .config
+        .potion_group_for_test(env.lobby.combat.as_ref().unwrap())
+    else {
+        return;
+    };
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    with_shop_npcs(&mut env, &[(potions, 0.0), (potions, 540.0)]);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let junk = pricey_item(&env);
+    squad.natural_edit(id, |nat| {
+        nat.bag = [crate::starter::Item::default(); 28];
+        nat.bag[0] = junk;
+        nat.coins = 500_000;
+    });
+    let (_, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+    assert!(walking && squad.field_visit_for_test(id), "a supply walk");
+    // Keep the junk item the trip helper cleared out of the bag.
+    squad.natural_edit(id, |nat| nat.bag[0] = junk);
+    run(&env, &mut squad, &mut now, 120);
+    let nat = squad.natural_data(id);
+    assert!(
+        nat.bag.iter().any(|i| i.id == junk.id),
+        "nothing is sold at a field NPC"
+    );
+    assert!(nat.coins < 500_000, "the potions were bought");
+}
+
+/// Reports the shop NPCs of the hunting zones by distance from the town start
+/// (`SIM_DB` save copy; run with `--ignored --nocapture`).
+#[test]
+#[ignore = "report on a save copy"]
+fn shop_npcs_by_distance_from_the_town_start() {
+    let Ok(path) = std::env::var("SIM_DB") else {
+        return;
+    };
+    let game = reko_common::game_dir();
+    if !game.join("Data/item_org_us.tbl").exists() {
+        return;
+    }
+    let db = Connection::open(&path).unwrap();
+    let mut all = crate::shops::load(&db, &game).unwrap();
+    all.extend(crate::shops::load_population(&db, &game).unwrap());
+    let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
+    let catalog = crate::combat::Catalog::load(&game, rules).unwrap();
+    let config = Config::load(
+        &db,
+        &catalog,
+        &CreationRules::load(&game).unwrap(),
+        &skills::Catalog::load(&game).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    for zone in [1u8, 2, 21] {
+        for nation in [1u8, 2] {
+            let Some(start) = config.town_start_for_test(zone, nation) else {
+                continue;
+            };
+            let mut near = 0;
+            let mut far = Vec::new();
+            for m in all
+                .iter()
+                .filter(|m| matches!(m.kind, 21 | 22) && m.zone() == zone)
+            {
+                let d = (f32::from(m.position.x) / 10.0 - start.0)
+                    .hypot(f32::from(m.position.z) / 10.0 - start.1);
+                if d <= 80.0 {
+                    near += 1;
+                } else {
+                    far.push((d as u32, m.name.clone(), m.group, m.nation()));
+                }
+            }
+            far.sort();
+            println!(
+                "zone {zone} nation {nation} start {start:?}: {near} shop NPCs within 80 m, {} farther: {far:?}",
+                far.len()
+            );
+        }
+    }
 }

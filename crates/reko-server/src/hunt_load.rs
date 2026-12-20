@@ -35,6 +35,22 @@ pub(super) struct SearchStats {
     nodes: AtomicU64,
     later_budget: AtomicU64,
     later_quiet: AtomicU64,
+    /// Path-search extras (pool answers and why searches found nothing).
+    later_async: AtomicU64,
+    misses: [AtomicU64; 4],
+}
+
+/// Why a search found no path.
+#[derive(Clone, Copy)]
+pub(super) enum Miss {
+    /// The ends are in different walkable regions.
+    Disconnected,
+    /// Connected, but a search of more than `SYNC_MAX` nodes hit its cap.
+    CappedLong,
+    /// Connected, but a short search hit its cap (near walls).
+    CappedShort,
+    /// Connected and the search finished without a path.
+    Other,
 }
 
 impl SearchStats {
@@ -51,9 +67,29 @@ impl SearchStats {
     pub(super) fn refused_quiet(&self) {
         self.later_quiet.fetch_add(1, Ordering::Relaxed);
     }
+    /// A search the pool has not finished yet.
+    pub(super) fn refused_async(&self) {
+        self.later_async.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn missed(&self, why: Miss) {
+        self.misses[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    /// Pool waits and misses: [later async, disconnected, capped long,
+    /// capped short, other].
+    pub(super) fn extras(&self) -> [u64; 5] {
+        [
+            self.later_async.load(Ordering::Relaxed),
+            self.misses[0].load(Ordering::Relaxed),
+            self.misses[1].load(Ordering::Relaxed),
+            self.misses[2].load(Ordering::Relaxed),
+            self.misses[3].load(Ordering::Relaxed),
+        ]
+    }
     /// Every `Later` answered so far.
     pub(super) fn later_total(&self) -> u64 {
-        self.later_budget.load(Ordering::Relaxed) + self.later_quiet.load(Ordering::Relaxed)
+        self.later_budget.load(Ordering::Relaxed)
+            + self.later_quiet.load(Ordering::Relaxed)
+            + self.later_async.load(Ordering::Relaxed)
     }
     pub(super) fn snapshot(&self) -> [u64; 4] {
         [
@@ -138,6 +174,9 @@ pub(super) struct Activity {
     pub why: [u32; 9],
     /// Bots idle with nothing near, by area (`WHY_NONE_OFF`, `WHY_NONE_MISSING`).
     pub none_by_area: HashMap<usize, u32>,
+    /// Walking bots by purpose (`search::KIND_NAMES`) and the gate warps so far.
+    pub walk_kinds: [u32; search::KINDS],
+    pub gate_warps: u64,
 }
 
 impl Activity {
@@ -163,6 +202,10 @@ pub(super) struct Load {
     max_us: u32,
     phase_us: [u64; PHASES],
     base: [u64; 4],
+    /// Walk, search-extra and gate counters at the last report.
+    walk_base: [[u64; search::KINDS]; 2],
+    extra_base: [u64; 5],
+    warps_base: u64,
     exhausted: u64,
     later_ticks: u64,
     last_later: u64,
@@ -237,6 +280,7 @@ impl Load {
 
     fn report(&mut self, config: &Config, a: &Activity, now: u64) {
         self.next_report = now + REPORT_MS;
+        config.expire_searches();
         self.micros.sort_unstable();
         let n = self.micros.len();
         let ms = |us: u64| us as f64 / 1000.0;
@@ -315,8 +359,64 @@ impl Load {
             "visit {} transfer {} other {}",
             a.town_visit, a.town_transfer, a.town_other
         );
+        let walk_now = search::walk_snapshot();
+        let extras = config.searches.extras();
+        let walk_text = |f: &dyn Fn(usize) -> String| {
+            search::KIND_NAMES
+                .iter()
+                .enumerate()
+                .map(|(k, name)| format!("{name} {}", f(k)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let walking_for = walk_text(&|k| a.walk_kinds[k].to_string());
+        let started =
+            walk_text(&|k| (walk_now[0][k].saturating_sub(self.walk_base[0][k])).to_string());
+        let started_count: u64 = (0..search::KINDS)
+            .map(|k| walk_now[0][k].saturating_sub(self.walk_base[0][k]))
+            .sum();
+        let started_m: u64 = (0..search::KINDS)
+            .map(|k| walk_now[1][k].saturating_sub(self.walk_base[1][k]))
+            .sum();
+        let walk_avg_m = started_m.checked_div(started_count).unwrap_or(0);
+        let avg_by = walk_text(&|k| {
+            let n = walk_now[0][k].saturating_sub(self.walk_base[0][k]);
+            (walk_now[1][k].saturating_sub(self.walk_base[1][k]) / n.max(1)).to_string()
+        });
+        let gate_warps = a.gate_warps.saturating_sub(self.warps_base);
+        let gate_text = search::GATE_NAMES
+            .iter()
+            .zip(&search::GATE_N)
+            .map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let gate_text = format!(
+            "{gate_text} town_commands {} town_npc_walks {}",
+            search::TOWN_N[0].load(Ordering::Relaxed),
+            search::TOWN_N[1].load(Ordering::Relaxed)
+        );
+        let misses = format!(
+            "disconnected {} capped_long {} capped_short {} other {}",
+            extras[1].saturating_sub(self.extra_base[1]),
+            extras[2].saturating_sub(self.extra_base[2]),
+            extras[3].saturating_sub(self.extra_base[3]),
+            extras[4].saturating_sub(self.extra_base[4])
+        );
+        let later_async = extras[0].saturating_sub(self.extra_base[0]);
+        self.walk_base = walk_now;
+        self.extra_base = extras;
+        self.warps_base = a.gate_warps;
         tracing::info!(
             target: "reko_server::hunt_bot",
+            walking_for = %walking_for,
+            walks_started = %started,
+            walks_started_total = started_count,
+            walk_avg_m = walk_avg_m,
+            walk_avg_m_by = %avg_by,
+            gate_warps = gate_warps,
+            gate_decisions = %gate_text,
+            later_async = later_async,
+            search_misses = %misses,
             ticks = self.ticks,
             avg_ms = format!("{avg:.2}"),
             p95_ms = format!("{p95:.2}"),
@@ -348,7 +448,7 @@ impl Load {
         );
         #[cfg(test)]
         self.lines.push(format!(
-            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] why [{why}] killed [{deaths}] bosses [{bosses}] none-spots [{worst}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {}",
+            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] why [{why}] killed [{deaths}] bosses [{bosses}] none-spots [{worst}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {} | walking for [{walking_for}] started [{started}] avg {walk_avg_m} m [{avg_by}] gate warps {gate_warps} [{gate_text}] later async {later_async} misses [{misses}]",
             self.ticks,
             ms(u64::from(self.max_us)),
             d[0],
@@ -387,6 +487,8 @@ impl Squad {
         self.load.finish_tick(config, started);
         if self.load.next_report == 0 {
             self.load.base = config.searches.snapshot();
+            self.load.extra_base = config.searches.extras();
+            self.load.walk_base = search::walk_snapshot();
         }
         if !self.load.due(now) {
             return;
@@ -421,6 +523,7 @@ impl Squad {
                 *claims.entry(mob).or_default() += 1;
             }
         }
+        a.gate_warps = self.counters.gate_warps as u64;
         let views = self.party_views();
         for b in &self.brains {
             if matches!(b.state, State::Away) || !b.natural() {
@@ -441,7 +544,17 @@ impl Squad {
             match b.state {
                 State::Fight { .. } => a.fighting += 1,
                 State::Rest => a.resting += 1,
-                State::Walk => a.walking += 1,
+                State::Walk => {
+                    a.walking += 1;
+                    let kind = if b.gate_hop.is_some() {
+                        search::GATE
+                    } else if b.follow_at.is_some() {
+                        search::FOLLOW
+                    } else {
+                        b.walking_for
+                    };
+                    a.walk_kinds[usize::from(kind).min(search::KINDS - 1)] += 1;
+                }
                 State::Idle { .. } if b.plan == Plan::Hunt => {
                     let area = &config.areas[b.area];
                     let inside =

@@ -478,6 +478,36 @@ It shares the movement, combat, party and support code of the seeded hunters
   and the bot's claims stay behind. Each party member decides and pays for
   itself, like players, so a poorer member may walk and catch up later. Cross-zone travel and seeded hunters are unchanged; warps and fees are
   counted in `Counters` (`gate_warps`, `gate_coins`) and the natural simulation.
+  Gates are weighed for every long same-zone walk: to a spot, back to town,
+  between areas and a far follower's catch-up (`hunt_life.rs`, 120 m or more).
+  The choice compares the walk to the gate plus the walk from its exit with the
+  plain walk's real length, and is taken whenever no plain walk exists at all
+  (any gate way then beats none). A gate object may stand on blocked ground, so
+  the bot walks to the nearest walkable point within 12 m (earlier no gate walk
+  ever succeeded).
+- Town trips (owner rule): a natural bot goes to town the way a player does,
+  with the town command (`town_return`: the bot appears at the town start, its
+  claims stay behind), for every town trip (supplies, selling, gear, quests,
+  shelter, logout), wherever the zone allows it (`zone_rules` `town_scroll`),
+  the bot has at least half its HP and the zone has a town start for its
+  nation. Elsewhere (Eslant, event zones, a bot below half HP) it walks or takes
+  a gate as before. Getting back out to the spot is unchanged: walk, or gate
+  when shorter. A party decides once: only when every member present may use
+  the command does each use it; otherwise the whole party walks or takes a
+  gate together (`Squad::sync_party_command`; dead members do not count).
+  A supply trip (no potions or arrows) of a bot outside a party may instead
+  walk to a shop NPC in the fields that sells everything missing (the bot's
+  nation or both; the NPC's own sell list must hold every potion and arrow
+  the bot would buy), when the real path
+  there and back is at most 130 % of the walk after the command: option B is
+  the walk from the town start back to the spot (by the best gate it can pay
+  when shorter; the command and warps count as no walk). The path search runs
+  in the pool and the bot waits for it. Such a visit buys supplies only (no
+  selling, gear, quests, inn or anvil). The world has few such NPCs in the
+  fields: the settlements of zones 1 and 2 (per nation three potion and
+  sundry NPCs about 900 to 980 m from the town start and two more about
+  1,500 m away); Moradon has one just outside the 80 m town radius. Selling,
+  gear and quest trips always use the command.
 - Stalls: a natural bot stands as a merchant in Moradon only. One that logs out
   elsewhere and carries goods first travels to Moradon with the usual zone change
   (`natural_logout`: a 60 % roll, then a transfer through its gate with
@@ -557,6 +587,29 @@ It shares the movement, combat, party and support code of the seeded hunters
   repeated between the same two 20 m cells for 10 minutes (`failed_long`): a
   crowd repeating one impossible walk had used 90 % of all search nodes and
   kept every other long search waiting (`path_wait`).
+  Searches over 4,000 nodes run off the tick in a worker pool (`hunt_search.rs`,
+  all cores but one, at most eight, the terrain shared read-only): the first ask
+  queues the search and answers `Later`, the bot asks again next tick and takes
+  the finished path from a cache (keyed by zone and both ends, kept until unused
+  for 10 s once the cache is full, expired once a minute). The allowance is
+  3,000,000 nodes, about a whole zone grid, so a connected route is always
+  found; only the ends in different walkable regions (`terrain.connected`,
+  checked first) have no path, and `failed_long` remembers only a search that
+  hit even that cap. Only the real long searches (80,000 nodes and more) get
+  that cap; the others run in the pool with eight times their node count
+  (so a close walk cannot turn into a huge detour; the cap is part of the cache
+  key), and a bounded result longer than six times the straight distance plus
+  300 m is dropped. A walk keeps one end point inside its area until it starts
+  (`Brain::walk_end`), because a pool search is found again only by its exact
+  ends. A panicking search is stored as no path; with no worker started the
+  search runs on the tick. Unit tests search synchronously (`Config::set_async_search`).
+  The load line reports why searches failed (disconnected, capped, short), the
+  walks by purpose (to spot, wander, follow, chase, town, transfer, logout,
+  pickup, gate, stall: walking now, started, average metres) and the gate
+  decisions. Measured on a one-hour natural simulation: nearly all misses were
+  disconnected ends or capped 80,000-node searches over a connected route
+  (18 per hour); search nodes were about 11 million an hour, so path search
+  was never the main load.
 - Play budget: each bot plays 6 to 8 hours a day (random per bot and UTC day,
   stored), in sessions of 1 to 3 hours with 20 to 60 minute breaks; when the
   budget is spent it logs out and returns 0 to 16 hours after the next midnight.

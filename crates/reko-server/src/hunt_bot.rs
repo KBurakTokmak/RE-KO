@@ -79,6 +79,8 @@ mod load;
 mod natural;
 #[path = "hunt_quests.rs"]
 mod quests;
+#[path = "hunt_search.rs"]
+mod search;
 #[path = "hunt_support.rs"]
 mod support;
 pub(crate) use life::{Closed, Counters, Deps};
@@ -111,6 +113,20 @@ impl Config {
     ) {
         self.economy
             .get_or_init(|| economy::Economy::build(db, catalog, merchants));
+        let mut spots = self.shop_spots.lock().unwrap();
+        spots.clear();
+        for m in merchants.into_iter().flatten() {
+            if matches!(m.kind, 21 | 22) {
+                spots.entry(m.zone()).or_default().push(ShopSpot {
+                    at: (
+                        f32::from(m.position.x) / 10.0,
+                        f32::from(m.position.z) / 10.0,
+                    ),
+                    group: m.group,
+                    nation: m.nation(),
+                });
+            }
+        }
     }
 
     /// Reads the town tariffs and pays the surcharges bots owed to the treasury.
@@ -486,6 +502,36 @@ enum Found {
     Later,
 }
 
+/// A hunter this near the anchor of its target walks straight to it (metres).
+const CLOSE_ANCHOR_M: f32 = 300.0;
+
+/// The plain walk to an area (`Brain::plain_route`).
+enum Plain {
+    Legs(Vec<Leg>),
+    /// A search is not finished: ask again next tick.
+    Later,
+    Blocked(Stop),
+}
+
+/// What a hunter without a plain walk does.
+enum Stop {
+    /// Stand a natural while.
+    Pause,
+    /// No way found: note the empty hunt and wait 10 s.
+    Empty,
+}
+
+/// Area index, anchor and the chosen end point of a walk into the area.
+type WalkEnd = (usize, (f32, f32), (f32, f32));
+
+/// A shop NPC: where it stands (metres), its selling group and nation (0 both).
+#[derive(Clone, Copy, Debug)]
+struct ShopSpot {
+    at: (f32, f32),
+    group: u32,
+    nation: u8,
+}
+
 /// A waypoint in metres with an optional fixed height.
 type Leg = (f32, f32, Option<f32>);
 
@@ -567,7 +613,7 @@ pub(crate) struct Config {
     real: HashMap<u16, Vec<builds::Real>>,
     support: support::Book,
     /// Walkability of the hunting zones (empty without client files).
-    pub(crate) terrain: Terrain,
+    pub(crate) terrain: Arc<Terrain>,
     /// The travel gates natural bots may use inside a zone.
     gates: gates::Links,
     /// Town to area paths, computed once per area and nation.
@@ -577,6 +623,14 @@ pub(crate) struct Config {
     /// crowd of bots repeating the same impossible walk must not eat the
     /// tick's budget.
     failed_long: Mutex<HashMap<FailedKey, std::time::Instant>>,
+    /// The shop NPCs of the hunting zones (kinds 21 and 22), for the choice
+    /// between a nearby NPC and the town command (`hunt_life.rs`).
+    shop_spots: Mutex<HashMap<u8, Vec<ShopSpot>>>,
+    /// Worker pool of the long searches, started with the first one.
+    search_pool: std::sync::OnceLock<search::Pool>,
+    /// Whether long searches run in the pool (off in unit tests, which want
+    /// the answer at once and the same every run).
+    async_search: AtomicBool,
     /// Path-search nodes left in this tick (reset by `step`).
     search_budget: AtomicUsize,
     /// Ticks to wait before another long (area-to-area) search may start, so
@@ -719,10 +773,13 @@ impl Config {
             info: HashMap::new(),
             real: builds::real_skills(spells),
             support: support::Book::load(spells),
-            terrain: Terrain::empty(),
+            terrain: Arc::new(Terrain::empty()),
             failed_long: Mutex::new(HashMap::new()),
             gates: gates::Links::default(),
             routes_cache: Mutex::new(HashMap::new()),
+            shop_spots: Mutex::new(HashMap::new()),
+            search_pool: std::sync::OnceLock::new(),
+            async_search: AtomicBool::new(!cfg!(test)),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
             long_quiet: AtomicUsize::new(0),
             searches: load::SearchStats::default(),
@@ -747,7 +804,7 @@ impl Config {
             zones.dedup();
             zones
         };
-        config.terrain = Terrain::load(&reko_common::game_dir(), &zones);
+        config.terrain = Arc::new(Terrain::load(&reko_common::game_dir(), &zones));
         config.gates = gates::Links::load(db, &zones);
         Ok(Some(config))
     }
@@ -1172,6 +1229,12 @@ impl Config {
                 None => {}
             }
         }
+        if max_nodes > search::SYNC_MAX
+            && self.async_search.load(Ordering::Relaxed)
+            && self.terrain.has_zone(zone)
+        {
+            return self.find_path_async(zone, a, b, max_nodes, failed_key);
+        }
         let left = self.search_budget.load(Ordering::Relaxed);
         if left == 0 {
             self.searches.refused_budget();
@@ -1205,11 +1268,21 @@ impl Config {
         // Two places no walkable way joins need no search (an exhaustive one
         // would spend the whole allowance to find nothing).
         if self.terrain.has_zone(zone) && !self.terrain.connected(zone, a, b) {
+            self.searches.missed(load::Miss::Disconnected);
             return Found::Missing;
         }
         let mut spent = 0;
         let result = self.terrain.path_counted(zone, a, b, limit, &mut spent);
         self.searches.searched(spent);
+        if result.is_none() {
+            self.searches.missed(if spent < limit {
+                load::Miss::Other
+            } else if max_nodes > search::SYNC_MAX {
+                load::Miss::CappedLong
+            } else {
+                load::Miss::CappedShort
+            });
+        }
         #[cfg(test)]
         {
             let key = (
@@ -1250,6 +1323,141 @@ impl Config {
             }
             None => Found::Missing,
         }
+    }
+
+    /// A long search in the worker pool: the first ask queues it and answers
+    /// `Later`, a later ask takes the finished path. The allowance is the
+    /// whole zone grid, so a connected route is always found; only a capped
+    /// search is remembered as failed.
+    fn find_path_async(
+        &self,
+        zone: u8,
+        a: (f32, f32),
+        b: (f32, f32),
+        max_nodes: usize,
+        failed_key: FailedKey,
+    ) -> Found {
+        let long = max_nodes >= LONG_SEARCH;
+        let cap = search::cap_for(max_nodes, long);
+        if !self.terrain.connected(zone, a, b) {
+            self.searches.missed(load::Miss::Disconnected);
+            return Found::Missing;
+        }
+        if self.terrain.clear(zone, a, b) {
+            return Found::Path(vec![b]);
+        }
+        let pool = self.search_pool.get_or_init(|| {
+            search::Pool::start(self.terrain.clone(), search::Pool::default_threads())
+        });
+        if !pool.alive() {
+            // No worker could start: search on the tick, within the cap.
+            let mut spent = 0;
+            let found = self
+                .terrain
+                .path_counted(zone, a, b, cap.min(LONG_SEARCH), &mut spent);
+            self.searches.searched(spent);
+            return found.map_or(Found::Missing, Found::Path);
+        }
+        match pool.poll(zone, a, b, cap) {
+            search::Poll::Done(path, first) => {
+                if let Some(spent) = first {
+                    self.searches.searched(spent);
+                }
+                match path {
+                    // A bounded search whose way is far longer than the
+                    // distance is not worth walking.
+                    Some(path) if !long && Self::detour(a, b, &path) => Found::Missing,
+                    Some(path) => Found::Path((*path).clone()),
+                    None => {
+                        self.searches.missed(if long {
+                            load::Miss::CappedLong
+                        } else {
+                            load::Miss::CappedShort
+                        });
+                        if long {
+                            let now = std::time::Instant::now();
+                            let mut failed = self.failed_long.lock().unwrap();
+                            failed.retain(|_, until| now < *until);
+                            failed.insert(
+                                failed_key,
+                                now + std::time::Duration::from_secs(FAILED_LONG_SECONDS),
+                            );
+                        }
+                        Found::Missing
+                    }
+                }
+            }
+            search::Poll::Pending => {
+                self.searches.refused_async();
+                Found::Later
+            }
+            search::Poll::Full => {
+                self.searches.refused_budget();
+                Found::Later
+            }
+        }
+    }
+
+    /// Whether a path is a huge detour for its ends: over six times the
+    /// straight distance plus 300 m.
+    fn detour(a: (f32, f32), b: (f32, f32), path: &[(f32, f32)]) -> bool {
+        let mut at = a;
+        let mut length = 0.0;
+        for &p in path {
+            length += (p.0 - at.0).hypot(p.1 - at.1);
+            at = p;
+        }
+        length > 6.0 * (b.0 - a.0).hypot(b.1 - a.1) + 300.0
+    }
+
+    /// Routes the pool finished that no bot asked for lately are dropped
+    /// (once a minute from the load report).
+    pub(super) fn expire_searches(&self) {
+        if let Some(pool) = self.search_pool.get() {
+            pool.expire(std::time::Duration::from_secs(120));
+        }
+    }
+
+    /// Turns the worker pool on or off (tests).
+    #[cfg(test)]
+    pub(crate) fn set_async_search(&self, on: bool) {
+        self.async_search.store(on, Ordering::Relaxed);
+    }
+
+    /// A search in the current mode: the path, or `None` for later or missing (tests).
+    #[cfg(test)]
+    pub(crate) fn find_path_for_test(
+        &self,
+        zone: u8,
+        a: (f32, f32),
+        b: (f32, f32),
+        max_nodes: usize,
+    ) -> Option<Vec<(f32, f32)>> {
+        self.search_budget.store(SEARCH_BUDGET, Ordering::Relaxed);
+        match self.find_path(zone, a, b, max_nodes) {
+            Found::Path(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Whether a search answers `Later` (tests).
+    #[cfg(test)]
+    pub(crate) fn find_path_later_for_test(&self, zone: u8, a: (f32, f32), b: (f32, f32)) -> bool {
+        matches!(self.find_path(zone, a, b, LONG_SEARCH), Found::Later)
+    }
+
+    /// Drops pool results unused for `age` (tests).
+    #[cfg(test)]
+    pub(crate) fn expire_searches_for_test(&self, age: std::time::Duration) {
+        if let Some(pool) = self.search_pool.get() {
+            pool.expire(age);
+        }
+    }
+
+    /// Finished or pending searches the pool holds (tests).
+    #[cfg(test)]
+    pub(crate) fn pool_held(&self) -> usize {
+        self.search_pool.get().map_or(0, search::Pool::held)
     }
 
     /// Moradon's raised market is joined to the lower town by a diagonal
@@ -1403,6 +1611,40 @@ impl Config {
             .unwrap()
             .insert((area_index, nation), path.clone());
         path
+    }
+
+    /// The shop NPCs of a zone a bot of `nation` may use, with the selling
+    /// group of each, snapped to walkable ground (metres).
+    fn shop_spots(&self, zone: u8, nation: u8) -> Vec<((f32, f32), u32)> {
+        let spots = self.shop_spots.lock().unwrap();
+        spots
+            .get(&zone)
+            .into_iter()
+            .flatten()
+            .filter(|s| s.nation == 0 || s.nation == nation)
+            .map(|s| {
+                (
+                    self.terrain
+                        .nearest(zone, s.at.0, s.at.1, 8.0, 2000)
+                        .unwrap_or(s.at),
+                    s.group,
+                )
+            })
+            .collect()
+    }
+
+    /// Replaces the shop NPCs `(zone, x, z, group, nation)` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_shop_spots_for_test(&self, spots: &[(u8, f32, f32, u32, u8)]) {
+        let mut map = self.shop_spots.lock().unwrap();
+        map.clear();
+        for &(zone, x, z, group, nation) in spots {
+            map.entry(zone).or_default().push(ShopSpot {
+                at: (x, z),
+                group,
+                nation,
+            });
+        }
     }
 
     /// Computes every route path now (startup warm-up off the tick).
@@ -1714,6 +1956,20 @@ struct Brain {
     /// Last time a path search came back `Later` during its turn (load
     /// measurements only).
     path_wait_at: u64,
+    /// What the next walk is for (`search::` kinds; 0: by plan), consumed by
+    /// `set_legs`, and what the current walk is for (load measurements).
+    walk_tag: u8,
+    walking_for: u8,
+    /// On a visit to a shop NPC in the field (supplies only, no town visit).
+    field_visit: bool,
+    /// Whether the party may use the town command (every member can);
+    /// true without a party (`Squad::sync_party_command`).
+    party_command: bool,
+    /// The point inside the area a walk to it ends at, kept (with its area
+    /// and anchor) while the walk's searches finish; cleared by `set_legs`.
+    walk_end: Option<WalkEnd>,
+    /// A far follower's fixed goal near its leader, and until when.
+    catch_goal: Option<((f32, f32), u64)>,
 }
 
 impl Brain {
@@ -1836,6 +2092,12 @@ impl Brain {
             safe_area: 0,
             zone_check: 0,
             path_wait_at: 0,
+            walk_tag: 0,
+            walking_for: 0,
+            field_visit: false,
+            party_command: true,
+            catch_goal: None,
+            walk_end: None,
         }
     }
 }
@@ -2803,6 +3065,12 @@ fn realize(
         safe_area: 0,
         zone_check: 0,
         path_wait_at: 0,
+        walk_tag: 0,
+        walking_for: 0,
+        field_visit: false,
+        party_command: true,
+        catch_goal: None,
+        walk_end: None,
     };
     Ok((session, brain))
 }
@@ -3155,6 +3423,20 @@ impl Brain {
 
     /// A walkable point inside the area, connected to its anchor (metres).
     fn area_point(&mut self, config: &Config, anchor: (f32, f32)) -> (f32, f32) {
+        // The same end for every retry of one walk: a pool search is found
+        // again only by its exact ends.
+        if let Some((area, at, end)) = self.walk_end
+            && area == self.area
+            && at == anchor
+        {
+            return end;
+        }
+        let end = self.pick_area_point(config, anchor);
+        self.walk_end = Some((self.area, anchor, end));
+        end
+    }
+
+    fn pick_area_point(&mut self, config: &Config, anchor: (f32, f32)) -> (f32, f32) {
         let area = &config.areas[self.area];
         for _ in 0..12 {
             let angle = self.rng.range(0, 6283) as f32 / 1000.0;
@@ -3193,7 +3475,30 @@ impl Brain {
     }
 
     fn set_legs(&mut self, waypoints: &[Leg]) {
+        // What the walk is for and how far it goes (load measurements).
+        let tag = std::mem::take(&mut self.walk_tag);
+        self.walking_for = if tag != 0 {
+            tag
+        } else {
+            match self.plan {
+                Plan::Hunt => search::TO_SPOT,
+                Plan::Visit(_) | Plan::Shelter => search::TOWN,
+                Plan::Transfer => search::TRANSFER,
+                Plan::Logout => search::LOGOUT,
+                Plan::Stall(_) => search::STALL,
+            }
+        };
+        if self.natural() {
+            let mut at = self.at();
+            let mut metres = 0.0;
+            for &(x, z, _) in waypoints {
+                metres += (x - at.0).hypot(z - at.1);
+                at = (x, z);
+            }
+            search::walk_started(self.walking_for, metres);
+        }
         self.follow_at = None;
+        self.walk_end = None;
         self.gate_hop = None;
         self.seg_from = (self.x, self.z, f32::from(self.y));
         self.path = waypoints
@@ -3221,7 +3526,6 @@ impl Brain {
             self.pause(config, now, false);
             return;
         }
-        let mut waypoints: Vec<Leg> = Vec::new();
         // The town's facilities (including Moradon's anvil) are farther
         // from the route start than the ordinary 40 m hunting threshold.
         // Return through the town and its trusted exit instead of searching
@@ -3239,21 +3543,59 @@ impl Brain {
             .filter(|s| (s.0 - here.0).hypot(s.1 - here.1) <= town_radius);
         let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
         let later = |brain: &mut Self| brain.pause_for(now, config.settings.tick_ms);
-        // A natural bot may take a travel gate of the zone when that shortens
-        // the walk clearly (leaving the town start, or from anywhere in the zone).
+        let plain = self.plain_route(config, here, near_start, &cached, anchor);
+        // A natural bot takes a travel gate of the zone when the walk to the
+        // gate plus the walk from its exit is clearly shorter than the plain
+        // walk, or when there is no plain walk at all.
         if self.natural() {
-            let direct = Self::direct_walk(here, anchor, near_start, &cached);
-            match self.gate_choice(config, now, here, anchor, direct) {
-                gates::Choice::Use(hop) => {
-                    if self.walk_to_gate(config, now, hop, near_start.is_some()) {
-                        return;
+            let direct = match &plain {
+                Plain::Legs(w) => Self::legs_length(here, w),
+                Plain::Blocked(_) => f32::INFINITY,
+                Plain::Later => f32::NAN,
+            };
+            if !direct.is_nan() {
+                match self.gate_choice(config, now, here, anchor, direct, Some(self.area)) {
+                    gates::Choice::Use(hop) => {
+                        if self.walk_to_gate(config, now, hop, near_start.is_some()) {
+                            return;
+                        }
                     }
+                    // Not searched yet and no plain walk: wait for the pool.
+                    gates::Choice::Later if direct.is_infinite() => return later(self),
+                    gates::Choice::Later | gates::Choice::No => {}
                 }
-                // The gate walk is not searched yet: walk the plain way this
-                // time rather than stand still (gate searches wait for budget).
-                gates::Choice::Later | gates::Choice::No => {}
             }
         }
+        match plain {
+            Plain::Later => later(self),
+            Plain::Blocked(Stop::Pause) => self.pause(config, now, false),
+            Plain::Blocked(Stop::Empty) => {
+                // No way found: do not search again at once.
+                if self.party.is_none() {
+                    self.note_empty_hunt(now);
+                }
+                self.pause_for(now, 10_000);
+            }
+            Plain::Legs(waypoints) => {
+                self.set_legs(&waypoints);
+                self.state = State::Walk;
+                self.packet_due = true;
+            }
+        }
+    }
+
+    /// The plain walk to an area's anchor and a point inside it, without a
+    /// gate: from the town start along the cached route, or from wherever the
+    /// hunter stands back along a cached route and out along the new one.
+    fn plain_route(
+        &mut self,
+        config: &Config,
+        here: (f32, f32),
+        near_start: Option<(f32, f32)>,
+        cached: &[Leg],
+        anchor: (f32, f32),
+    ) -> Plain {
+        let mut waypoints: Vec<Leg> = Vec::new();
         if let Some(start) = near_start {
             let limit = if (start.0 - here.0).hypot(start.1 - here.1) > 40.0 {
                 12_000
@@ -3263,11 +3605,10 @@ impl Brain {
             match config.town_legs(self.zone, here, start, limit) {
                 life::Back::Legs(legs) => waypoints.extend(legs),
                 life::Back::No if config.terrain.has_zone(self.zone) => {
-                    self.pause(config, now, false);
-                    return;
+                    return Plain::Blocked(Stop::Pause);
                 }
                 life::Back::No => {}
-                life::Back::Later => return later(self),
+                life::Back::Later => return Plain::Later,
             }
             waypoints.extend(cached.iter().copied());
         } else {
@@ -3275,6 +3616,19 @@ impl Brain {
             // stands in (cached), then out along the way of the new one. A
             // long search over the whole zone stays the last resort.
             let near = config.nearest_area(self.zone, self.nation, here);
+            // Close to the target: walk straight there, not back to town and
+            // out again along the cached routes.
+            let close = (here.0 - anchor.0).hypot(here.1 - anchor.1) <= CLOSE_ANCHOR_M;
+            if close && config.terrain.connected(self.zone, here, anchor) {
+                match config.find_path(self.zone, here, anchor, 12_000) {
+                    Found::Path(leg) => {
+                        waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None)));
+                        return self.finish_plain(config, anchor, waypoints);
+                    }
+                    Found::Later => return Plain::Later,
+                    Found::Missing => {}
+                }
+            }
             let back = match near {
                 Some(i) if i != self.area => self.legs_back(config, i),
                 None => self.legs_back_near(config),
@@ -3285,7 +3639,7 @@ impl Brain {
                     waypoints.extend(legs);
                     waypoints.extend(cached.iter().copied());
                 }
-                life::Back::Later => return later(self),
+                life::Back::Later => return Plain::Later,
                 life::Back::No => {
                     // Already around the target area, or no area is near.
                     let limit = if near == Some(self.area) {
@@ -3298,29 +3652,35 @@ impl Brain {
                             waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None)))
                         }
                         Found::Missing if config.terrain.has_zone(self.zone) => {
-                            // No way found: do not search again at once.
-                            if self.party.is_none() {
-                                self.note_empty_hunt(now);
-                            }
-                            self.pause_for(now, 10_000);
-                            return;
+                            return Plain::Blocked(Stop::Empty);
                         }
                         Found::Missing => waypoints.push((anchor.0, anchor.1, None)),
-                        Found::Later => return later(self),
+                        Found::Later => return Plain::Later,
                     }
                 }
             }
         }
+        self.finish_plain(config, anchor, waypoints)
+    }
+
+    /// Adds the walk from the anchor to a point inside the area.
+    fn finish_plain(
+        &mut self,
+        config: &Config,
+        anchor: (f32, f32),
+        mut waypoints: Vec<Leg>,
+    ) -> Plain {
         let end = self.area_point(config, anchor);
         match config.find_path(self.zone, anchor, end, 20_000) {
             Found::Path(leg) => waypoints.extend(leg.into_iter().map(|(x, z)| (x, z, None))),
+            // The pool is on it: the same walk is asked again next tick and
+            // the searches above come back at once.
+            Found::Later if config.async_search.load(Ordering::Relaxed) => return Plain::Later,
             // Walking to the anchor is enough. Waiting for a fresh allowance
             // would repeat the searches above, which may spend it again.
             Found::Later | Found::Missing => {}
         }
-        self.set_legs(&waypoints);
-        self.state = State::Walk;
-        self.packet_due = true;
+        Plain::Legs(waypoints)
     }
 
     /// A short leg inside the area from where the hunter stands.
@@ -3348,6 +3708,7 @@ impl Brain {
             }
             match config.find_path(self.zone, here, point, 3_000) {
                 Found::Path(leg) => {
+                    self.walk_tag = search::WANDER;
                     self.set_path(&leg);
                     self.state = State::Walk;
                     self.packet_due = true;
@@ -3992,6 +4353,7 @@ impl Brain {
             }
             match config.find_path(self.zone, here, goal, 4_000) {
                 Found::Path(leg) => {
+                    self.walk_tag = search::CHASE;
                     self.set_path(&leg);
                     self.chase_at = Some(mob);
                     self.packet_due = true;
@@ -4490,6 +4852,7 @@ impl Brain {
             if length > 30.0 {
                 return false;
             }
+            self.walk_tag = search::PICKUP;
             self.set_path(&leg);
             self.state = State::Walk;
             self.follow_at = None;
@@ -4570,6 +4933,7 @@ pub(crate) fn step(
     // Plans, parties, logins and logouts.
     squad.load.lap(load::INTAKE, &mut mark);
     let (added, removed) = squad.decide(config, deps, &closed, now);
+    squad.sync_party_command(config);
     squad.load.lap(load::DECIDE, &mut mark);
     {
         let mut hub = social.lock().unwrap();

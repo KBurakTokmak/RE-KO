@@ -1128,7 +1128,12 @@ pub(super) fn fit(
     // The shops, the inn and the anvil are in towns: a visit on arrival (or
     // the walk to log out), never out in the field.
     if std::mem::take(&mut brain.sell_requested) {
-        economy::town_visit(config, catalog, brain, &session.character, now);
+        if brain.field_visit {
+            // At a shop NPC in the field: supplies only.
+            economy::supply_visit(config, catalog, brain, now);
+        } else {
+            economy::town_visit(config, catalog, brain, &session.character, now);
+        }
     }
     let pool = economy::Pool::of(brain);
     let Some(nat) = brain.nat.as_mut() else {

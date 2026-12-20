@@ -442,6 +442,23 @@ impl Config {
     }
 }
 
+/// What a supply trip does (`Brain::supply_npc`).
+pub(super) enum NpcTrip {
+    /// Walk this path to a shop NPC that sells what is missing.
+    Walk(Vec<(f32, f32)>),
+    /// The path is not found yet: ask again next tick.
+    Later,
+    /// Use the town command.
+    Command,
+}
+
+/// A supply trip walks to a shop NPC when that is at most this share of the
+/// walking after the town command.
+const NPC_WALK_SHARE: f32 = 1.3;
+
+/// A follower this far from its leader catches up over a long search or a gate (metres).
+const CATCH_UP_M: f32 = 120.0;
+
 impl Brain {
     /// Adds experience; returns whether the level changed.
     pub(super) fn gain(&mut self, config: &Config, amount: f64) -> bool {
@@ -651,6 +668,7 @@ impl Brain {
         // A walk to a travel gate belongs to the old plan: the next arrival
         // (town, exit) must not warp the bot.
         self.gate_hop = None;
+        self.field_visit = false;
         self.chase_at = None;
         self.follow_at = None;
         if !matches!(self.state, State::Dead { .. } | State::Away) {
@@ -774,6 +792,38 @@ impl Brain {
             self.arrive(config, now);
             return true;
         }
+        // A natural bot goes to town the way a player does, with the town
+        // command, wherever the zone allows it and its whole party can use
+        // it; a supply trip may instead walk to a shop NPC nearby when that
+        // is no more than 130 % of the walk back after the command
+        // (`supply_npc`).
+        self.field_visit = false;
+        if self.natural() && self.party_command && self.town_command_allowed(config, area.zone) {
+            // A party keeps together: it takes the command, never a walk to
+            // a shop one member chose alone.
+            if self.plan == Plan::Visit(None) && self.party.is_none() {
+                match self.supply_npc(config, here, start) {
+                    NpcTrip::Walk(leg) => {
+                        search::town_event(1);
+                        self.field_visit = true;
+                        self.walk_tag = search::TOWN;
+                        self.set_path(&leg);
+                        self.state = State::Walk;
+                        self.packet_due = true;
+                        return true;
+                    }
+                    NpcTrip::Later => {
+                        self.pause_for(now, config.settings.tick_ms);
+                        return true;
+                    }
+                    NpcTrip::Command => {}
+                }
+            }
+            search::town_event(0);
+            self.town_return(config, start);
+            self.arrive(config, now);
+            return true;
+        }
         if self.zone == 21 && !config.terrain.connected(self.zone, here, start) {
             match config.town_legs(self.zone, here, start, 12_000) {
                 Back::Legs(legs) => {
@@ -794,53 +844,195 @@ impl Brain {
         let from = config
             .nearest_area(self.zone, self.nation, here)
             .unwrap_or(self.area);
-        match self.legs_back(config, from) {
+        let mut back = self.legs_back(config, from);
+        if matches!(back, Back::No) {
+            back = self.legs_back_near(config);
+        }
+        if matches!(back, Back::No) {
+            back = match config.find_path(self.zone, here, start, 80_000) {
+                Found::Path(leg) => {
+                    Back::Legs(leg.into_iter().map(|(x, z)| (x, z, None)).collect())
+                }
+                Found::Later => Back::Later,
+                Found::Missing => Back::No,
+            };
+        }
+        // A travel gate may shorten the walk (or be the only way).
+        let direct = match &back {
+            Back::Legs(legs) => Self::legs_length(here, legs),
+            Back::No => f32::INFINITY,
+            Back::Later => f32::NAN,
+        };
+        if !direct.is_nan() && self.try_gate_point(config, now, start, direct) {
+            return true;
+        }
+        match back {
             Back::Legs(legs) => {
                 self.set_legs(&legs);
                 self.state = State::Walk;
                 self.packet_due = true;
-                true
             }
-            Back::Later => {
+            Back::Later => self.pause_for(now, config.settings.tick_ms),
+            Back::No => {
+                // No way found: a natural bot does what a stuck player does,
+                // the town command, and has its visit at the town start; the
+                // others look again later.
+                if self.natural() {
+                    self.town_return(config, start);
+                    self.arrive(config, now);
+                } else {
+                    self.pause_for(now, 10_000);
+                }
+            }
+        }
+        true
+    }
+
+    /// A follower far from its leader walks the whole way (a long search in
+    /// the pool, or a travel gate when that is shorter or the only way). The
+    /// goal stays put for a while so the search can finish while the leader
+    /// moves. Always true: the follower is busy (walking, waiting for a
+    /// search or standing for lack of a way).
+    fn catch_up(&mut self, config: &Config, leader_at: (f32, f32), now: u64) -> bool {
+        let here = self.at();
+        let goal = match self.catch_goal {
+            Some((g, until))
+                if now < until && (g.0 - leader_at.0).hypot(g.1 - leader_at.1) <= CATCH_UP_M =>
+            {
+                g
+            }
+            _ => {
+                let g = config
+                    .terrain
+                    .nearest(self.zone, leader_at.0, leader_at.1, 12.0, 2000)
+                    .unwrap_or(leader_at);
+                self.catch_goal = Some((g, now + 20_000));
+                g
+            }
+        };
+        let plain = if config.terrain.connected(self.zone, here, goal) {
+            match config.find_path(self.zone, here, goal, 80_000) {
+                Found::Path(leg) => Some(leg),
+                Found::Later => {
+                    self.pause_for(now, config.settings.tick_ms);
+                    return true;
+                }
+                Found::Missing => None,
+            }
+        } else {
+            None
+        };
+        let direct = plain.as_ref().map_or(f32::INFINITY, |leg| {
+            let legs: Vec<Leg> = leg.iter().map(|&(x, z)| (x, z, None)).collect();
+            Self::legs_length(here, &legs)
+        });
+        if self.try_gate_point(config, now, goal, direct) {
+            return true;
+        }
+        match plain {
+            Some(leg) => {
+                self.walk_tag = search::FOLLOW;
+                self.set_path(&leg);
+                self.state = State::Walk;
+                self.packet_due = true;
+            }
+            // No way at all: stand and look again later.
+            None => self.pause_for(now, 4_000),
+        }
+        true
+    }
+
+    /// Starts a gate walk to `target` when a gate beats `direct` metres of
+    /// plain walking (or `direct` is infinite and any gate way will do).
+    /// Returns true when the bot is busy with it (walking to the gate, or
+    /// waiting for the search of the walk from the gate's exit).
+    pub(super) fn try_gate_point(
+        &mut self,
+        config: &Config,
+        now: u64,
+        target: (f32, f32),
+        direct: f32,
+    ) -> bool {
+        if !self.natural() {
+            return false;
+        }
+        let here = self.at();
+        match self.gate_choice(config, now, here, target, direct, None) {
+            gates::Choice::Use(hop) => self.walk_to_gate(config, now, hop, self.zone == 21),
+            gates::Choice::Later if direct.is_infinite() => {
                 self.pause_for(now, config.settings.tick_ms);
                 true
             }
-            Back::No => match self.legs_back_near(config) {
-                Back::Legs(legs) => {
-                    self.set_legs(&legs);
-                    self.state = State::Walk;
-                    self.packet_due = true;
-                    true
+            gates::Choice::Later | gates::Choice::No => false,
+        }
+    }
+
+    /// Whether the town command works for this bot now, as it does for a
+    /// player: the zone allows it, the bot is alive with at least half its HP
+    /// and the zone has a town start for its nation.
+    fn town_command_allowed(&self, config: &Config, route_zone: u8) -> bool {
+        route_zone == self.zone
+            && crate::zone_rules::rule(self.zone).town_scroll
+            && self.hp > 0
+            && u32::from(self.hp) * 2 >= u32::from(self.max_hp)
+            && config.route(self.zone, self.nation).is_some()
+    }
+
+    /// The shop NPC a supply trip walks to instead of using the town command,
+    /// when there is one. Only an NPC that sells what the bot is missing
+    /// (the potions or arrows `shop_supplies` would buy, by the NPC's own sell
+    /// list) counts. Option A is the real walk to it and back to the spot
+    /// (here); option B the walk back from the town start after the command
+    /// (by the best gate it can pay when that is shorter; the command and
+    /// warps are no walk). A is taken when it is at most 130 % of B. Straight
+    /// distances pick the candidate and rule out the clearly far ones; one
+    /// path search (the pool caches it) gives the real length.
+    pub(super) fn supply_npc(
+        &self,
+        config: &Config,
+        here: (f32, f32),
+        start: (f32, f32),
+    ) -> NpcTrip {
+        let (Some(econ), Some(nat)) = (config.economy(), self.nat.as_ref()) else {
+            return NpcTrip::Command;
+        };
+        if !self.unsupplied(config) {
+            return NpcTrip::Command;
+        }
+        let missing =
+            nat.missing_supplies(econ, &config.support, &economy::Pool::of(self), self.zone);
+        if missing.is_empty() {
+            return NpcTrip::Command;
+        }
+        let b = config.walk_estimate(self.zone, self.nation, nat.coins, start, here);
+        let dist = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).hypot(p.1 - q.1);
+        let best = config
+            .shop_spots(self.zone, self.nation)
+            .into_iter()
+            .filter(|&(_, group)| econ.npc_sells_all(group, &missing))
+            .filter(|&(npc, _)| config.terrain.connected(self.zone, here, npc))
+            // The walk there and back is at least twice the straight distance.
+            .filter(|&(npc, _)| 2.0 * dist(here, npc) <= NPC_WALK_SHARE * b)
+            .min_by(|x, y| dist(here, x.0).total_cmp(&dist(here, y.0)));
+        let Some((npc, _)) = best else {
+            return NpcTrip::Command;
+        };
+        match config.find_path(self.zone, here, npc, 80_000) {
+            Found::Path(leg) => {
+                let mut at = here;
+                let mut length = 0.0;
+                for &p in &leg {
+                    length += dist(at, p);
+                    at = p;
                 }
-                Back::Later => {
-                    self.pause_for(now, config.settings.tick_ms);
-                    true
+                if 2.0 * length <= NPC_WALK_SHARE * b {
+                    NpcTrip::Walk(leg)
+                } else {
+                    NpcTrip::Command
                 }
-                Back::No => match config.find_path(self.zone, here, start, 80_000) {
-                    Found::Path(leg) => {
-                        self.set_path(&leg);
-                        self.state = State::Walk;
-                        self.packet_due = true;
-                        true
-                    }
-                    Found::Later => {
-                        self.pause_for(now, config.settings.tick_ms);
-                        true
-                    }
-                    Found::Missing => {
-                        // No way found: a natural bot does what a stuck
-                        // player does, the town command, and has its visit at
-                        // the town start; the others look again later.
-                        if self.natural() {
-                            self.town_return(config, start);
-                            self.arrive(config, now);
-                        } else {
-                            self.pause_for(now, 10_000);
-                        }
-                        true
-                    }
-                },
-            },
+            }
+            Found::Later => NpcTrip::Later,
+            Found::Missing => NpcTrip::Command,
         }
     }
 
@@ -1010,6 +1202,7 @@ impl Brain {
             Plan::Visit(Some(until)) => {
                 if now >= until {
                     self.row_dirty = true;
+                    self.field_visit = false;
                     if let Some(next) = self.after.take() {
                         // A natural bot's trip to Moradon is over: back through the gate.
                         self.plan = Plan::Transfer;
@@ -1055,6 +1248,11 @@ impl Brain {
         let [lo, hi] = s.party_follow_m;
         let here = self.at();
         let leader_at = (leader.x / 10.0, leader.z / 10.0);
+        if (leader_at.0 - here.0).hypot(leader_at.1 - here.1) > CATCH_UP_M
+            && self.catch_up(config, leader_at, now)
+        {
+            return;
+        }
         // Use the leader's facing, so ranged classes trail behind while melee
         // members keep to the flanks. Slight jitter avoids a rigid parade.
         let rear = self.role != Role::Melee || self.job == 4;
@@ -1087,6 +1285,7 @@ impl Brain {
         }
         match config.find_path(self.zone, here, goal, 3_000) {
             Found::Path(leg) => {
+                self.walk_tag = search::FOLLOW;
                 self.set_path(&leg);
                 self.state = State::Walk;
                 self.follow_at = Some((leader.x, leader.z));
@@ -1215,6 +1414,142 @@ impl Squad {
         let start = config.start_of(config.route(area.zone, b.nation).expect("a route"));
         b.go_town(config, now);
         (b.at(), start)
+    }
+
+    /// Puts a bot at `from` (metres) with full HP on its way to town for
+    /// supplies and decides the trip; returns where it stands, whether it
+    /// walks and where its walk ends (metres) (tests).
+    #[cfg(test)]
+    pub(crate) fn supply_trip_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        from: (f32, f32),
+        now: u64,
+        low_hp: bool,
+    ) -> ((f32, f32), bool, Option<(f32, f32)>) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.zone = config.areas[b.area].zone;
+        b.put(config, metres(from.0), metres(from.1));
+        b.max_hp = b.max_hp.max(10);
+        b.hp = if low_hp { 1 } else { b.max_hp };
+        b.gate_off_until = 0;
+        // Out of potions: the trip is a supply trip.
+        if let Some(nat) = b.nat.as_mut() {
+            for item in nat.bag.iter_mut() {
+                item.id = 0;
+                item.count = 0;
+            }
+        }
+        b.plan = Plan::Visit(None);
+        b.state = State::Idle { until: now };
+        b.go_town(config, now);
+        let end = b.path.first().map(|&(x, z, _)| (x / 10.0, z / 10.0));
+        (b.at(), matches!(b.state, State::Walk), end)
+    }
+
+    /// After a visit: the bot hunts again and walks (or takes a gate) until
+    /// it stops; returns where it ended and its gate warps (tests).
+    #[cfg(test)]
+    pub(crate) fn back_to_spot_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        now: u64,
+    ) -> ((f32, f32), u32) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.plan = Plan::Hunt;
+        b.gate_off_until = 0;
+        b.route_path(config, now);
+        let step = f32::from(b.speed(&config.settings)) * config.settings.tick_ms as f32 / 1000.0;
+        for _ in 0..50_000 {
+            if !matches!(b.state, State::Walk) {
+                break;
+            }
+            if b.walk(config, step) {
+                b.arrive(config, now);
+            }
+        }
+        (b.at(), b.gate_warps)
+    }
+
+    /// Whether a bot is on a supply visit at a field NPC (tests).
+    #[cfg(test)]
+    pub(crate) fn field_visit_for_test(&self, id: u16) -> bool {
+        self.brains[Self::slot(id)].field_visit
+    }
+
+    /// Puts the bots of a party at `from` on their way to town, with `low`
+    /// naming those below half HP, decides the party's command once and
+    /// sends each to town; returns whether each walks (tests).
+    #[cfg(test)]
+    pub(crate) fn party_trip_for_test(
+        &mut self,
+        config: &Config,
+        ids: &[u16],
+        low: &[bool],
+        from: (f32, f32),
+        now: u64,
+    ) -> Vec<bool> {
+        for (&id, &low) in ids.iter().zip(low) {
+            let b = &mut self.brains[Self::slot(id)];
+            b.zone = config.areas[b.area].zone;
+            b.put(config, metres(from.0), metres(from.1));
+            b.max_hp = b.max_hp.max(10);
+            b.hp = if low { 1 } else { b.max_hp };
+            b.gate_off_until = 0;
+            b.plan = Plan::Visit(None);
+            b.state = State::Idle { until: now };
+        }
+        self.sync_party_command(config);
+        ids.iter()
+            .map(|&id| {
+                let b = &mut self.brains[Self::slot(id)];
+                b.go_town(config, now);
+                matches!(b.state, State::Walk)
+            })
+            .collect()
+    }
+
+    /// The end point two calls of `area_point` give one walk, and one after a
+    /// walk began (tests).
+    #[cfg(test)]
+    pub(crate) fn area_end_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        anchor: (f32, f32),
+    ) -> [(f32, f32); 3] {
+        let b = &mut self.brains[Self::slot(id)];
+        let first = b.area_point(config, anchor);
+        let second = b.area_point(config, anchor);
+        b.set_path(&[anchor]);
+        let third = b.area_point(config, anchor);
+        [first, second, third]
+    }
+
+    /// Decides once per party whether it uses the town command: only when
+    /// every member present may (a zone that allows it, at least half HP, a
+    /// town start); otherwise the whole party walks or gates together.
+    pub(super) fn sync_party_command(&mut self, config: &Config) {
+        let mut verdict: HashMap<u32, bool> = HashMap::new();
+        for b in &self.brains {
+            let Some(party) = b.party else {
+                continue;
+            };
+            if !b.natural() || matches!(b.state, State::Away | State::Dead { .. }) {
+                // A dead member respawns on its own; it never makes the
+                // living ones walk.
+                continue;
+            }
+            let ok = b.town_command_allowed(config, config.areas[b.area].zone);
+            *verdict.entry(party).or_insert(true) &= ok;
+        }
+        for b in &mut self.brains {
+            b.party_command = b
+                .party
+                .is_none_or(|p| verdict.get(&p).copied().unwrap_or(true));
+        }
     }
 
     /// Hunters present (logged in).

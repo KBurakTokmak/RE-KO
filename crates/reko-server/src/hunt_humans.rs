@@ -1652,7 +1652,10 @@ impl Brain {
         let target = (x / 10.0, z / 10.0);
         let here = self.at();
         match config.find_path(self.zone, here, target, 4_000) {
-            Found::Path(leg) => self.set_path(&leg),
+            Found::Path(leg) => {
+                self.walk_tag = search::FOLLOW;
+                self.set_path(&leg)
+            }
             Found::Later => {
                 self.pause_for(now, config.settings.tick_ms);
                 return true;

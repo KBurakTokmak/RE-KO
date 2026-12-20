@@ -222,6 +222,10 @@ impl Merchant {
     pub fn zone(&self) -> u8 {
         self.position.zone
     }
+    /// The nation the NPC serves (0 both).
+    pub(crate) fn nation(&self) -> u8 {
+        self.nation
+    }
     pub fn visible_from(&self, position: Position) -> bool {
         crate::population::same_region_view(self.position, position)
     }

@@ -116,6 +116,10 @@ pub(crate) struct Economy {
     /// Per town zone: what its shops sell (the selling groups of the loaded
     /// merchants, by the rules of `shops::trade`) with the unit price.
     shops: HashMap<u8, HashMap<u32, u64>>,
+    /// What each shop NPC (by selling group) sells: the item ids of the shop
+    /// rules whose group number and ending match it (`shops::trade`). Empty
+    /// in the test path without merchants, where every NPC sells everything.
+    by_group: HashMap<u32, HashSet<u32>>,
     gear: Vec<Offer>,
     /// The tariff of each town zone (refreshed by the tick) and the surcharge
     /// bots owe the treasury (paid by the tick).
@@ -275,6 +279,7 @@ impl Economy {
         }
         anvils.retain(|_, list| !list.is_empty());
         let mut shops: HashMap<u8, HashMap<u32, u64>> = HashMap::new();
+        let mut by_group: HashMap<u32, HashSet<u32>> = HashMap::new();
         let mut gear = Vec::new();
         // Real merchants sell by the item's own id (their group ends like it,
         // e.g. 201001), so every extension row is a candidate; the test path
@@ -296,6 +301,9 @@ impl Economy {
             // `shops::trade`: the item's selling group is the NPC's group / 1000
             // and the item id ends like the NPC's group.
             let key = group as u32 * 1000 + id % 1000;
+            if merchants.is_some() {
+                by_group.entry(key).or_default().insert(id);
+            }
             let mut sold = false;
             for zone in TOWNS {
                 if merchants.is_none() || groups.get(&zone).is_some_and(|g| g.contains(&key)) {
@@ -324,6 +332,7 @@ impl Economy {
             anvil_spots,
             anvil_npcs,
             shops,
+            by_group,
             gear,
             tariff: Mutex::new(HashMap::new()),
             tax: Mutex::new(HashMap::new()),
@@ -335,6 +344,18 @@ impl Economy {
         let mut zones: Vec<u8> = self.anvils.keys().copied().collect();
         zones.sort_unstable();
         zones
+    }
+
+    /// Whether the shop NPC with this selling group sells every one of the
+    /// items (a walk to it buys only what it sells, so a bot missing potions
+    /// and arrows goes where both are, or uses the town command).
+    pub(super) fn npc_sells_all(&self, group: u32, items: &[u32]) -> bool {
+        if self.by_group.is_empty() {
+            return true;
+        }
+        self.by_group
+            .get(&group)
+            .is_some_and(|sold| items.iter().all(|i| sold.contains(i)))
     }
 
     /// Whether a shop of the town sells the item.
@@ -874,6 +895,22 @@ impl NatData {
             wants.push((ARROW, ARROW_TARGET, self.arrows()));
         }
         wants
+    }
+
+    /// The potions and arrows `shop_supplies` would buy now: the items of
+    /// `supply_wants` the bot holds fewer of than its target.
+    pub(super) fn missing_supplies(
+        &self,
+        econ: &Economy,
+        book: &support::Book,
+        pool: &Pool,
+        zone: u8,
+    ) -> Vec<u32> {
+        self.supply_wants(econ, book, pool, zone)
+            .into_iter()
+            .filter(|&(_, target, have)| have < target)
+            .map(|(item, _, _)| item)
+            .collect()
     }
 
     /// What `shop_supplies` would spend of its Noah at the shops of `zone`
@@ -1617,6 +1654,19 @@ pub(super) fn town_visit(
     }
 }
 
+/// A natural bot's visit at a shop NPC in the field: potions and arrows only
+/// (no selling, gear, quests, inn or anvil: those need the town).
+pub(super) fn supply_visit(config: &Config, catalog: &Catalog, brain: &mut Brain, now: u64) {
+    let Some(mut nat) = brain.nat.take() else {
+        return;
+    };
+    if let Some(econ) = config.economy() {
+        nat.shop_supplies(econ, catalog, &config.support, brain);
+    }
+    brain.supply_check = now + RESTOCK_MINUTES * 60_000;
+    brain.nat = Some(nat);
+}
+
 /// What a bot browsing stalls wants of a listing: `Some(true)` an upgrade
 /// for itself, `Some(false)` an underpriced item to resell.
 #[allow(clippy::too_many_arguments)]
@@ -1666,6 +1716,16 @@ pub(super) fn take_anvil_backoff(counter: &mut u8) -> bool {
     backing_off
 }
 
+#[cfg(test)]
+impl Config {
+    /// The selling group of the first HP potion the book offers (tests).
+    pub(crate) fn potion_group_for_test(&self, catalog: &Catalog) -> Option<u32> {
+        let id = self.support.potions(false).first()?.0;
+        let (row, _) = catalog.item(id)?;
+        Some(u32::try_from(integer(row, 35)).ok()? * 1000 + id % 1000)
+    }
+}
+
 impl Squad {
     /// Natural bots standing in town look at the stalls of their zone and buy
     /// an upgrade for themselves or an underpriced item (see `wants`). The
@@ -1688,6 +1748,7 @@ impl Squad {
                     && !matches!(b.state, State::Away)
                     && b.hp > 0
                     && matches!(b.zone, 1 | 2 | 21)
+                    && !b.field_visit
                     && now >= b.trade_at
                     && b.nat.as_ref().is_some_and(|n| n.stall.is_none())
             })
@@ -1843,6 +1904,7 @@ impl Squad {
                 && b.hp > 0
                 && (matches!(b.plan, Plan::Visit(_) | Plan::Logout)
                     || (matches!(b.plan, Plan::Hunt) && in_town))
+                && !b.field_visit
                 && econ.anvils.contains_key(&b.zone)
             {
                 due.push(i);
