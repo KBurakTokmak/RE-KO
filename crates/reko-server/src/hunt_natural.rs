@@ -48,15 +48,6 @@ pub(super) const BIG_PARTY: [usize; 2] = [6, 8];
 const REGROUP_WAIT_MS: u64 = 15 * 60_000;
 /// Minutes between two looks at whether a shop sells gear it would wear.
 const GEAR_CHECK_MINUTES: u64 = 15;
-/// Deaths an hour of unwatched hunting costs a bot, at the monsters' own
-/// level, per level the monsters stand above it, and at most.
-const DEATHS_PER_HOUR: f64 = 0.1;
-const DEATHS_PER_GAP_LEVEL: f64 = 0.12;
-const DEATHS_MAX_PER_HOUR: f64 = 0.7;
-/// With the monsters' profile: the base risk an hour and what each share of
-/// health a kill costs adds (a spot at the safety limit is about 0.3 an hour).
-const DEATHS_PER_HOUR_SAFE: f64 = 0.03;
-const DEATHS_PER_DANGER: f64 = 0.8;
 /// Minutes a bot stays where it arrived before it considers another zone.
 pub(super) const ZONE_STAY_MINUTES: u64 = 45;
 /// Deaths in one spot after which a bot stays away until it has earned the
@@ -67,8 +58,6 @@ const BAN_DEATHS: u8 = 2;
 /// much).
 const FREE_DEATH_RECOVERY: u64 = 5;
 const MIN_FREE_RECOVERY: u64 = 50;
-/// Seconds a kill takes besides the swings (walking to the next monster).
-const KILL_OVERHEAD_S: f64 = 6.0;
 /// Spawns a bot keeps busy: kills take seconds and respawns half a minute, so
 /// one monster each leaves most of them waiting.
 const MOBS_PER_BOT: f64 = 3.0;
@@ -107,9 +96,6 @@ pub(crate) struct NatData {
     /// Offline merchant mode: until when it stands at a stall, and the price
     /// of each listed bag slot.
     pub stall: Option<StallRec>,
-    /// Potions (HP, MP) and arrows used off-screen but not yet taken from the
-    /// bag (fractions; not saved).
-    pub burn: [f64; 3],
     /// The server has shops (arrows are real); set by `fit`, not saved.
     pub real: bool,
     /// Its quests: accepted ones (state 1), finished one-time ones (2) and
@@ -1555,226 +1541,6 @@ impl Squad {
         }
     }
 
-    /// The monsters a natural bot's area really holds (alive in the world, its
-    /// prototypes, inside its radius), refreshed every few minutes.
-    fn drift_pool(
-        &mut self,
-        world: &World,
-        config: &Config,
-        area: usize,
-        now: u64,
-    ) -> Vec<(u16, u8)> {
-        if let Some((at, pool)) = self.drift_pools.get(&area)
-            && now < *at + 5 * 60_000
-        {
-            return pool.clone();
-        }
-        let a = &config.areas[area];
-        let pool: Vec<(u16, u8)> = world
-            .hunt_view(&[a.zone])
-            .into_iter()
-            .filter(|m| {
-                a.protos.contains(&m.prototype)
-                    && (f32::from(m.x) / 10.0 - a.x).hypot(f32::from(m.z) / 10.0 - a.z) <= a.radius
-            })
-            .map(|m| (m.prototype, m.level))
-            .collect();
-        self.drift_pools.insert(area, (now, pool.clone()));
-        pool
-    }
-
-    /// The simulated hunting of natural bots nobody watches, by the same rules
-    /// as watched play: kills of the monsters the area really holds that the
-    /// bot may attack (five levels below to four above), their real reward
-    /// and drop table, a party killing together (experience by the party
-    /// rule, one loot roll, coins split by level) and a death risk per hour.
-    pub(super) fn drift_natural(
-        &mut self,
-        world: &World,
-        config: &Config,
-        deps: &Deps,
-        slot: usize,
-        seconds: f64,
-        now: u64,
-    ) {
-        {
-            let b = &self.brains[slot];
-            if b.plan != Plan::Hunt
-                || !matches!(
-                    b.state,
-                    State::Idle { .. } | State::Rest | State::Fight { .. }
-                )
-            {
-                return;
-            }
-            // A party is simulated once, by its leader.
-            if let Some(p) = b.party
-                && self
-                    .parties
-                    .get(&p)
-                    .is_some_and(|party| party.leader != b.id)
-                && self.party_slots(slot).len() > 1
-            {
-                return;
-            }
-        }
-        let members: Vec<usize> = self
-            .party_slots(slot)
-            .into_iter()
-            .filter(|&m| {
-                let o = &self.brains[m];
-                o.plan == Plan::Hunt
-                    && matches!(
-                        o.state,
-                        State::Idle { .. } | State::Rest | State::Fight { .. }
-                    )
-            })
-            .collect();
-        if members.is_empty() {
-            return;
-        }
-        let (low, high) = members.iter().fold((u8::MAX, 0u8), |(lo, hi), &m| {
-            (lo.min(self.brains[m].level), hi.max(self.brains[m].level))
-        });
-        let area = self.brains[slot].area;
-        let s = &config.settings;
-        // A list judged for another area does not apply here.
-        let safe = self.brains[slot]
-            .safe_here()
-            .map(<[u16]>::to_vec)
-            .unwrap_or_default();
-        let focus: Option<Vec<u16>> = if members.len() == 1 {
-            self.brains[slot].focus().map(<[u16]>::to_vec)
-        } else {
-            self.group_focus(&members, &safe)
-        };
-        let mut pool: Vec<(u16, u8)> = self
-            .drift_pool(world, config, area, now)
-            .into_iter()
-            .filter(|&(proto, level)| {
-                if safe.is_empty() {
-                    level <= low.saturating_add(NATURAL_LEVEL_ABOVE)
-                        && level.saturating_add(s.level_below) >= high
-                } else {
-                    safe.contains(&proto)
-                }
-            })
-            .collect();
-        // Quest monsters first, as when it is watched; the others when none
-        // of them is up.
-        if let Some(focus) = &focus
-            && pool.iter().any(|(proto, _)| focus.contains(proto))
-        {
-            pool.retain(|(proto, _)| focus.contains(proto));
-        }
-        if pool.is_empty() {
-            self.brains[slot].note_empty_hunt(now);
-            return;
-        }
-        self.brains[slot].hunt_empty_since = None;
-        // Death: a risk per hour that grows with the share of its health a
-        // kill costs a member (the profile of the monsters), or with how far
-        // the monsters stand above it before the world has been read.
-        let group = self.group_fighters(&members);
-        let rated: Vec<Rating> = self
-            .profiles
-            .get(&area)
-            .map(|kinds| {
-                kinds
-                    .iter()
-                    .filter(|k| pool.iter().any(|&(p, _)| p == k.proto))
-                    .map(|k| rate(&group, k))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mean = |f: fn(&Rating) -> f64| {
-            (!rated.is_empty()).then(|| rated.iter().map(f).sum::<f64>() / rated.len() as f64)
-        };
-        let danger = mean(|r| r.danger);
-        // Unwatched kills are limited by what the group's damage does to the
-        // monsters' health: a 20,000 health Titan takes the party far longer
-        // than a small monster (the configured rate is the ceiling).
-        let kills_per_hour = mean(|r| r.kill_s).map_or(f64::from(s.drift_kills_per_hour), |k| {
-            f64::from(s.drift_kills_per_hour).min(3600.0 / (k + KILL_OVERHEAD_S))
-        });
-        let shops = config.economy().is_some();
-        for &m in &members {
-            let level = self.brains[m].level;
-            let per_hour = match danger {
-                Some(d) => DEATHS_PER_HOUR_SAFE + DEATHS_PER_DANGER * d,
-                None => {
-                    let gap = pool
-                        .iter()
-                        .map(|&(_, l)| f64::from(l.saturating_sub(level)))
-                        .sum::<f64>()
-                        / pool.len() as f64;
-                    DEATHS_PER_HOUR + DEATHS_PER_GAP_LEVEL * gap
-                }
-            }
-            .min(DEATHS_MAX_PER_HOUR);
-            let b = &mut self.brains[m];
-            let (job, archer) = (b.job, b.role == Role::Archer);
-            let mut lacking = false;
-            if let Some(nat) = b.nat.as_mut().filter(|_| shops) {
-                lacking = nat.burn_supplies(&config.support, job, archer, seconds)
-                    || nat.unsupplied(&config.support, job, archer);
-            }
-            let per_hour = if lacking {
-                per_hour * economy::UNSUPPLIED_RISK
-            } else {
-                per_hour
-            }
-            .min(DEATHS_MAX_PER_HOUR * economy::UNSUPPLIED_RISK);
-            let chance = (per_hour * seconds / 3600.0 * 1_000_000.0) as u64;
-            if b.rng.range(0, 999_999) < chance {
-                b.lose_on_death(config);
-                self.counters.drift_deaths += 1;
-            }
-        }
-        self.brains[slot].drift_kills += seconds * kills_per_hour / 3600.0;
-        while self.brains[slot].drift_kills >= 1.0 {
-            self.brains[slot].drift_kills -= 1.0;
-            let Some(&(prototype, mob_level)) = self.brains[slot].rng.pick(&pool) else {
-                return;
-            };
-            let party = (members.len() > 1).then(|| {
-                (
-                    members.len() as u32,
-                    members
-                        .iter()
-                        .map(|&m| u32::from(self.brains[m].level))
-                        .sum(),
-                )
-            });
-            let reward = config.rewards.get(&prototype).copied().unwrap_or(0);
-            for &m in &members {
-                let credit = crate::monsters::ExperienceCredit {
-                    party,
-                    prototype,
-                    level: mob_level,
-                    position: crate::movement::Position::default(),
-                    damage: 1,
-                    total_damage: 1,
-                    npc: false,
-                };
-                let (xp, _) =
-                    crate::quest_rewards::amounts(&credit, self.brains[m].level, reward, 0);
-                let xp = crate::rates::gain(xp, 100, 0, deps.exp_percent);
-                self.add_xp(config, m, f64::from(xp));
-                self.brains[m].row_dirty = true;
-                self.quest_kill(config, m, prototype);
-            }
-            // One loot roll for the kill; the winner is any member.
-            let nation = self.brains[slot].nation;
-            let items = world.roll_bot_loot(prototype, nation);
-            let winner = members[self.brains[slot].rng.range(0, members.len() as u64 - 1) as usize];
-            self.distribute(deps, winner, &items);
-            if self.brains[slot].leveled {
-                return;
-            }
-        }
-    }
-
     /// Plan changes of a natural bot hunting: the end of its day or session,
     /// the administrator's lower head count, the zone its level belongs in
     /// (through the gates) and now and then a trip to Moradon.
@@ -2018,7 +1784,11 @@ impl Squad {
         let until = now + rng.range(lo, hi) * 60_000;
         let id = self.brains[slot].id;
         let brain = &mut self.brains[slot];
+        // A zone change ends the zone's effects but, as for a player, leaves
+        // health and mana where they were.
+        let (hp, mana) = (brain.hp, brain.supplies.mana);
         brain.reset_supplies(brain.stats.mp);
+        brain.supplies.mana = mana.min(brain.supplies.max_mana);
         brain.zone = zone;
         brain.area = area;
         // An empty-hunt count from the old zone says nothing about this one.
@@ -2026,7 +1796,7 @@ impl Squad {
         brain.interrupt(now);
         brain.put(config, metres(mx), metres(mz));
         brain.seg_from = (brain.x, brain.z, f32::from(brain.y));
-        brain.hp = brain.max_hp;
+        brain.hp = hp.clamp(1, brain.max_hp.max(1));
         brain.respawned = true;
         brain.was_active = false;
         brain.area_until = until;
@@ -2469,11 +2239,6 @@ pub(super) fn direct_damage_only(skills: &mut Vec<Skill>) {
 #[derive(Clone, Debug)]
 pub(crate) struct PoolMob {
     pub proto: u16,
-    pub hp: f64,
-    pub armor: f64,
-    /// Melee damage and delay (ms) of its attack.
-    pub damage: f64,
-    pub delay_ms: f64,
     /// Spawns of it inside the area and seconds to respawn.
     pub count: u32,
 }
@@ -2485,47 +2250,6 @@ pub(crate) struct Fighter {
     pub attack: f64,
     /// A spell's damage per cast (0 for a non-caster).
     pub spell: f64,
-    pub defence: f64,
-    pub max_hp: f64,
-    pub swing_s: f64,
-}
-
-/// A monster weighed against a group: the largest share of
-/// health a member loses per kill and the experience a member earns an hour.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Rating {
-    pub danger: f64,
-    /// Seconds the group takes to kill one of the monsters.
-    pub kill_s: f64,
-}
-
-/// Skills add this much to a basic swing's damage in the estimate.
-const SKILL_FACTOR: f64 = 1.2;
-
-/// Weighs `mob` against a group fighting it together, from what the monster
-/// hits for, the group's damage rate and the experience of a kill (per member).
-pub(crate) fn rate(group: &[Fighter], mob: &PoolMob) -> Rating {
-    let dps: f64 = group
-        .iter()
-        .filter(|f| f.attack > 0.0 || f.spell > 0.0)
-        .map(|f| {
-            let physical = (f.attack * 200.0 / (mob.armor + 240.0)) * SKILL_FACTOR;
-            physical.max(f.spell).max(1.0) * 0.9 / f.swing_s.max(0.3)
-        })
-        .sum::<f64>()
-        .max(0.01);
-    let kill_s = mob.hp / dps + 3.0;
-    let delay_s = (mob.delay_ms / 1000.0).clamp(0.5, 10.0);
-    // A party is judged by its average health and defence (owner rule: the
-    // monster hits whoever holds it and the priests heal, so the weakest
-    // member does not decide; a bot that dies twice at a spot leaves it).
-    let n = group.len().max(1) as f64;
-    let defence = group.iter().map(|f| f.defence).sum::<f64>() / n;
-    let max_hp = (group.iter().map(|f| f.max_hp).sum::<f64>() / n).max(1.0);
-    let hit = (mob.damage * 200.0 / (defence + 240.0)).max(0.0) * 0.8;
-    let lost = hit / delay_s * kill_s / n;
-    let danger = lost / max_hp;
-    Rating { danger, kill_s }
 }
 
 impl Config {
@@ -2538,7 +2262,7 @@ impl Config {
 }
 
 impl Brain {
-    /// This bot's strength in the numbers `rate` weighs.
+    /// This bot's strength in numbers.
     pub(super) fn fighter(&self) -> Fighter {
         let power = self.power_percent() as f64 / 100.0;
         let charisma = f64::from(self.charisma.saturating_add(self.stats.bonus_stats[4]));
@@ -2549,18 +2273,10 @@ impl Brain {
             .filter(|m| m.first > 0)
             .map(|m| f64::from(m.first) * charisma / 186.0 * 230.0 / 250.0 * power)
             .fold(0.0, f64::max);
-        let swing = if spell > 0.0 {
-            2.0
-        } else {
-            self.stats.delay_ms.clamp(500, 3000) as f64 / 1000.0 + 0.15
-        };
         Fighter {
             level: self.level,
             attack: f64::from(self.stats.attack.max(1)) * power,
             spell,
-            defence: f64::from(self.defended().defence),
-            max_hp: f64::from(self.max_hp.max(1)),
-            swing_s: swing,
         }
     }
 }
@@ -2628,10 +2344,6 @@ impl Squad {
                 } else {
                     kinds.push(PoolMob {
                         proto: m.prototype,
-                        hp: f64::from(m.max_hp.max(1)),
-                        armor: f64::from(m.armor),
-                        damage: f64::from(m.damage),
-                        delay_ms: m.delay_ms as f64,
                         count: 1,
                     });
                 }
@@ -3223,21 +2935,42 @@ impl Squad {
 
 #[cfg(test)]
 impl Squad {
-    /// The unwatched simulation of one bot or its party (tests).
-    pub(crate) fn drift(
-        &mut self,
-        world: &World,
-        config: &Config,
-        deps: &Deps,
-        id: u16,
-        seconds: f64,
-        now: u64,
-    ) {
-        self.drift_natural(world, config, deps, Self::slot(id), seconds, now);
-    }
-
-    pub(crate) fn drift_deaths(&self) -> u64 {
-        self.counters.drift_deaths as u64
+    /// One line on what a bot is doing and, standing idle, why (tests): state,
+    /// plan, area, position and the monsters it sees against its rules.
+    pub(crate) fn state_dump(&self, config: &Config, world: &World, id: u16) -> String {
+        let b = &self.brains[Self::slot(id)];
+        let state = match b.state {
+            State::Idle { until } => format!("idle until {until}"),
+            State::Walk => format!("walk ({} points)", b.path.len()),
+            State::Fight { mob } => format!("fight {mob}"),
+            State::Rest => "rest".into(),
+            State::Dead { .. } => "dead".into(),
+            State::Away => "away".into(),
+        };
+        let view = world.hunt_view(&[b.zone]);
+        let claims = HashMap::new();
+        let eligible = view
+            .iter()
+            .filter(|m| b.eligible(config, m, &claims, u8::MAX))
+            .count();
+        format!(
+            "{} L{} {state} plan {:?} area {} at ({:.0},{:.0}) safe {} monsters in view {} eligible {} avoid {:?} path {} swing_in {} cast {} role {:?} stand {}",
+            b.name,
+            b.level,
+            b.plan,
+            config.areas[b.area].name,
+            b.x,
+            b.z,
+            b.safe_here().map_or(0, <[u16]>::len),
+            view.len(),
+            eligible,
+            b.avoid,
+            b.path.len(),
+            b.next_swing,
+            b.cast.is_some(),
+            b.role,
+            b.stand
+        )
     }
 
     /// Edits what a logged-in natural bot owns (tests).
@@ -3675,76 +3408,19 @@ impl Squad {
 mod tests {
     use super::*;
 
-    fn fighter(level: u8, defence: f64, max_hp: f64) -> Fighter {
+    fn fighter(level: u8) -> Fighter {
         Fighter {
             level,
             attack: 500.0,
             spell: 0.0,
-            defence,
-            max_hp,
-            swing_s: 1.5,
         }
     }
 
     #[test]
     fn a_groups_level_for_the_bands_is_a_solo_bots_level_or_a_partys_average() {
-        assert_eq!(Squad::group_level(&[fighter(40, 0.0, 1.0)]), 40);
-        let party = [
-            fighter(36, 0.0, 1.0),
-            fighter(40, 0.0, 1.0),
-            fighter(41, 0.0, 1.0),
-        ];
+        assert_eq!(Squad::group_level(&[fighter(40)]), 40);
+        let party = [fighter(36), fighter(40), fighter(41)];
         assert_eq!(Squad::group_level(&party), 39);
-    }
-
-    #[test]
-    fn unwatched_kills_take_longer_against_monsters_with_a_lot_of_health() {
-        let party: Vec<Fighter> = (0..6)
-            .map(|_| Fighter {
-                attack: 1200.0,
-                ..fighter(70, 900.0, 4500.0)
-            })
-            .collect();
-        let small = PoolMob {
-            proto: 1,
-            hp: 3_000.0,
-            armor: 300.0,
-            damage: 300.0,
-            delay_ms: 1500.0,
-            count: 10,
-        };
-        let titan = PoolMob {
-            hp: 20_000.0,
-            armor: 1638.0,
-            ..small
-        };
-        let (a, b) = (rate(&party, &small), rate(&party, &titan));
-        assert!(b.kill_s > 3.0 * a.kill_s, "{} vs {}", a.kill_s, b.kill_s);
-        // Kills an hour (as `drift_natural` limits them): the Titan's pace is
-        // below the configured 130.
-        let per_hour = |k: f64| 3600.0 / (k + KILL_OVERHEAD_S);
-        assert!(per_hour(b.kill_s) < 100.0 && per_hour(a.kill_s) > 130.0);
-    }
-
-    #[test]
-    fn a_partys_danger_is_judged_by_its_average_health_and_defence() {
-        let mob = PoolMob {
-            proto: 1,
-            hp: 3000.0,
-            armor: 200.0,
-            damage: 300.0,
-            delay_ms: 1500.0,
-            count: 10,
-        };
-        let tank = fighter(42, 600.0, 3000.0);
-        let mage = fighter(40, 100.0, 300.0);
-        let pair = rate(&[tank, mage], &mob).danger;
-        // The same as two members of the average strength.
-        let average = fighter(41, 350.0, 1650.0);
-        let even = rate(&[average, average], &mob).danger;
-        assert!((pair - even).abs() < 1e-9, "{pair} {even}");
-        // Far below what the mage alone would have to take.
-        assert!(pair < rate(&[mage, mage], &mob).danger / 2.0);
     }
 
     #[test]

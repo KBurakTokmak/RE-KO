@@ -75,8 +75,6 @@ const FREE: usize = 3;
 /// What the natural bots did at the sample (Away bots are not counted).
 #[derive(Default, Debug, Clone, Copy)]
 pub(super) struct Activity {
-    /// In a zone without a player: not simulated, only drifting.
-    pub drifting: u32,
     pub walking: u32,
     pub fighting: u32,
     pub resting: u32,
@@ -224,7 +222,6 @@ impl Load {
             ticks_with_later = self.later_ticks,
             ticks_budget_exhausted = self.exhausted,
             natural_simulated = a.simulated(),
-            natural_drifting = a.drifting,
             walking = a.walking,
             fighting = a.fighting,
             resting = a.resting,
@@ -241,7 +238,7 @@ impl Load {
         );
         #[cfg(test)]
         self.lines.push(format!(
-            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} drifting {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {}",
+            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {}",
             self.ticks,
             ms(u64::from(self.max_us)),
             d[0],
@@ -251,7 +248,6 @@ impl Load {
             self.later_ticks,
             self.exhausted,
             a.simulated(),
-            a.drifting,
             a.walking,
             a.fighting,
             a.resting,
@@ -295,7 +291,7 @@ impl Squad {
         let mut zones: Vec<u8> = self
             .brains
             .iter()
-            .filter(|b| b.was_active && b.natural() && !matches!(b.state, State::Away))
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
             .map(|b| b.zone)
             .collect();
         zones.sort_unstable();
@@ -314,10 +310,6 @@ impl Squad {
         let views = self.party_views();
         for b in &self.brains {
             if matches!(b.state, State::Away) || !b.natural() {
-                continue;
-            }
-            if !b.was_active {
-                a.drifting += 1;
                 continue;
             }
             if matches!(b.state, State::Dead { .. }) {

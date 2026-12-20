@@ -14,8 +14,12 @@
 //! done by hunters is credited to the key `#<id>`, which every reward reader
 //! ignores: a hunter-only kill gives no loot, coins, experience or quest credit.
 //!
-//! Abstract mode: in a zone without a real player a hunter makes no `World`
-//! call and no broadcast; it only moves timers and its position along.
+//! Abstract mode (seeded hunters only): in a zone without a real player a
+//! seeded hunter makes no `World` call and no broadcast; it only moves timers
+//! and its position along and earns an estimated experience rate. Natural bots
+//! have no such mode: they are always fully simulated like a player (they walk,
+//! fight real monsters and are paid through the normal kill queue), whether or
+//! not anybody is in their zone.
 //!
 //! Hunters wear real upgrade variants (`+1`..`+8` ids) and walk on the zone's
 //! walkability grid (`terrain.rs`); skills are shown to observers as the native
@@ -242,7 +246,7 @@ struct Settings {
     /// reward]`, the last row at or below the level applies.
     #[serde(default = "default_exp_percent")]
     exp_percent: Vec<[f32; 2]>,
-    /// Kills an hour a hunter in a zone without players is credited with.
+    /// Kills an hour a seeded hunter in a zone without players is credited with.
     #[serde(default = "default_drift_kills")]
     drift_kills_per_hour: f32,
     /// Level hunters stop at (they log out and are replaced).
@@ -447,9 +451,23 @@ struct Route {
 /// Path-search nodes all hunters together may expand in one tick; a search
 /// that finds the budget empty waits for a later tick.
 const SEARCH_BUDGET: usize = 20_000;
+/// Nodes added to a tick's budget for each simulated hunter, so a crowd that
+/// always walks (natural bots never drift) is not starved of searches.
+const SEARCH_PER_ACTIVE: usize = 100;
+/// Zone and 20 m cells of both ends of a search.
+type FailedKey = (u8, i32, i32, i32, i32);
+#[cfg(test)]
+pub(crate) type SearchKey = (u8, i32, i32, i32, i32, usize, bool);
+#[cfg(test)]
+pub(crate) static SEARCH_LOG: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<SearchKey, (u64, u64)>>,
+> = std::sync::LazyLock::new(Default::default);
 /// A search allowed this many nodes is a long one (area changes, walks to town).
 const LONG_SEARCH: usize = 80_000;
 const LONG_QUIET_TICKS: usize = 4;
+/// How long a long search that found nothing is not repeated between the same
+/// two 20 m cells.
+const FAILED_LONG_SECONDS: u64 = 600;
 
 /// How long a monster no search could reach is left alone (ms).
 const AVOID_MS: u64 = 20_000;
@@ -547,6 +565,11 @@ pub(crate) struct Config {
     gates: gates::Links,
     /// Town to area paths, computed once per area and nation.
     routes_cache: Mutex<RouteCache>,
+    /// Long searches that used their whole allowance and found nothing, by
+    /// zone and 20 m cell of both ends, and when they may be tried again: a
+    /// crowd of bots repeating the same impossible walk must not eat the
+    /// tick's budget.
+    failed_long: Mutex<HashMap<FailedKey, std::time::Instant>>,
     /// Path-search nodes left in this tick (reset by `step`).
     search_budget: AtomicUsize,
     /// Ticks to wait before another long (area-to-area) search may start, so
@@ -573,6 +596,9 @@ pub(crate) struct Config {
     pub(crate) too_far: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     miss_first: std::sync::atomic::AtomicBool,
+    /// Every search finds no way (tests).
+    #[cfg(test)]
+    pub(crate) no_way: std::sync::atomic::AtomicBool,
 }
 
 /// Facts of one attack skill from the skill table.
@@ -687,6 +713,7 @@ impl Config {
             real: builds::real_skills(spells),
             support: support::Book::load(spells),
             terrain: Terrain::empty(),
+            failed_long: Mutex::new(HashMap::new()),
             gates: gates::Links::default(),
             routes_cache: Mutex::new(HashMap::new()),
             search_budget: AtomicUsize::new(SEARCH_BUDGET),
@@ -702,6 +729,8 @@ impl Config {
             too_far: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             miss_first: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            no_way: std::sync::atomic::AtomicBool::new(false),
         };
         config.info = config.check(catalog, creation, spells)?;
         config.load_experience(db);
@@ -1122,6 +1151,20 @@ impl Config {
     /// A path search that counts against the tick's budget. A zone without
     /// terrain data is answered with the straight leg.
     fn find_path(&self, zone: u8, a: (f32, f32), b: (f32, f32), max_nodes: usize) -> Found {
+        let cell = |p: (f32, f32)| ((p.0 / 20.0) as i32, (p.1 / 20.0) as i32);
+        let failed_key = (zone, cell(a).0, cell(a).1, cell(b).0, cell(b).1);
+        if max_nodes >= LONG_SEARCH {
+            let mut failed = self.failed_long.lock().unwrap();
+            match failed.get(&failed_key) {
+                Some(until) if std::time::Instant::now() < *until => {
+                    return Found::Missing;
+                }
+                Some(_) => {
+                    failed.remove(&failed_key);
+                }
+                None => {}
+            }
+        }
         let left = self.search_budget.load(Ordering::Relaxed);
         if left == 0 {
             self.searches.refused_budget();
@@ -1140,6 +1183,10 @@ impl Config {
             max_nodes.min(left)
         };
         #[cfg(test)]
+        if self.no_way.load(Ordering::Relaxed) {
+            return Found::Missing;
+        }
+        #[cfg(test)]
         if max_nodes == 4_000
             && (self.too_far.load(Ordering::Relaxed)
                 || self.miss_first.swap(false, Ordering::Relaxed))
@@ -1156,6 +1203,32 @@ impl Config {
         let mut spent = 0;
         let result = self.terrain.path_counted(zone, a, b, limit, &mut spent);
         self.searches.searched(spent);
+        #[cfg(test)]
+        {
+            let key = (
+                zone,
+                (a.0 / 20.0) as i32,
+                (a.1 / 20.0) as i32,
+                (b.0 / 20.0) as i32,
+                (b.1 / 20.0) as i32,
+                max_nodes,
+                result.is_some(),
+            );
+            let mut m = SEARCH_LOG.lock().unwrap();
+            let e = m.entry(key).or_insert((0u64, 0u64));
+            e.0 += 1;
+            e.1 += spent as u64;
+        }
+        if max_nodes >= LONG_SEARCH && result.is_none() && spent >= limit {
+            let now = std::time::Instant::now();
+            let mut failed = self.failed_long.lock().unwrap();
+            // Expired entries go on every insert, so the map stays small.
+            failed.retain(|_, until| now < *until);
+            failed.insert(
+                failed_key,
+                now + std::time::Duration::from_secs(FAILED_LONG_SECONDS),
+            );
+        }
         if max_nodes >= LONG_SEARCH && spent > SEARCH_BUDGET / 4 {
             self.long_quiet.store(LONG_QUIET_TICKS, Ordering::Relaxed);
         }
@@ -1615,8 +1688,6 @@ struct Brain {
     safe_area: usize,
     /// Earliest time a natural bot weighs the zones again.
     zone_check: u64,
-    /// Natural bots: fraction of a simulated kill (nobody watching).
-    drift_kills: f64,
     /// Last time a path search came back `Later` during its turn (load
     /// measurements only).
     path_wait_at: u64,
@@ -1734,7 +1805,6 @@ impl Brain {
             safe: Vec::new(),
             safe_area: 0,
             zone_check: 0,
-            drift_kills: 0.0,
             path_wait_at: 0,
         }
     }
@@ -1779,8 +1849,6 @@ pub(crate) struct Squad {
     nat_bench: Vec<Identity>,
     /// Lowercase names of the natural bots that may play (every account while the count is above 0).
     nat_allowed: HashSet<String>,
-    /// The monsters of an area (prototype, level) simulated kills draw from.
-    drift_pools: HashMap<usize, (u64, Vec<(u16, u8)>)>,
     /// The monsters of each natural area as the world shows them (refreshed
     /// every five minutes) and when to read them again.
     profiles: HashMap<usize, Vec<natural::PoolMob>>,
@@ -2627,7 +2695,6 @@ fn realize(
         safe: Vec::new(),
         safe_area: 0,
         zone_check: 0,
-        drift_kills: 0.0,
         path_wait_at: 0,
     };
     Ok((session, brain))
@@ -2725,7 +2792,6 @@ pub(crate) fn spawn(
         counters: Counters::default(),
         nat_bench,
         nat_allowed: HashSet::new(),
-        drift_pools: HashMap::new(),
         profiles: HashMap::new(),
         next_profiles: 0,
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
@@ -4319,7 +4385,9 @@ pub(crate) fn step(
             continue;
         }
         brain.expire_support(now);
-        if zones.contains(&brain.zone) {
+        // A natural bot is always fully simulated, like a player, whether
+        // anybody watches or not; only a seeded hunter drifts unwatched.
+        if brain.natural() || zones.contains(&brain.zone) {
             // The hub mirror follows drifting hunters, so a zone that gains a
             // player already shows them in place: no re-announce needed.
             brain.was_active = true;
@@ -4343,9 +4411,6 @@ pub(crate) fn step(
     }
     for &index in &idle {
         squad.drift_xp(config, deps, index, seconds.min(5.0));
-        if squad.brains[index].natural() {
-            squad.drift_natural(world, config, deps, index, seconds.min(5.0), now);
-        }
     }
     if !idle.is_empty() {
         // Keep the mirror in step with the brain so players entering the zone
@@ -4367,6 +4432,9 @@ pub(crate) fn step(
     }
     squad.load.lap(load::DRIFT, &mut mark);
     stepped.active = active.len();
+    config
+        .search_budget
+        .fetch_add(SEARCH_PER_ACTIVE * active.len(), Ordering::Relaxed);
     let mut out = Vec::new();
     let mut forgotten = Vec::new();
     let mut kills: Vec<(u16, MobView)> = Vec::new();
@@ -4374,7 +4442,12 @@ pub(crate) fn step(
     let mut buffs = Vec::new();
     let mut bars = Vec::new();
     if !active.is_empty() {
-        let view = world.hunt_view(&zones);
+        // The zones of the simulated hunters: players' zones for the seeded
+        // ones, wherever they are for the natural ones.
+        let mut hunt_zones: Vec<u8> = active.iter().map(|&i| squad.brains[i].zone).collect();
+        hunt_zones.sort_unstable();
+        hunt_zones.dedup();
+        let view = world.hunt_view(&hunt_zones);
         let observed: Vec<(u16, BotView)> = active
             .iter()
             .map(|&i| &squad.brains[i])

@@ -544,16 +544,19 @@ It shares the movement, combat, party and support code of the seeded hunters
   nothing is bought.
 - Death: the player rule (`death::amount`: 5 % of the level's experience, none
   below level 6 or in exempt zones); the level can drop.
-- Abstract mode (no player in the zone): simulated kills at
-  `drift_kills_per_hour`, drawn from the monsters the area really holds (alive in
-  the world, the area's prototypes, inside its radius) that the bot may attack
-  (the bot's safe monsters, see Places), with their real reward
-  and drop table. A party is simulated once, by its leader: shared kill rate,
-  experience by the party formula for every member, one loot roll per kill with
-  coins split by level. Death is a risk per hour (0.03 plus 0.8 times the share
-  of its health a kill costs a member, at most 0.7 an hour; without a read world
-  0.1 plus 0.12 per level the monsters stand above it), each costing the player
-  death experience, so a bot grinding alone keeps progressing.
+- No abstract mode: a natural bot is always fully simulated like a player,
+  whether or not anybody is in its zone. It walks real routes, fights the real
+  monsters through `World` (real hits taken and dealt, real potions, real
+  deaths), is paid through the normal kill queue and rolls the real drops. The
+  monsters near it roam as they do near a player. There are no statistical kill
+  rates, experience per hour, loot rolls or death chances for it. The tick's
+  path-search budget grows with the number of simulated hunters
+  (`SEARCH_PER_ACTIVE`) so a crowd that always walks is not starved.
+  A long search (80,000 node allowance: walks to town, across a zone) that
+  uses its whole allowance without a path is not
+  repeated between the same two 20 m cells for 10 minutes (`failed_long`): a
+  crowd repeating one impossible walk had used 90 % of all search nodes and
+  kept every other long search waiting (`path_wait`).
 - Play budget: each bot plays 6 to 8 hours a day (random per bot and UTC day,
   stored), in sessions of 1 to 3 hours with 20 to 60 minute breaks; when the
   budget is spent it logs out and returns 0 to 16 hours after the next midnight.
@@ -664,8 +667,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     (`decide_natural`, at most one trip every 20 minutes); an archer without
     arrows fights as an assassin until it has bought more (also when it cannot
     afford them) and judges spots by 60 % of the usual danger limit
-    until it has restocked; its unwatched hunting uses potions (5 HP, 3 MP and
-    150 arrows an hour) and its death risk is 1.6 times higher without them.
+    until it has restocked; it uses real potions and arrows in its fights.
   - Gear: a visit spends at most 60 % of its Noah on wearable upgrades of the
     shops, for every slot that has one: the weapon's share counts twice, an
     empty slot is filled before a worn piece is replaced, within a slot the
@@ -681,8 +683,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     town it may enter (`Brain::gear_due`, looked at on refit every 15 minutes)
     goes there alone, shops and returns (within 80 m of its own zone's town start, the
     market included, it shops where it stands; out in the fields it walks to town
-    first; a visit whose walk cannot be routed is done in place, so no plan
-    stalls; the check also runs every 15 minutes, not only at a refit). A piece an upgrade replaced is
+    first; when no walk can be routed it uses the town command, as a stuck
+    player would, and has its visit at the town start, so no plan stalls and
+    nothing is sold in the field; a zone change keeps its health and mana; the check also runs every 15 minutes, not only at a refit). A piece an upgrade replaced is
     stored in the inn when worth 5,000 or more (16 slots stay free) instead of
     being sold.
     Upgrades follow the player's anvil rules and have no bot-only limit on
@@ -850,8 +853,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Progress: a kill counts for the single bot that did the most damage of all
     hunters (a tie goes to the lowest id) and more than any player or party
     (the player rule: the top damage dealer and its party in range), through the existing natural kill credit; the
-    unwatched simulation counts every kill it simulates for the members of the
-    simulated group. Counts cap at the quest's count. Items are real bag items
+    credit goes to every member of the group that earned it. Counts cap at the quest's count. Items are real bag items
     from the real drops (`distribute`); the items an active quest needs are
     kept: only the count an active quest still needs is protected, the
     surplus may be sold. A reward stack above 9999 is split into stacks; a
@@ -864,7 +866,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     yet collected) scores three times higher and, while any such spot exists,
     is the only kind chosen (`best_spot`); taking a quest whose monsters are
     elsewhere ends the stay in the current spot. A bot hunting alone there then
-    attacks those monsters first (an unwatched party hunts what any member's
+    attacks those monsters first (a party hunts what any member's
     quest wants), and any other safe monster when none of
     them is free (so a crowd never stands idle next to live monsters). Only the monsters the danger limit already
     calls safe count, so a quest never moves a bot onto a monster it cannot
@@ -1084,7 +1086,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   every cell the line crosses (corners included). A hunter that still ends on
   a blocked cell or cut off from the good ground (`connected` false) walks
   straight to the nearest good point (20 m, region of 2,000 cells or more)
-  at its next decision, active or drifting, before it plans. Without the files hunters warn and
+  at its next decision, active or drifting (seeded hunters), before it plans. Without the files hunters warn and
   use straight lines; with them, a hunter never falls back to a straight line:
   when no way exists it idles. Load costs about 0.6 s (debug, zones built on
   threads); routes from the town start are computed once (`warm_routes`, awaited
@@ -1143,9 +1145,10 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   hunter. A dead hunter shows `0x11`, then respawns at the town start after
   `corpse_seconds` (1-2 s, owner decision: bots get up at once) and walks back. Rare-boss pool members are never fought.
   Guards ignore hunters.
-- Abstract mode: in a zone without a real player, hunters make no `World` call
-  and no broadcast; they only move timers and positions along, and the full
-  simulation resumes on the next tick a player is in the zone.
+- Abstract mode (seeded hunters only): in a zone without a real player, seeded
+  hunters make no `World` call and no broadcast; they only move timers and
+  positions along, and the full simulation resumes on the next tick a player is
+  in the zone. Natural bots never use it (see above).
 - Parties (`hunt_life.rs`, runtime only, never in `Hub.parties`; a player can
   join one, see "Players in bot parties" below): every 5 s, seeded hunters hunting alone in one area
   are grouped until about `party_percent` (40) of them are in a party of
@@ -1214,7 +1217,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   at 20, then rising so that higher levels, whose thresholds grow steeply, still
   gain a level in a few hours); the thresholds are the `LEVEL_UP` rows. Hunters
   in a zone without a player (drift) get an equivalent rate from
-  `drift_kills_per_hour`. No XP is lost on death. On a level-up the server
+  `drift_kills_per_hour` (seeded hunters only). No XP is lost on death. On a level-up the server
   recomputes class stages, stats, HP and skills; the hunter is dressed anew only
   when its gear tier or plus bracket changes (same seed, so the same set), then
   `reintroduce` (user-out and user-in) shows the new look; every viewer gets the
@@ -1269,7 +1272,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   most 3,000 nodes. Release builds are several times faster. Two ignored tests
   measure it against the real world: `timing_probe_250_hunters_for_1200_ticks_against_the_real_world`
   (`PROBE_SEED`) and `long_simulated_run_reports_the_population` (`SIM_HOURS`,
-  `SIM_PLAYERS=0` for drifting hunters only, `PROBE_SEED`), which prints the
+  `SIM_PLAYERS=0` for drifting seeded hunters only, `PROBE_SEED`), which prints the
   head counts, level histogram, levels gained per hour, parties, logins and
   stuck hunters of a simulated run on an accelerated clock. Standing in
   combat, rest or death no longer counts as progress by itself. The probe

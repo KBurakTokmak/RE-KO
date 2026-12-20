@@ -259,8 +259,6 @@ pub(crate) struct Counters {
     pub mp_potions: usize,
     pub loot_walks: usize,
     pub stall_recoveries: usize,
-    /// Simulated deaths of natural bots nobody watched.
-    pub drift_deaths: usize,
 }
 
 /// Zones closed to ordinary play right now.
@@ -828,10 +826,11 @@ impl Brain {
                         true
                     }
                     Found::Missing => {
-                        // No way found: a natural bot in its own town does its
-                        // visit where it stands (it never stalls on a walk
-                        // that cannot be routed); the others look again later.
+                        // No way found: a natural bot does what a stuck
+                        // player does, the town command, and has its visit at
+                        // the town start; the others look again later.
                         if self.natural() {
+                            self.town_return(config, start);
                             self.arrive(config, now);
                         } else {
                             self.pause_for(now, 10_000);
@@ -841,6 +840,16 @@ impl Brain {
                 },
             },
         }
+    }
+
+    /// The town command a stuck player uses: back at the town start at once.
+    /// Monsters that chased it, and its claims, stay behind.
+    fn town_return(&mut self, config: &Config, start: (f32, f32)) {
+        self.gate_hop = None;
+        self.put(config, metres(start.0), metres(start.1));
+        self.respawned = true;
+        self.left_claims = true;
+        self.dirty = true;
     }
 
     /// Walks to the end of Moradon's way out (the last trusted waypoint).
@@ -901,9 +910,17 @@ impl Brain {
                     }
                     Back::No if self.natural() => {
                         // Cut off from the way out (a closed corner of the
-                        // town): the zone change is only a packet, so the
-                        // bot leaves from where it stands instead of stalling.
-                        self.arrive(config, now);
+                        // town): the town command, as a stuck player would,
+                        // then the trusted way out from the town start.
+                        self.town_return(config, start);
+                        let legs = route.legs();
+                        if legs.is_empty() {
+                            self.arrive(config, now);
+                        } else {
+                            self.set_legs(&legs);
+                            self.state = State::Walk;
+                            self.packet_due = true;
+                        }
                         true
                     }
                     Back::No => false,
@@ -1180,6 +1197,22 @@ impl Brain {
 // ---- Squad: parties, plans, population -----------------------------------
 
 impl Squad {
+    /// Sends a bot to town now; returns its position (metres) and the
+    /// town start of its area's route (tests).
+    #[cfg(test)]
+    pub(crate) fn go_town_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        now: u64,
+    ) -> ((f32, f32), (f32, f32)) {
+        let b = &mut self.brains[Self::slot(id)];
+        let area = &config.areas[b.area];
+        let start = config.start_of(config.route(area.zone, b.nation).expect("a route"));
+        b.go_town(config, now);
+        (b.at(), start)
+    }
+
     /// Hunters present (logged in).
     pub(crate) fn present(&self) -> usize {
         self.brains

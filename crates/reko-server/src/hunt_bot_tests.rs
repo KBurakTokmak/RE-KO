@@ -3365,13 +3365,22 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
     squad.natural_spend_budget(id);
     squad.clock(now, 1_000);
     // It walks to an exit first; a long walk takes more than one batch.
+    // (A new level-1 account may take its id in the same batch: follow the
+    // name, not the id.)
+    let online = |squad: &Squad| {
+        squad.natural_names().contains(&name) && !squad.benched().iter().any(|i| i.name == name)
+    };
     for _ in 0..20 {
         run(&env, &mut squad, &mut now, 40);
-        if squad.natural_ids().is_empty() {
+        if !online(&squad) {
             break;
         }
     }
-    assert!(squad.natural_ids().is_empty(), "the bot logged out");
+    assert!(
+        !online(&squad),
+        "the bot logged out: {}",
+        squad.state_dump(&env.config, &env.world, id)
+    );
     // (Its place is taken by a new level-1 account: Moradon is short.)
     let ident = squad
         .benched()
@@ -3382,11 +3391,27 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
     let midnight = (now / 86_400_000 + 1) * 86_400_000;
     assert!(ident.next_login >= midnight, "not before the next day");
     assert!(ident.next_login <= midnight + 17 * 3_600_000);
-    assert!(env.lobby.social.lock().unwrap().hunters.is_empty());
+    assert!(
+        !env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .hunters
+            .values()
+            .any(|h| h.session.character.name == name),
+        "it left the world"
+    );
     // It is still a character: it comes back when the day has changed.
     now = ident.next_login + 1;
     run(&env, &mut squad, &mut now, 6);
-    assert_eq!(squad.natural_ids().len(), 1, "one place to fill");
+    // (The level-1 account that took its place may be on its way out: its
+    // own session can end by the time this one returns.)
+    let playing: Vec<u16> = squad
+        .natural_ids()
+        .into_iter()
+        .filter(|&i| !matches!(squad.plan_of(i), "logout" | "stall"))
+        .collect();
+    assert_eq!(playing.len(), 1, "one place to fill");
     let again = squad
         .natural_idents(&env.config)
         .into_iter()
@@ -3653,12 +3678,41 @@ fn natural_deps<'a>(env: &'a Env) -> hunt_bot::Deps<'a> {
     }
 }
 
+/// Moves the test player to a zone without monsters, so nobody watches the
+/// natural bots in zone 21.
+fn look_away(env: &mut Env) {
+    env.move_player(Position {
+        zone: 1,
+        x: 4000,
+        z: 16000,
+        y: 0,
+    });
+}
+
+/// Widens the level band of the natural test area to the bots' test levels,
+/// or the bots would leave it (and be interrupted) every tick.
+fn widen_area(env: &mut Env) {
+    for area in env.config.areas.iter_mut().filter(|a| a.natural) {
+        area.level = [1, 20];
+    }
+}
+
+/// The health of a fixture monster as the hunters see it (`None`: not huntable).
+fn mob_hp(env: &Env, id: u16) -> Option<u32> {
+    env.world
+        .hunt_view(&[21])
+        .into_iter()
+        .find(|m| m.id == id)
+        .map(|m| m.hp)
+}
+
 #[test]
-fn unwatched_natural_kills_use_the_monsters_the_area_really_holds() {
+fn a_natural_bot_in_a_zone_without_a_player_fights_the_real_monsters() {
     let Some(mut env) = natural_env(0, 2) else {
         return;
     };
     env.config.thresholds = vec![u64::MAX / 4; 100];
+    widen_area(&mut env);
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
@@ -3673,13 +3727,23 @@ fn unwatched_natural_kills_use_the_monsters_the_area_really_holds() {
     for &id in &ids {
         squad.leave_for_test(id, now);
     }
+    look_away(&mut env);
     place(&env.world, MONSTER, 150, 3_000);
-    let deps = natural_deps(&env);
-    for tick in 0..720 {
-        for &id in &ids {
-            squad.drift(&env.world, &env.config, &deps, id, 5.0, now + tick * 5_000);
-        }
+    let (mut lowest, mut stepped) = (3_000, 0);
+    for _ in 0..1_200 {
+        now += 500;
+        env.world.tick(now);
+        stepped = stepped.max(env.step(&mut squad, now).active);
+        lowest = lowest.min(mob_hp(&env, MONSTER).unwrap_or(0));
     }
+    assert_eq!(
+        stepped, 2,
+        "both natural bots are simulated with nobody near"
+    );
+    assert!(
+        lowest < 3_000,
+        "the monster really lost health (lowest {lowest})"
+    );
     assert_eq!(
         squad.xp_of(ids[0]),
         0,
@@ -3687,14 +3751,31 @@ fn unwatched_natural_kills_use_the_monsters_the_area_really_holds() {
     );
     assert!(
         squad.xp_of(ids[1]) > 0,
-        "a level 11 bot kills the level 10 monsters"
+        "a level 11 bot kills the level 10 monsters through the normal queue: {}",
+        squad.state_dump(&env.config, &env.world, ids[1])
     );
-    // Deaths are rare, per hour, not per kill (130 kills an hour here).
-    assert!(
-        squad.drift_deaths() <= 5,
-        "{} deaths in an hour",
-        squad.drift_deaths()
-    );
+}
+
+#[test]
+fn a_seeded_hunter_in_a_zone_without_a_player_still_drifts() {
+    let Some(mut env) = small(1, |_| {}) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    env.move_player(Position {
+        zone: 1,
+        x: 4000,
+        z: 16000,
+        y: 0,
+    });
+    let mut now = skills::now_ms();
+    for _ in 0..8 {
+        now += 500;
+        env.world.tick(now);
+        assert_eq!(env.step(&mut squad, now).active, 0, "no World call");
+    }
+    assert_eq!(env.world.observed_bots(), 0);
 }
 
 #[test]
@@ -3703,6 +3784,7 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
         return;
     };
     env.config.thresholds = vec![u64::MAX / 4; 100];
+    widen_area(&mut env);
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
@@ -3712,24 +3794,38 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
         squad.natural_set_progress(id, 11, 0);
     }
     squad.natural_party(&ids, now + 3_600_000);
-    place(&env.world, MONSTER, 150, 3_000);
+    look_away(&mut env);
     let deps = natural_deps(&env);
-    // A follower is simulated by its leader, never alone.
-    squad.drift(&env.world, &env.config, &deps, ids[1], 5.0, now);
-    assert_eq!((squad.xp_of(ids[0]), squad.xp_of(ids[1])), (0, 0));
-    for tick in 0..720 {
-        squad.drift(
-            &env.world,
-            &env.config,
-            &deps,
-            ids[0],
-            5.0,
-            now + tick * 5_000,
-        );
-    }
-    let (a, b) = (squad.xp_of(ids[0]), squad.xp_of(ids[1]));
-    assert!(a > 0 && b > 0, "both members share the kills: {a} {b}");
-    // (A rare simulated death may have cost one of them a level.)
+    // The party gathers with nobody watching, then kills at its spot: a kill by
+    // one member is paid to both through the normal queue.
+    run(&env, &mut squad, &mut now, 60);
+    place(&env.world, MONSTER, 150, 60);
+    let kill = env.world.bot_strikes(
+        &[BotStrike {
+            bot: ids[0],
+            power: Some(crate::monsters::Power {
+                attack: u16::MAX,
+                accuracy: f32::INFINITY,
+                percent: 100,
+                magic: None,
+            }),
+            from: Position {
+                x: POST.x + 150,
+                ..POST
+            },
+            ..strike(0)
+        }],
+        now,
+    )[0]
+    .clone();
+    assert!(kill.dead, "{kill:?}");
+    let before = (squad.xp_of(ids[0]), squad.xp_of(ids[1]));
+    run(&env, &mut squad, &mut now, 2);
+    let (a, b) = (
+        squad.xp_of(ids[0]) - before.0,
+        squad.xp_of(ids[1]) - before.1,
+    );
+    assert!(a > 0 && b > 0, "both members share the kill: {a} {b}");
     if squad.level_of(ids[0]) == 11 && squad.level_of(ids[1]) == 11 {
         assert_eq!(a, b, "equal levels share equally");
     }
@@ -4062,15 +4158,8 @@ fn spots_env_with(names: &[&str], natural: usize) -> Option<Env> {
     Some(env)
 }
 
-fn mob(proto: u16, level: u8) -> hunt_bot::PoolMob {
-    hunt_bot::PoolMob {
-        proto,
-        hp: f64::from(level) * 120.0,
-        armor: f64::from(level) * 6.0,
-        damage: f64::from(level) * 2.5,
-        delay_ms: 1500.0,
-        count: 12,
-    }
+fn mob(proto: u16, _level: u8) -> hunt_bot::PoolMob {
+    hunt_bot::PoolMob { proto, count: 12 }
 }
 
 #[test]
@@ -4088,16 +4177,7 @@ fn spots_are_chosen_at_random_with_the_same_chance_whatever_the_gear_or_the_pay(
     squad.natural_set_progress(id, 60, 0);
     // Weak gear, monsters far above it and one far worse paying: no matter.
     squad.natural_strength(id, 50, 30, 300);
-    let tough = hunt_bot::PoolMob {
-        hp: 40_000.0,
-        ..mob(911, 90)
-    };
-    let easy = hunt_bot::PoolMob {
-        hp: 600.0,
-        armor: 20.0,
-        damage: 40.0,
-        ..mob(912, 52)
-    };
+    let (tough, easy) = (mob(911, 90), mob(912, 52));
     squad.natural_profiles(std::collections::HashMap::from([
         (0, vec![tough]),
         (1, vec![easy]),
@@ -4446,9 +4526,6 @@ fn shipped_view(config: &mut Config) -> Vec<crate::monsters::MobView> {
             prototype,
             radius: 0.0,
             respawn_seconds: (n("respawn_ms") / 1000) as u64,
-            armor: n("armor") as u16,
-            damage: (u32::from(level) * 5 / 2) as u16,
-            delay_ms: 1500,
         });
     }
     view
@@ -6356,6 +6433,7 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
             TestQuest::kills(9403, 8, proto, 5, &[(QUEST_COINS, 1_000)]),
         ],
     );
+    widen_area(&mut env);
     let mut squad = env.spawn();
     squad.wake();
     let mut now = skills::now_ms();
@@ -6366,11 +6444,24 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
         nat.accept_quest(9401);
         nat.accept_quest(9402);
     });
-    // Unwatched hunting counts, up to the quest's count and no further.
-    place(&env.world, MONSTER, 150, 3_000);
-    let deps = natural_deps(&env);
-    for tick in 0..720 {
-        squad.drift(&env.world, &env.config, &deps, id, 5.0, now + tick * 5_000);
+    // Kills nobody watches count, up to the quest's count and no further: the
+    // bot kills the monster seven times (its place is reset after each kill)
+    // while the player is in another zone.
+    look_away(&mut env);
+    let one_shot = |bot: u16| BotStrike {
+        bot,
+        power: Some(crate::monsters::Power {
+            attack: u16::MAX,
+            accuracy: f32::INFINITY,
+            percent: 100,
+            magic: None,
+        }),
+        ..strike(0)
+    };
+    for _ in 0..7 {
+        place(&env.world, MONSTER, 0, 60);
+        assert!(env.world.bot_strikes(&[one_shot(id)], now)[0].dead);
+        run(&env, &mut squad, &mut now, 2);
     }
     assert_eq!(quest_counts(&squad, id, 9401)[0], 5, "capped at its count");
     assert_eq!(quest_counts(&squad, id, 9402)[0], 0, "another monster");
@@ -10964,9 +11055,10 @@ fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
 /// Runs the natural bots of a COPY of a save (`SIM_DB`) in the real world for
 /// `SIM_HOURS` simulated hours and reports quest and gear statistics per level
 /// band: the loop of the server (economy, quests, profiles, step, stalls,
-/// saves) without clans and player favours. `SIM_NATURAL` is the head count,
-/// `SIM_PLAYERS=1` puts three players in the towns so bots near them are
-/// simulated in detail. Never point it at the live save: it writes the copy.
+/// saves) without clans and player favours. `SIM_NATURAL` is the head count.
+/// Natural bots are always simulated in detail, players or not (`SIM_PLAYERS=1`
+/// only adds three players in the towns, which matters for seeded hunters).
+/// Never point it at the live save: it writes the copy.
 #[test]
 #[ignore = "long simulation on a save copy: run with --ignored --nocapture"]
 fn natural_quests_and_gear_simulation_on_a_save_copy() {
@@ -11210,6 +11302,38 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     println!("UPGRADE attempts: {}", hunt_bot::upgrade_attempts());
     println!("stuck plans (most at one sample): {stuck_max}");
     assert_eq!(stuck_max, 0, "bots stuck in a visit or transfer");
+    {
+        let log = hunt_bot::SEARCH_LOG.lock().unwrap();
+        let mut rows: Vec<_> = log.iter().collect();
+        rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+        let total: u64 = rows.iter().map(|(_, v)| v.1).sum();
+        println!("SEARCHLOG total nodes {total}, distinct {}", rows.len());
+        let failed: u64 = rows.iter().filter(|(k, _)| !k.6).map(|(_, v)| v.0).sum();
+        let failed_long: u64 = rows
+            .iter()
+            .filter(|(k, _)| !k.6 && k.5 >= 80_000)
+            .map(|(_, v)| v.0)
+            .sum();
+        println!(
+            "SEARCHLOG failed {failed} (long {failed_long}) of {}",
+            rows.iter().map(|(_, v)| v.0).sum::<u64>()
+        );
+        rows.retain(|(k, _)| !k.6 && k.5 >= 80_000);
+        for (k, v) in rows.iter().take(25) {
+            println!(
+                "SEARCHLOG zone {} from ({},{}) to ({},{}) cap {} found {} : {} searches {} nodes",
+                k.0,
+                k.1 * 20,
+                k.2 * 20,
+                k.3 * 20,
+                k.4 * 20,
+                k.5,
+                k.6,
+                v.0,
+                v.1
+            );
+        }
+    }
     if std::env::var("SIM_GEAR").is_ok() {
         let hub = lobby.social.lock().unwrap();
         for id in squad.natural_ids() {
@@ -11947,4 +12071,31 @@ fn a_natural_bot_leaving_a_party_loses_the_party_judged_safe_list() {
             "dissolved: no party list"
         );
     }
+}
+
+#[test]
+fn a_natural_bot_with_no_way_to_town_uses_the_town_command_instead_of_visiting_in_the_field() {
+    let Some(env) = shipped(1) else {
+        return;
+    };
+    if !env.config.terrain.has_zone(21) {
+        return;
+    }
+    env.config.set_natural_wanted(1);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let (field, _) = squad.go_town_for_test(&env.config, id, now);
+    // Far from every route point, with no search finding a way.
+    squad.move_for_test(id, field.0 + 400.0, field.1 + 400.0);
+    env.config
+        .no_way
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (at, start) = squad.go_town_for_test(&env.config, id, now);
+    assert!(
+        (at.0 - start.0).hypot(at.1 - start.1) < 1.0,
+        "at {at:?}, town start {start:?}: the visit happens in town, not in the field"
+    );
 }

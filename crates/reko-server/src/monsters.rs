@@ -1443,11 +1443,6 @@ pub(crate) struct MobView {
     pub radius: f32,
     /// Seconds until it comes back after a kill.
     pub respawn_seconds: u64,
-    /// Armor, melee damage and delay (ms) of its attack: what a natural bot
-    /// weighs a spot by (strength of the monsters against its own).
-    pub armor: u16,
-    pub damage: u16,
-    pub delay_ms: u64,
 }
 
 /// What a natural bot swings with: its real attack and hit rate, so the
@@ -1713,9 +1708,6 @@ impl World {
                         .get(&m.resource)
                         .map_or(0.0, |r| r * scale),
                     respawn_seconds: m.respawn_delay() / 1000,
-                    armor: m.armor,
-                    damage: ai.attack_profile(prototype).map_or(0, |a| a.0),
-                    delay_ms: ai.attack_profile(prototype).map_or(2000, |a| a.1),
                 }
             })
             .collect()
@@ -3376,8 +3368,8 @@ impl World {
             std::mem::take(&mut queue.loot),
         )
     }
-    /// The loot of one kill for a natural bot that is simulated without the
-    /// world (its zone has no player).
+    /// The loot of one kill a natural bot won (rolled from the monster's
+    /// real drop table).
     pub(crate) fn roll_bot_loot(&self, prototype: u16, nation: u8) -> Vec<(u32, u16)> {
         self.loot
             .as_ref()

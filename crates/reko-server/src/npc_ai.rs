@@ -290,7 +290,8 @@ pub(super) struct Brain {
     /// Ids of `players` by zone (all of them, bots included), rebuilt at the
     /// start of every tick for target scans.
     by_zone: HashMap<u8, Vec<u16>>,
-    /// Same, real players only (monsters roam only near a person).
+    /// Same, real players and natural bots only (monsters roam only near a
+    /// person).
     real_by_zone: HashMap<u8, Vec<u16>>,
     agents: HashMap<u16, Agent>,
     strikes: HashMap<u16, VecDeque<Strike>>,
@@ -1130,11 +1131,6 @@ impl Brain {
     }
     /// An ordinary monster hunting bots may fight (see `World::hunt_view`);
     /// rare-boss pool members are excluded by `exempt` and by the world.
-    /// What a monster prototype hits for and how often (damage, delay ms).
-    pub fn attack_profile(&self, prototype: u16) -> Option<(u16, u64)> {
-        self.rules.get(&prototype).map(|r| (r.damage, r.delay))
-    }
-
     pub fn huntable(&self, mob: &Mob) -> bool {
         mob.role == Role::Monster
             && mob.event.tag.is_none()
@@ -1206,7 +1202,8 @@ impl Brain {
         self.real_by_zone.values_mut().for_each(Vec::clear);
         for (&id, p) in &self.players {
             self.by_zone.entry(p.position.zone).or_default().push(id);
-            if !p.bot {
+            // Natural bots are people to the monsters: they roam near them too.
+            if !p.bot || id >= crate::bots::NATURAL_FIRST {
                 self.real_by_zone
                     .entry(p.position.zone)
                     .or_default()

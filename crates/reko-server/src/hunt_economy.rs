@@ -56,10 +56,6 @@ pub(super) const UPGRADE_GAMBLE_PERCENT: u64 = 10;
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
 const ARROW_TARGET: u32 = 300;
-/// Potions an hour of fighting uses off-screen (HP, MP) and arrows an hour.
-pub(super) const BURN_PER_HOUR: [f64; 3] = [5.0, 3.0, 150.0];
-/// Out of potions (or arrows) the death risk of unwatched hunting grows by this factor.
-pub(super) const UNSUPPLIED_RISK: f64 = 1.6;
 /// Minutes between two supply trips of one bot.
 pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// Share of the bots that stop playing and have something to sell that stand
@@ -1399,37 +1395,6 @@ impl NatData {
             .level_bound(item.id)
             .is_some_and(|(_, high)| high >= level.saturating_add(5))
             || catalog.level_bound(item.id).is_none()
-    }
-
-    /// Uses potions and arrows an hour of play burns when the bot is not
-    /// simulated in detail. Returns whether it lacked something.
-    pub(super) fn burn_supplies(
-        &mut self,
-        book: &support::Book,
-        brain_job: u8,
-        archer: bool,
-        seconds: f64,
-    ) -> bool {
-        let mut lacking = false;
-        for (kind, per_hour) in BURN_PER_HOUR.iter().enumerate() {
-            if (kind == 1 && brain_job == 1) || (kind == 2 && !archer) {
-                continue;
-            }
-            self.burn[kind] += per_hour * seconds / 3600.0;
-            while self.burn[kind] >= 1.0 {
-                self.burn[kind] -= 1.0;
-                let taken = if kind == 2 {
-                    self.take_arrows(1)
-                } else {
-                    book.potions(kind == 1)
-                        .into_iter()
-                        .rev()
-                        .any(|(item, _)| self.take_item(item, 1))
-                };
-                lacking |= !taken;
-            }
-        }
-        lacking
     }
 
     /// Whether a bot has run out of potions (or, for an archer, arrows).
