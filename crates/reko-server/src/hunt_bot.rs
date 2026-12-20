@@ -473,6 +473,11 @@ const FAILED_LONG_SECONDS: u64 = 600;
 
 /// How long a monster no search could reach is left alone (ms).
 const AVOID_MS: u64 = 20_000;
+/// A party member at its spot waits for more than half of its party to be there
+/// before it picks a monster; after this long it goes on (a member may be stuck).
+const PARTY_WAIT_MS: u64 = 4 * 60_000;
+/// Metres around a spot's centre that count as being at the spot.
+const SPOT_MARGIN_M: f32 = 8.0;
 
 /// Result of a budgeted path search.
 enum Found {
@@ -1607,6 +1612,22 @@ struct Brain {
     wolf_paid: Option<(u32, u64)>,
     /// Repeated targetless hunting causes an early spot reassessment.
     hunt_empty_since: Option<u64>,
+    /// Idle bookkeeping the load sample reads (`hunt_load.rs`): when the last
+    /// ready beat ends, since when the party majority rule holds the bot at its
+    /// spot, and the monster that hurt it last.
+    beat_until: u64,
+    /// (since, area, party) of a wait, and the (area, party) a wait timed out in:
+    /// the party then hunts there until the area or its members change.
+    party_wait: Option<(u64, usize, u32)>,
+    party_release: Option<(usize, u32)>,
+    /// When the current hold for the party ends (the load sample).
+    hold_until: u64,
+    /// The spot (and until when) the bot left because of a rare boss.
+    boss_left: Option<(usize, u64)>,
+    hurt_by: Option<u16>,
+    /// A natural bot died this tick (to this monster, if known): the load line
+    /// counts the killers.
+    died_to: Option<(Option<u16>, usize)>,
     hunt_avoid_area: Option<(usize, u64)>,
     /// Most recent offensive skill and curse sent to a particular monster.
     last_attack_skill: Option<u32>,
@@ -1767,6 +1788,13 @@ impl Brain {
             gate_coins: 0,
             wolf_paid: None,
             hunt_empty_since: None,
+            beat_until: 0,
+            party_wait: None,
+            party_release: None,
+            hold_until: 0,
+            boss_left: None,
+            hurt_by: None,
+            died_to: None,
             hunt_avoid_area: None,
             last_attack_skill: None,
             malice_target: None,
@@ -1855,6 +1883,11 @@ pub(crate) struct Squad {
     /// every five minutes) and when to read them again.
     profiles: HashMap<usize, Vec<natural::PoolMob>>,
     next_profiles: u64,
+    /// Next look at the rare bosses near the spots (`avoid_bosses`).
+    next_boss_scan: u64,
+    /// Spots a living rare boss stands near, or hit a bot at, with the time the
+    /// mark ends (`avoid_bosses`); the spot choice skips them.
+    boss_areas: Vec<(usize, u64)>,
     /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
     pick: std::sync::atomic::AtomicU64,
     /// Parties that moved to another zone and gather again on arrival.
@@ -1886,6 +1919,11 @@ impl Squad {
     #[cfg(test)]
     pub(crate) fn timed_ticks(&self) -> u64 {
         self.load.ticks()
+    }
+    /// Natural bots killed so far by monster, rare boss and other (tests).
+    #[cfg(test)]
+    pub(crate) fn killed_by(&self) -> [u64; 3] {
+        self.load.deaths_total()
     }
     /// The minute lines written so far (tests print them).
     #[cfg(test)]
@@ -1957,6 +1995,23 @@ impl Squad {
                 *until = 0;
             }
         }
+    }
+    /// Marks spots as standing near a rare boss (tests).
+    #[cfg(test)]
+    pub(crate) fn boss_marks_for_test(&mut self, areas: &[usize]) {
+        self.boss_areas = areas.iter().map(|&a| (a, u64::MAX)).collect();
+    }
+    /// Sends a hunter to town (tests): it no longer counts as hunting.
+    #[cfg(test)]
+    pub(crate) fn visit_town_for_test(&mut self, index: usize) {
+        self.brains[index].plan = Plan::Visit(None);
+    }
+    /// Makes a hunter stand still, alive (tests).
+    #[cfg(test)]
+    pub(crate) fn stand_for_test(&mut self, index: usize) {
+        let b = &mut self.brains[index];
+        b.hp = b.max_hp;
+        b.state = State::Idle { until: u64::MAX };
     }
     /// Puts a hunter somewhere else (tests).
     #[cfg(test)]
@@ -2700,6 +2755,13 @@ fn realize(
         gate_coins: 0,
         wolf_paid: None,
         hunt_empty_since: None,
+        beat_until: 0,
+        party_wait: None,
+        party_release: None,
+        hold_until: 0,
+        boss_left: None,
+        hurt_by: None,
+        died_to: None,
         hunt_avoid_area: None,
         last_attack_skill: None,
         malice_target: None,
@@ -2839,6 +2901,8 @@ pub(crate) fn spawn(
         nat_allowed: HashSet::new(),
         profiles: HashMap::new(),
         next_profiles: 0,
+        next_boss_scan: 0,
+        boss_areas: Vec::new(),
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         regroups: Vec::new(),
         nat_exp: 100,
@@ -2981,6 +3045,72 @@ impl Brain {
         self.next_swing = now + 300;
         self.chase_at = None;
         self.waited = 0;
+        self.party_wait = None;
+    }
+
+    /// Forgets the party wait and its release (death, a new plan, leaving the
+    /// party).
+    pub(super) fn forget_party_wait(&mut self) {
+        self.party_wait = None;
+        self.party_release = None;
+    }
+
+    /// Whether more than half of a party stands at the bot's spot: the natural
+    /// parties start a fight together instead of arriving one by one. Only
+    /// members that are alive and hunting count (one in town or dead is no
+    /// reason to wait). A party that already fights counts as gathered. Solo
+    /// bots and player parties are never held, and a party that has waited
+    /// `PARTY_WAIT_MS` at this spot hunts on until its spot or its members
+    /// change (it does not wait again after every fight).
+    fn party_gathered(
+        &mut self,
+        config: &Config,
+        info: Option<&life::PartyInfo>,
+        now: u64,
+    ) -> bool {
+        let party = self.party.unwrap_or(0);
+        let Some(info) = info.filter(|i| {
+            self.party.is_some()
+                && self.natural()
+                && self.anchor.is_none()
+                && i.members.len() > 1
+                && !i.human_fighter
+        }) else {
+            self.forget_party_wait();
+            return true;
+        };
+        let key = (self.area, party);
+        if self.party_release.is_some_and(|r| r != key) {
+            self.party_release = None;
+        }
+        if self.party_wait.is_some_and(|(_, a, p)| (a, p) != key) {
+            self.party_wait = None;
+        }
+        if self.party_release == Some(key) {
+            return true;
+        }
+        let area = &config.areas[self.area];
+        let reach = metres(area.radius + SPOT_MARGIN_M);
+        let active: Vec<&life::Ally> = info
+            .members
+            .iter()
+            .filter(|m| m.alive && m.hunting && m.zone == self.zone)
+            .collect();
+        let present = active
+            .iter()
+            .filter(|m| (m.x - metres(area.x)).hypot(m.z - metres(area.z)) <= reach)
+            .count();
+        if present * 2 > active.len() || active.iter().any(|m| m.fighting.is_some()) {
+            self.party_wait = None;
+            return true;
+        }
+        let (since, _, _) = *self.party_wait.get_or_insert((now, key.0, key.1));
+        if now.saturating_sub(since) >= PARTY_WAIT_MS {
+            self.party_wait = None;
+            self.party_release = Some(key);
+            return true;
+        }
+        false
     }
 
     /// A hunter that stands still and is hit fights back. A resting hunter
@@ -3258,6 +3388,9 @@ impl Brain {
             self.rng.range(lo, hi)
         };
         self.state = State::Idle { until: now + wait };
+        if ready {
+            self.beat_until = now + wait;
+        }
         self.chase_at = None;
         self.path.clear();
     }
@@ -3339,6 +3472,8 @@ impl Brain {
     fn die(&mut self, config: &Config, now: u64, out: &mut Vec<Out>, forgotten: &mut Vec<u16>) {
         if self.natural() {
             self.supplies.tier.died(now);
+            self.forget_party_wait();
+            self.died_to = Some((self.hurt_by.take(), self.area));
         }
         self.reset_supplies(self.stats.mp);
         let [lo, hi] = config.settings.corpse_seconds;
@@ -4230,6 +4365,19 @@ impl Brain {
             self.route_path(config, now);
             return;
         }
+        if !self.party_gathered(config, info, now) {
+            // Waiting for the party (owner rule): idle, but never alone at a
+            // spot. A member outside the spot walks back into it to wait.
+            if (self.x - metres(area.x)).hypot(self.z - metres(area.z))
+                > metres(area.radius + SPOT_MARGIN_M)
+            {
+                self.route_path(config, now);
+                return;
+            }
+            self.pause_for(now, 1_000);
+            self.hold_until = now + 1_000;
+            return;
+        }
         let avoided = self
             .avoid
             .filter(|(_, until)| now < *until)
@@ -4575,6 +4723,30 @@ pub(crate) fn step(
             let total: u64 = hits.iter().map(|h| u64::from(h.amount)).sum();
             if total > 0 {
                 brain.hurt((total * percent / 100).max(1) as u32);
+                brain.hurt_by = hits.iter().rev().find(|hit| hit.amount > 0).map(|h| h.npc);
+                let at_spot = config.areas.get(brain.area).is_some_and(|a| {
+                    (brain.x - metres(a.x)).hypot(brain.z - metres(a.z))
+                        <= metres(a.radius + SPOT_MARGIN_M)
+                });
+                if brain.natural()
+                    && brain.anchor.is_none()
+                    && brain.plan == Plan::Hunt
+                    && at_spot
+                    && brain
+                        .boss_left
+                        .is_none_or(|(area, until)| area != brain.area || now >= until)
+                    && brain.hurt_by.is_some_and(|npc| world.is_boss(npc))
+                {
+                    // Only once per spot, and only at the spot itself: a boss
+                    // chasing the bot on its way elsewhere marks nothing.
+                    // A rare boss hits it: this spot is no place to stay (its party
+                    // follows through `avoid_bosses`).
+                    let area = brain.area;
+                    brain.boss_left = Some((area, now + load::BOSS_HIT_MARK_MS));
+                    brain.area_until = now;
+                    brain.zone_check = 0;
+                    squad.boss_areas.push((area, now + load::BOSS_HIT_MARK_MS));
+                }
                 if let Some(hit) = hits.iter().find(|hit| hit.amount > 0) {
                     let support = brain.plan == Plan::Hunt
                         && brain.support_priest(brain.party.and_then(|p| views.get(&p)));
@@ -4698,6 +4870,23 @@ pub(crate) fn step(
             let brain = &mut squad.brains[index];
             if brain.hp == 0 && !matches!(brain.state, State::Dead { .. }) {
                 brain.die(config, now, &mut out, &mut forgotten);
+            }
+        }
+        for &index in &active {
+            let Some((by, area)) = squad.brains[index].died_to.take() else {
+                continue;
+            };
+            let kind = match by {
+                Some(npc) if world.is_boss(npc) => load::KILLED_BY_BOSS,
+                Some(npc) if view.iter().any(|m| m.id == npc) => load::KILLED_BY_MONSTER,
+                _ => load::KILLED_BY_OTHER,
+            };
+            squad.load.died(kind);
+            if kind == load::KILLED_BY_BOSS
+                && let Some(name) = by.and_then(|npc| world.mob_name(npc))
+            {
+                let place = config.areas.get(area).map_or("", |a| a.name.as_str());
+                squad.load.boss_kill(format!("{name} at {place}"));
             }
         }
         stepped.deaths = forgotten.len();
@@ -4897,6 +5086,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         squad.nat_exp = deps.exp_percent;
         squad.run_reset(config, lobby, now);
         squad.refresh_profiles(world, config, now);
+        squad.avoid_bosses(world, config, now);
         squad.load.lap(load::PRE, &mut mark);
         step(world, &lobby.social, config, &deps, squad, now);
         mark = std::time::Instant::now();

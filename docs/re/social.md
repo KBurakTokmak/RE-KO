@@ -595,7 +595,18 @@ It shares the movement, combat, party and support code of the seeded hunters
   monster, the rest moved to spots of the same zone and a near band; a spot left
   without one is natural-only) and dropped spots standing beside aggressive
   monsters of their level (rare bosses ignored) while a safe spot of the same parent
-  remained; a spot the owner edited is left alone. Saved spots are by name, so a
+  remained; a spot the owner edited is left alone. Migration `066-party-spots`
+  (ids in `data/hunt-bots-066.json`) removed the 34 spots that hold two monsters at
+  most (counted as a test counts them: the spot's own spawn rows with the box
+  centre inside the radius, respawn at most 120 s; their seeded hunters went to
+  spots of the same zone and nation with room, never more hunters than monsters,
+  per-nation totals unchanged) and gave every spot whose band starts at level 40
+  or later `min_party` 4 (six-member spots stay six; 118 rows). `min_party` binds
+  the natural bots only (`pick_area`): seeded hunters rotate, transfer and log in
+  to any spot. A check of all 321 spots
+  against the live world found every spot's own spawns inside its radius (none
+  was misplaced; spawn boxes are decimetres and a respawn lands anywhere in the
+  box, so only the box says where a monster can be). Saved spots are by name, so a
   bot whose spot is gone chooses a new one. A spot is **suitable** for a group when it
   is natural-open for its nation in a zone it may enter, the group's level (a
   solo bot's, a party's average) lies inside the area's band, the group is
@@ -638,9 +649,14 @@ It shares the movement, combat, party and support code of the seeded hunters
   party) first joins a natural party with room of its zone and nation (leader
   within `party_level_spread`, wherever it hunts; parties with a player are never
   touched), then the rest of each zone and nation gather by level (clanmates and a
-  priest first). A bot whose level is inside a band with party-only spots aims at
-  6 to 8 members (`BIG_PARTY`) and its party grows to 8 by joiners; reaching six
-  makes the leader choose a spot at once. The others use `party_size` (2 to 5)
+  priest first). A bot whose level is inside a band with party-only spots (4 from
+  level 40, 6 at the top) aims at `Config::party_need` (4 or 6) to 8 members
+  (`BIG_PARTY`) and its party grows to 8 by joiners; reaching that need
+  makes the leader choose a spot at once. A level-40 to 55 bot still has spots
+  with a lower band minimum it may hunt alone; from 56 on a bot that finds no
+  party falls back to the closest band below that its size may choose
+  (`fallback_spot`, never `min_party` above its size) and keeps looking for a
+  party in the next pass. The others use `party_size` (2 to 5)
   and priests keep `seat_lone_priests`. A bot stays solo only when nobody fits.
 - Class mix: the owner target for natural bots is warrior 25 %, rogue 33 %,
   mage 23 %, priest 19 % (`JOB_TARGET`). A new character takes the job whose
@@ -1142,6 +1158,45 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   its own region; the trusted diagonal stair from the lower town to the
   raised market (8.7 to 13.5 m) follows the collision mesh and is walked in
   both directions for town and anvil trips.
+- Party majority rule (owner): a party member of natural bots at its spot does not pick
+  a monster (`Brain::party_gathered`, in `choose`) until more than half of the party
+  stands at the spot (within the radius plus 8 m); only members that are alive and
+  hunting count in the total (one dead or in town does not hold it up). It stands and
+  looks again every second (idle reason "party", reported only while it is really
+  holding). The wait ends when any member already fights (an attacked member
+  defends itself through `fight_back`, which is not held, and the others join),
+  and after four minutes (a member may be stuck): the party is then released for
+  that spot and hunts on without waiting again until its spot or its party
+  changes. A waiting member outside the spot walks back into it. Death, a new
+  plan and leaving the party clear the wait. A natural priest leading a party
+  never leads the way: its members follow the first fighter (`field_lead`),
+  else the priest waits by its fighters and they by it and nobody hunts.
+  A rare boss hitting a natural bot marks the bot's spot only while the bot
+  stands there on a hunt, once per spot.
+  Solo bots and parties with a player are never held.
+- Idle sample (`hunt_load.rs`, the "hunting bot load" line once a minute):
+  `idle_at_spot_why` splits the bots standing at their spot into acceptable reasons
+  (party: waiting for the majority; support: a priest on heal, buff and debuff duty;
+  ready: the 0.5 to 1 s beat after a kill or an arrival; respawn: every own spawn
+  of the spot, found by its spawn box, that reaches the radius is waiting to respawn)
+  and real ones (free: an eligible reachable unclaimed monster in view not
+  picked; claimed; unreachable; none_off: own spawns exist but none inside the
+  radius now; none_missing: no spawn of the spot's monsters reaches its radius).
+  `bots_killed_by` counts natural bot deaths per minute by monster, rare boss
+  and other. Every tenth minute an INFO line lists the ten spots with the most
+  bot-minutes of none_off or none_missing. Measured in the one-hour
+  release simulation (750 natural bots, world ticking): before, per sample about
+  47 to 51 supporting priests, 35 to 51 ready, 8 to 21 respawn and under 8 real
+  (free 0 to 2, claimed 4 to 7), 965 deaths an hour, all by ordinary monsters and
+  none by a rare boss (that run's boss pool did not appear).
+- Rare bosses (`Squad::avoid_bosses`, every 5 s): a rare boss that kills bots made
+  the later sims lose 33 to 51 bots an hour. While one is alive, every spot within its
+  radius plus 40 m is marked (`Squad::boss_areas`, apart from the bot's own
+  empty-hunt avoidance), the spot choice (`candidates`, `fallback_spot`) leaves
+  marked spots out unless that leaves no spot at all, and each party standing at a
+  marked spot leaves it once (not again for 10 minutes). A mark ends a few seconds
+  after the boss dies or despawns; a boss hit on a bot also marks its spot for a
+  minute. Bots in a player's party are not moved. With it the sim lost 8 an hour.
 - Behaviour: a 500 ms task. A hunter keeps the level drawn from its area band.
   Idle (a ready beat of 0.5 to 1 s, jittered, after a kill, a rest or any
   walk that ends on a hunt (the spot, a wander leg, a follow), so the next

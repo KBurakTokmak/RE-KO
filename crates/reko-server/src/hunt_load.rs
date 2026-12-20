@@ -72,8 +72,45 @@ const CLAIMED: usize = 1;
 const UNREACHABLE: usize = 2;
 const FREE: usize = 3;
 
+/// Idle at the spot, each bot in exactly one of these (index into
+/// `Activity::why`). The first four are fine (owner list): waiting for the party
+/// to gather, a priest on support duty, the short beat after a kill or an
+/// arrival, and every own monster of the spot dead and waiting to respawn. The
+/// rest are real idling.
+const WHY_PARTY: usize = 0;
+const WHY_SUPPORT: usize = 1;
+const WHY_READY: usize = 2;
+const WHY_RESPAWN: usize = 3;
+/// An eligible, reachable, unclaimed monster in view that the bot did not pick.
+const WHY_FREE: usize = 4;
+const WHY_CLAIMED: usize = 5;
+const WHY_UNREACHABLE: usize = 6;
+/// Nothing in view; spawns of the spot exist but none is inside its radius now
+/// (all alive, their boxes only touch it).
+const WHY_NONE_OFF: usize = 7;
+/// Nothing in view and no spawn of the spot's monsters reaches its radius: the
+/// spot is wrong.
+const WHY_NONE_MISSING: usize = 8;
+const WHY_NAMES: [&str; 9] = [
+    "party",
+    "support",
+    "ready",
+    "respawn",
+    "free",
+    "claimed",
+    "unreachable",
+    "none_off",
+    "none_missing",
+];
+
+/// Killers of bots, in the order of `KILLER_NAMES`.
+pub(super) const KILLED_BY_MONSTER: usize = 0;
+pub(super) const KILLED_BY_BOSS: usize = 1;
+pub(super) const KILLED_BY_OTHER: usize = 2;
+const KILLER_NAMES: [&str; 3] = ["monster", "boss", "other"];
+
 /// What the natural bots did at the sample (Away bots are not counted).
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 pub(super) struct Activity {
     pub walking: u32,
     pub fighting: u32,
@@ -97,6 +134,10 @@ pub(super) struct Activity {
     pub idle: [u32; 4],
     /// Of those, party followers whose leader is fighting.
     pub follow: [u32; 4],
+    /// The same bots by one final reason (`WHY_*`).
+    pub why: [u32; 9],
+    /// Bots idle with nothing near, by area (`WHY_NONE_OFF`, `WHY_NONE_MISSING`).
+    pub none_by_area: HashMap<usize, u32>,
 }
 
 impl Activity {
@@ -126,6 +167,14 @@ pub(super) struct Load {
     later_ticks: u64,
     last_later: u64,
     next_report: u64,
+    /// Bot-minutes spent idle at a spot with none of its own monsters near, by
+    /// area, since the start; and bots killed (this minute, since the start) by
+    /// monster, rare boss and other.
+    none_minutes: HashMap<usize, u32>,
+    deaths: [u32; 3],
+    deaths_total: [u64; 3],
+    boss_kills: HashMap<String, u32>,
+    reports: u64,
     /// Report lines (tests print them).
     #[cfg(test)]
     pub(super) lines: Vec<String>,
@@ -159,6 +208,23 @@ impl Load {
             self.later_ticks += 1;
             self.last_later = later;
         }
+    }
+
+    /// A bot died to a killer of the given kind.
+    pub(super) fn died(&mut self, kind: usize) {
+        self.deaths[kind] += 1;
+        self.deaths_total[kind] += 1;
+    }
+
+    /// A bot died to the named rare boss.
+    pub(super) fn boss_kill(&mut self, name: String) {
+        *self.boss_kills.entry(name).or_default() += 1;
+    }
+
+    /// Bots killed since the start, by killer kind (tests).
+    #[cfg(test)]
+    pub(super) fn deaths_total(&self) -> [u64; 3] {
+        self.deaths_total
     }
 
     fn due(&mut self, now: u64) -> bool {
@@ -204,6 +270,47 @@ impl Load {
             "none {} claimed {} unreachable {} free {}",
             a.follow[NONE_IN_VIEW], a.follow[CLAIMED], a.follow[UNREACHABLE], a.follow[FREE]
         );
+        let why = WHY_NAMES
+            .iter()
+            .zip(a.why)
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let deaths = KILLER_NAMES
+            .iter()
+            .zip(self.deaths)
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (&area, &n) in &a.none_by_area {
+            *self.none_minutes.entry(area).or_default() += n;
+        }
+        self.reports += 1;
+        let mut worst: Vec<(&usize, &u32)> = self.none_minutes.iter().collect();
+        worst.sort_by(|x, y| y.1.cmp(x.1).then(x.0.cmp(y.0)));
+        let worst: String = worst
+            .iter()
+            .take(10)
+            .map(|&(&area, &n)| format!("{} {n}", config.areas[area].name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !worst.is_empty() && self.reports.is_multiple_of(10) {
+            tracing::info!(
+                target: "reko_server::hunt_bot",
+                spots = %worst,
+                "hunting spots where bots idle with none of their monsters near (bot-minutes)"
+            );
+        }
+        let bosses: String = {
+            let mut kills: Vec<_> = self.boss_kills.iter().collect();
+            kills.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            kills
+                .iter()
+                .take(5)
+                .map(|(name, n)| format!("{name} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let town = format!(
             "visit {} transfer {} other {}",
             a.town_visit, a.town_transfer, a.town_other
@@ -228,6 +335,9 @@ impl Load {
             idle_at_spot = a.idle_spot,
             idle_at_spot_reason = %idle,
             idle_followers_leader_fighting = %follow,
+            idle_at_spot_why = %why,
+            bots_killed_by = %deaths,
+            boss_kills_since_start = %bosses,
             idle_off_area = a.idle_off_area,
             town_wait = a.town_wait,
             town_wait_plan = %town,
@@ -238,7 +348,7 @@ impl Load {
         );
         #[cfg(test)]
         self.lines.push(format!(
-            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {}",
+            "ticks {} avg {avg:.2} ms p95 {p95:.2} max {:.2} | phases: {phases} | searches {} nodes {} later budget {} quiet {} (ticks with later {}, budget exhausted {}) | simulated {} walking {} fighting {} resting {} idle-at-spot {} [{idle}] followers of a fighting leader [{follow}] why [{why}] killed [{deaths}] bosses [{bosses}] none-spots [{worst}] off-area {} town-wait {} [{town}] path-wait {} dead {} stall {}",
             self.ticks,
             ms(u64::from(self.max_us)),
             d[0],
@@ -266,6 +376,7 @@ impl Load {
         self.base = now_stats;
         self.exhausted = 0;
         self.later_ticks = 0;
+        self.deaths = [0; 3];
     }
 }
 
@@ -301,6 +412,9 @@ impl Squad {
         for m in &view {
             by_zone.entry(m.zone).or_default().push(m);
         }
+        let spawns = world.hunt_spawns(&zones);
+        // Per area: (some own spawn reaches the radius, one of them is dead).
+        let mut census: HashMap<usize, (bool, bool)> = HashMap::new();
         let mut claims: HashMap<u16, u8> = HashMap::new();
         for b in &self.brains {
             if let State::Fight { mob } = b.state {
@@ -386,6 +500,37 @@ impl Squad {
                     if leader.is_some_and(|l| l.fighting.is_some()) {
                         a.follow[reason] += 1;
                     }
+                    let beat = matches!(b.state, State::Idle { until } if until == b.beat_until);
+                    let held = matches!(b.state, State::Idle { until } if until == b.hold_until);
+                    let why = if held && b.party_wait.is_some() {
+                        WHY_PARTY
+                    } else if b.support_priest(info) {
+                        WHY_SUPPORT
+                    } else if beat {
+                        WHY_READY
+                    } else {
+                        match reason {
+                            FREE => WHY_FREE,
+                            CLAIMED => WHY_CLAIMED,
+                            UNREACHABLE => WHY_UNREACHABLE,
+                            _ => {
+                                let (near, dead) = *census
+                                    .entry(b.area)
+                                    .or_insert_with(|| spot_census(config, b.area, &spawns));
+                                if dead {
+                                    WHY_RESPAWN
+                                } else if near {
+                                    WHY_NONE_OFF
+                                } else {
+                                    WHY_NONE_MISSING
+                                }
+                            }
+                        }
+                    };
+                    a.why[why] += 1;
+                    if matches!(why, WHY_NONE_OFF | WHY_NONE_MISSING) {
+                        *a.none_by_area.entry(b.area).or_default() += 1;
+                    }
                 }
                 State::Idle { .. } => {
                     a.town_wait += 1;
@@ -399,5 +544,116 @@ impl Squad {
             }
         }
         a
+    }
+}
+
+/// Whether some spawn of an area's monsters has its box inside the area's
+/// radius, and whether one of those is dead (waiting to respawn).
+fn spot_census(
+    config: &Config,
+    area: usize,
+    spawns: &[crate::monsters::SpawnView],
+) -> (bool, bool) {
+    let a = &config.areas[area];
+    let (cx, cz) = (a.x * 10.0, a.z * 10.0);
+    let reach = a.radius * 10.0;
+    let (mut near, mut dead) = (false, false);
+    for sp in spawns {
+        if sp.zone != a.zone
+            || !a.protos.contains(&sp.prototype)
+            || sp.respawn_seconds > config.settings.max_respawn_seconds
+        {
+            continue;
+        }
+        let [x0, z0, x1, z1] = sp.bounds.map(f32::from);
+        let nearest = (
+            cx.clamp(x0.min(x1), x0.max(x1)),
+            cz.clamp(z0.min(z1), z0.max(z1)),
+        );
+        if (nearest.0 - cx).hypot(nearest.1 - cz) <= reach {
+            near = true;
+            dead |= !sp.alive;
+        }
+    }
+    (near, dead)
+}
+
+/// Metres around a spot's radius within which a living rare boss makes bots
+/// leave it.
+const BOSS_MARGIN_M: f32 = 40.0;
+/// A bot that left a spot because of a boss does not leave it again for this
+/// long (ms), whatever the marks say.
+const BOSS_LEFT_MS: u64 = 10 * 60_000;
+/// A mark from the scan lasts this long unless the next scan renews it (ms):
+/// it is gone a few seconds after the boss is.
+const BOSS_MARK_MS: u64 = 6_000;
+/// A mark from a boss hit on a bot (ms); dropped with the last living boss.
+pub(super) const BOSS_HIT_MARK_MS: u64 = 60_000;
+
+impl Squad {
+    /// Natural bots keep away from a spot while a rare boss stands within its
+    /// radius plus `BOSS_MARGIN_M` (owner: an aggressive boss is no place to
+    /// hunt). The spots are marked in `boss_areas` (apart from the empty-hunt
+    /// avoidance of a bot, which can overwrite its own mark; spot choice skips
+    /// marked spots unless that leaves none), and every party standing at a
+    /// marked spot leaves it once. A mark is gone with the boss. Bots in a
+    /// player's party (anchored) are left alone. Looked at every five seconds.
+    pub(super) fn avoid_bosses(&mut self, world: &World, config: &Config, now: u64) {
+        if now < self.next_boss_scan {
+            return;
+        }
+        self.next_boss_scan = now + 5_000;
+        let mut zones: Vec<u8> = self
+            .brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .map(|b| b.zone)
+            .collect();
+        zones.sort_unstable();
+        zones.dedup();
+        let bosses = world.rare_bosses(&zones);
+        if bosses.is_empty() {
+            self.boss_areas.clear();
+            return;
+        }
+        self.boss_areas.retain(|&(_, until)| until > now);
+        for (i, a) in config.areas.iter().enumerate() {
+            let near = bosses.iter().any(|(zone, x, z, _)| {
+                *zone == a.zone
+                    && (f32::from(*x) / 10.0 - a.x).hypot(f32::from(*z) / 10.0 - a.z)
+                        <= a.radius + BOSS_MARGIN_M
+            });
+            if near {
+                self.boss_areas.retain(|&(area, _)| area != i);
+                self.boss_areas.push((i, now + BOSS_MARK_MS));
+            }
+        }
+        if self.boss_areas.is_empty() {
+            return;
+        }
+        for slot in 0..self.brains.len() {
+            let b = &self.brains[slot];
+            if !b.natural()
+                || b.anchor.is_some()
+                || b.plan != Plan::Hunt
+                || matches!(b.state, State::Away | State::Dead { .. })
+                || b.area >= config.areas.len()
+                || !self.boss_areas.iter().any(|&(area, _)| area == b.area)
+                || b.boss_left
+                    .is_some_and(|(area, until)| area == b.area && until > now)
+            {
+                continue;
+            }
+            for m in self.party_slots(slot) {
+                let member = &mut self.brains[m];
+                member.boss_left = Some((member.area, now + BOSS_LEFT_MS));
+                member.area_until = now;
+                member.zone_check = 0;
+                member.hunt_empty_since = None;
+                if member.plan == Plan::Hunt {
+                    member.interrupt(now);
+                }
+            }
+        }
     }
 }

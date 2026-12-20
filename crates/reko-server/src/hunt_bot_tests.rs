@@ -490,8 +490,9 @@ fn shipped_rules_load_with_the_owner_head_counts() {
     );
     // The owner's spots cut into one spot per spawn group of their monsters
     // (migration 064, mostly five); a spot without a seeded hunter is natural-only.
-    assert_eq!(env.config.areas.len(), 321);
-    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 229);
+    // Migration 066 removed the 34 spots of two monsters or fewer.
+    assert_eq!(env.config.areas.len(), 287);
+    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 212);
     for area in &env.config.areas {
         assert!(
             area.hunters.iter().sum::<usize>() <= 10,
@@ -708,9 +709,20 @@ fn areas_hold_only_eligible_prototypes_within_the_band() {
         // A spot (migration 064) sits on one spawn group, usually five monsters
         // (spread over all spots: two 34, three 44, four 25, five 201, six to nine 5,
         // ten or more 12); no monster belongs to two spots.
-        assert!(inside >= 2, "area {rule} holds only {inside} monsters");
+        // (Migration 066 removed every spot of two monsters or fewer.)
+        assert!(inside >= 3, "area {rule} holds only {inside} monsters");
+        let hunters: i64 = rule["hunters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h.as_i64().unwrap())
+            .sum();
+        assert!(
+            hunters <= inside,
+            "area {rule} has {hunters} seeded hunters on {inside} monsters"
+        );
     }
-    assert_eq!(areas, 321, "the spots of migration 064");
+    assert_eq!(areas, 287, "the spots of migrations 064 and 066");
 }
 
 #[test]
@@ -3576,15 +3588,17 @@ fn natural_bots_go_where_their_level_belongs() {
         for level in 1..=80 {
             assert_ne!(config.best_zone_for(nation, level, 0), Some(eslant));
         }
-        assert_eq!(config.best_zone_for(nation, 64, 0), Some(nation));
-        // No lone spot at all above level 70: the zone choice has none.
+        // Spots whose band starts at 40 or later need a party of four (migration 066)
+        // and the top ones six: above the lone bands the zone choice names none.
+        assert_eq!(config.best_zone_for(nation, 45, 0), Some(nation));
+        assert_eq!(config.best_zone_for(nation, 64, 0), None);
         assert_eq!(config.best_zone_for(nation, 80, 0), None);
         assert!(config.party_only_band(nation, 80));
     }
 }
 
 /// Natural-only spots (migration 064).
-const NATURAL_AREAS: usize = 229;
+const NATURAL_AREAS: usize = 212;
 
 #[test]
 fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
@@ -4042,9 +4056,10 @@ fn no_natural_level_is_without_a_suited_area_and_monsters() {
         gaps.is_empty(),
         "levels without a monster to hunt: {gaps:?}"
     );
-    // Lone bots have no spot only from level 71 up.
+    // Lone bots have no spot only from level 46 up (the El Morad bands end there;
+    // Luferson's at 55): above it a party of four (six from 71) hunts.
     assert!(
-        lone_gaps.iter().all(|&(_, level)| level >= 71),
+        lone_gaps.iter().all(|&(_, level)| level >= 46),
         "{lone_gaps:?}"
     );
     // And the fallback: even a level no band covers logs in somewhere.
@@ -9214,6 +9229,192 @@ fn a_natural_priest_fights_alone_and_supports_its_party() {
 }
 
 #[test]
+fn a_party_member_waits_for_most_of_its_party_before_it_picks_a_monster() {
+    let Some(env) = natural_env(0, 4) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 4);
+    let ids = squad.natural_ids();
+    let (world, _) = fixture_act(1).unwrap();
+    let mut target = world
+        .hunt_view(&[21])
+        .into_iter()
+        .find(|m| m.id == MONSTER)
+        .unwrap();
+    target.x = POST.x + 150;
+    target.z = POST.z;
+    // A bot alone takes the monster at once.
+    assert!(squad.choose_target_for_test(&env.config, ids[3], &target, now));
+    squad.force_party(&ids);
+    let slot = |id: u16| usize::from(id - HUNTER_FIRST);
+    for &id in &ids[1..] {
+        squad.stand_for_test(slot(id));
+        squad.teleport(slot(id), 10.0, 10.0);
+    }
+    assert!(
+        !squad.choose_target_for_test(&env.config, ids[0], &target, now),
+        "one of four at the spot: it waits"
+    );
+    squad.teleport(slot(ids[1]), target.x.into(), target.z.into());
+    assert!(
+        !squad.choose_target_for_test(&env.config, ids[0], &target, now),
+        "two of four is not more than half"
+    );
+    squad.teleport(slot(ids[2]), target.x.into(), target.z.into());
+    assert!(
+        squad.choose_target_for_test(&env.config, ids[0], &target, now),
+        "three of four: the fight starts"
+    );
+    // The wait ends after four minutes (a member may be stuck).
+    squad.stand_for_test(slot(ids[0]));
+    squad.teleport(slot(ids[1]), 10.0, 10.0);
+    squad.teleport(slot(ids[2]), 10.0, 10.0);
+    assert!(!squad.choose_target_for_test(&env.config, ids[0], &target, now));
+    assert!(squad.choose_target_for_test(&env.config, ids[0], &target, now + 5 * 60_000));
+    // Released: it does not wait again after the fight (no new four minutes).
+    squad.stand_for_test(slot(ids[0]));
+    assert!(squad.choose_target_for_test(&env.config, ids[0], &target, now + 5 * 60_000 + 2_000));
+    // A new party (or a new spot) starts the wait afresh.
+    squad.force_party(&ids);
+    for &id in &ids[1..] {
+        squad.stand_for_test(slot(id));
+        squad.teleport(slot(id), 10.0, 10.0);
+    }
+    squad.stand_for_test(slot(ids[0]));
+    assert!(!squad.choose_target_for_test(&env.config, ids[0], &target, now + 5 * 60_000 + 4_000));
+}
+
+#[test]
+fn members_in_town_do_not_hold_the_party_up() {
+    let Some(env) = natural_env(0, 4) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 4);
+    let ids = squad.natural_ids();
+    let (world, _) = fixture_act(1).unwrap();
+    let mut target = world
+        .hunt_view(&[21])
+        .into_iter()
+        .find(|m| m.id == MONSTER)
+        .unwrap();
+    target.x = POST.x + 150;
+    target.z = POST.z;
+    squad.force_party(&ids);
+    let slot = |id: u16| usize::from(id - HUNTER_FIRST);
+    for &id in &ids[1..] {
+        squad.stand_for_test(slot(id));
+        squad.teleport(slot(id), 10.0, 10.0);
+    }
+    squad.stand_for_test(slot(ids[3]));
+    squad.teleport(slot(ids[3]), target.x.into(), target.z.into());
+    squad.visit_town_for_test(slot(ids[1]));
+    squad.visit_town_for_test(slot(ids[2]));
+    assert!(
+        squad.choose_target_for_test(&env.config, ids[0], &target, now),
+        "two of the two hunting members stand at the spot: two in town do not count"
+    );
+}
+
+#[test]
+fn a_party_of_four_is_the_smallest_one_for_the_spots_from_level_40() {
+    let Some(mut env) = spots_env(&["Alpha"]) else {
+        return;
+    };
+    let area = &mut env.config.areas[0];
+    area.level = [41, 50];
+    area.min_party = 4;
+    area.natural = true;
+    area.nation = 1;
+    assert!(env.config.party_only_band(1, 45));
+    assert_eq!(env.config.party_need(1, 45), 4);
+    env.config.areas[0].min_party = 6;
+    assert_eq!(env.config.party_need(1, 45), 6);
+}
+
+#[test]
+fn a_party_spot_binds_the_natural_bots_but_not_the_seeded_hunters() {
+    let Some(mut env) = spots_env(&["Alpha"]) else {
+        return;
+    };
+    let area = &mut env.config.areas[0];
+    area.level = [41, 50];
+    area.min_party = 4;
+    area.natural = false;
+    area.nation = 1;
+    area.hunters = [5, 5];
+    let zone = area.zone;
+    let mut squad = env.spawn();
+    assert_eq!(
+        squad.pick_area_for_test(&env.config, zone, 1, 45, false),
+        Some(0),
+        "a lone seeded hunter must always find a spot (rotation, transfer, login)"
+    );
+    assert_eq!(
+        squad.pick_area_for_test(&env.config, zone, 1, 45, true),
+        None,
+        "a lone natural bot may not take a spot that needs four"
+    );
+}
+
+#[test]
+fn spots_near_a_rare_boss_are_skipped_unless_every_spot_is_marked() {
+    let Some(env) = spots_env(&["Alpha", "Beta"]) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let mut now = skills::now_ms();
+    let ids = two_natural_bots(&env, &mut squad, &mut now);
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![mob(921, 60)]),
+        (1, vec![mob(922, 60)]),
+    ]));
+    squad.boss_marks_for_test(&[0]);
+    for _ in 0..20 {
+        let (area, _) = squad.natural_spot(&env.config, ids[0], 21).unwrap();
+        assert_eq!(area, 1, "the marked spot is left out");
+    }
+    squad.boss_marks_for_test(&[0, 1]);
+    assert!(
+        squad.natural_spot(&env.config, ids[0], 21).is_some(),
+        "every spot marked: the marks are ignored instead of idling"
+    );
+    squad.boss_marks_for_test(&[]);
+    assert!(squad.natural_spot(&env.config, ids[0], 21).is_some());
+}
+
+#[test]
+fn a_lone_level_60_bot_without_a_party_takes_the_closest_lower_spot_not_a_party_spot() {
+    let Some(mut env) = spots_env(&["Alpha", "Beta"]) else {
+        return;
+    };
+    env.config.areas[0].level = [55, 70];
+    env.config.areas[0].min_party = 4;
+    env.config.areas[1].level = [40, 50];
+    let mut squad = env.spawn();
+    let mut now = skills::now_ms();
+    let ids = two_natural_bots(&env, &mut squad, &mut now);
+    for &id in &ids {
+        squad.natural_set_progress(id, 60, 0);
+    }
+    squad.natural_profiles(std::collections::HashMap::from([
+        (0, vec![mob(921, 60)]),
+        (1, vec![mob(922, 60)]),
+    ]));
+    squad.set_area_for_test(ids[0], 1);
+    assert!(
+        squad.natural_spot(&env.config, ids[0], 21).is_none(),
+        "no party-free spot holds level 60"
+    );
+    assert_eq!(
+        squad.natural_fallback(&env.config, &[ids[0]], 21, &[0, 0]),
+        Some(1),
+        "it hunts the closest lower band until it finds a party"
+    );
+}
+
+#[test]
 fn an_existing_natural_bot_is_rebuilt_from_its_level_with_real_points() {
     let Some(rules) = CreationRules::load(&reko_common::game_dir()).ok() else {
         return;
@@ -11149,6 +11350,8 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(150);
     let players = std::env::var("SIM_PLAYERS").is_ok_and(|v| v == "1");
+    // The monsters act and respawn without a player (SIM_WORLD=1).
+    let sim_world = std::env::var("SIM_WORLD").is_ok_and(|v| v == "1");
     let game = reko_common::game_dir();
     let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
     if !game.join("Data/item_org_us.tbl").exists() || !rules.exists() {
@@ -11239,6 +11442,64 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 .synchronize(&format!("probe{n}"), &session);
         }
     }
+    if std::env::var("SIM_AUDIT").is_ok() {
+        // Every spot against the live world: its own spawns by box and the
+        // monsters standing inside the radius now.
+        let mut zones: Vec<u8> = config.areas.iter().map(|a| a.zone).collect();
+        zones.sort_unstable();
+        zones.dedup();
+        let spawns = world.hunt_spawns(&zones);
+        let view = world.hunt_view(&zones);
+        for (i, a) in config.areas.iter().enumerate() {
+            let (cx, cz, reach) = (a.x * 10.0, a.z * 10.0, a.radius * 10.0);
+            let boxes: Vec<_> = spawns
+                .iter()
+                .filter(|s| {
+                    s.zone == a.zone && a.protos.contains(&s.prototype) && s.respawn_seconds <= 120
+                })
+                .filter(|s| {
+                    let [x0, z0, x1, z1] = s.bounds.map(f32::from);
+                    let n = (
+                        cx.clamp(x0.min(x1), x0.max(x1)),
+                        cz.clamp(z0.min(z1), z0.max(z1)),
+                    );
+                    (n.0 - cx).hypot(n.1 - cz) <= reach
+                })
+                .collect();
+            let inside = view
+                .iter()
+                .filter(|m| {
+                    m.zone == a.zone
+                        && a.protos.contains(&m.prototype)
+                        && m.respawn_seconds <= 120
+                        && (f32::from(m.x) - cx).hypot(f32::from(m.z) - cz) <= reach
+                })
+                .count();
+            let walkable = view
+                .iter()
+                .filter(|m| {
+                    m.zone == a.zone
+                        && a.protos.contains(&m.prototype)
+                        && (f32::from(m.x) - cx).hypot(f32::from(m.z) - cz) <= reach
+                        && config.terrain.walkable(
+                            m.zone,
+                            f32::from(m.x) / 10.0,
+                            f32::from(m.z) / 10.0,
+                        )
+                })
+                .count();
+            println!(
+                "AUDIT {i} '{}' zone {} band {:?} r {} min_party {} protos {} boxes_near {} in_radius_now {inside} walkable_now {walkable}",
+                a.name,
+                a.zone,
+                a.level,
+                a.radius,
+                a.min_party,
+                a.protos.len(),
+                boxes.len()
+            );
+        }
+    }
     let report = |squad: &Squad, label: &str| {
         let mut bands: std::collections::BTreeMap<u8, [f64; 9]> = Default::default();
         for ident in squad.natural_idents(config) {
@@ -11310,7 +11571,7 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     let mut stuck_max = 0usize;
     for tick in 0..ticks {
         now += 500;
-        if players {
+        if players || sim_world {
             world.tick(now);
         }
         hunt_bot::tick_once(&lobby, &mut squad, now);
@@ -11404,6 +11665,12 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     for line in squad.load_lines() {
         println!("LOAD {line}");
     }
+    println!(
+        "KILLED natural bots by monster {} boss {} other {}",
+        squad.killed_by()[0],
+        squad.killed_by()[1],
+        squad.killed_by()[2]
+    );
     if let Some(min) = std::env::var("SIM_SPOTS").ok().and_then(|v| v.parse().ok()) {
         for line in squad.spot_report_for_test(config, min) {
             println!("{line}");

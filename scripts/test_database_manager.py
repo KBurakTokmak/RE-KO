@@ -1181,7 +1181,7 @@ class DatabaseTests(unittest.TestCase):
                           "058-natural-clans", "059-natural-builds",
                           "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names",
                           "062-natural-spots", "063-owner-spots", "064-split-spots",
-                          "065-natural-classes"])
+                          "065-natural-classes", "066-party-spots"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1215,7 +1215,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(len(plan["removed"]), 101)
         self.assertEqual(len(plan["levels"]), 83)
         # Migration 064 marks the spots it replaced as removed and appends the new ones.
-        added = len(areas) - 271
+        added = sum(1 for a in areas[271:] if not a.get("removed"))
         self.assertGreater(added, 0)
         areas_063 = areas[:271]
         self.assertEqual(sum(1 for a in areas_063 if a.get("removed") and base + areas_063.index(a) in plan["removed"]), 101)
@@ -1267,8 +1267,9 @@ class DatabaseTests(unittest.TestCase):
         plan, areas, base = self._split_plan()
         self.assertEqual(len(plan), 170)
         children = [c for ids in plan.values() for c in ids]
-        self.assertEqual(sorted(children), list(range(base + 271, base + len(areas))), "new rows are appended in order")
+        self.assertEqual(sorted(children), list(range(base + 271, base + 271 + len(children))), "new rows are appended in order")
         names = set()
+        moved = json.loads(manager.HUNT_PARTY_066.read_text(encoding="utf-8"))["hunters"]
         all_old, all_new = [0, 0], [0, 0]
         for parent, ids in plan.items():
             old = areas[parent - base]
@@ -1277,9 +1278,11 @@ class DatabaseTests(unittest.TestCase):
             total = [0, 0]
             for child in ids:
                 new = areas[child - base]
-                self.assertFalse(new.get("removed"))
-                for key in ("zone", "nation", "level", "protos", "min_party"):
+                # (Migration 066 later removes some small spots and asks a party of four from
+                # level 40: those rows differ from the parent in that one way.)
+                for key in ("zone", "nation", "level", "protos"):
                     self.assertEqual(new.get(key), old.get(key), (new["name"], key))
+                self.assertIn(new.get("min_party", 1), (old.get("min_party", 1), 4))
                 self.assertGreaterEqual(new["radius"], 10)
                 self.assertLessEqual(sum(new["hunters"]), 10)
                 if new.get("natural"):
@@ -1289,7 +1292,8 @@ class DatabaseTests(unittest.TestCase):
                 self.assertNotIn(new["name"], names)
                 self.assertFalse({";", "|"} & set(new["name"]))
                 names.add(new["name"])
-                total = [total[0] + new["hunters"][0], total[1] + new["hunters"][1]]
+                hunters = moved.get(str(child), new["hunters"])
+                total = [total[0] + hunters[0], total[1] + hunters[1]]
             all_old = [x + y for x, y in zip(all_old, old["hunters"])]
             all_new = [x + y for x, y in zip(all_new, total)]
         # Hunters never outnumber a spot's monsters, so some move to other spots of the zone:
@@ -1333,11 +1337,15 @@ class DatabaseTests(unittest.TestCase):
                 else:
                     self.assertNotIn(parent, rows)
                     for child in plan[parent]:
+                        if areas[child - base].get("removed"):
+                            self.assertNotIn(child, rows)  # migration 066's spots are never inserted
+                            continue
                         self.assertEqual(rows[child], areas[child - base])
             self.assertIn(banded, parents)
-            self.assertTrue(all(c in rows for c in plan[banded]) and all(c in rows for c in plan[stale]))
+            kept = lambda p: [c for c in plan[p] if not areas[c - base].get("removed")]
+            self.assertTrue(all(c in rows for c in kept(banded)) and all(c in rows for c in kept(stale)))
             total = db.execute("SELECT count(*) FROM world_reference_rules WHERE table_name='HUNT_BOT'").fetchone()[0]
-            self.assertEqual(total, 1 + sum(len(plan[p]) for p in parents if p not in (edited, deleted)))
+            self.assertEqual(total, 1 + sum(len(kept(p)) for p in parents if p not in (edited, deleted)))
 
     def test_split_spots_replaces_the_rows_of_a_save_from_before_migration_051_and_053(self):
         plan, areas, base = self._split_plan()
@@ -1356,7 +1364,7 @@ class DatabaseTests(unittest.TestCase):
                     (base, manager.HUNT_BOT_BASES["route"])))
                 stale = [i for i in ids if i < base + 271]
                 self.assertEqual(stale, [], f"stale spots of {path.name} remain")
-                self.assertEqual(ids, sorted(c for v in plan.values() for c in v))
+                self.assertEqual(ids, sorted(c for v in plan.values() for c in v if not areas[c - base].get("removed")))
 
     def test_split_spots_fresh_database_has_only_the_new_spots_and_the_migration_changes_nothing(self):
         plan, areas, base = self._split_plan()
@@ -1368,7 +1376,94 @@ class DatabaseTests(unittest.TestCase):
             after = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' ORDER BY rule_id").fetchall()
         self.assertEqual(before, after)
         ids = [r for r, _ in after if base <= r < manager.HUNT_BOT_BASES["route"]]
-        self.assertEqual(ids, sorted(c for v in plan.values() for c in v))
+        self.assertEqual(ids, sorted(c for v in plan.values() for c in v if not areas[c - base].get("removed")))
+
+    def _party_plan(self):
+        plan = json.loads(manager.HUNT_PARTY_066.read_text(encoding="utf-8"))
+        areas = [r for r in json.loads(manager.HUNT_BOTS.read_text(encoding="utf-8"))["rules"] if r["kind"] == "area"]
+        return plan, areas, manager.HUNT_BOT_BASES["area"]
+
+    def _party_old(self, plan, areas, base, rule_id):
+        old = {k: v for k, v in areas[rule_id - base].items() if k != "removed"}
+        if rule_id in plan["party4"]:
+            old.pop("min_party")
+        if str(rule_id) in plan["hunters"]:
+            old["hunters"] = plan["hunters"][str(rule_id)]
+        return old
+
+    def test_party_spots_data_needs_four_from_level_40_and_removes_the_small_spots(self):
+        plan, areas, base = self._party_plan()
+        self.assertEqual(len(plan["removed"]), 34)
+        for rule_id in plan["removed"]:
+            self.assertTrue(areas[rule_id - base]["removed"])
+        for index, area in enumerate(areas):
+            if not area.get("removed") and area["level"][0] >= 40:
+                self.assertGreaterEqual(area.get("min_party", 1), 4, area["name"])
+        for rule_id in plan["party4"]:
+            self.assertEqual(areas[rule_id - base]["min_party"], 4)
+        # Seeded head counts survive the removal.
+        moved = sum(sum(areas[i - base]["hunters"]) for i in plan["removed"])
+        gained = sum(sum(areas[int(i) - base]["hunters"]) - sum(old) for i, old in plan["hunters"].items())
+        self.assertEqual(moved, gained)
+
+    def test_no_spot_holds_more_seeded_hunters_than_monsters_and_none_holds_two_or_fewer(self):
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        table = data["tables"]["world_spawns"]
+        col = {name: index for index, name in enumerate(table["columns"])}
+        spawns = [r for r in table["rows"]
+                  if r[col["monster"]] == 1 and r[col["kind"]] == 0 and r[col["regen_type"]] == 0
+                  and r[col["respawn_ms"]] <= 120000]
+        _, areas, base = self._party_plan()
+        for rule in areas:
+            if rule.get("removed"):
+                continue
+            inside = 0
+            for r in spawns:
+                if r[col["zone"]] != rule["zone"] or r[col["prototype"]] not in rule["protos"]:
+                    continue
+                x = (r[col["x0"]] + r[col["x1"]]) / 20
+                z = (r[col["z0"]] + r[col["z1"]]) / 20
+                if ((x - rule["x"]) ** 2 + (z - rule["z"]) ** 2) ** 0.5 <= rule["radius"]:
+                    inside += 1
+            self.assertGreater(inside, 2, rule["name"])
+            self.assertLessEqual(sum(rule["hunters"]), inside, rule["name"])
+
+    def test_party_spots_migration_updates_untouched_rows_once_and_keeps_edits(self):
+        plan, areas, base = self._party_plan()
+        edited_removed, edited_party = plan["removed"][0], plan["party4"][0]
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id>=?", (base,))
+            ids = set(plan["removed"]) | set(plan["party4"]) | {int(i) for i in plan["hunters"]}
+            for rule_id in ids:
+                row = self._party_old(plan, areas, base, rule_id)
+                if rule_id in (edited_removed, edited_party):
+                    row["x"] += 1
+                db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+                           (rule_id, json.dumps(row, sort_keys=True)))
+            for _ in range(2):
+                manager.party_spots(db, None)
+            rows = {r[0]: json.loads(r[1]) for r in db.execute(
+                "SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id>=?", (base,))}
+            for rule_id in plan["removed"]:
+                self.assertEqual(rule_id in rows, rule_id == edited_removed)
+            for rule_id in set(plan["party4"]) | {int(i) for i in plan["hunters"]}:
+                if rule_id == edited_party:
+                    self.assertEqual(rows[rule_id]["x"], areas[rule_id - base]["x"] + 1)
+                    self.assertNotEqual(rows[rule_id].get("min_party"), 4)
+                else:
+                    self.assertEqual(rows[rule_id], areas[rule_id - base])
+
+    def test_party_spots_fresh_database_already_holds_the_final_rows(self):
+        plan, areas, base = self._party_plan()
+        with manager.connect(self.save) as db:
+            manager.hunt_bots(db, None)
+            before = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' ORDER BY rule_id").fetchall()
+            for _ in range(2):
+                manager.party_spots(db, None)
+            after = db.execute("SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT' ORDER BY rule_id").fetchall()
+        self.assertEqual(before, after)
+        ids = {r for r, _ in after}
+        self.assertFalse(ids & set(plan["removed"]))
 
     def test_natural_classes_reweights_looks_and_deletes_low_level_bots_once(self):
         old = manager.NATURAL_LOOK_WEIGHTS_OLD
@@ -1534,7 +1629,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_update_applies_the_hunt_bot_migration_once(self):
         with patch.object(manager, "MIGRATIONS", ((manager.REVISION, manager.delos),) + tuple(
-                m for m in self.shipped if "055" <= m[0] < "065" and not m[0].startswith("061"))):
+                m for m in self.shipped if "055" <= m[0] < "066" and not m[0].startswith("061"))):
             manager.prepare(self.save, self.template, Path("server"))
             manager.prepare(self.save, self.template, Path("server"))
         with manager.connect(self.save, True) as db:

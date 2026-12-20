@@ -1445,6 +1445,17 @@ pub(crate) struct MobView {
     pub respawn_seconds: u64,
 }
 
+/// One spawn of the hunt view's kind (`World::hunt_spawns`).
+#[derive(Clone, Debug)]
+pub(crate) struct SpawnView {
+    pub zone: u8,
+    pub prototype: u16,
+    pub alive: bool,
+    /// Spawn box `[x0, z0, x1, z1]` in decimetres.
+    pub bounds: [u16; 4],
+    pub respawn_seconds: u64,
+}
+
 /// What a natural bot swings with: its real attack and hit rate, so the
 /// world rolls the damage with the player rules instead of a fraction of the
 /// monster's health.
@@ -1657,7 +1668,7 @@ impl World {
         self.ai.lock().unwrap().observed_bots()
     }
     /// Whether the monster belongs to a rare-boss pool.
-    fn is_boss(&self, id: u16) -> bool {
+    pub(crate) fn is_boss(&self, id: u16) -> bool {
         self.bosses
             .lock()
             .unwrap()
@@ -1709,6 +1720,68 @@ impl World {
                         .map_or(0.0, |r| r * scale),
                     respawn_seconds: m.respawn_delay() / 1000,
                 }
+            })
+            .collect()
+    }
+    /// The rare bosses alive in the given zones: zone, position in decimetres
+    /// and name (bots keep away from the spots they stand near).
+    pub(crate) fn rare_bosses(&self, zones: &[u8]) -> Vec<(u8, u16, u16, String)> {
+        let members = self
+            .bosses
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(crate::bosses::Scheduler::members)
+            .unwrap_or_default();
+        if members.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.inner.lock().unwrap();
+        members
+            .iter()
+            .filter_map(|id| inner.mobs.get(id))
+            .filter(|m| m.hp > 0 && zones.contains(&m.position.zone))
+            .map(|m| (m.position.zone, m.position.x, m.position.z, m.name.clone()))
+            .collect()
+    }
+    /// The name of a monster (diagnostics).
+    pub(crate) fn mob_name(&self, id: u16) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .mobs
+            .get(&id)
+            .map(|m| m.name.clone())
+    }
+    /// Every spawn an ordinary hunter may fight in the given zones, alive or
+    /// waiting to respawn (see `hunt_view`, which lists the living ones only):
+    /// what a hunting spot can hold. A respawn puts a monster anywhere in its
+    /// spawn box, so the box (decimetres), not the last position, says where.
+    pub(crate) fn hunt_spawns(&self, zones: &[u8]) -> Vec<SpawnView> {
+        let inner = self.inner.lock().unwrap();
+        let bosses = self
+            .bosses
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(crate::bosses::Scheduler::members)
+            .unwrap_or_default();
+        let ai = self.ai.lock().unwrap();
+        inner
+            .mobs
+            .values()
+            .filter(|m| {
+                zones.contains(&m.position.zone) && !bosses.contains(&m.id) && ai.huntable(m)
+            })
+            .filter_map(|m| {
+                let d = m.definition.as_ref()?;
+                Some(SpawnView {
+                    zone: m.position.zone,
+                    prototype: d.prototype,
+                    alive: m.hp > 0,
+                    bounds: d.bounds,
+                    respawn_seconds: m.respawn_delay() / 1000,
+                })
             })
             .collect()
     }

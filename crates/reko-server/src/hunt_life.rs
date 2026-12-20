@@ -1278,7 +1278,9 @@ impl Squad {
             if area.zone != zone
                 || Some(i) == exclude
                 || !area.open(nation, natural)
-                || area.min_party > size
+                // (A party-only spot binds the natural bots; the seeded hunters, whose
+                // rotation, transfers and logins must always find a spot, may take any.)
+                || (natural && area.min_party > size)
                 || !config.suits(area, levels.0)
                 || !config.suits(area, levels.1)
                 || occ[i] + size > config.area_cap(natural)
@@ -1302,6 +1304,20 @@ impl Squad {
             roll = roll.saturating_sub(w);
             hit.then_some(i)
         })
+    }
+
+    /// `pick_area` for a lone hunter of a level (tests).
+    #[cfg(test)]
+    pub(crate) fn pick_area_for_test(
+        &mut self,
+        config: &Config,
+        zone: u8,
+        nation: u8,
+        level: u8,
+        natural: bool,
+    ) -> Option<usize> {
+        let occ = vec![0; config.areas.len()];
+        self.pick_area(config, zone, nation, (level, level), 1, None, &occ, natural)
     }
 
     /// Applies an admin `summon` of a hunting bot (`gm_teleport::bot_warp`):
@@ -1369,6 +1385,7 @@ impl Squad {
             return;
         };
         let hunter = self.brains[slot].id;
+        self.brains[slot].forget_party_wait();
         // (A bot out on a trip, `!cooldown`, keeps its area time: it goes back
         // to its party with a player, `back`, and must not wander off first.)
         self.forget_party_list(slot, now, cooldown);
@@ -1391,6 +1408,7 @@ impl Squad {
         let brain = &mut self.brains[slot];
         brain.plan = plan;
         brain.done = None;
+        brain.forget_party_wait();
         brain.interrupt(now);
         brain.row_dirty = true;
     }
@@ -2326,6 +2344,7 @@ impl Squad {
                     &self.brains[Self::slot(self.parties[&b].leader)],
                 );
                 let total = self.parties[&a].members.len() + self.parties[&b].members.len();
+                let need = config.party_need(la.nation, la.level);
                 if la.zone != lb.zone
                     || !humans::nations_ok(la.zone, la.nation, lb.nation)
                     || la.level.abs_diff(lb.level) > spread
@@ -2346,12 +2365,10 @@ impl Squad {
                     br.area_until = until;
                 }
                 gone.insert(b);
-                if total >= natural::BIG_PARTY[0] {
+                if total >= need {
                     for m in self.party_slots(leader) {
                         self.brains[m].area_until = now;
                     }
-                }
-                if total >= natural::BIG_PARTY[0] {
                     break;
                 }
             }
@@ -2424,7 +2441,11 @@ impl Squad {
             b.row_dirty = true;
             b.area = to_area;
             b.area_until = until;
-            if size == natural::BIG_PARTY[0] {
+            let need = {
+                let l = &self.brains[leader];
+                config.party_need(l.nation, l.level)
+            };
+            if size == need {
                 // Big enough for the party-only spots: the leader chooses again.
                 self.brains[leader].area_until = now;
                 for &m in &self.party_slots(leader) {
@@ -2461,7 +2482,10 @@ impl Squad {
                 }
                 let big = config.party_only_band(self.brains[anchor].nation, level);
                 let [lo, hi] = if big {
-                    natural::BIG_PARTY
+                    [
+                        config.party_need(self.brains[anchor].nation, level),
+                        natural::BIG_PARTY[1],
+                    ]
                 } else {
                     s.party_size
                 };

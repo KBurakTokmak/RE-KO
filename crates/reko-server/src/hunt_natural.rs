@@ -42,8 +42,10 @@ const TRIP_FROM_LEVEL: u8 = 25;
 /// Used bag slots from which a bot walks to a town to sell.
 const CROWDED: usize = 24;
 /// Size of the parties natural bots form when their level has party-only
-/// spots (`Area::min_party`); the other parties follow `party_size`.
-pub(super) const BIG_PARTY: [usize; 2] = [6, 8];
+/// spots (`Area::min_party`, 4 from level 40 on, 6 at the top); the other
+/// parties follow `party_size`. The smallest size rolled is the party the
+/// level's spots need (`Config::party_need`).
+pub(super) const BIG_PARTY: [usize; 2] = [4, 8];
 /// How long a regrouping party waits for its last member (ms).
 const REGROUP_WAIT_MS: u64 = 15 * 60_000;
 /// Minutes between two looks at whether a shop sells gear it would wear.
@@ -1249,6 +1251,24 @@ impl Config {
                 && level <= a.level[1]
                 && level >= crate::zone_rules::rule(a.zone).min_level
         })
+    }
+
+    /// The party size the party-only spots of a level need: the smallest
+    /// `min_party` (at least `BIG_PARTY[0]`) of the open spots whose band holds
+    /// the level.
+    pub(crate) fn party_need(&self, nation: u8, level: u8) -> usize {
+        self.areas
+            .iter()
+            .filter(|a| {
+                a.min_party >= BIG_PARTY[0]
+                    && a.open(nation, true)
+                    && a.level[0] <= level
+                    && level <= a.level[1]
+                    && level >= crate::zone_rules::rule(a.zone).min_level
+            })
+            .map(|a| a.min_party)
+            .min()
+            .unwrap_or(BIG_PARTY[0])
     }
 
     /// The zone to log a natural bot of this level in when `best_zone` has no
@@ -2479,6 +2499,8 @@ impl Squad {
         let level = Self::group_level(&group);
         let size = members.len();
         let mut out = Vec::new();
+        // Spots a rare boss stands near: used only when nothing else suits.
+        let mut marked = Vec::new();
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
@@ -2518,12 +2540,20 @@ impl Squad {
                         .is_some_and(|n| n.targets.iter().any(|t| safe.contains(t)))
                 })
                 .count();
-            out.push(Candidate {
+            let candidate = Candidate {
                 area: i,
                 safe,
                 mobs,
                 wanted: wanting,
-            });
+            };
+            if self.boss_areas.iter().any(|&(area, _)| area == i) {
+                marked.push(candidate);
+            } else {
+                out.push(candidate);
+            }
+        }
+        if out.is_empty() {
+            out = marked;
         }
         out
     }
@@ -2551,8 +2581,10 @@ impl Squad {
                 .map_or(0, |kinds| kinds.iter().map(|k| k.count).sum())
         };
         let groups = self.groups_per_area(config, members);
-        // (rank, area, has room)
+        // (rank, area, has room); spots a rare boss stands near only count when
+        // nothing else does.
         let mut best: Vec<(u8, usize, bool)> = Vec::new();
+        let mut marked: Vec<(u8, usize, bool)> = Vec::new();
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
@@ -2573,7 +2605,14 @@ impl Squad {
             let rank = above * 128 + Config::band_gap(a, level).min(127);
             let occupied = occ.get(i).copied().unwrap_or(0);
             let room = occupied + size <= config.area_cap(true) && spot_fits(mobs_of(i), groups[i]);
-            best.push((rank, i, room));
+            if self.boss_areas.iter().any(|&(area, _)| area == i) {
+                marked.push((rank, i, room));
+            } else {
+                best.push((rank, i, room));
+            }
+        }
+        if best.is_empty() {
+            best = marked;
         }
         let roll = self.pick_roll();
         let free_rank = best.iter().filter(|b| b.2).map(|b| b.0).min();
