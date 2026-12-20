@@ -677,9 +677,10 @@ impl NatData {
     }
 
     /// The worn slot an item would take: one it may wear and that beats what
-    /// is there (armour by defence, a weapon of the same family by attack, a
-    /// mage's weapon by attack plus main element damage, an empty slot by
-    /// anything fitting).
+    /// is there (armour and shields by defence plus the job's stat bonuses, a
+    /// weapon of the same family by attack plus element damage, a mage's
+    /// weapon by attack plus main element damage, an empty slot by anything
+    /// fitting).
     pub(super) fn better_slot(
         &self,
         catalog: &Catalog,
@@ -712,7 +713,7 @@ impl NatData {
                     6 if two => {
                         worn.id == 0
                             || !catalog.two_handed(worn.id)
-                            || (attack > power(catalog, worn.id).0
+                            || (score > pref.weapon_score(catalog, worn.id)
                                 && family(catalog, id) == family(catalog, worn.id))
                     }
                     6 => {
@@ -724,7 +725,7 @@ impl NatData {
                         if worn.id == 0 {
                             return pref.job != 0 && attack > 0;
                         }
-                        attack > power(catalog, worn.id).0
+                        score > pref.weapon_score(catalog, worn.id)
                             && family(catalog, id) == family(catalog, worn.id)
                     }
                     // Left hand: only a shield (defence, no attack), and only
@@ -735,7 +736,16 @@ impl NatData {
                             && !catalog.two_handed(self.equip[6].id)
                             && (worn.id == 0
                                 || power(catalog, worn.id).0 > 0
-                                || armour > power(catalog, worn.id).1)
+                                || if pref.job == 0 {
+                                    armour > power(catalog, worn.id).1
+                                } else {
+                                    // A shield like armour: defence plus the
+                                    // job's stats, by the margin.
+                                    builds::significantly_better(
+                                        pref.item_score(catalog, id),
+                                        pref.item_score(catalog, worn.id),
+                                    )
+                                })
                     }
                     // Left hand, a weapon: a rogue (not an archer) or a one-handed
                     // warrior holds a second one-handed weapon beside the main one
@@ -758,26 +768,24 @@ impl NatData {
                     // An accessory: what the job values most.
                     _ if attack == 0 && armour == 0 => {
                         worn.id == 0
-                            || pref.accessory_score(catalog, id)
-                                > pref.accessory_score(catalog, worn.id)
+                            || pref.item_score(catalog, id) > pref.item_score(catalog, worn.id)
                     }
-                    // Armour: the better defence, but within the margin the
-                    // piece with the preferred stat bonus.
+                    // Armour: defence plus the job's stat bonuses, and the new
+                    // piece must beat the worn one by the margin.
                     _ => {
-                        let have = power(catalog, worn.id).1;
                         worn.id == 0
-                            || builds::significantly_better(armour, have)
-                            || (builds::about_as_good(armour, have)
-                                && pref.armour_bonus(catalog, id)
-                                    > pref.armour_bonus(catalog, worn.id))
+                            || builds::significantly_better(
+                                pref.item_score(catalog, id),
+                                pref.item_score(catalog, worn.id),
+                            )
                     }
                 }
             })
     }
 
     /// Wears every item of the bag that the character may wear and that beats
-    /// what it wears: armour by defence, a weapon of the same family by
-    /// attack, an empty slot by anything fitting. Returns whether anything changed.
+    /// what it wears (`better_slot`: the job's gear score), an empty slot by
+    /// anything fitting. Returns whether anything changed.
     pub(crate) fn equip_better(
         &mut self,
         catalog: &Catalog,

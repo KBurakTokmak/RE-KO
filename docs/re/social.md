@@ -1126,14 +1126,23 @@ It shares the movement, combat, party and support code of the seeded hunters
     two-handed flag) leaves the other hand empty, a shield never sits beside
     one, a bow is worn only by the archer build, and a mage or priest holds no
     left-hand weapon; the displaced item goes to the bag, or the inn when the
-    bag is full, never lost. Armour: a piece
-    more than 5 % better in defence wins; within 5 % the one with more of the job's
-    bonus (STR warrior, DEX rogue, HP mage and priest) wins. Accessories go by bonus
-    score (warrior STR+HP, rogue DEX+HP, mage MP+HP, priest HP). Shops, loot, stalls and
+    bag is full, never lost. Armour and
+    accessories are compared by one score (`GearPref::item_score`, tenths of a defence
+    point): 10 per point of defence and attack, plus the job's stat bonuses from the item
+    extension (`stat_score`): main stat 3 defence points per stat point (STR warrior, DEX
+    rogue, INT mage), STA and CHA 1.5, flat HP 0.1 (mage MP 0.2, priest MP 0.1), stats the
+    job does not use nothing. An armour piece must beat the worn score by more than 5 %
+    (hysteresis); an accessory by any amount. So a Royal Knight Pauldron (94 defence, DEX 7,
+    HP 30) beats a plain Rogue Chitin +5 (110 defence) for a rogue by 7 %, while a gap of
+    about 40 % in defence still wins over the stats. Weapons of a warrior or rogue count
+    every element (fire, glacier, lightning, poison) next to the attack, a mage's its main
+    element only. Shops, loot, stalls and
     quests all use `better_slot`. A mage's weapon (usually a staff, any kind it may wield)
     scores attack plus the damage of its main element only (fire, glacier or lightning by
     spec; Item_Ext columns 21 to 23), and the shop buys the best score it can afford, not
-    the dearest.
+    the dearest. Anvil upgrades (`next_upgrade`) are taken when the job's score rises, so
+    an accessory is enchanted with the stat of the job and an alteration scroll that adds
+    a stat or element is used; two-ingredient conversions are not done by bots.
 - Chat interactions of natural bots are not implemented: the bench
   identities (`Squad::nat_bench`) are the hook.
 

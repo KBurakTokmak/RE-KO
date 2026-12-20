@@ -1042,9 +1042,8 @@ impl NatData {
         zone: u8,
         limit: u64,
     ) -> Vec<GearOffer<'a>> {
-        // A mage's weapon is ranked by its score (attack plus main element
-        // damage) first, then by price.
-        let mage = self.gear.job == 3;
+        // A piece is ranked by its score (`GearPref::item_score`) first, then
+        // by price.
         econ.gear
             .iter()
             .filter(|o| o.low <= level)
@@ -1054,8 +1053,8 @@ impl NatData {
                     return None;
                 }
                 let slot = self.better_slot(catalog, offer.id, character, level)?;
-                let score = if mage && catalog.equip_slot(offer.id, 6) {
-                    self.gear.weapon_score(catalog, offer.id)
+                let score = if self.gear.job != 0 {
+                    self.gear.item_score(catalog, offer.id)
                 } else {
                     0
                 };
@@ -1234,7 +1233,7 @@ impl NatData {
                     }
                 };
                 let cost = scroll + coins;
-                (power_of(catalog, plan.upgraded) > power_of(catalog, item.id)
+                (self.upgrade_score(catalog, plan.upgraded) > self.upgrade_score(catalog, item.id)
                     && cost <= budget
                     && self.worth_the_risk(econ, catalog, item.id, &plan, cost))
                 .then_some(Step {
@@ -1244,7 +1243,25 @@ impl NatData {
                     source,
                 })
             })
-            .max_by_key(|s| (s.plan.rate, std::cmp::Reverse(s.plan.scroll)))
+            .max_by_key(|s| {
+                (
+                    s.plan.rate,
+                    self.upgrade_score(catalog, s.plan.upgraded),
+                    std::cmp::Reverse(s.plan.scroll),
+                )
+            })
+    }
+
+    /// What an upgrade result is worth to the bot: its job's score (attack,
+    /// element damage, defence and stat bonuses, so an accessory enchanted with
+    /// the job's stat counts and one with another stat does not), or plain
+    /// attack plus defence for a build without a job.
+    fn upgrade_score(&self, catalog: &Catalog, id: u32) -> i32 {
+        if self.gear.job == 0 {
+            power_of(catalog, id)
+        } else {
+            self.gear.item_score(catalog, id)
+        }
     }
 
     /// Risk and reward of one attempt, as a player would weigh them: the
@@ -2997,12 +3014,77 @@ mod tests {
                 )
                 .unwrap();
             }
+            // Accessory enchants as the real table has them: the dex ring
+            // (310610030) takes the STR+1 variant (row 601) with one scroll and the
+            // STA+1 variant (row 611) with another; the STR ring (310610010) takes
+            // the CHA+1 variant (row 531).
+            db.execute(
+                "INSERT INTO world_upgrade_item_types VALUES(310610000,0,0)",
+                [],
+            )
+            .unwrap();
+            for (index, origin, scroll, give) in [
+                (300001, 10030, 379160000u32, 571),
+                (300002, 10030, 379161000, 581),
+                (300003, 10010, 379160000, 521),
+            ] {
+                let mut row: serde_json::Value =
+                    serde_json::from_str(&recipe(index, origin, 10_000, 100)).unwrap();
+                row["nReqItem1"] = scroll.into();
+                row["nGiveItem"] = give.into();
+                row["bRateType"] = 0.into();
+                db.execute(
+                    "INSERT INTO world_reference_rules VALUES('ITEM_UPGRADE',?1,?2)",
+                    rusqlite::params![index, row.to_string()],
+                )
+                .unwrap();
+            }
             let mut economy = Economy::build(&db, lobby.combat.as_ref()?, None);
             economy.shops.entry(21).or_default().insert(379021000, 1000);
             economy.shops.entry(1).or_default().insert(379021000, 1000);
+            for scroll in [379160000, 379161000] {
+                economy.shops.entry(21).or_default().insert(scroll, 1000);
+            }
             economy
         };
         Some((lobby, economy))
+    }
+
+    fn ring(id: u32) -> Item {
+        Item {
+            id,
+            durability: 4000,
+            count: 1,
+            flag: 0,
+        }
+    }
+
+    #[test]
+    fn an_accessory_is_enchanted_for_the_stat_of_the_job_and_never_for_nothing() {
+        let Some((lobby, econ)) = setup(10_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let slot = (0..14).find(|&s| catalog.equip_slot(310610030, s)).unwrap();
+        let step = |job: u8, id: u32| {
+            let mut bot = NatData {
+                coins: 1_000_000,
+                gear: super::super::builds::GearPref::for_bot(job, 1),
+                ..NatData::default()
+            };
+            bot.equip[slot] = ring(id);
+            bot.next_upgrade(&econ, catalog, 10, 21, slot, 500_000, &[])
+                .map(|s| s.plan.upgraded)
+        };
+        // A rogue's DEX ring: of its two enchants only the STA+1 one raises
+        // its score (STR+1 counts nothing for a rogue), so that one is taken.
+        assert_eq!(step(2, 310610030), Some(310610030 + 581));
+        // A rogue gains nothing from the CHA+1 variant of the STR ring: skipped.
+        assert_eq!(step(2, 310610010), None);
+        // A mage does (CHA is mana), and a build without a job counts only attack
+        // and defence, so no enchant adds anything for it.
+        assert_eq!(step(3, 310610010), Some(310610010 + 521));
+        assert_eq!(step(0, 310610030), None);
     }
 
     fn sword(id: u32) -> Item {

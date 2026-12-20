@@ -19,8 +19,8 @@ const INT: usize = 3;
 const MP: usize = 4;
 /// No stat grows beyond this.
 const STAT_CAP: u32 = 255;
-/// An armour piece whose defence is within this share of the worn one is
-/// "the same": the one with the preferred stat bonus wins.
+/// A new armour piece must score more than this share above the worn one
+/// (`GearPref::item_score`) to replace it.
 pub(super) const SIGNIFICANT_PERCENT: i64 = 5;
 /// Share (percent) of one-handed warriors that carry a shield.
 const WARRIOR_SHIELD_PERCENT: u64 = 25;
@@ -343,18 +343,23 @@ impl GearPref {
         }
     }
 
-    /// What a weapon is worth to the build: its attack, and for a mage also the
-    /// damage of its main element (Item_Ext columns 21 fire, 22 glacier, 23
-    /// lightning; the other elements do not count).
+    /// What a weapon is worth to the build: its attack, and the bonus damage of
+    /// its elements (Item_Ext columns 21 fire, 22 glacier, 23 lightning, 24
+    /// poison). A mage counts only the damage of its main element (its other
+    /// elements do not help it); a warrior or rogue gets every element on each
+    /// hit, so a fire or poison variant of the same weapon beats the plain one.
     pub(super) fn weapon_score(&self, catalog: &Catalog, id: u32) -> i32 {
         let attack = super::natural::power(catalog, id).0;
-        if self.job != 3 {
-            return attack;
+        let element = |column: usize| {
+            catalog.item(id).map_or(0, |(_, ext)| {
+                ext.map_or(0, |row| integer(row, column).max(0))
+            })
+        };
+        match self.job {
+            3 => attack + element(21 + usize::from(self.element)),
+            1 | 2 => attack + (21..25).map(element).sum::<i32>(),
+            _ => attack,
         }
-        let element = catalog.item(id).map_or(0, |(_, ext)| {
-            ext.map_or(0, |row| integer(row, 21 + usize::from(self.element)).max(0))
-        });
-        attack + element
     }
 
     /// The same choices with the race's base stats.
@@ -382,47 +387,44 @@ impl GearPref {
         })
     }
 
-    /// The armour bonus the job prefers: STR for a warrior, DEX for a rogue,
-    /// HP for the casters (the item extension's bonus columns).
-    pub(super) fn armour_bonus(&self, catalog: &Catalog, id: u32) -> i32 {
+    /// What the item's stat bonuses are worth to the job, in tenths of a
+    /// defence point (Item_Ext columns 30 STR, 31 STA, 32 DEX, 33 INT, 34 CHA,
+    /// 35 HP, 36 MP). The weights follow how the server turns stats into power
+    /// (see `combat.rs`): the job's main stat feeds its attack (STR for a warrior,
+    /// DEX for a rogue, who also gains hit rate and evasion from it, INT for a
+    /// mage) and is worth 3 defence points per stat point; STA and CHA (HP and MP
+    /// per level) 1.5; a flat HP point 0.1 (a mage's and priest's MP point 0.2
+    /// and 0.1). Stats the job does not use count nothing.
+    pub(super) fn stat_score(&self, catalog: &Catalog, id: u32) -> i32 {
         let Some((_, Some(ext))) = catalog.item(id) else {
             return 0;
         };
         let column = |c| integer(ext, c).max(0);
+        let (hp, sta) = (column(35), column(31));
         match self.job {
-            1 => column(30),
-            2 => column(32),
-            _ => column(35) + column(31),
+            1 => 30 * column(30) + 15 * sta + hp,
+            2 => 30 * column(32) + 15 * sta + hp,
+            3 => 30 * column(33) + 15 * (sta + column(34)) + hp + 2 * column(36),
+            4 => 15 * (sta + column(34)) + hp + column(36),
+            _ => 0,
         }
     }
 
-    /// What an accessory is worth to the job: warrior STR and HP, rogue DEX
-    /// and HP, mage MP and HP, priest HP.
-    pub(super) fn accessory_score(&self, catalog: &Catalog, id: u32) -> i32 {
-        let Some((_, Some(ext))) = catalog.item(id) else {
-            return 0;
-        };
-        let column = |c| integer(ext, c).max(0);
-        let hp = column(35) + column(31);
-        match self.job {
-            1 => column(30) + hp,
-            2 => column(32) + hp,
-            3 => column(36) + hp,
-            _ => hp,
-        }
+    /// One score for any item, in tenths of a defence point: attack and
+    /// element damage (`weapon_score`) and defence at 10 each, plus the stat
+    /// bonuses (`stat_score`). A bonus piece of armour or an accessory is
+    /// compared by this, with `significantly_better` as hysteresis. A build
+    /// without a job (0) scores attack plus defence only.
+    pub(super) fn item_score(&self, catalog: &Catalog, id: u32) -> i32 {
+        let defence = super::natural::power(catalog, id).1;
+        10 * (self.weapon_score(catalog, id) + defence) + self.stat_score(catalog, id)
     }
 }
 
-/// Whether `new` defence is a real step above `worn`: more than the
-/// significance margin.
+/// Whether the `new` score is a real step above the `worn` one: more than the
+/// significance margin (hysteresis, so bots do not swap back and forth).
 pub(super) fn significantly_better(new: i32, worn: i32) -> bool {
     i64::from(new) * 100 > i64::from(worn) * (100 + SIGNIFICANT_PERCENT)
-}
-
-/// Whether `new` defence is within the margin below `worn` or above it (not
-/// worse than 5 %): the preferred bonus decides.
-pub(super) fn about_as_good(new: i32, worn: i32) -> bool {
-    i64::from(new) * 100 >= i64::from(worn) * (100 - SIGNIFICANT_PERCENT)
 }
 
 // ---- Real skills ---------------------------------------------------------
@@ -1166,8 +1168,6 @@ mod tests {
     fn the_armour_margin_is_five_percent() {
         assert!(significantly_better(106, 100));
         assert!(!significantly_better(105, 100));
-        assert!(about_as_good(95, 100) && about_as_good(120, 100));
-        assert!(!about_as_good(94, 100));
     }
 
     fn catalogs() -> Option<(crate::combat::Catalog, skills::Catalog)> {
@@ -1586,67 +1586,104 @@ mod tests {
         assert_eq!(priest.better_slot(&combat, fire_pick, &ch, 80), None);
     }
 
-    #[test]
-    fn armour_within_the_margin_goes_by_the_preferred_bonus() {
-        let Some((combat, _)) = catalogs() else {
-            return;
-        };
-        let ch = character(1, 105, [255, 255, 255, 255, 255]);
-        let armour = |id: u32| {
-            combat.item(id).map_or((0, 0, 0), |(row, ext)| {
-                let ext = ext.unwrap_or(&[]);
-                (
-                    integer(row, 12),
-                    integer(row, 22)
-                        + ext
-                            .get(14)
-                            .map_or(0, |c| integer(std::slice::from_ref(c), 0)),
-                    0,
-                )
-            })
-        };
-        let pref = GearPref::for_bot(1, 1);
-        // Chest pieces (slot kind 5) that a warrior may wear.
-        let chests: Vec<u32> = combat
-            .base_ids()
-            .flat_map(|b| (0..10).map(move |n| b + n))
-            .filter(|&id| {
-                armour(id).0 == 5 && armour(id).1 > 0 && combat.eligible(id, &ch, 80).is_ok()
-            })
-            .collect();
-        let mut found = None;
-        'scan: for &a in &chests {
-            for &b in &chests {
-                let (da, db) = (armour(a).1, armour(b).1);
-                if a != b
-                    && about_as_good(db, da)
-                    && !significantly_better(db, da)
-                    && pref.armour_bonus(&combat, b) > pref.armour_bonus(&combat, a)
-                {
-                    found = Some((a, b));
-                    break 'scan;
-                }
-            }
-        }
-        let Some((worn, better)) = found else {
-            panic!("no armour pair within the margin")
-        };
-        let mut nat = NatData {
-            gear: pref,
-            ..NatData::default()
-        };
-        nat.equip[4] = Item {
-            id: worn,
+    fn worn_in(slot: usize, id: u32) -> NatData {
+        let mut nat = NatData::default();
+        nat.equip[slot] = Item {
+            id,
             durability: 100,
             count: 1,
             flag: 0,
         };
-        assert_eq!(nat.better_slot(&combat, better, &ch, 80), Some(4));
-        // The same piece and the worn one swapped: less bonus, not worth it.
-        nat.equip[4].id = better;
-        if !significantly_better(armour(worn).1, armour(better).1) {
-            assert_ne!(nat.better_slot(&combat, worn, &ch, 80), Some(4));
+        nat
+    }
+
+    /// The Rogue Chitin pauldron +5 (defence 110, no stats) against the Royal
+    /// Knight Pauldron (defence 94, DEX 7, HP 30): the owner's report.
+    #[test]
+    fn a_rogue_takes_the_dex_pauldron_over_the_plain_plus_five() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let (plus5, royal) = (245001005, 245001290);
+        let ch = character(1, 107, [60, 110, 180, 60, 60]);
+        let mut nat = worn_in(4, plus5);
+        nat.gear = GearPref::for_bot(2, 1);
+        assert_eq!(nat.gear.stat_score(&combat, plus5), 0);
+        assert_eq!(nat.gear.stat_score(&combat, royal), 7 * 30 + 30);
+        let eligible = combat.eligible(royal, &ch, 47);
+        assert!(eligible.is_ok(), "{eligible:?}");
+        assert_eq!(nat.better_slot(&combat, royal, &ch, 47), Some(4));
+        // Worn the other way round it is kept.
+        nat.equip[4].id = royal;
+        assert_eq!(nat.better_slot(&combat, plus5, &ch, 47), None);
+        // A warrior values neither stat: only the defence counts, so the +5 wins.
+        let mut warrior = worn_in(4, royal);
+        warrior.gear = GearPref::for_bot(1, 1);
+        assert!(warrior.gear.item_score(&combat, plus5) > warrior.gear.item_score(&combat, royal));
+    }
+
+    #[test]
+    fn a_large_defence_gap_still_wins_over_stats() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let rogue = GearPref::for_bot(2, 1);
+        // Royal pauldron (94 defence, 7 DEX, 30 HP) against a plain piece of the
+        // same slot with 40 % more defence and nothing else. The stats are worth
+        // about a quarter of this piece's defence, so a smaller gap does not win.
+        let royal = rogue.item_score(&combat, 245001290);
+        let plain = 10 * (94 * 140 / 100);
+        assert!(significantly_better(plain, royal));
+        assert!(!significantly_better(10 * 94, royal));
+        // And the margin stops a swap back and forth.
+        assert!(!significantly_better(royal, royal));
+    }
+
+    #[test]
+    fn a_warrior_prefers_strength_and_a_mage_intelligence() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let (warrior, rogue, mage) = (
+            GearPref::for_bot(1, 1),
+            GearPref::for_bot(2, 1),
+            GearPref::for_bot(3, 1),
+        );
+        // Accessories with a pure stat: ring 310610010 (STR 10), 310610030 (DEX
+        // 10), 310610040 (INT 10).
+        let (str_ring, dex_ring, int_ring) = (310610010, 310610030, 310610040);
+        assert!(warrior.item_score(&combat, str_ring) > warrior.item_score(&combat, dex_ring));
+        assert!(rogue.item_score(&combat, dex_ring) > rogue.item_score(&combat, str_ring));
+        assert!(mage.item_score(&combat, int_ring) > mage.item_score(&combat, str_ring));
+        let ch = character(1, 105, [255; 5]);
+        let slots: Vec<usize> = (0..14)
+            .filter(|&s| combat.equip_slot(str_ring, s))
+            .collect();
+        let mut nat = worn_in(slots[0], dex_ring);
+        nat.gear = warrior;
+        for &s in &slots {
+            nat.equip[s] = nat.equip[slots[0]];
         }
+        assert!(nat.better_slot(&combat, str_ring, &ch, 60).is_some());
+        for &s in &slots {
+            nat.equip[s].id = str_ring;
+        }
+        assert_eq!(nat.better_slot(&combat, dex_ring, &ch, 60), None);
+    }
+
+    #[test]
+    fn a_melee_weapon_with_element_damage_beats_the_plain_one() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        // Same attack (36), the second adds element damage (+10 in all).
+        let (plain, element) = (190610001, 190610041);
+        let rogue = GearPref::for_bot(2, 1);
+        assert!(rogue.weapon_score(&combat, element) > rogue.weapon_score(&combat, plain));
+        assert_eq!(
+            GearPref::for_bot(0, 1).weapon_score(&combat, element),
+            GearPref::for_bot(0, 1).weapon_score(&combat, plain)
+        );
     }
 
     #[test]
