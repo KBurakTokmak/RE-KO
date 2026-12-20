@@ -6604,6 +6604,12 @@ fn quest_flags(squad: &Squad, id: u16, state: u8) -> Vec<u16> {
     out
 }
 
+/// The first potion of the HP ladder (one a bot drinks and keeps; other
+/// potion-family items are sold, `tidy_supplies`).
+fn drunk_potion(env: &Env) -> u32 {
+    env.config.hp_potion_for_test().unwrap_or(POTION)
+}
+
 /// Bag and inn together (a potion it does not drink waits in the inn,
 /// `tidy_supplies`).
 fn have_all(squad: &Squad, id: u16, item: u32) -> u32 {
@@ -6836,6 +6842,7 @@ fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
     };
     env.config.thresholds = vec![1_000_000; 100];
     let proto = area_proto(&env);
+    let drunk = drunk_potion(&env);
     with_quests(
         &mut env,
         proto,
@@ -6843,7 +6850,7 @@ fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
             9501,
             1,
             &[(SCROLL, 3)],
-            &[(QUEST_COINS, 25_000), (QUEST_XP, 400), (POTION, 5)],
+            &[(QUEST_COINS, 25_000), (QUEST_XP, 400), (drunk, 5)],
         )],
     );
     let mut squad = env.spawn();
@@ -6872,7 +6879,7 @@ fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(quest_flags(&squad, id, 2), vec![9501], "one-time: done");
     assert_eq!(have(&squad, id, SCROLL), 0, "the items were handed in");
-    assert_eq!(have_all(&squad, id, POTION), 5, "the reward item");
+    assert_eq!(have_all(&squad, id, drunk), 5, "the reward item");
     assert_eq!(squad.coins_of(id), coins + 25_000);
     assert_eq!(squad.xp_of(id), xp + 400);
     // Again: nothing more is paid and the quest is not offered again.
@@ -6891,12 +6898,13 @@ fn a_repeatable_quest_is_offered_again_and_a_full_bag_delays_the_turn_in() {
     env.config.thresholds = vec![1_000_000; 100];
     let proto = area_proto(&env);
     // 114 is one of the repeatable ingredient quests (it ends in state 4).
+    let drunk = drunk_potion(&env);
     with_quests(
         &mut env,
         proto,
         &[
             TestQuest::kills(114, 1, proto, 1, &[(QUEST_COINS, 5_000)]),
-            TestQuest::kills(9601, 1, proto, 1, &[(POTION, 3)]),
+            TestQuest::kills(9601, 1, proto, 1, &[(drunk, 3)]),
         ],
     );
     let mut squad = env.spawn();
@@ -6927,7 +6935,7 @@ fn a_repeatable_quest_is_offered_again_and_a_full_bag_delays_the_turn_in() {
     squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(quest_flags(&squad, id, 2), vec![9601]);
-    assert_eq!(have_all(&squad, id, POTION), 3);
+    assert_eq!(have_all(&squad, id, drunk), 3);
 }
 
 #[test]
@@ -13652,7 +13660,7 @@ fn two_small_parties_with_a_priest_each_merge_and_shed_the_extra_priest() {
 }
 
 #[test]
-fn dropped_potions_a_bot_does_not_use_leave_its_bag_at_a_town_visit() {
+fn potion_family_items_a_bot_does_not_drink_are_sold_from_bag_and_inn() {
     let Some(env) = natural_env(0, 1) else {
         return;
     };
@@ -13683,12 +13691,24 @@ fn dropped_potions_a_bot_does_not_use_leave_its_bag_at_a_town_visit() {
         nat.bag[0] = stack(ladder);
         nat.bag[1] = stack(other);
     }
+    let gem = 389_074_000u32; // Crude Sapphire shares the potion family.
+    let in_inn = catalog.item(gem).is_some();
+    if in_inn {
+        let nat = squad.nat_mut(id);
+        nat.inn
+            .resize(nat.inn.len().max(1), crate::starter::Item::default());
+        nat.inn[0] = stack(gem);
+    }
+    let coins = squad.coins_of(id);
     squad.tidy_supplies_for_test(&env.config, catalog, id);
     let nat = squad.natural_data(id);
     assert_eq!(nat.bag[0].id, ladder, "a potion of its ladder stays");
     assert_eq!(nat.bag[1].id, 0, "another kind leaves the bag");
     assert!(
-        nat.inn.iter().any(|i| i.id == other),
-        "into the inn while it has room"
+        nat.inn.iter().all(|i| i.id != other && i.id != gem),
+        "sold to the NPC, the inn's too, not stored"
     );
+    if in_inn {
+        assert!(nat.coins > coins, "the gems paid");
+    }
 }

@@ -704,9 +704,13 @@ impl NatData {
         sold
     }
 
-    /// Supplies it does not use (potions off its HP and MP ladders, e.g.
-    /// dropped ones of other kinds) go to the inn, or to the NPC when the inn
-    /// is full, so a bag of loose potion kinds never stays full.
+    /// Items of the potion family (389) it does not drink, from the bag and
+    /// the inn, go to the NPC: dropped potions of other kinds, resistance
+    /// potions, and the gems and holy water that share the family (Crystal,
+    /// Opal, Crude Sapphire). `is_supply` keeps the family out of every other
+    /// sale, so without this they would stay for good (owner report: a poor
+    /// level 48 bot kept a fortune in gems). Its HP and MP ladder potions
+    /// and quest items (`keep`) stay.
     pub(super) fn tidy_supplies(&mut self, catalog: &Catalog, book: &support::Book) {
         let used: HashSet<u32> = book
             .potions(false)
@@ -714,25 +718,33 @@ impl NatData {
             .chain(book.potions(true))
             .map(|(id, _)| id)
             .collect();
+        let sells = |item: &Item, keep: &[(u32, u32)]| {
+            item.id != 0
+                && !item.sealed()
+                && item.id / 1_000_000 == POTION_FAMILY
+                && !used.contains(&item.id)
+                && !keep.iter().any(|&(id, _)| id == item.id)
+        };
+        let mut earned = 0u64;
         for index in 0..self.bag.len() {
             let item = self.bag[index];
-            if item.id == 0
-                || item.sealed()
-                || item.id / 1_000_000 != POTION_FAMILY
-                || used.contains(&item.id)
-            {
-                continue;
+            if sells(&item, &self.keep) {
+                earned += npc_payout(catalog, &item);
+                self.bag[index] = Item::default();
+                self.items_dirty = true;
             }
-            if self.store(catalog, index) {
-                continue;
-            }
-            let value = npc_payout(catalog, &item);
-            self.coins = u32::try_from(u64::from(self.coins) + value)
-                .unwrap_or(MAX_COINS)
-                .min(MAX_COINS);
-            self.bag[index] = Item::default();
-            self.items_dirty = true;
         }
+        for index in 0..self.inn.len() {
+            let item = self.inn[index];
+            if sells(&item, &self.keep) {
+                earned += npc_payout(catalog, &item);
+                self.inn[index] = Item::default();
+                self.inn_dirty = true;
+            }
+        }
+        self.coins = u32::try_from(u64::from(self.coins) + earned)
+            .unwrap_or(MAX_COINS)
+            .min(MAX_COINS);
     }
 
     /// `dispose`, with the upgrade scrolls (item, count) the bot's planned

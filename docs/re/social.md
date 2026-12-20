@@ -923,8 +923,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     spares go in; wearable ones come out at the next visit; a stall takes up to
     twelve of the dearest out. A full inn leaves the item in the bag.
     Stall-worthy stacks wait in the inn too (stalls stand only at the day's
-    rest), and potions off the bot's HP and MP ladders (dropped kinds it never
-    drinks) go to the inn, or to the NPC when it is full (`tidy_supplies`).
+    rest). Items of the potion family (389) off the bot's HP and MP ladders
+    are sold to the NPC from bag and inn at every town visit
+    (`tidy_supplies`): dropped potion kinds, resistance potions, holy water
+    and the gems that share the family (Crystal, Opal, Crude Sapphire), which
+    `is_supply` otherwise keeps out of every sale; quest items stay.
     A solo bot's full-bag trip runs at most every 10 minutes (`bag_check`),
     so a bag a visit cannot empty never keeps it in town (owner report: bots
     stood at the Luferson town start for minutes, visiting again and again).

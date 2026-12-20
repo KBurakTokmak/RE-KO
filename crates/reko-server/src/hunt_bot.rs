@@ -88,6 +88,12 @@ pub(crate) use life::{Closed, Counters, Deps};
 pub(crate) use natural::StallRec;
 
 impl Config {
+    /// The first potion of the HP ladder (tests).
+    #[cfg(test)]
+    pub(crate) fn hp_potion_for_test(&self) -> Option<u32> {
+        self.support.potions(false).first().map(|p| p.0)
+    }
+
     /// The natural bots' economy tables (`None` until `load_economy` ran).
     fn economy(&self) -> Option<&economy::Economy> {
         self.economy.get()
