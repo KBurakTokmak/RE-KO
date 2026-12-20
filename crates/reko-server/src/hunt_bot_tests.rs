@@ -9200,6 +9200,17 @@ fn a_natural_priest_fights_alone_and_supports_its_party() {
         !squad.choose_target_for_test(&env.config, ids[0], &target, now),
         "a mixed-party priest does not claim a monster"
     );
+    // The priest leads the party (force_party makes the first id leader),
+    // but it never leads the way into the spot: its fighter does, else the
+    // priest waits by its fighters and they by it and nobody hunts.
+    assert_eq!(
+        squad.field_lead_for_test(ids[0]),
+        Some(ids[1]),
+        "a fighter leads in the field"
+    );
+    // A party of priests only keeps its own leader.
+    squad.make_priest_for_test(ids[1], &rules);
+    assert_eq!(squad.field_lead_for_test(ids[0]), Some(ids[0]));
 }
 
 #[test]

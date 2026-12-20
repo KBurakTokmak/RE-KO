@@ -2669,6 +2669,27 @@ impl Squad {
         }
     }
 
+    /// The member the others follow and fight beside. A natural priest
+    /// supports whoever fights and never leads the way into the spot, so a
+    /// party it leads follows its first fighter instead; otherwise the
+    /// priest stands by its fighters and they by it, and nobody hunts.
+    fn field_lead(&self, party: &Party) -> u16 {
+        let priest = |id: u16| {
+            let b = &self.brains[Self::slot(id)];
+            b.natural() && b.job == 4
+        };
+        if party.members.contains(&party.leader) && priest(party.leader) {
+            party
+                .members
+                .iter()
+                .copied()
+                .find(|&m| !priest(m))
+                .unwrap_or(party.leader)
+        } else {
+            party.leader
+        }
+    }
+
     /// The party picture each member sees at the start of a tick.
     pub(super) fn party_views(&self) -> HashMap<u32, PartyInfo> {
         self.parties
@@ -2677,7 +2698,7 @@ impl Squad {
                 (
                     id,
                     PartyInfo {
-                        leader: party.leader,
+                        leader: self.field_lead(party),
                         human_fighter: self.humans.fighters.contains(&id),
                         human_target: self.humans.targets.get(&id).copied(),
                         members: party
@@ -2995,6 +3016,12 @@ impl Squad {
         let b = &mut self.brains[Self::slot(id)];
         b.hunt_avoid_area = None;
         b.hunt_empty_since = None;
+    }
+
+    /// The field lead the party of `id` follows (`field_lead`).
+    pub(crate) fn field_lead_for_test(&self, id: u16) -> Option<u16> {
+        let party = self.brains[Self::slot(id)].party?;
+        self.parties.get(&party).map(|p| self.field_lead(p))
     }
 
     pub(crate) fn force_party(&mut self, ids: &[u16]) {
