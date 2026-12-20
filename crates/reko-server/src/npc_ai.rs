@@ -287,12 +287,15 @@ pub(super) struct Brain {
     rules: HashMap<u16, Rule>,
     spells: HashMap<u32, npc_magic::Spell>,
     players: HashMap<u16, Player>,
-    /// Ids of `players` by zone (all of them, bots included), rebuilt at the
-    /// start of every tick for target scans.
-    by_zone: HashMap<u8, Vec<u16>>,
+    /// Ids of `players` by zone and 100 m cell (all of them, bots
+    /// included), rebuilt at the start of every tick: every scan of a monster
+    /// reaches at most 100 m, so it looks at its own and the eight
+    /// neighbouring cells instead of the whole zone (hundreds of natural bots
+    /// share a zone).
+    by_zone: Grid,
     /// Same, real players and natural bots only (monsters roam only near a
     /// person).
-    real_by_zone: HashMap<u8, Vec<u16>>,
+    real_by_zone: Grid,
     agents: HashMap<u16, Agent>,
     strikes: HashMap<u16, VecDeque<Strike>>,
     rng: u64,
@@ -308,6 +311,45 @@ pub(super) struct Brain {
 
 /// Zones where guards and towers always attack enemy-nation players.
 const GUARD_PVP_ZONES: [u8; 6] = [61, 62, 63, 64, 71, 72];
+/// Ids by (zone, 100 m cell); positions are in decimetres.
+type Grid = HashMap<(u8, i32, i32), Vec<u16>>;
+const CELL_DM: i32 = 1000;
+
+fn cell_of(p: Position) -> (u8, i32, i32) {
+    (p.zone, i32::from(p.x) / CELL_DM, i32::from(p.z) / CELL_DM)
+}
+
+/// The ids in `p`'s cell and the eight around it (all within 100 m of `p`
+/// are among them), sorted so scans stay deterministic.
+fn near_ids(grid: &Grid, p: Position, out: &mut Vec<u16>) {
+    out.clear();
+    let (zone, cx, cz) = cell_of(p);
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            if let Some(ids) = grid.get(&(zone, cx + dx, cz + dz)) {
+                out.extend_from_slice(ids);
+            }
+        }
+    }
+    out.sort_unstable();
+}
+
+/// Whether one of `grid`'s players stands within 100 m of `p`.
+fn person_near(grid: &Grid, players: &HashMap<u16, Player>, p: Position) -> bool {
+    let (zone, cx, cz) = cell_of(p);
+    (-1..=1).any(|dx| {
+        (-1..=1).any(|dz| {
+            grid.get(&(zone, cx + dx, cz + dz)).is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    players
+                        .get(id)
+                        .is_some_and(|q| distance(q.position, p) < 100.0)
+                })
+            })
+        })
+    })
+}
+
 fn distance(a: Position, b: Position) -> f32 {
     f32::from(a.x.abs_diff(b.x)).hypot(f32::from(a.z.abs_diff(b.z))) / 10.0
 }
@@ -619,7 +661,8 @@ impl Brain {
                     delay: r.get(4)?,
                     run: r.get::<_, u16>(5)? as f32,
                     range: r.get::<_, u16>(6)? as f32,
-                    search: r.get::<_, u16>(7)? as f32,
+                    // (Target scans look 100 m around a monster: see `Grid`.)
+                    search: r.get::<_, u16>(7)?.min(100) as f32,
                     bulk: r.get::<_, u16>(9)? as f32 / 100.0,
                     direct: r.get(10)?,
                     walk: r.get::<_, u16>(11)? as f32,
@@ -893,8 +936,15 @@ impl Brain {
         }
         let chasing_monster = agent.target.is_some_and(|id| !crate::pvp::is_player_id(id));
         if (agent.target.is_none() || chasing_monster) && !agent.returning {
-            let enemy_player = players
+            // Only real players of a PvP zone are enemies, all within reach of
+            // the cells around the guard (its search is at most 30 m).
+            let mut near = Vec::new();
+            if pvp {
+                near_ids(&self.by_zone, mob.position, &mut near);
+            }
+            let enemy_player = near
                 .iter()
+                .filter_map(|id| Some((id, players.get(id)?)))
                 .filter(|(_, p)| {
                     enemy(p)
                         && distance(mob.position, p.position) <= reach_search
@@ -1043,16 +1093,7 @@ impl Brain {
             }
         } else if (matches!(move_type, 1 | 2)
             || (move_type == 3 && route.is_some() && !agent.patrol.done))
-            && self
-                .real_by_zone
-                .get(&mob.position.zone)
-                .is_some_and(|ids| {
-                    ids.iter().any(|id| {
-                        self.players
-                            .get(id)
-                            .is_some_and(|p| distance(p.position, mob.position) < 100.0)
-                    })
-                })
+            && person_near(&self.real_by_zone, &self.players, mob.position)
         {
             if agent.roam.is_none() && now >= agent.next_roam {
                 let destination = if move_type == 3 {
@@ -1201,17 +1242,21 @@ impl Brain {
         self.by_zone.values_mut().for_each(Vec::clear);
         self.real_by_zone.values_mut().for_each(Vec::clear);
         for (&id, p) in &self.players {
-            self.by_zone.entry(p.position.zone).or_default().push(id);
+            self.by_zone
+                .entry(cell_of(p.position))
+                .or_default()
+                .push(id);
             // Natural bots are people to the monsters: they roam near them too.
             if !p.bot || id >= crate::bots::NATURAL_FIRST {
                 self.real_by_zone
-                    .entry(p.position.zone)
+                    .entry(cell_of(p.position))
                     .or_default()
                     .push(id);
             }
         }
         let mut events = Vec::new();
         let prey = self.prey(mobs);
+        let mut near: Vec<u16> = Vec::new();
         for mob in mobs.values_mut() {
             if mob.role == Role::Guard {
                 self.guard_tick(mob, &prey, now, &mut events);
@@ -1295,10 +1340,8 @@ impl Brain {
                 continue;
             }
             let damage = mob.damage_by.values().map(|v| u64::from(*v)).sum();
-            let zone_ids: &[u16] = self
-                .by_zone
-                .get(&mob.position.zone)
-                .map_or(&[], Vec::as_slice);
+            near_ids(&self.by_zone, mob.position, &mut near);
+            let near_ids_here: &[u16] = &near;
             let new_damage_detected = damage > agent.damage_seen;
             if new_damage_detected {
                 agent.returning = false;
@@ -1358,7 +1401,7 @@ impl Brain {
                     agent.damage_floor = mob.damage_by.clone();
                 } else if new_damage_detected && let Some(current) = self.players.get(&id) {
                     // 1453/Open-KO CNpc::ChangeTarget aggro switch when another player deals damage.
-                    let challenger = zone_ids
+                    let challenger = near_ids_here
                         .iter()
                         .filter_map(|other_id| Some((*other_id, self.players.get(other_id)?)))
                         .filter_map(|(other_id, other)| {
@@ -1414,7 +1457,7 @@ impl Brain {
                     })
                 };
                 let aggressive = !matches!(rule.act, 1 | 2);
-                agent.target = zone_ids
+                agent.target = near_ids_here
                     .iter()
                     .filter_map(|id| Some((id, self.players.get(id)?)))
                     .filter(|(_, p)| {
@@ -1700,16 +1743,7 @@ impl Brain {
             } else if (matches!(s.move_type, 1 | 2)
                 || (s.move_type == 3 && s.route.is_some() && !agent.patrol.done))
                 && rule.search > 0.0
-                && self
-                    .real_by_zone
-                    .get(&mob.position.zone)
-                    .is_some_and(|ids| {
-                        ids.iter().any(|id| {
-                            self.players
-                                .get(id)
-                                .is_some_and(|p| distance(p.position, mob.position) < 100.0)
-                        })
-                    })
+                && person_near(&self.real_by_zone, &self.players, mob.position)
             {
                 if agent.roam.is_none() && now >= agent.next_roam {
                     let destination = if s.move_type == 3 {
