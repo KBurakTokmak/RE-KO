@@ -586,7 +586,17 @@ It shares the movement, combat, party and support code of the seeded hunters
   place), 83 got new level bands, and 24 party-only Eslant spots were
   appended (ids 1247 and up: Brahman, Paramun, Giant golem, Stone golem, Dark
   stone and Titan, clustered from the spawns of both Eslants; the monsters
-  stand at level 80 to 130 on purpose). A spot is **suitable** for a group when it
+  stand at level 80 to 130 on purpose). Migration `064-split-spots` then replaced
+  each of those spots (now marked removed; new ids 1271 and up) by one spot per
+  spawn group of its own monsters (321 spots; usually five monsters, 34 hold two,
+  44 three, 25 four, 5 six to nine, 12 ten or more where spawn boxes overlap;
+  adjacent small groups merged so that no monster belongs to two spots; band,
+  nation and `min_party` kept; the seeded hunters shared out, at most one per
+  monster, the rest moved to spots of the same zone and a near band; a spot left
+  without one is natural-only) and dropped spots standing beside aggressive
+  monsters of their level (rare bosses ignored) while a safe spot of the same parent
+  remained; a spot the owner edited is left alone. Saved spots are by name, so a
+  bot whose spot is gone chooses a new one. A spot is **suitable** for a group when it
   is natural-open for its nation in a zone it may enter, the group's level (a
   solo bot's, a party's average) lies inside the area's band, the group is
   at least `min_party` strong (an optional area field, default 1; 6 for every

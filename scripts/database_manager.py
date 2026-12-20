@@ -1192,6 +1192,65 @@ def owner_spots(db, template):
                    [row for row in hunt_bot_rows() if base <= row[0] < HUNT_BOT_BASES["route"]])
 
 
+# Owner request: a hunting spot sits on one small group of its own monsters (mostly 5; some 2 to
+# 4, and a few dense spawn boxes hold 10 or more as one spot) and away from other dangerous monsters. Every spot of the owner's list is replaced by one spot
+# per spawn group of its monsters (adjacent small groups merged, rare bosses ignored as neighbours),
+# keeping its level band, nation, `min_party` and monsters; spots that stand beside other aggressive
+# monsters of its level are dropped while a safe one is left. The old rows are marked
+# `"removed": true` in data/hunt-bots.json (so every id keeps its number) and the new rows are
+# appended (ids 1271 and up); data/hunt-bots-064.json maps each old id to its new ones. Seeded
+# hunters are capped at a spot's monster count; the rest move to spots of the same zone and nation
+# within 5 levels (a spot left without one is natural-only). Only a
+# row that still equals the shipped one (or the one before migration 063) is replaced; a customised
+# spot stays and gets no new spots. Bots saved in a replaced spot choose a new one (areas are
+# saved by name). Repeatable.
+HUNT_SPLIT_064 = ROOT / "data/hunt-bots-064.json"
+
+
+def split_spots(db, template):
+    plan = json.loads(HUNT_SPLIT_064.read_text(encoding="utf-8"))["parents"]
+    owner = json.loads(HUNT_OWNER_063.read_text(encoding="utf-8"))
+    areas = [rule for rule in json.loads(HUNT_BOTS.read_text(encoding="utf-8"))["rules"]
+             if rule["kind"] == "area"]
+    base = HUNT_BOT_BASES["area"]
+    legacy = {}
+    for path in (HUNT_BOTS_051, HUNT_BOTS_053):
+        old_areas = [rule for rule in json.loads(path.read_text(encoding="utf-8"))["rules"] if rule["kind"] == "area"]
+        for index, rule in enumerate(old_areas):
+            legacy.setdefault(base + index, []).append(rule)
+
+    def current(rule_id):
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def delete(rule_id):
+        db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?", (rule_id,))
+
+    for parent, children in plan.items():
+        rule_id = int(parent)
+        listed = areas[rule_id - base]
+        shipped = {key: value for key, value in listed.items() if key != "removed"}
+        before_063 = dict(shipped)
+        if parent in owner["levels"]:
+            before_063["level"] = owner["levels"][parent]
+        if rule_id in owner["party_only"]:
+            before_063.pop("min_party", None)
+        row = current(rule_id)
+        # A save that still holds an older shipped row (migrations 051 and 053 only replace
+        # rows the file still lists) counts as unedited too.
+        if row in (shipped, before_063, *legacy.get(rule_id, ())):
+            delete(rule_id)
+            db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+                           [(child, json.dumps(areas[child - base], sort_keys=True)) for child in children])
+        elif row is not None and row != listed:
+            # A customised spot stays as it is: its new spots (a save that already received
+            # them) go away while they are still the shipped ones.
+            for child in children:
+                if current(child) == areas[child - base]:
+                    delete(child)
+
+
 # The old rule is retained so locally edited word lists and already migrated
 # databases are not overwritten, or renamed a second time.
 HUNT_NAMES_060 = ROOT / "data/hunt-bot-names-060.json"
@@ -1338,7 +1397,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('060-hunt-bots-quick-revive', hunt_bots_quick_revive),
               ('061-hunt-bot-varied-names', hunt_bots_varied_names),
               ('062-natural-spots', natural_spots),
-              ('063-owner-spots', owner_spots))
+              ('063-owner-spots', owner_spots),
+              ('064-split-spots', split_spots))
 
 
 def migrate_content(db, template=None):

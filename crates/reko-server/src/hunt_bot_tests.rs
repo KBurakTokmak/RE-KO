@@ -482,10 +482,10 @@ fn shipped_rules_load_with_the_owner_head_counts() {
             (21, [20, 20])
         ])
     );
-    // 34 seeded areas plus the natural-only ones (3 in Moradon, 2 per homeland
-    // for levels 58 to 66, 3 per Eslant, and the generated spots of migration 062).
-    assert_eq!(env.config.areas.len(), 170);
-    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 137);
+    // The owner's spots cut into one spot per spawn group of their monsters
+    // (migration 064, mostly five); a spot without a seeded hunter is natural-only.
+    assert_eq!(env.config.areas.len(), 321);
+    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 229);
     for area in &env.config.areas {
         assert!(
             area.hunters.iter().sum::<usize>() <= 10,
@@ -699,17 +699,12 @@ fn areas_hold_only_eligible_prototypes_within_the_band() {
             // (The owner's bands decide who hunts where, whatever the level
             // of the monsters: Eslant's golems stand at 100 to 130.)
         }
-        // The seeded areas hold at least ten; the generated spots (migration 062)
-        // were cut from clusters of at least four spawns, the owner's Eslant
-        // spots (migration 063) of at least three.
-        let least = if rule["natural"].as_bool() == Some(true) {
-            3
-        } else {
-            10
-        };
-        assert!(inside >= least, "area {rule} holds only {inside} monsters");
+        // A spot (migration 064) sits on one spawn group, usually five monsters
+        // (spread over all spots: two 34, three 44, four 25, five 201, six to nine 5,
+        // ten or more 12); no monster belongs to two spots.
+        assert!(inside >= 2, "area {rule} holds only {inside} monsters");
     }
-    assert_eq!(areas, 170, "271 rows less the owner's 101 removed ones");
+    assert_eq!(areas, 321, "the spots of migration 064");
 }
 
 #[test]
@@ -3557,8 +3552,8 @@ fn natural_bots_go_where_their_level_belongs() {
     }
 }
 
-/// Natural-only areas left after the owner's review (migration 063).
-const NATURAL_AREAS: usize = 137;
+/// Natural-only spots (migration 064).
+const NATURAL_AREAS: usize = 229;
 
 #[test]
 fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
