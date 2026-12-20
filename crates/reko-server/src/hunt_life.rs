@@ -310,6 +310,8 @@ pub(crate) struct Counters {
     pub armour_buffs: usize,
     pub wolf_recipients: usize,
     pub swift_buffs: usize,
+    /// Party members a natural mage summoned to the spot.
+    pub party_summons: usize,
     pub hp_potions: usize,
     pub mp_potions: usize,
     pub loot_walks: usize,
@@ -1170,6 +1172,58 @@ impl Brain {
     }
 
     /// Walks to the end of Moradon's way out (the last trusted waypoint).
+    /// The zone the transfer of a natural bot leads to.
+    pub(super) fn transfer_zone(&self) -> u8 {
+        match self.transfer_to {
+            0 => self.nation,
+            zone => zone,
+        }
+    }
+
+    /// A zone change through the gate of the bot's nation where the zone has
+    /// one to the target (owner: Moradon's nation gates to the castles, never
+    /// a walk out of the town), when it can pay the fee. False when there is
+    /// no such gate or no walk to it (the plain way out then).
+    fn go_zone_gate(&mut self, config: &Config, now: u64) -> bool {
+        let Some((spot, fee)) = config.zone_gate(self.zone, self.nation, self.transfer_zone())
+        else {
+            return false;
+        };
+        if self.nat.as_ref().is_none_or(|n| n.coins < fee) {
+            return false;
+        }
+        let here = self.at();
+        let far = (here.0 - spot.0).hypot(here.1 - spot.1);
+        if far <= 6.0 {
+            self.arrive(config, now);
+            return true;
+        }
+        if self.party_command && far > 100.0 {
+            if self.rest_for_town(config, self.zone) {
+                return true;
+            }
+            if self.town_command_allowed(config, self.zone)
+                && let Some(route) = config.route(self.zone, self.nation)
+            {
+                search::town_event(0);
+                self.town_return(config, config.start_of(route));
+            }
+        }
+        match config.find_path(self.zone, self.at(), spot, 80_000) {
+            Found::Path(leg) => {
+                self.set_path(&leg);
+                self.state = State::Walk;
+                self.packet_due = true;
+                true
+            }
+            Found::Later => {
+                self.pause_for(now, config.settings.tick_ms);
+                true
+            }
+            Found::Missing => false,
+        }
+    }
+
     pub(super) fn go_exit(&mut self, config: &Config, now: u64) -> bool {
         let area = &config.areas[self.area];
         let Some(route) = config.route(area.zone, self.nation) else {
@@ -1179,6 +1233,9 @@ impl Brain {
             }
             return false;
         };
+        if self.natural() && self.go_zone_gate(config, now) {
+            return true;
+        }
         let exit = config.reference_of(route);
         let here = self.at();
         if (here.0 - exit.0).hypot(here.1 - exit.1) <= 6.0 {
@@ -1630,6 +1687,20 @@ impl Squad {
         b.state = State::Idle { until: now };
         b.go_exit(config, now);
         (b.at(), matches!(b.state, State::Walk))
+    }
+
+    /// Where the walk of a bot ends and its coins (tests).
+    #[cfg(test)]
+    pub(crate) fn walk_goal_for_test(&self, id: u16) -> (Option<(f32, f32)>, u32) {
+        let b = &self.brains[Self::slot(id)];
+        let goal = b.path.first().map(|&(x, z, _)| (x / 10.0, z / 10.0));
+        (goal, b.nat.as_ref().map_or(0, |n| n.coins))
+    }
+
+    /// Ends the transfer of a bot as its arrival does (tests).
+    #[cfg(test)]
+    pub(crate) fn finish_transfer_for_test(&mut self, config: &Config, id: u16, now: u64) {
+        self.finish_transfer(config, Self::slot(id), now);
     }
 
     /// After a visit: the bot hunts again and walks (or takes a gate) until
@@ -2148,10 +2219,18 @@ impl Squad {
     fn finish_transfer(&mut self, config: &Config, slot: usize, now: u64) {
         let (nation, level) = (self.brains[slot].nation, self.brains[slot].level);
         if self.brains[slot].natural() {
-            let zone = match std::mem::take(&mut self.brains[slot].transfer_to) {
-                0 => nation,
-                zone => zone,
-            };
+            let b = &mut self.brains[slot];
+            let zone = b.transfer_zone();
+            b.transfer_to = 0;
+            // Through its nation's gate: the fee, as a player pays it.
+            if let Some((spot, fee)) = config.zone_gate(b.zone, nation, zone) {
+                let here = b.at();
+                if (here.0 - spot.0).hypot(here.1 - spot.1) <= 15.0
+                    && let Some(n) = b.nat.as_mut()
+                {
+                    n.coins = n.coins.saturating_sub(fee);
+                }
+            }
             self.natural_arrival(config, slot, zone, now);
             return;
         }

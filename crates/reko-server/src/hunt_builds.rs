@@ -390,22 +390,26 @@ impl GearPref {
     /// What the item's stat bonuses are worth to the job, in tenths of a
     /// defence point (Item_Ext columns 30 STR, 31 STA, 32 DEX, 33 INT, 34 CHA,
     /// 35 HP, 36 MP). The weights follow how the server turns stats into power
-    /// (see `combat.rs`): the job's main stat feeds its attack (STR for a warrior,
-    /// DEX for a rogue, who also gains hit rate and evasion from it, INT for a
-    /// mage) and is worth 3 defence points per stat point; STA and CHA (HP and MP
-    /// per level) 1.5; a flat HP point 0.1 (a mage's and priest's MP point 0.2
-    /// and 0.1). Stats the job does not use count nothing.
+    /// (see `combat.rs`) and the owner's choice of armour bonuses: a warrior's
+    /// STR and a rogue's DEX feed the attack (3 defence points per stat point),
+    /// STA 2 for a warrior and 1.5 for a rogue; a mage takes STA (2) first,
+    /// then CHA (1.5) and INT (1); a priest STA (2.5) and INT (1.5); a flat HP
+    /// point 0.1 (0.2 for a priest), a flat MP point 0.2 for a mage and 0.1
+    /// for a priest. Stats the job does not use count nothing.
     pub(super) fn stat_score(&self, catalog: &Catalog, id: u32) -> i32 {
         let Some((_, Some(ext))) = catalog.item(id) else {
             return 0;
         };
         let column = |c| integer(ext, c).max(0);
         let (hp, sta) = (column(35), column(31));
+        // Owner's armour bonuses: a warrior STR or HP, a rogue DEX, a mage
+        // HP (then its magic power, INT only as much as its gear asks), a
+        // priest HP and INT (it is a defender, not a striker).
         match self.job {
-            1 => 30 * column(30) + 15 * sta + hp,
+            1 => 30 * column(30) + 20 * sta + hp,
             2 => 30 * column(32) + 15 * sta + hp,
-            3 => 30 * column(33) + 15 * (sta + column(34)) + hp + 2 * column(36),
-            4 => 15 * (sta + column(34)) + hp + column(36),
+            3 => 20 * sta + 15 * column(34) + 10 * column(33) + hp + 2 * column(36),
+            4 => 25 * sta + 15 * column(33) + 2 * hp + column(36),
             _ => 0,
         }
     }
@@ -417,7 +421,11 @@ impl GearPref {
     /// without a job (0) scores attack plus defence only.
     pub(super) fn item_score(&self, catalog: &Catalog, id: u32) -> i32 {
         let defence = super::natural::power(catalog, id).1;
-        10 * (self.weapon_score(catalog, id) + defence) + self.stat_score(catalog, id)
+        // A priest values defence over attack.
+        let (attack_weight, defence_weight) = if self.job == 4 { (5, 15) } else { (10, 10) };
+        attack_weight * self.weapon_score(catalog, id)
+            + defence_weight * defence
+            + self.stat_score(catalog, id)
     }
 }
 
@@ -1440,7 +1448,8 @@ mod tests {
             Some(6),
             "a two-hander if it chose one"
         );
-        assert_eq!(wearing(one_seed, both), None, "never otherwise");
+        // (A one-handed build takes a two-hander only when it clearly beats
+        // both hands: `a_one_handed_warrior_takes_a_two_hander_that_beats_both_hands`.)
         assert_eq!(wearing(shield_seed, shield), Some(8));
         assert_eq!(
             wearing(one_seed, shield),
@@ -1618,6 +1627,53 @@ mod tests {
         assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, shield));
         assert!(nat.bag.iter().any(|i| i.id == a));
         // The shield is never swapped back for a weapon.
+        assert!(!nat.equip_better(&combat, &warrior, 60, false));
+    }
+
+    #[test]
+    fn a_one_handed_warrior_takes_a_two_hander_that_beats_both_hands() {
+        // Owner report: a warrior with two poor swords put a better two-hander
+        // in the bank.
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        let warrior = character(1, 106, [255, 255, 255, 255, 255]);
+        let Some([a, b, _]) = dual_weapons(&combat, &warrior) else {
+            return;
+        };
+        let pref = GearPref::for_bot(1, pref_seed(1, |p| !p.two_handed && !p.shield));
+        let hands = 10 * pref.weapon_score(&combat, b) + 5 * pref.weapon_score(&combat, a);
+        let big = combat
+            .base_ids()
+            .filter(|id| id % 1000 == 0)
+            .find_map(|base| {
+                (base..base + 10).find(|&id| {
+                    combat.item(id).is_some_and(|(_, ext)| ext.is_some())
+                        && combat.two_handed(id)
+                        && combat.equip_slot(id, 6)
+                        && !is_bow(&combat, id)
+                        && combat.eligible(id, &warrior, 60).is_ok()
+                        && significantly_better(10 * pref.weapon_score(&combat, id), hands)
+                })
+            });
+        let Some(big) = big else { return };
+        let mut nat = NatData {
+            gear: pref,
+            ..NatData::default()
+        };
+        nat.equip[6] = item(b);
+        nat.equip[8] = item(a);
+        nat.bag[0] = item(big);
+        assert!(nat.equip_better(&combat, &warrior, 60, false));
+        assert_eq!((nat.equip[6].id, nat.equip[8].id), (big, 0));
+        assert!(nat.bag.iter().any(|i| i.id == a) && nat.bag.iter().any(|i| i.id == b));
+        // Settled: the swords never come back.
         assert!(!nat.equip_better(&combat, &warrior, 60, false));
     }
 

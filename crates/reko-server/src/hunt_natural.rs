@@ -158,6 +158,10 @@ pub(super) const MAX_COINS: u32 = 2_100_000_000;
 /// What a natural bot owns besides its level and experience.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NatData {
+    /// Bag and inn items its character may wear now or within five levels, as the
+    /// last `equip_better` saw them: the spare pieces the anvil may risk
+    /// (owner: never the worn ones). Never stored in the save.
+    pub spares: Vec<u32>,
     /// Actual attempts (origin, target, succeeded) for anvil effects and
     /// announcements; never stored in the save.
     pub anvil_results: Vec<(u32, u32, bool)>,
@@ -804,9 +808,10 @@ impl NatData {
         let pref = self.gear;
         let two = catalog.two_handed(id);
         // A bow is taken up by `take_bow`; a two-handed weapon only by a
-        // warrior that chose one, or by a mage (its staff).
+        // warrior (one that chose one-handed weapons too, when it beats both
+        // hands) or by a mage (its staff).
         let mage = pref.job == 3;
-        if (two && !((pref.job == 1 && pref.two_handed || mage) && !is_bow(catalog, id)))
+        if (two && !((pref.job == 1 || mage) && !is_bow(catalog, id)))
             || catalog.eligible(id, character, level).is_err()
         {
             return None;
@@ -823,11 +828,22 @@ impl NatData {
                     // A mage's weapon is the one with the most attack plus main
                     // element damage, of any kind it may wield.
                     6 if mage => worn.id == 0 || score > pref.weapon_score(catalog, worn.id),
+                    // A warrior's two-hander: over another two-hander by more
+                    // attack (any kind of weapon); over one-handed weapons
+                    // when it chose two-handers, else when it beats what both
+                    // hands hold together (owner: two poor swords give way to
+                    // a better two-hander).
                     6 if two => {
-                        worn.id == 0
-                            || !catalog.two_handed(worn.id)
-                            || (score > pref.weapon_score(catalog, worn.id)
-                                && family(catalog, id) == family(catalog, worn.id))
+                        if worn.id != 0 && catalog.two_handed(worn.id) {
+                            score > pref.weapon_score(catalog, worn.id)
+                        } else {
+                            worn.id == 0
+                                || pref.two_handed
+                                || builds::significantly_better(
+                                    10 * score,
+                                    self.hands_score(catalog),
+                                )
+                        }
                     }
                     6 => {
                         if (pref.job == 1 && pref.two_handed && catalog.two_handed(worn.id))
@@ -838,8 +854,14 @@ impl NatData {
                         if worn.id == 0 {
                             return pref.job != 0 && attack > 0;
                         }
+                        // A warrior that took up a two-hander keeps it.
+                        if pref.job == 1 && catalog.two_handed(worn.id) {
+                            return false;
+                        }
+                        // A warrior swings any kind of weapon; a rogue keeps
+                        // to its daggers' kind.
                         score > pref.weapon_score(catalog, worn.id)
-                            && family(catalog, id) == family(catalog, worn.id)
+                            && (pref.job == 1 || family(catalog, id) == family(catalog, worn.id))
                     }
                     // Left hand: only a shield (defence, no attack), and only
                     // for a build that carries one (never beside a two-hander).
@@ -894,6 +916,24 @@ impl NatData {
                     }
                 }
             })
+    }
+
+    /// What both hands hold is worth, in the units of `item_score`: the main
+    /// weapon, half the off-hand weapon (or a shield's whole score).
+    fn hands_score(&self, catalog: &Catalog) -> i32 {
+        let pref = self.gear;
+        let (main, off) = (self.equip[6].id, self.equip[8].id);
+        let main = if main == 0 {
+            0
+        } else {
+            10 * pref.weapon_score(catalog, main)
+        };
+        let off = match off {
+            0 => 0,
+            id if power(catalog, id).0 > 0 => 5 * pref.weapon_score(catalog, id),
+            id => pref.item_score(catalog, id),
+        };
+        main + off
     }
 
     /// Wears every item of the bag that the character may wear and that beats
@@ -963,6 +1003,18 @@ impl NatData {
         // The one place every wearing path ends: whatever was put on, the
         // hands stay valid.
         changed |= self.enforce_hands(catalog, archer);
+        let pref = self.gear;
+        self.spares = self
+            .bag
+            .iter()
+            .chain(self.inn.iter())
+            .filter(|i| i.id != 0 && i.count == 1 && !i.sealed())
+            .filter(|i| {
+                catalog.eligible(i.id, character, level).is_ok()
+                    || pref.grows_into(catalog, character, level, i.id)
+            })
+            .map(|i| i.id)
+            .collect();
         self.items_dirty |= changed;
         changed
     }

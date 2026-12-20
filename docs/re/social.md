@@ -874,7 +874,14 @@ It shares the movement, combat, party and support code of the seeded hunters
     rate/10000) times the upgraded item's market value must cover the item's
     value plus the attempt's cost, unless that loss is at most 10 % of the
     bot's Noah (`UPGRADE_GAMBLE_PERCENT`, a rich bot tries either way); a
-    certain attempt only needs to make the item stronger. In a one-hour
+    certain attempt only needs to make the item stronger. Owner rule: a
+    worn piece is never risked. Only a certain attempt (rate 10000: the
+    elemental and stat-bonus alterations, low plus steps) is made on worn
+    gear; an attempt that can burn the item is made only on a spare copy in
+    the bag or inn (`NatData::spares`: a piece it may wear now or within
+    five levels), and only when the result beats the weakest worn piece of
+    the slots it fits (`Target`, `next_upgrade`). A spare that becomes better
+    than the worn piece is put on at the next refit. In a one-hour
     simulation on a save copy this halved the attempts (640 to 308); before
     it about 37 % of the live attempts burned the item. A bot upgrades
     only where a player could: a town with a type 8 anvil object and an anvil
@@ -1233,6 +1240,43 @@ It shares the movement, combat, party and support code of the seeded hunters
     a stat or element is used; two-ingredient conversions are not done by bots.
 - Chat interactions of natural bots are not implemented: the bench
   identities (`Squad::nat_bench`) are the hook.
+
+
+#### Owner rules of the December 2026 pass
+
+- Leaving Moradon: a natural bot whose next spot is in its own homeland
+  walks to its nation's gate object (K_OBJECTPOS type 5, matched to
+  HISTORICAL_WARP by group: Luferson Castle for Karus, El Morad Castle for
+  El Morad) and pays the warp's 5,000 Noah, as a player does
+  (`Brain::go_zone_gate`, `Config::zone_gate`). Before, it walked the old
+  exit route out of town and vanished there. A bot that cannot pay uses the
+  old exit.
+- Gear rating per class (`builds::stat_score`): warriors weigh STR, then
+  HP; rogues DEX, then HP; mages HP and MP with INT only as gear asks;
+  priests HP and INT. A priest weighs defence three times its attack
+  (`item_score`). An accessory with more of the wanted stats replaces a
+  weaker one.
+- Weapons: a warrior or mage takes a two-hander when it beats the main hand
+  plus half the off hand (`hands_score`), and a warrior wearing a
+  two-hander keeps it against a one-hander. Bows are never paired.
+- Party summons: a party mage standing at the spot summons a member still
+  walking there more than 100 m away (`Squad::party_summons`, once a
+  minute per member), with the real summon spell and mana. Rogues cast
+  Swift on party members while walking too.
+- Rare bosses: a natural party of seven or more with a living priest, no
+  player and no earlier boss wipe fights a rare boss within five levels of
+  its mean level (`Squad::boss_parties`, `World::boss_view`); others keep
+  away as before. A party wiped out by a boss never fights one again (the
+  mark lives until the server restarts).
+- Loot: Gavolt scales and wing, Blood and Bezoar of Glyptodont, Zombie Eye
+  and Cursed Bone go straight to an NPC when it pays more than 4,000 Noah a
+  unit (`NPC_DIRECT`); cheaper ones keep the usual ten. Plain gear an NPC
+  shop sells (`Economy::plain_shop_gear`) is never stalled or bought for
+  resale.
+- Stall messages: migration 069 adds Turkish and English market calls to
+  the merchant message lists (ASCII, at most 40 characters).
+- Keilan: migration 068 sets prototype 256's health back to the original
+  1,610 (the template had 13,420).
 
 ### Hunting bots
 

@@ -1181,7 +1181,8 @@ class DatabaseTests(unittest.TestCase):
                           "058-natural-clans", "059-natural-builds",
                           "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names",
                           "062-natural-spots", "063-owner-spots", "064-split-spots",
-                          "065-natural-classes", "066-party-spots", "067-death-knight-spots"])
+                          "065-natural-classes", "066-party-spots", "067-death-knight-spots",
+                          "068-keilan-hp", "069-merchant-adverts-varied"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1401,6 +1402,20 @@ class DatabaseTests(unittest.TestCase):
             manager.death_knight_spots(db, None)
             self.assertEqual(db.execute("SELECT data FROM world_reference_rules WHERE rule_id=? AND table_name='HUNT_BOT'", (first,)).fetchone()[0],
                              '{"kind":"edited"}')
+
+    def test_keilan_hp_is_corrected_once_and_keeps_edits(self):
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='MONSTER_TEMPLATE' AND rule_id=256")
+            db.execute("INSERT INTO world_reference_rules VALUES('MONSTER_TEMPLATE',256,?)",
+                       (json.dumps({"prototype": 256, "level": 40, "hp": 13420, "name": "Keilan"}),))
+            for _ in range(2):
+                manager.keilan_hp(db, None)
+            hp = lambda: json.loads(db.execute("SELECT data FROM world_reference_rules WHERE table_name='MONSTER_TEMPLATE' AND rule_id=256").fetchone()[0])["hp"]
+            self.assertEqual(hp(), 1610)
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MONSTER_TEMPLATE' AND rule_id=256",
+                       (json.dumps({"prototype": 256, "hp": 5000}),))
+            manager.keilan_hp(db, None)
+            self.assertEqual(hp(), 5000)
 
     def _party_plan(self):
         plan = json.loads(manager.HUNT_PARTY_066.read_text(encoding="utf-8"))

@@ -1304,6 +1304,68 @@ def death_knight_spots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
 
 
+# Owner: the Keilan of prototype 256 carries 13,420 HP where the original has
+# 1,610 (the other Keilan row, 206, is right). Only an untouched value changes.
+KEILAN_PROTOTYPE, KEILAN_WRONG_HP, KEILAN_HP = 256, 13420, 1610
+
+
+def keilan_hp(db, template):
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MONSTER_TEMPLATE' AND rule_id=?",
+                     (KEILAN_PROTOTYPE,)).fetchone()
+    if row:
+        data = json.loads(row[0])
+        if data.get("hp") == KEILAN_WRONG_HP:
+            data["hp"] = KEILAN_HP
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MONSTER_TEMPLATE' AND rule_id=?",
+                       (json.dumps(data), KEILAN_PROTOTYPE))
+    if {"hp", "prototype"} <= set(columns(db, "world_spawns")):
+        db.execute("UPDATE world_spawns SET hp=? WHERE prototype=? AND hp=?",
+                   (KEILAN_HP, KEILAN_PROTOTYPE, KEILAN_WRONG_HP))
+
+
+# Merchant messages: the five stock lines of 4001 become a varied mix of
+# English and (ASCII-typed) Turkish market calls, as players write them.
+# Only an unedited list is replaced.
+ADVERTS_RULE = 4001
+ADVERTS_OLD_ANY = ["Fresh stock, fair prices!", "Come and take a look!", "Best deals in town",
+                   "Everything must go", "Honest prices, quality goods"]
+ADVERTS_MORE = {
+    "any": [
+        "Fresh stock, fair prices!", "Come and take a look!", "Best deals in town",
+        "Everything must go", "Honest prices, quality goods",
+        "Batan geminin mallari!", "Gel vatandas gel, ucuz mal!", "Kelepir burada, kacirma",
+        "Bakmak bedava, gel gor", "Ne ararsan var, gel bak", "Zarar ama olsun, hepsi satilik",
+        "Esnaf dostu fiyatlar", "Son firsat, mallar bitiyor", "Pazarlik yok, fiyat dibinde",
+        "Hayirli olsun, bereketli mal", "Gel abla gel abi, ucuz ucuz",
+        "Closing down sale, all must go", "No haggling, prices already low",
+        "Cheaper than the NPC, I swear", "Leftovers from a good hunt",
+        "Clearing my bank, grab a bargain", "Fair trade, no scams here",
+        "Loot from the field, priced to go", "Bags full, prices low",
+    ],
+    "equipment": ["Silah zirh ne lazimsa burada", "Gear that saw real fights", "Temiz ekipman, uygun fiyat"],
+    "high_plus": ["Yuksek arti esyalar burada", "Upgraded with luck, sold with love", "Basilmis esya, risk bende"],
+    "materials": ["Quest mallari tane tane", "Monster parts, fresh off the hunt", "Gorev esyasi arayan gelsin"],
+    "scrolls": ["Kagit lazim mi? Burada", "Scrolls cheaper than the shop", "Basma kagidi bol bol"],
+    "uniques": ["Unique takilar, gel bak", "Rare rings for the brave", "Nadir takilar uygun fiyat"],
+    "chests": ["Sansini dene, kutu al", "Open one, maybe get rich"],
+    "fragments": ["Nadir parcalar burada", "Fragments for the bold"],
+}
+
+
+def merchant_adverts_varied(db, template):
+    row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='MERCHANT_BOT' AND rule_id=?",
+                     (ADVERTS_RULE,)).fetchone()
+    if not row:
+        return
+    data = json.loads(row[0])
+    if data.get("any") != ADVERTS_OLD_ANY:
+        return
+    for key, lines in ADVERTS_MORE.items():
+        have = data.get(key, [])
+        data[key] = have + [line for line in lines if line not in have]
+    db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='MERCHANT_BOT' AND rule_id=?",
+               (json.dumps(data), ADVERTS_RULE))
+
 # The old rule is retained so locally edited word lists and already migrated
 # databases are not overwritten, or renamed a second time.
 HUNT_NAMES_060 = ROOT / "data/hunt-bot-names-060.json"
@@ -1512,7 +1574,9 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('064-split-spots', split_spots),
               ('065-natural-classes', natural_classes),
               ('066-party-spots', party_spots),
-              ('067-death-knight-spots', death_knight_spots))
+              ('067-death-knight-spots', death_knight_spots),
+              ('068-keilan-hp', keilan_hp),
+              ('069-merchant-adverts-varied', merchant_adverts_varied))
 
 
 def migrate_content(db, template=None):

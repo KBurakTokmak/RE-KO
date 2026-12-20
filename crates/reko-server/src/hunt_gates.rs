@@ -54,6 +54,9 @@ pub(crate) struct Warp {
 pub(crate) struct Links {
     gates: Vec<Gate>,
     pub(super) warps: Vec<Warp>,
+    /// Gates of a zone that lead to another zone (Moradon's nation gates to
+    /// the castles): a zone change walks to them (`Config::zone_gate`).
+    zone_gates: Vec<ZoneGate>,
     routes: GateRoutes,
 }
 
@@ -61,6 +64,20 @@ type GateRoutes = Mutex<HashMap<(usize, usize, u8), Option<Arc<Vec<Leg>>>>>;
 
 /// The point a gate walk heads to and the planned walk to it from the exit.
 type HopTarget = ((f32, f32), Arc<Vec<Leg>>);
+
+/// A gate of a zone with a destination in another zone, in metres.
+#[derive(Clone, Debug)]
+pub(crate) struct ZoneGate {
+    pub zone: u8,
+    pub x: f32,
+    pub z: f32,
+    /// Nation that may use the gate (0 both) and the destination's nation.
+    pub belong: u8,
+    pub nation: u8,
+    /// The zone it leads to and its fee.
+    pub to: u8,
+    pub coins: u32,
+}
 
 /// One planned use of a gate.
 #[derive(Clone, Debug)]
@@ -140,6 +157,25 @@ impl Links {
         }
         for (id, v) in read("HISTORICAL_WARP") {
             let source = (id / 100_000) as u8;
+            let to = number(&v, "zone") as u8;
+            if to != 0 && to != source && zones.contains(&source) {
+                let group = number(&v, "id") as u16 / 10;
+                for g in links
+                    .gates
+                    .iter()
+                    .filter(|g| g.zone == source && g.group == group)
+                {
+                    links.zone_gates.push(ZoneGate {
+                        zone: source,
+                        x: g.x,
+                        z: g.z,
+                        belong: g.belong,
+                        nation: number(&v, "nation") as u8,
+                        to,
+                        coins: number(&v, "coins") as u32,
+                    });
+                }
+            }
             if source == number(&v, "zone") as u8 && zones.contains(&source) {
                 links.warps.push(Warp {
                     zone: source,
@@ -182,6 +218,38 @@ impl Links {
 }
 
 impl Config {
+    /// The gate of `zone` a character of `nation` takes to `to` (Moradon's
+    /// nation gate to its castle), as the walkable point next to it and its
+    /// fee.
+    pub(super) fn zone_gate(&self, zone: u8, nation: u8, to: u8) -> Option<((f32, f32), u32)> {
+        let g = self.gates.zone_gates.iter().find(|g| {
+            g.zone == zone
+                && g.to == to
+                && (g.belong == 0 || g.belong == nation)
+                && (g.nation == 0 || g.nation == nation)
+        })?;
+        let spot = self
+            .terrain
+            .nearest(zone, g.x, g.z, GATE_SNAP_M, 2000)
+            .unwrap_or((g.x, g.z));
+        Some((spot, g.coins))
+    }
+
+    /// Tests: a zone gate `(zone, x, z, nation, to, coins)`.
+    #[cfg(test)]
+    pub(crate) fn add_zone_gate_for_test(&mut self, gate: (u8, f32, f32, u8, u8, u32)) {
+        let (zone, x, z, nation, to, coins) = gate;
+        self.gates.zone_gates.push(ZoneGate {
+            zone,
+            x,
+            z,
+            belong: nation,
+            nation,
+            to,
+            coins,
+        });
+    }
+
     /// Tests: gates `(zone, x, z, group, belong)` and destinations
     /// `(zone, x, z, coins, nation, id)` instead of the save's.
     #[cfg(test)]
@@ -191,6 +259,7 @@ impl Config {
         warps: &[(u8, f32, f32, u32, u8, u16)],
     ) {
         self.gates = Links {
+            zone_gates: std::mem::take(&mut self.gates.zone_gates),
             gates: gates
                 .iter()
                 .map(|&(zone, x, z, group, belong)| Gate {

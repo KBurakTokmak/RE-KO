@@ -1680,6 +1680,14 @@ impl World {
     /// not a member of a rare-boss pool (checked against the boss scheduler),
     /// and with an attack rule (they fight back).
     pub(crate) fn hunt_view(&self, zones: &[u8]) -> Vec<MobView> {
+        self.mob_views(zones, false)
+    }
+    /// The rare bosses alive in the given zones, in the hunt view's form: a
+    /// large natural party with a priest may fight one near its level.
+    pub(crate) fn boss_view(&self, zones: &[u8]) -> Vec<MobView> {
+        self.mob_views(zones, true)
+    }
+    fn mob_views(&self, zones: &[u8], bosses_only: bool) -> Vec<MobView> {
         let inner = self.inner.lock().unwrap();
         let bosses = self
             .bosses
@@ -1695,7 +1703,7 @@ impl World {
             .filter(|m| {
                 m.hp > 0
                     && zones.contains(&m.position.zone)
-                    && !bosses.contains(&m.id)
+                    && bosses.contains(&m.id) == bosses_only
                     && ai.huntable(m)
             })
             .map(|m| {

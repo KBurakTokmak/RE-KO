@@ -635,9 +635,12 @@ impl Brain {
         let (Some(group), Some(party)) = (info, self.party) else {
             return false;
         };
+        // A rogue also casts Swift on the way (owner: rogues keep their party
+        // swift); the other buffs wait for a pause.
+        let walking = matches!(self.state, State::Walk) && self.job == 2;
         if now < self.supplies.next_buff
             || self.plan != Plan::Hunt
-            || !matches!(self.state, State::Idle { .. })
+            || !(matches!(self.state, State::Idle { .. }) || walking)
             || self.heal.is_some()
             || self.cast.is_some()
             || self.supplies.drink.is_some()
@@ -667,6 +670,7 @@ impl Brain {
                 b.level <= u16::from(self.level)
             };
             if !opened
+                || (walking && b.slot != SWIFT)
                 || b.mana > self.supplies.mana
                 || (self.natural()
                     && b.slot == WOLF

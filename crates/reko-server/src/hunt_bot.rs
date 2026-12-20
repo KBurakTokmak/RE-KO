@@ -1967,6 +1967,11 @@ struct Brain {
     stall_walk: bool,
     /// The stall place a path search is still looking for (kept across ticks).
     stall_goal: Option<(f32, f32)>,
+    /// Natural bots: the earliest next summon by a party mage.
+    summon_cd: u64,
+    /// Natural bots: its whole party died to a rare boss; no party with it
+    /// takes on a boss again (owner rule). Not saved.
+    boss_wiped: bool,
     gear_check: u64,
     /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
     clan: u16,
@@ -2134,6 +2139,8 @@ impl Brain {
             anvil_walk: false,
             stall_walk: false,
             stall_goal: None,
+            summon_cd: 0,
+            boss_wiped: false,
             gear_check: 0,
             clan: 0,
             trade_at: 0,
@@ -3181,6 +3188,8 @@ fn realize(
         anvil_walk: false,
         stall_walk: false,
         stall_goal: None,
+        summon_cd: 0,
+        boss_wiped: false,
         gear_check: 0,
         clan: 0,
         trade_at: 0,
@@ -5405,6 +5414,20 @@ pub(crate) fn step(
         hunt_zones.sort_unstable();
         hunt_zones.dedup();
         let view = world.hunt_view(&hunt_zones);
+        // Rare bosses: only a large natural party with a priest fights one
+        // near its level (`Squad::boss_parties`).
+        let boss_view = world.boss_view(&hunt_zones);
+        let boss_parties = if boss_view.is_empty() {
+            HashMap::new()
+        } else {
+            squad.boss_parties()
+        };
+        let boss_of = |party: Option<u32>, npc: u16| -> Option<&MobView> {
+            let level = *boss_parties.get(&party?)?;
+            boss_view
+                .iter()
+                .find(|m| m.id == npc && load::boss_fits(level, m))
+        };
         let observed: Vec<(u16, BotView)> = active
             .iter()
             .map(|&i| &squad.brains[i])
@@ -5426,6 +5449,22 @@ pub(crate) fn step(
         let mut views = squad.party_views();
         for (id, info) in &mut views {
             info.set_focus(&view, squad.focus_prev.get(id).copied());
+            // A boss party fights the boss one of its members fights.
+            if let Some(party) = squad
+                .parties
+                .get(id)
+                .filter(|_| boss_parties.contains_key(id))
+                && let Some(boss) =
+                    party
+                        .members
+                        .iter()
+                        .find_map(|&m| match squad.brains[Squad::slot(m)].state {
+                            State::Fight { mob } => boss_of(Some(*id), mob).map(|b| b.id),
+                            _ => None,
+                        })
+            {
+                info.focus = Some(boss);
+            }
         }
         squad.focus_prev = views
             .iter()
@@ -5468,6 +5507,9 @@ pub(crate) fn step(
                         .boss_left
                         .is_none_or(|(area, until)| area != brain.area || now >= until)
                     && brain.hurt_by.is_some_and(|npc| world.is_boss(npc))
+                    && brain
+                        .hurt_by
+                        .is_none_or(|npc| boss_of(brain.party, npc).is_none())
                 {
                     // Only once per spot, and only at the spot itself: a boss
                     // chasing the bot on its way elsewhere marks nothing.
@@ -5486,13 +5528,31 @@ pub(crate) fn step(
                         .party
                         .and_then(|p| views.get(&p))
                         .and_then(|i| i.focus);
-                    brain.fight_back(config, &view, hit.npc, now, support, focus);
+                    match boss_of(brain.party, hit.npc) {
+                        // A boss party member hit by the boss takes it on.
+                        Some(boss) => brain.fight_back(
+                            config,
+                            std::slice::from_ref(boss),
+                            hit.npc,
+                            now,
+                            support,
+                            None,
+                        ),
+                        None => brain.fight_back(config, &view, hit.npc, now, support, focus),
+                    }
                 }
             }
         }
         let mut by_zone: HashMap<u8, Vec<&MobView>> = HashMap::new();
         for m in &view {
             by_zone.entry(m.zone).or_default().push(m);
+        }
+        let mut boss_zone: HashMap<u8, Vec<&MobView>> = HashMap::new();
+        for m in &boss_view {
+            boss_zone
+                .entry(m.zone)
+                .or_insert_with(|| by_zone.get(&m.zone).cloned().unwrap_or_default())
+                .push(m);
         }
         let mut claims: HashMap<u16, u8> = HashMap::new();
         for brain in &squad.brains {
@@ -5523,7 +5583,16 @@ pub(crate) fn step(
                 .and_then(|p| views.get(&p))
                 .cloned();
             let brain = &mut squad.brains[index];
-            let zone_view = by_zone.get(&brain.zone).map_or(&[][..], Vec::as_slice);
+            let on_boss = info
+                .as_ref()
+                .and_then(|i| i.focus)
+                .or(match brain.state {
+                    State::Fight { mob } => Some(mob),
+                    _ => None,
+                })
+                .is_some_and(|f| boss_of(brain.party, f).is_some());
+            let zones = if on_boss { &boss_zone } else { &by_zone };
+            let zone_view = zones.get(&brain.zone).map_or(&[][..], Vec::as_slice);
             let mut acts = Acts {
                 out: &mut out,
                 strikes: &mut strikes,
@@ -5626,6 +5695,24 @@ pub(crate) fn step(
             }
         }
         stepped.deaths = forgotten.len();
+        // A boss party that died to the last member never tries again.
+        for &pid in boss_parties.keys() {
+            let Some(party) = squad.parties.get(&pid) else {
+                continue;
+            };
+            let slots: Vec<usize> = party.members.iter().map(|&m| Squad::slot(m)).collect();
+            if slots.iter().all(|&s| squad.brains[s].hp == 0)
+                && slots.iter().any(|&s| {
+                    squad.brains[s]
+                        .hurt_by
+                        .is_some_and(|n| boss_view.iter().any(|b| b.id == n))
+                })
+            {
+                for s in slots {
+                    squad.brains[s].boss_wiped = true;
+                }
+            }
+        }
         if !forgotten.is_empty() {
             world.forget_bots(&forgotten);
         }

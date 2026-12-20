@@ -355,7 +355,148 @@ impl Favours {
     }
 }
 
+/// How far a walking member must be from the mage to be summoned (metres).
+const SUMMON_FROM_M: f32 = 100.0;
+
 impl Squad {
+    /// A natural party's mage standing at the party's spot summons the
+    /// members still walking there (owner: one back from its supply trip, or
+    /// the rest of a party the mage reached first), as a player's mage does:
+    /// its summon skill and mana, the skill's packets, and the member appears
+    /// next to it. A member is summoned at most once a minute.
+    pub(super) fn party_summons(
+        &mut self,
+        config: &Config,
+        hub: &mut Hub,
+        catalog: &skills::Catalog,
+        now: u64,
+    ) {
+        let pids: Vec<u32> = self
+            .parties
+            .iter()
+            .filter(|(id, p)| p.members.len() >= 2 && !self.held.contains(id))
+            .map(|(&id, _)| id)
+            .collect();
+        for pid in pids {
+            let members: Vec<usize> = self.parties[&pid]
+                .members
+                .iter()
+                .map(|&m| Self::slot(m))
+                .collect();
+            let at_spot = |b: &Brain| {
+                let area = &config.areas[b.area];
+                (b.x - metres(area.x)).hypot(b.z - metres(area.z)) <= metres(area.radius)
+            };
+            for &m in &members {
+                let walker = &self.brains[m];
+                if !walker.natural()
+                    || !alive(walker)
+                    || walker.plan != Plan::Hunt
+                    || !matches!(walker.state, State::Walk)
+                    || at_spot(walker)
+                    || now < walker.summon_cd
+                {
+                    continue;
+                }
+                let (zone, area, wx, wz) = (walker.zone, walker.area, walker.x, walker.z);
+                let mage = members.iter().copied().find_map(|g| {
+                    let b = &self.brains[g];
+                    (g != m
+                        && b.natural()
+                        && b.job == 3
+                        && alive(b)
+                        && b.zone == zone
+                        && b.area == area
+                        && b.plan == Plan::Hunt
+                        && !matches!(b.state, State::Walk)
+                        && b.cast.is_none()
+                        && !b.supplies.occupied()
+                        && at_spot(b)
+                        && (b.x - wx).hypot(b.z - wz) > metres(SUMMON_FROM_M))
+                    .then(|| spell_for(catalog, b, Want::Summon))
+                    .flatten()
+                    .filter(|spell| spell.mana <= b.supplies.mana)
+                    .map(|spell| (g, spell))
+                });
+                let Some((g, spell)) = mage else {
+                    continue;
+                };
+                let (caster, target) = (self.brains[g].id, self.brains[m].id);
+                let mage = &mut self.brains[g];
+                mage.supplies.mana -= spell.mana;
+                mage.serial = mage.serial.wrapping_add(1).max(1);
+                let serial = mage.serial;
+                let (mx, mz) = (mage.x, mage.z);
+                let start = skill_packet(1, spell.id, caster, target, 4, serial);
+                hub.broadcast_visual(caster, Some(target), None, &start);
+                let effect = skill_packet(3, spell.id, caster, target, 4, serial);
+                hub.broadcast_visual(caster, Some(target), None, &effect);
+                let b = &mut self.brains[m];
+                b.interrupt(now);
+                let offset = f32::from(u8::try_from(m % 5).unwrap_or(0)) * 6.0 - 12.0;
+                b.put(config, mx + offset, mz + 10.0);
+                b.seg_from = (b.x, b.z, f32::from(b.y));
+                b.trip_member = false;
+                b.summon_cd = now + 60_000;
+                b.state = State::Idle { until: now + 1_000 };
+                b.dirty = true;
+                b.row_dirty = true;
+                let position = b.pos();
+                hub.place_hunter(target, position, true);
+                self.counters.party_summons += 1;
+            }
+        }
+    }
+
+    /// Puts a level-60 mage at its spot and another member walking 300 m
+    /// away, runs the party summons once; returns whether it was summoned and
+    /// the member's distance to the mage after it (metres) (tests).
+    #[cfg(test)]
+    pub(crate) fn party_summon_for_test(
+        &mut self,
+        config: &Config,
+        lobby: &crate::lobby::Lobby,
+        mage: u16,
+        walker: u16,
+        now: u64,
+    ) -> (bool, f32) {
+        let area = config.areas[self.brains[Self::slot(mage)].area].clone();
+        for (id, east, walking) in [(mage, 0.0, false), (walker, 300.0, true)] {
+            let b = &mut self.brains[Self::slot(id)];
+            b.area = config
+                .areas
+                .iter()
+                .position(|a| a.name == area.name)
+                .unwrap();
+            b.zone = area.zone;
+            b.plan = Plan::Hunt;
+            b.hp = b.max_hp.max(10);
+            b.put(config, metres(area.x + east), metres(area.z));
+            if walking {
+                b.set_path(&[(area.x, area.z)]);
+                b.state = State::Walk;
+            } else {
+                b.job = 3;
+                b.level = 60;
+                b.supplies.mana = 5_000;
+                b.state = State::Idle {
+                    until: now + 60_000,
+                };
+            }
+        }
+        let before = self.counters.party_summons;
+        let catalog = lobby.skills.as_ref().unwrap();
+        self.party_summons(config, &mut lobby.social.lock().unwrap(), catalog, now);
+        let (m, w) = (
+            self.brains[Self::slot(mage)].at(),
+            self.brains[Self::slot(walker)].at(),
+        );
+        (
+            self.counters.party_summons > before,
+            (m.0 - w.0).hypot(m.1 - w.1),
+        )
+    }
+
     /// Whether a bot party has a player in it (its bots then stay put).
     pub(super) fn held_party(&self, party: Option<u32>) -> bool {
         party.is_some_and(|p| self.held.contains(&p))
@@ -363,6 +504,9 @@ impl Squad {
 
     /// Runs after each step with the lobby: answers the players' requests.
     pub(crate) fn human_tick(&mut self, config: &Config, lobby: &crate::lobby::Lobby, now: u64) {
+        if let Some(catalog) = lobby.skills.as_ref() {
+            self.party_summons(config, &mut lobby.social.lock().unwrap(), catalog, now);
+        }
         let busy = lobby.social.lock().unwrap().bot_link.busy();
         if !busy && self.held.is_empty() && self.humans.tasks.is_empty() {
             return;

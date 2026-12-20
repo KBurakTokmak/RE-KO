@@ -14024,3 +14024,112 @@ fn a_bot_whose_play_window_closes_stands_as_a_merchant() {
     }
     assert!(standing >= 1, "some bot stands at a stall");
 }
+
+#[test]
+fn a_bot_leaving_moradon_walks_to_its_nation_gate_and_pays_the_fee() {
+    // Owner report: bots ran out of Moradon and vanished; a zone change from
+    // Moradon goes through the bot's own nation gate to its castle.
+    let Some((mut env, mut squad, now, id)) = supply_env(&[10.0]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let nation = squad
+        .probe()
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.nation)
+        .unwrap();
+    let other = 3 - nation;
+    env.config
+        .add_zone_gate_for_test((21, spot.0 + 25.0, spot.1, nation, nation, 5000));
+    env.config
+        .add_zone_gate_for_test((21, spot.0 - 25.0, spot.1, other, other, 5000));
+    squad.set_coins_for_test(id, 100_000);
+    let (_, walking) = squad.zone_exit_for_test(&env.config, id, spot, now);
+    assert!(walking, "it walks to the gate");
+    let (goal, _) = squad.walk_goal_for_test(id);
+    let goal = goal.expect("a walk");
+    assert!(
+        (goal.0 - (spot.0 + 25.0)).abs() < 13.0,
+        "its own nation's gate: {goal:?}"
+    );
+    // Arrived at the gate: the fee is paid with the zone change.
+    squad.zone_exit_for_test(&env.config, id, goal, now);
+    squad.finish_transfer_for_test(&env.config, id, now);
+    assert_eq!(squad.walk_goal_for_test(id).1, 95_000);
+    // Without the fee it takes the plain way out.
+    let Some((mut env, mut squad, now, id)) = supply_env(&[10.0]) else {
+        return;
+    };
+    env.config
+        .add_zone_gate_for_test((21, spot.0 + 25.0, spot.1, nation, nation, 5000));
+    squad.set_coins_for_test(id, 100);
+    squad.zone_exit_for_test(&env.config, id, spot, now);
+    if let Some(goal) = squad.walk_goal_for_test(id).0 {
+        assert!(
+            (goal.0 - (spot.0 + 25.0)).hypot(goal.1 - spot.1) > 13.0,
+            "no gate: {goal:?}"
+        );
+    }
+}
+
+#[test]
+fn a_party_mage_at_the_spot_summons_a_member_still_walking_there() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    let Some(spells) = skills::Catalog::load(&reko_common::game_dir()).ok() else {
+        return;
+    };
+    env.lobby.skills = Some(spells);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    squad.make_party_for_test(&env.config, &ids, now);
+    if squad.party_ids().is_empty() {
+        return;
+    }
+    let (summoned, apart) =
+        squad.party_summon_for_test(&env.config, &env.lobby, ids[0], ids[1], now);
+    assert!(summoned, "the mage summons it");
+    assert!(apart < 20.0, "next to the mage: {apart} m");
+    // Not twice within the minute.
+    let (again, _) =
+        squad.party_summon_for_test(&env.config, &env.lobby, ids[0], ids[1], now + 1000);
+    assert!(!again);
+}
+
+#[test]
+fn only_a_party_of_seven_with_a_priest_takes_on_a_boss_and_never_after_a_wipe() {
+    let Some(env) = natural_env_with(0, 8, Some(8)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..30 {
+        if squad.natural_ids().len() >= 8 {
+            break;
+        }
+        now += 11 * 60_000;
+        run(&env, &mut squad, &mut now, 24);
+    }
+    let ids = squad.natural_ids();
+    if ids.len() < 8 {
+        return;
+    }
+    squad.make_party_for_test(&env.config, &ids[..8], now);
+    if squad.party_members_for_test(ids[0]).len() < 8 {
+        return;
+    }
+    let warriors: Vec<(u16, u8)> = ids.iter().map(|&id| (id, 1)).collect();
+    assert_eq!(squad.boss_parties_for_test(&warriors, None), 0, "no priest");
+    assert_eq!(squad.boss_parties_for_test(&[(ids[7], 4)], None), 1);
+    assert_eq!(
+        squad.boss_parties_for_test(&[], Some(ids[2])),
+        0,
+        "wiped before"
+    );
+}
