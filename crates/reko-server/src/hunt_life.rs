@@ -852,6 +852,9 @@ impl Brain {
         // is no more than 130 % of the walk back after the command
         // (`supply_npc`).
         self.field_visit = false;
+        if self.party_command && self.rest_for_town(config, area.zone) {
+            return true;
+        }
         if self.natural() && self.party_command && self.town_command_allowed(config, area.zone) {
             // A party keeps together: it takes the command, never a walk to
             // a shop one member chose alone.
@@ -1025,11 +1028,32 @@ impl Brain {
     /// player: the zone allows it, the bot is alive with at least half its HP
     /// and the zone has a town start for its nation.
     fn town_command_allowed(&self, config: &Config, route_zone: u8) -> bool {
-        route_zone == self.zone
-            && crate::zone_rules::rule(self.zone).town_scroll
+        self.town_command_place(config, route_zone)
             && self.hp > 0
             && u32::from(self.hp) * 2 >= u32::from(self.max_hp)
+    }
+
+    /// Whether the zone allows the town command here (its HP aside: a player
+    /// below half HP rests or drinks first, then uses it).
+    fn town_command_place(&self, config: &Config, route_zone: u8) -> bool {
+        route_zone == self.zone
+            && crate::zone_rules::rule(self.zone).town_scroll
             && config.route(self.zone, self.nation).is_some()
+    }
+
+    /// A natural bot that could use the town command but has under half its
+    /// HP rests until it may (true: it rests), as a player would rather than
+    /// walking all the way.
+    fn rest_for_town(&mut self, config: &Config, route_zone: u8) -> bool {
+        if self.natural()
+            && self.hp > 0
+            && u32::from(self.hp) * 2 < u32::from(self.max_hp)
+            && self.town_command_place(config, route_zone)
+        {
+            self.state = State::Rest;
+            return true;
+        }
+        false
     }
 
     /// The shop NPC a supply trip walks to instead of using the town command,
@@ -1115,6 +1139,30 @@ impl Brain {
         if (here.0 - exit.0).hypot(here.1 - exit.1) <= 6.0 {
             self.arrive(config, now);
             return true;
+        }
+        // Leaving the zone from the fields: the town command first, then the
+        // way out from the town start, as a player does (never a long walk or
+        // a travel gate back to town).
+        let start = config.start_of(route);
+        let from_here = (here.0 - exit.0).hypot(here.1 - exit.1);
+        let from_start = (start.0 - exit.0).hypot(start.1 - exit.1);
+        if self.natural() && self.party_command && from_here > 100.0 && from_start < from_here {
+            if self.rest_for_town(config, area.zone) {
+                return true;
+            }
+            if self.town_command_allowed(config, area.zone) {
+                search::town_event(0);
+                self.town_return(config, start);
+                let legs = route.legs();
+                if legs.is_empty() {
+                    self.arrive(config, now);
+                } else {
+                    self.set_legs(&legs);
+                    self.state = State::Walk;
+                    self.packet_due = true;
+                }
+                return true;
+            }
         }
         match config.find_path(self.zone, here, exit, 80_000) {
             Found::Path(leg) => {
@@ -1502,6 +1550,33 @@ impl Squad {
         (b.at(), matches!(b.state, State::Walk), end)
     }
 
+    /// Whether the hunter rests (tests).
+    #[cfg(test)]
+    pub(crate) fn resting_for_test(&self, id: u16) -> bool {
+        matches!(self.brains[Self::slot(id)].state, State::Rest)
+    }
+
+    /// A natural bot leaving the zone from `from` (tests): where it stands
+    /// and whether it walks.
+    #[cfg(test)]
+    pub(crate) fn zone_exit_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        from: (f32, f32),
+        now: u64,
+    ) -> ((f32, f32), bool) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.zone = config.areas[b.area].zone;
+        b.put(config, metres(from.0), metres(from.1));
+        b.max_hp = b.max_hp.max(10);
+        b.hp = b.max_hp;
+        b.plan = Plan::Transfer;
+        b.state = State::Idle { until: now };
+        b.go_exit(config, now);
+        (b.at(), matches!(b.state, State::Walk))
+    }
+
     /// After a visit: the bot hunts again and walks (or takes a gate) until
     /// it stops; returns where it ended and its gate warps (tests).
     #[cfg(test)]
@@ -1611,7 +1686,8 @@ impl Squad {
             if b.trip_member {
                 continue;
             }
-            let ok = b.town_command_allowed(config, config.areas[b.area].zone);
+            // (A member under half HP rests first, then takes it too.)
+            let ok = b.town_command_place(config, config.areas[b.area].zone);
             *verdict.entry(party).or_insert(true) &= ok;
         }
         for b in &mut self.brains {

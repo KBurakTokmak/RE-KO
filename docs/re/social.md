@@ -490,11 +490,14 @@ It shares the movement, combat, party and support code of the seeded hunters
   claims stay behind), for every town trip (supplies, selling, gear, quests,
   shelter, logout), wherever the zone allows it (`zone_rules` `town_scroll`),
   the bot has at least half its HP and the zone has a town start for its
-  nation. Elsewhere (Eslant, event zones, a bot below half HP) it walks or takes
-  a gate as before. Getting back out to the spot is unchanged: walk, or gate
-  when shorter. A party decides once: only when every member present may use
-  the command does each use it; otherwise the whole party walks or takes a
-  gate together (`Squad::sync_party_command`; dead members do not count).
+  nation. A bot under half HP rests until it may (owner: never a walk or a
+  travel gate back to town where the command works); elsewhere (Eslant, event
+  zones) it walks or takes a gate as before. Leaving the zone from the fields
+  (a transfer) also takes the command first, then the way out from the town
+  start. Getting back out to the spot is unchanged: walk, or gate when
+  shorter. A party decides once by the zone (`Squad::sync_party_command`; dead
+  members do not count): where the command works every member takes it, a hurt
+  one after resting; elsewhere the whole party walks or takes a gate together.
   A supply trip (no potions or arrows) of a bot outside a party may instead
   walk to a shop NPC in the fields that sells everything missing (the bot's
   nation or both; the NPC's own sell list must hold every potion and arrow

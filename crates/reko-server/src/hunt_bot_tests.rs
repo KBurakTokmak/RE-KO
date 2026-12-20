@@ -12881,18 +12881,40 @@ fn a_supply_trip_walks_to_a_shop_npc_up_to_130_percent_of_the_walk_after_the_com
 }
 
 #[test]
-fn a_bot_that_may_not_use_the_town_command_still_walks() {
-    // Below half HP the command is refused (as for a player): it walks.
+fn a_bot_under_half_hp_rests_until_it_may_use_the_town_command() {
+    // Below half HP the command is refused (as for a player): it rests where it
+    // stands instead of walking to town, then takes the command.
     let Some((env, mut squad, now, id)) = supply_env(&[10.0]) else {
         return;
     };
     let spot = gate_spot();
     let field = (spot.0 + 600.0, spot.1);
     let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, true);
+    assert!(!walking, "no walk to town");
+    assert!((at.0 - field.0).abs() < 1.0, "it stays: {at:?}");
+    assert!(squad.resting_for_test(id), "it rests first");
+    let (at, walking, _) = squad.supply_trip_for_test(&env.config, id, field, now, false);
+    assert!(!walking);
     assert!(
-        walking && (at.0 - field.0).abs() < 1.0,
-        "walks to town: {at:?}"
+        (at.0 - spot.0).hypot(at.1 - spot.1) < 5.0,
+        "then the command: {at:?}"
     );
+}
+
+#[test]
+fn a_bot_leaving_the_zone_from_the_fields_uses_the_town_command_first() {
+    let Some((env, mut squad, now, id)) = supply_env(&[10.0]) else {
+        return;
+    };
+    let spot = gate_spot();
+    let field = (spot.0 + 600.0, spot.1);
+    let (at, walking) = squad.zone_exit_for_test(&env.config, id, field, now);
+    let start = spot;
+    assert!(
+        (at.0 - start.0).hypot(at.1 - start.1) < 5.0,
+        "the town command, not a walk across the fields: {at:?}"
+    );
+    let _ = walking;
 }
 
 /// Loads the economy with shop NPCs `(selling group, x offset from the spot)`
@@ -13006,7 +13028,7 @@ fn the_walk_to_an_npc_is_measured_over_the_real_path() {
 }
 
 #[test]
-fn a_party_uses_the_town_command_only_when_every_member_can() {
+fn a_party_takes_the_town_command_and_a_member_under_half_hp_rests_first() {
     let Some(env) = natural_env(0, 2) else {
         return;
     };
@@ -13024,9 +13046,14 @@ fn a_party_uses_the_town_command_only_when_every_member_can() {
         [false, false],
         "every member may: all use the command"
     );
-    // One member below half HP may not: the whole party walks together.
+    // One member below half HP may not yet: it rests to half (as a player
+    // would) instead of the whole party walking to town; nobody walks.
     let one_low = squad.party_trip_for_test(&env.config, &ids, &[false, true], field, now);
-    assert_eq!(one_low, [true, true], "the party walks together");
+    assert_eq!(one_low, [false, false], "nobody walks to town");
+    assert!(
+        squad.resting_for_test(ids[1]),
+        "the hurt member rests first"
+    );
 }
 
 #[test]
