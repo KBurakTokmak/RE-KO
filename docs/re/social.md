@@ -1837,6 +1837,36 @@ or heals stays in the party and an idle one is released.
 Favours (party chat) and invitations have separate rate limits (4 s and
 5 s), so one never blocks the other.
 
+### Spot claims (`hunt_claims.rs`)
+
+Owner rule: a real player who comes to grind a hunting spot gets it, alone or
+with a party. A claim needs real fighting by a player who is alive and in or
+within 25 m of the spot: within 60 s the group damages three monster lives of
+the spot (a respawned monster is a new life), or two lives with the hits spread
+over at least 20 s. One monster, however long the fight, or a quick pass claims
+nothing. The group is the player party, or the bot party the player is in; in a
+bot party the bots' damage counts for its players, so a player who only heals
+claims too, unless that player has not moved or acted for 2 minutes. Damage-over-time ticks count. Bots without a real player in their
+party never claim, and a player alone who only stands or buffs claims nothing.
+Neighbouring spots overlap, so one hit counts only for the spot the monster
+stands deepest in. The claim lasts 3
+minutes past the group's last hit there, or ends after 60 s with every claimant
+offline or out of the zone. Claims are never saved.
+
+While a spot is claimed no bot chooses it (spot choice, fallbacks, logins,
+party gathering and merging) and no bot starts a monster inside it; bots still
+defend themselves. A bot party with a real player in it is never moved. Every
+other bot group at the spot, seeded or natural, waits 4 to 20 s, finishes the
+monsters it fights (at most 45 s more), says `spot is yours` once from the spot
+and leaves for another by the ordinary area change. A group still on its way
+there turns away at once, without a word. Two cases can still put a bot on a
+claimed spot (it is then moved off like any other): a seeded hunter arriving
+from Moradon with no other area, and an admin summon. A party with an unanswered invitation
+or a kept slot for a player waits for the answer, so asking it for a party
+still works. With no other spot (or only ones above its level) a group stays in
+town and looks again every minute; in Eslant, whose zone entry has no shop, it
+trades nothing while it waits.
+
 ### Party board (party finder)
 
 Native `0x4F` (`party_board.rs`), decoded from the 1453 client's board window

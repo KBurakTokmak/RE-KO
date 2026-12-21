@@ -14903,3 +14903,582 @@ fn natural_loot_that_is_binned_takes_no_slot_and_no_refit() {
         "a stackable one is bagged"
     );
 }
+
+// ---- A real player's claim on a spot (`hunt_claims.rs`) ---------------------
+
+/// Whether the original assets the fixtures need are there: the only reason
+/// a claim test may skip.
+fn claim_assets() -> bool {
+    fixture_act(1).is_some()
+        && world_service_tests::setup().is_some()
+        && CreationRules::load(&reko_common::game_dir()).is_ok()
+}
+
+/// The fixture, its squad, the bots, the time and the monsters.
+type ClaimEnv = (Env, Squad, Vec<u16>, u64, Vec<u16>);
+
+/// Two natural spots 150 m apart ("Claimed" holds the test monsters), `bots`
+/// level 30 warriors standing at the first and four monsters that last
+/// (`None`: no original assets).
+fn claim_env(bots: usize) -> Option<ClaimEnv> {
+    if !claim_assets() {
+        return None;
+    }
+    let mut env = spots_env_with(&["Claimed", "Other"], bots).expect("the fixture world");
+    env.config.areas[1].x += 150.0;
+    env.config.thresholds = vec![u64::MAX / 4; 100];
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, bots);
+    for party in squad.party_ids() {
+        squad.expire_party(party);
+    }
+    run(&env, &mut squad, &mut now, 2);
+    let mobs = crowd(&env, 4, 1_000_000);
+    let proto = env.config.areas[0].protos[0];
+    let pool = || vec![mob(proto, 10)];
+    squad.natural_profiles(std::collections::HashMap::from([(0, pool()), (1, pool())]));
+    let ids = squad.natural_ids();
+    for &id in &ids {
+        squad.make_for_test(id, 1, 30);
+        squad.natural_strength(id, 3000, 1500, 30_000);
+        squad.set_area_for_test(id, 0);
+        squad.natural_settle(&[id], &[proto], 0);
+        squad.settle_at_for_test(&env.config, id, 0, now);
+    }
+    Some((env, squad, ids, now, mobs))
+}
+
+/// The test player hits each of the monsters once.
+fn grind(env: &Env, mobs: &[u16]) {
+    grind_as(env, &env.session.character.name, mobs);
+}
+
+fn grind_as(env: &Env, name: &str, mobs: &[u16]) {
+    for &id in mobs {
+        let position = env.world.inner.lock().unwrap().mobs[&id].position;
+        env.world
+            .hit_owned(id, player_attack(position), Some(name), || Ok(()))
+            .expect("the player's hit lands");
+    }
+}
+
+fn claim_run(env: &Env, squad: &mut Squad, now: &mut u64, ticks: u32) {
+    for _ in 0..ticks {
+        *now += 500;
+        env.world.tick(*now);
+        env.step(squad, *now);
+        human_tick(env, squad, *now);
+    }
+}
+
+/// The bots that said they give the spot up.
+fn farewells(rx: &mut tokio::sync::broadcast::Receiver<crate::chat::Message>) -> Vec<u16> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|m| chat_text(&m.packet) == "spot is yours")
+        .map(|m| u16::from_le_bytes([m.packet[3], m.packet[4]]))
+        .collect()
+}
+
+fn areas_of(squad: &Squad, ids: &[u16]) -> Vec<usize> {
+    ids.iter().map(|&id| squad.area_of(id)).collect()
+}
+
+#[test]
+fn a_grinding_player_clears_a_solo_bot_and_a_party_off_the_spot() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(3) else {
+        return;
+    };
+    let (solo, party) = (ids[0], [ids[1], ids[2]]);
+    // Apart in level: the solo bot never joins them.
+    squad.make_for_test(solo, 1, 45);
+    squad.natural_party(&party, u64::MAX);
+    let mut rx = env.lobby.chat.subscribe();
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    // The grace: nobody is gone at once.
+    assert_eq!(areas_of(&squad, &ids), vec![0, 0, 0]);
+    claim_run(&env, &mut squad, &mut now, 140);
+    assert_eq!(areas_of(&squad, &ids), vec![1, 1, 1]);
+    let mut together = squad.party_members_for_test(party[0]);
+    together.sort_unstable();
+    assert_eq!(together, party, "the party stays together");
+    let said = farewells(&mut rx);
+    assert_eq!(said.len(), 2, "one line a group: {said:?}");
+    assert!(said.contains(&solo) && said.iter().any(|b| party.contains(b)));
+}
+
+#[test]
+fn passing_through_or_one_kill_claims_no_spot() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    // The same two monsters again and again, then a third much later.
+    for _ in 0..3 {
+        grind(&env, &mobs[..2]);
+        claim_run(&env, &mut squad, &mut now, 2);
+    }
+    claim_run(&env, &mut squad, &mut now, 130);
+    grind(&env, &mobs[2..3]);
+    claim_run(&env, &mut squad, &mut now, 60);
+    assert!(squad.claimed_for_test().is_empty());
+    assert_eq!(areas_of(&squad, &ids), vec![0]);
+}
+
+#[test]
+fn the_players_own_bot_party_stays_while_a_quest_party_leaves() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(4) else {
+        return;
+    };
+    let (own, other) = (&ids[..2], &ids[2..]);
+    squad.natural_party(own, u64::MAX);
+    squad.natural_party(other, u64::MAX);
+    for &id in other {
+        squad.set_quest_for_test(id, 9802, &[env.config.areas[0].protos[0]], true);
+    }
+    let pid = squad.party_of_for_test(own[0]).expect("a party");
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    claim_run(&env, &mut squad, &mut now, 2);
+    assert_eq!(squad.held_for_test(), vec![pid]);
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 140);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    assert_eq!(
+        areas_of(&squad, own),
+        vec![0, 0],
+        "the player's party stays"
+    );
+    assert_eq!(areas_of(&squad, other), vec![1, 1]);
+}
+
+#[test]
+fn no_bot_picks_a_claimed_spot_until_the_claim_runs_out() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    let id = ids[0];
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 140);
+    for _ in 0..40 {
+        assert_eq!(
+            squad.natural_spot(&env.config, id, 21).map(|s| s.0),
+            Some(1)
+        );
+        assert_eq!(
+            squad.natural_fallback(&env.config, &[id], 21, &[0, 99]),
+            Some(1)
+        );
+        assert_eq!(
+            squad.pick_area_for_test(&env.config, 21, 1, 30, true),
+            Some(1)
+        );
+    }
+    // A rest does not lose it; three minutes after the last hit it is over.
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    claim_run(&env, &mut squad, &mut now, 240);
+    assert!(squad.claimed_for_test().is_empty());
+    let mut seen = [false; 2];
+    for _ in 0..60 {
+        seen[squad.natural_spot(&env.config, id, 21).expect("a spot").0] = true;
+    }
+    assert!(seen[0], "open again");
+}
+
+#[test]
+fn a_claim_ends_soon_after_the_player_left_the_zone() {
+    let Some((mut env, mut squad, _, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 2);
+    look_away(&mut env);
+    claim_run(&env, &mut squad, &mut now, 100);
+    assert_eq!(squad.claimed_for_test(), vec![0], "a relog is waited for");
+    claim_run(&env, &mut squad, &mut now, 30);
+    assert!(squad.claimed_for_test().is_empty());
+}
+
+#[test]
+fn asking_for_a_party_during_the_grace_keeps_the_inviting_party_until_answered() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(2) else {
+        return;
+    };
+    squad.natural_party(&ids, u64::MAX);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&env.player)
+        .unwrap()
+        .s
+        .progress
+        .level = 30;
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 1);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    claim_run(&env, &mut squad, &mut now, 1);
+    assert!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .invited(env.player)
+    );
+    claim_run(&env, &mut squad, &mut now, 90);
+    assert_eq!(areas_of(&squad, &ids), vec![0, 0], "waits for the answer");
+    crate::party::process(
+        &mut env.lobby.social.lock().unwrap(),
+        env.player,
+        &[0x2f, 2, 0],
+    );
+    claim_run(&env, &mut squad, &mut now, 140);
+    assert_eq!(areas_of(&squad, &ids), vec![1, 1], "declined: they leave");
+}
+
+#[test]
+fn with_no_other_spot_the_bots_wait_in_town_without_flip_flopping() {
+    let Some((mut env, mut squad, ids, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    env.config.areas.truncate(1);
+    let id = ids[0];
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 140);
+    let (mut changes, mut last) = (0, "");
+    for tick in 0..600 {
+        if tick % 100 == 0 {
+            grind(&env, &mobs[..3]);
+        }
+        claim_run(&env, &mut squad, &mut now, 1);
+        let p = squad.probe().into_iter().find(|p| p.id == id).unwrap();
+        assert_ne!(p.state, "fight", "not at the claimed spot's monsters");
+        if p.plan != last {
+            changes += 1;
+            last = p.plan;
+        }
+    }
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    // Five minutes, at most a look a minute.
+    assert!(changes <= 12, "{changes} plan changes");
+}
+
+/// The seeded test spot and a second one 150 m east of it.
+fn two_seeded_spots(env: &mut Env) {
+    env.config.areas.retain(|a| !a.natural);
+    let mut other = env.config.areas[0].clone();
+    other.name = "Elsewhere".to_owned();
+    other.x += 150.0;
+    other.hunters = [1, 0];
+    env.config.areas.push(other);
+}
+
+#[test]
+fn seeded_hunters_leave_a_claimed_spot_too() {
+    if !claim_assets() {
+        return;
+    }
+    let mut env = small(1, |_| {}).expect("the fixture world");
+    two_seeded_spots(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    run(&env, &mut squad, &mut now, 4);
+    let ids: Vec<u16> = squad.probe().iter().map(|p| p.id).collect();
+    assert!(!ids.is_empty());
+    for &id in &ids {
+        squad.settle_at_for_test(&env.config, id, 0, now);
+    }
+    let mobs = crowd(&env, 4, 1_000_000);
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 140);
+    assert!(areas_of(&squad, &ids).iter().all(|&a| a == 1));
+}
+
+#[test]
+fn a_party_keeping_a_slot_for_a_player_stays_until_the_slot_is_given_up() {
+    if !claim_assets() {
+        return;
+    }
+    let mut env = natural_env(8, 0).expect("the fixture world");
+    two_seeded_spots(&mut env);
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 8);
+    let out = full_party_with_a_warrior(&env, &mut squad, &ids, 1);
+    for &id in &ids {
+        squad.settle_at_for_test(&env.config, id, 0, now);
+    }
+    // The second spot's hunter stands there, out of the player's hearing.
+    for p in squad.probe() {
+        if !ids.contains(&p.id) {
+            squad.settle_at_for_test(&env.config, p.id, 1, now);
+        }
+    }
+    let mobs = crowd(&env, 4, 1_000_000);
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 1);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    claim_run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.rooms_for_test(), vec![(pid, out)]);
+    claim_run(&env, &mut squad, &mut now, 40);
+    assert_eq!(squad.area_of(ids[0]), 0, "the slot is still kept");
+    // The reservation runs out unanswered; then the party goes.
+    now += 30_000;
+    claim_run(&env, &mut squad, &mut now, 140);
+    assert!(squad.rooms_for_test().is_empty());
+    assert_eq!(squad.area_of(ids[0]), 1);
+}
+
+/// Kills the monster with the player's hit and brings it back: the same id, a
+/// new life.
+fn kill_and_respawn(env: &Env, id: u16) {
+    env.world
+        .inner
+        .lock()
+        .unwrap()
+        .mobs
+        .get_mut(&id)
+        .unwrap()
+        .hp = 1;
+    grind(env, &[id]);
+    let mut inner = env.world.inner.lock().unwrap();
+    let mob = inner.mobs.get_mut(&id).unwrap();
+    assert_eq!(mob.hp, 0, "killed");
+    mob.hp = 1_000_000;
+    mob.respawn = 0;
+}
+
+#[test]
+fn a_contested_three_monster_spot_is_claimed_and_a_respawn_is_a_new_monster() {
+    let Some((env, mut squad, _, mut now, mobs)) = claim_env(2) else {
+        return;
+    };
+    env.world.inner.lock().unwrap().mobs.remove(&mobs[3]);
+    // The same monster three lives over: each respawn counts.
+    kill_and_respawn(&env, mobs[0]);
+    claim_run(&env, &mut squad, &mut now, 2);
+    kill_and_respawn(&env, mobs[0]);
+    claim_run(&env, &mut squad, &mut now, 2);
+    assert!(squad.claimed_for_test().is_empty(), "two quick lives");
+    grind(&env, &mobs[..1]);
+    claim_run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+}
+
+#[test]
+fn two_lives_over_twenty_seconds_claim_but_one_long_fight_does_not() {
+    let Some((env, mut squad, _, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    for _ in 0..12 {
+        grind(&env, &mobs[..1]);
+        claim_run(&env, &mut squad, &mut now, 10);
+    }
+    assert!(squad.claimed_for_test().is_empty(), "one monster");
+    grind(&env, &mobs[1..2]);
+    claim_run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+}
+
+/// Two bot parties of two at the claimed spot, the first with the test player.
+fn healer_setup(squad: &mut Squad, ids: &[u16]) -> u32 {
+    squad.natural_party(&ids[..2], u64::MAX);
+    squad.natural_party(&ids[2..], u64::MAX);
+    squad.party_of_for_test(ids[0]).expect("a party")
+}
+
+/// `claim_run` with monsters that die fast and come straight back.
+fn claim_run_respawning(env: &Env, squad: &mut Squad, now: &mut u64, ticks: u32, mobs: &[u16]) {
+    for _ in 0..ticks {
+        for id in mobs {
+            let mut inner = env.world.inner.lock().unwrap();
+            let mob = inner.mobs.get_mut(id).unwrap();
+            if mob.hp == 0 || mob.hp > 3_000 {
+                mob.hp = 3_000;
+                mob.respawn = 0;
+            }
+        }
+        claim_run(env, squad, now, 1);
+    }
+}
+
+#[test]
+fn a_player_who_only_heals_in_a_bot_party_claims_and_the_other_party_leaves() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(4) else {
+        return;
+    };
+    let pid = healer_setup(&mut squad, &ids);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    // The player never hits: the party's bots do.
+    claim_run_respawning(&env, &mut squad, &mut now, 200, &mobs);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    assert_eq!(areas_of(&squad, &ids), vec![0, 0, 1, 1]);
+}
+
+#[test]
+fn an_idle_player_claims_no_spot_through_the_bots_of_the_party() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(4) else {
+        return;
+    };
+    let pid = healer_setup(&mut squad, &ids);
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .join_for_test(env.player, pid);
+    // The player's stillness is followed from the first tick on.
+    claim_run(&env, &mut squad, &mut now, 1);
+    now += 2 * 60_000; // `CLAIM_IDLE_MS`
+    claim_run_respawning(&env, &mut squad, &mut now, 200, &mobs);
+    assert_eq!(squad.held_for_test(), vec![pid], "still in the party");
+    assert!(squad.claimed_for_test().is_empty());
+}
+
+#[test]
+fn bots_without_a_real_player_never_claim_a_spot() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(4) else {
+        return;
+    };
+    healer_setup(&mut squad, &ids);
+    let xp = |squad: &Squad| ids.iter().map(|&id| squad.xp_of(id)).sum::<u64>();
+    let before = xp(&squad);
+    claim_run_respawning(&env, &mut squad, &mut now, 200, &mobs);
+    assert!(xp(&squad) > before, "they killed monsters");
+    assert!(squad.claimed_for_test().is_empty());
+}
+
+#[test]
+fn the_farewell_is_said_at_the_spot_though_the_bot_takes_the_town_command() {
+    let Some((mut env, mut squad, ids, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    // The only spot, 100 m from the town start.
+    env.config.areas.truncate(1);
+    env.config.areas[0].x += 100.0;
+    let spot = env.config.areas[0].clone();
+    for &id in &mobs {
+        env.world
+            .inner
+            .lock()
+            .unwrap()
+            .mobs
+            .get_mut(&id)
+            .unwrap()
+            .position
+            .x += 1_000;
+    }
+    env.move_player(Position {
+        x: POST.x + 1_030,
+        ..POST
+    });
+    squad.settle_at_for_test(&env.config, ids[0], 0, now);
+    let mut rx = env.lobby.chat.subscribe();
+    grind(&env, &mobs[..3]);
+    let message = (0..140)
+        .find_map(|_| {
+            claim_run(&env, &mut squad, &mut now, 1);
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .find(|m| chat_text(&m.packet) == "spot is yours")
+        })
+        .expect("the bot says it");
+    let off = |x: f32, z: f32| (x - spot.x).hypot(z - spot.z);
+    assert!(
+        off(
+            f32::from(message.position.x) / 10.0,
+            f32::from(message.position.z) / 10.0
+        ) <= spot.radius + 8.0,
+        "heard at the spot: {:?}",
+        message.position
+    );
+    let bot = squad.probe().into_iter().find(|p| p.id == ids[0]).unwrap();
+    assert!(off(bot.x, bot.z) > 50.0, "it has taken the town command");
+}
+
+#[test]
+fn a_damage_over_time_tick_extends_a_claim() {
+    let Some((env, mut squad, _, mut now, mobs)) = claim_env(1) else {
+        return;
+    };
+    grind(&env, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 300);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    // A spell without initial damage.
+    let position = env.world.inner.lock().unwrap().mobs[&mobs[0]].position;
+    let spell = Attack {
+        extra: 0,
+        magic: Some(crate::monsters::MagicDamage {
+            element: 1,
+            first: 0,
+            over_time: 40,
+            duration: 20,
+            charisma: 0,
+            bonus: 0,
+            raw_over_time: true,
+            raw_first: true,
+        }),
+        ..player_attack(position)
+    };
+    let hit = env
+        .world
+        .hit_owned(mobs[0], spell, Some(&env.session.character.name), || Ok(()))
+        .expect("cast");
+    assert_eq!(hit.damage, 0);
+    // Past three minutes after the last direct hit.
+    claim_run(&env, &mut squad, &mut now, 100);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+}
+
+#[test]
+fn two_rival_players_both_hold_a_spot_and_neither_bot_party_is_moved() {
+    let Some((env, mut squad, ids, mut now, mobs)) = claim_env(4) else {
+        return;
+    };
+    let pid = healer_setup(&mut squad, &ids);
+    let rivals = squad.party_of_for_test(ids[2]).expect("a party");
+    let mut rival = env.session.clone();
+    rival.player_id += 100;
+    rival.character.name = "RivalTest".to_owned();
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.synchronize("rival", &rival);
+        hub.bot_link.join_for_test(env.player, pid);
+        hub.bot_link.join_for_test(rival.player_id, rivals);
+    }
+    claim_run(&env, &mut squad, &mut now, 2);
+    grind(&env, &mobs[..3]);
+    grind_as(&env, &rival.character.name, &mobs[..3]);
+    claim_run(&env, &mut squad, &mut now, 160);
+    assert_eq!(squad.claimed_for_test(), vec![0]);
+    let holders = squad.claim_holders_for_test(0);
+    assert_eq!(
+        holders,
+        vec![
+            "rivaltest".to_owned(),
+            env.session.character.name.to_ascii_lowercase()
+        ]
+    );
+    assert_eq!(areas_of(&squad, &ids), vec![0, 0, 0, 0]);
+}

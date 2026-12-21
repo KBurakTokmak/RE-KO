@@ -58,6 +58,8 @@ use std::{
 mod balance;
 #[path = "hunt_builds.rs"]
 mod builds;
+#[path = "hunt_claims.rs"]
+mod claims;
 #[path = "hunt_clans.rs"]
 mod clanning;
 #[path = "hunt_economy.rs"]
@@ -1893,6 +1895,10 @@ struct Brain {
     /// counts the killers.
     died_to: Option<(Option<u16>, usize)>,
     hunt_avoid_area: Option<(usize, u64)>,
+    /// The spots real players claimed (`claims`), `None` without any.
+    barred: Option<Arc<Vec<claims::Barred>>>,
+    /// Gave up a claimed spot with nowhere to go: stays in town until then.
+    yield_retry: u64,
     /// Most recent offensive skill and curse sent to a particular monster.
     last_attack_skill: Option<u32>,
     malice_target: Option<(u16, u64)>,
@@ -2107,6 +2113,8 @@ impl Brain {
             hurt_by: None,
             died_to: None,
             hunt_avoid_area: None,
+            barred: None,
+            yield_retry: 0,
             last_attack_skill: None,
             malice_target: None,
             gear: 0,
@@ -2236,6 +2244,10 @@ pub(crate) struct Squad {
     /// Bot parties with a real player in them (`hunt_humans.rs`).
     held: HashSet<u32>,
     humans: humans::Favours,
+    /// Spots real players claimed by grinding them.
+    claims: claims::Claims,
+    /// Some brain still carries a list of claimed spots.
+    barred_marked: bool,
     /// Tick timing and the minute report (`hunt_load.rs`).
     load: load::Load,
 }
@@ -3157,6 +3169,8 @@ fn realize(
         hurt_by: None,
         died_to: None,
         hunt_avoid_area: None,
+        barred: None,
+        yield_retry: 0,
         last_attack_skill: None,
         malice_target: None,
         gear,
@@ -3325,6 +3339,8 @@ pub(crate) fn spawn(
         clans: clanning::Book::default(),
         held: HashSet::new(),
         humans: humans::Favours::default(),
+        claims: claims::Claims::default(),
+        barred_marked: false,
         load: load::Load::default(),
     };
     let deps = Deps {
@@ -4224,6 +4240,7 @@ impl Brain {
             }
             && claims.get(&mob.id).copied().unwrap_or(0) <= limit
             && self.near_anchor(mob)
+            && (self.anchor.is_some() || !self.barred_mob(mob))
             // (With a player in the party the bot hunts around the player,
             // not only inside its area.)
             && (self.anchor.is_some()
@@ -5145,6 +5162,9 @@ impl Brain {
                 let wait = self.rng.range(600, 1_000);
                 self.pause_for(now, wait);
             }
+        } else if self.yielding() {
+            // Its spot was claimed: it waits out its grace.
+            self.pause_for(now, 750);
         } else {
             self.note_empty_hunt(now);
             self.wander(config, now);
@@ -5271,6 +5291,7 @@ pub(crate) fn step(
 ) -> Stepped {
     let mut stepped = Stepped::default();
     let mut mark = std::time::Instant::now();
+    let hits = world.take_player_hits();
     config.search_budget.store(SEARCH_BUDGET, Ordering::Relaxed);
     let quiet = config.long_quiet.load(Ordering::Relaxed);
     config
@@ -5286,6 +5307,7 @@ pub(crate) fn step(
             .collect();
         zones.sort_unstable();
         zones.dedup();
+        squad.update_claims(config, &hub, hits, now);
         (zones, hub.events.gates.clone())
     };
     let closed = Closed {
@@ -5309,6 +5331,7 @@ pub(crate) fn step(
     squad.load.lap(load::INTAKE, &mut mark);
     let (added, removed) = squad.decide(config, deps, &closed, now);
     squad.sync_party_command(config);
+    squad.mark_barred(config);
     squad.load.lap(load::DECIDE, &mut mark);
     {
         let mut hub = social.lock().unwrap();
@@ -5649,6 +5672,11 @@ pub(crate) fn step(
                     }
                     brain.pause(config, now, true);
                     continue;
+                }
+                if let Some(hit) = outcome.struck
+                    && let Some(party) = brain.party.filter(|p| squad.held.contains(p))
+                {
+                    squad.claims.bot_hit(party, hit);
                 }
                 if outcome.damage > 0 {
                     brain.hunt_empty_since = None;

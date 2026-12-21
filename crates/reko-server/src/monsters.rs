@@ -802,6 +802,7 @@ mod tests {
             modifiers: HashMap::new(),
             definition: None,
             damage_by: HashMap::new(),
+            life: 0,
             role: Role::Monster,
             guarded: false,
             defence_percent: 100,
@@ -828,6 +829,7 @@ mod tests {
             quest_kills: Mutex::new(HashMap::new()),
             experience: Mutex::new(HashMap::new()),
             natural: Mutex::default(),
+            player_hits: Mutex::default(),
             natural_swings: std::sync::atomic::AtomicU64::new(1),
             event_deaths: Mutex::new(Vec::new()),
             armed: Mutex::new(std::collections::HashSet::new()),
@@ -1203,6 +1205,8 @@ struct Mob {
     modifiers: HashMap<u8, Modifier>,
     definition: Option<crate::population::Spawn>,
     damage_by: HashMap<String, u32>,
+    /// Deaths so far: tells one life of this id from the next.
+    life: u32,
     role: Role,
     /// A guard damaged this monster: its death rewards nobody until it respawns.
     guarded: bool,
@@ -1246,6 +1250,7 @@ impl Mob {
             modifiers: HashMap::new(),
             definition: Some(s),
             damage_by: HashMap::new(),
+            life: 0,
             role,
             guarded: false,
             defence_percent: 100,
@@ -1286,6 +1291,17 @@ impl Mob {
             .filter(|(owner, _)| owner.starts_with('#'))
             .map(|(_, damage)| u64::from(*damage))
             .sum()
+    }
+    fn struck(&self, owner: &str) -> PlayerHit {
+        PlayerHit {
+            owner: owner.to_owned(),
+            mob: self.id,
+            life: self.life,
+            prototype: self.definition.as_ref().map_or(0, |d| d.prototype),
+            zone: self.position.zone,
+            x: self.position.x,
+            z: self.position.z,
+        }
     }
     /// Everyone's damage including the hunters', the denominator of a player's
     /// or party's experience share (a hunter's share is simply lost).
@@ -1495,6 +1511,26 @@ pub(crate) struct BotOutcome {
     /// The monster's maximum and current HP after the hit, for the players
     /// who have it targeted (never a damage delta: native clients print one).
     pub health: (u32, u32),
+    /// The damage as the spot claims count it (no owner; `None` without any).
+    pub struck: Option<PlayerHit>,
+}
+
+/// Player hits kept for the bots between two of their ticks.
+const MAX_PLAYER_HITS: usize = 4_096;
+
+/// A damaging hit on a monster, for the hunting bots' spot claims.
+#[derive(Clone, Debug)]
+pub(crate) struct PlayerHit {
+    /// Character name.
+    pub owner: String,
+    pub mob: u16,
+    /// Which life of the monster (it keeps its id when it respawns).
+    pub life: u32,
+    pub prototype: u16,
+    pub zone: u8,
+    /// Where the monster stood (decimetres).
+    pub x: u16,
+    pub z: u16,
 }
 
 /// Most pending credits kept per character while saving keeps failing.
@@ -1530,6 +1566,8 @@ pub(crate) struct World {
     /// Damage shares and loot of kills natural bots took part in, drained by
     /// their squad (`hunt_natural.rs`); a leaf lock.
     natural: Mutex<NaturalQueue>,
+    /// (player, monster) hit since the bots' last tick (`take_player_hits`).
+    player_hits: Mutex<HashMap<(String, u16, u32), PlayerHit>>,
     natural_swings: std::sync::atomic::AtomicU64,
     ai: Mutex<ai::Brain>,
     pub loot: Option<std::sync::Arc<crate::loot::Book>>,
@@ -1820,6 +1858,7 @@ impl World {
                     dead: false,
                     refused: true,
                     health: (0, 0),
+                    struck: None,
                 };
                 let Some(mob) = inner.mobs.get_mut(&strike.target) else {
                     outcomes.push(refused);
@@ -1856,6 +1895,8 @@ impl World {
                 *mob.damage_by.entry(format!("#{}", strike.bot)).or_default() += damage;
                 let dead = mob.hp == 0;
                 let health = (mob.maximum(), mob.hp);
+                // (Before a death counts the next life.)
+                let struck = (damage > 0).then(|| mob.struck(""));
                 if dead {
                     events.extend(self.finish_death(mob, now, natural_boss));
                 } else {
@@ -1868,6 +1909,7 @@ impl World {
                     dead,
                     refused: false,
                     health,
+                    struck,
                 });
             }
         }
@@ -2158,6 +2200,7 @@ impl World {
                     modifiers: HashMap::new(),
                     definition: None,
                     damage_by: HashMap::new(),
+                    life: 0,
                     role: Role::Monster,
                     guarded: false,
                     defence_percent: 100,
@@ -2183,6 +2226,7 @@ impl World {
             quest_kills: Mutex::new(HashMap::new()),
             experience: Mutex::new(HashMap::new()),
             natural: Mutex::default(),
+            player_hits: Mutex::default(),
             natural_swings: std::sync::atomic::AtomicU64::new(1),
             inner: Mutex::new(Inner {
                 mobs,
@@ -3062,6 +3106,9 @@ impl World {
         }
         if let Some(owner) = owner {
             *mob.damage_by.entry(owner.to_owned()).or_default() += damage;
+            if damage > 0 {
+                self.record_hit(mob, owner);
+            }
         }
         let dead = mob.hp == 0;
         let health = mob.health(-(damage.min(32767) as i16), false);
@@ -3100,6 +3147,7 @@ impl World {
     /// `hp` to zero. Returns the death, gate-out and loot packets in order.
     fn finish_death(&self, mob: &mut Mob, now: u64, natural_boss: bool) -> Vec<Event> {
         mob.event.dead_since = now;
+        mob.life = mob.life.wrapping_add(1);
         if let Some(tag) = mob.event.tag {
             let killer = mob
                 .reward_damage()
@@ -3449,6 +3497,23 @@ impl World {
         queue.credits.retain(|c| !ids.contains(&c.bot));
         queue.loot.retain(|l| !ids.contains(&l.bot));
     }
+    /// Notes a player's damage for the spot claims (a leaf lock).
+    fn record_hit(&self, mob: &Mob, owner: &str) {
+        if mob.role != Role::Monster || owner.starts_with('#') {
+            return;
+        }
+        // The bots' tick drains it; without one (no bots loaded) it stops here.
+        let mut hits = self.player_hits.lock().unwrap();
+        if hits.len() < MAX_PLAYER_HITS {
+            hits.insert((owner.to_owned(), mob.id, mob.life), mob.struck(owner));
+        }
+    }
+    /// Takes the players' monster hits since the last call.
+    pub(crate) fn take_player_hits(&self) -> Vec<PlayerHit> {
+        std::mem::take(&mut *self.player_hits.lock().unwrap())
+            .into_values()
+            .collect()
+    }
     /// Takes what natural bots earned since the last call.
     pub(crate) fn take_natural(&self) -> (Vec<NaturalCredit>, Vec<NaturalLoot>) {
         let mut queue = self.natural.lock().unwrap();
@@ -3676,6 +3741,11 @@ impl World {
                         false
                     };
                     mob.hp -= loss;
+                    for (owner, amount) in &owner_parts {
+                        if *amount > 0 {
+                            self.record_hit(mob, owner);
+                        }
+                    }
                     events.push(Event {
                         personal_hp: {
                             let mut budget = loss;

@@ -1352,8 +1352,12 @@ impl Brain {
         match self.plan {
             Plan::Hunt => {}
             Plan::Visit(None) => {
-                self.sell_requested |= self.nat.is_some();
-                self.refit |= self.nat.is_some();
+                // (Eslant's entry has no shop: a bot only waiting out a claim
+                // there trades nothing.)
+                if self.yield_retry == 0 || !matches!(self.zone, 11 | 12) {
+                    self.sell_requested |= self.nat.is_some();
+                    self.refit |= self.nat.is_some();
+                }
                 // Natural bots shop and hand in at once: a short stop. The
                 // seeded hunters keep the configured `town_minutes`.
                 let until = if self.nat.is_some() && self.rest_visit {
@@ -1407,9 +1411,10 @@ impl Brain {
         match self.plan {
             Plan::Hunt => false,
             Plan::Visit(Some(until)) => {
-                if now >= until {
+                if now >= until.max(self.yield_retry) {
                     self.row_dirty = true;
                     self.field_visit = false;
+                    self.yield_retry = 0;
                     if std::mem::take(&mut self.rest_visit) {
                         // The town business is done: out (or to its stall).
                         self.after = None;
@@ -1895,6 +1900,7 @@ impl Squad {
         for (i, area) in config.areas.iter().enumerate() {
             if area.zone != zone
                 || Some(i) == exclude
+                || self.claims.claimed(i)
                 || !area.open(nation, natural)
                 // (A party-only spot binds the natural bots; the seeded hunters, whose
                 // rotation, transfers and logins must always find a spot, may take any.)
@@ -1963,7 +1969,7 @@ impl Squad {
             Some(b.area)
         } else {
             let occ = self.occupancy_of(config, natural);
-            config.closest_area(to.zone, nation, level, &occ)
+            config.closest_area(to.zone, nation, level, &occ, &|_| false)
         };
         let Some(area) = area else {
             return;
@@ -2048,6 +2054,7 @@ impl Squad {
             brain.stall_trip = false;
         }
         brain.plan = plan;
+        brain.yield_retry = 0;
         brain.done = None;
         brain.forget_party_wait();
         brain.interrupt(now);
@@ -2148,6 +2155,7 @@ impl Squad {
         }
         self.natural_clock(now, self.dt_ms);
         self.keep_parties(now);
+        self.yield_claimed(config, now);
         self.change_areas(config, now);
         if now >= self.next_manage {
             self.next_manage = now + 5_000;
@@ -2236,8 +2244,14 @@ impl Squad {
         }
         let zone = nation;
         let occ = self.occupancy(config);
-        let Some(area) = self.pick_area(config, zone, nation, (level, level), 1, None, &occ, false)
-        else {
+        let mut area = self.pick_area(config, zone, nation, (level, level), 1, None, &occ, false);
+        if area.is_none() {
+            // Claimed spots never retire a hunter: it goes there and moves on.
+            let claims = std::mem::take(&mut self.claims);
+            area = self.pick_area(config, zone, nation, (level, level), 1, None, &occ, false);
+            self.claims = claims;
+        }
+        let Some(area) = area else {
             self.start_logout(slot, true, now);
             return;
         };
@@ -2366,6 +2380,8 @@ impl Squad {
                 || b.room_until != 0
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
                 || self.held_party(b.party)
+                // (`yield_claimed` moves the groups of a claimed spot.)
+                || self.claims.claimed(b.area)
                 || self.regrouping(slot)
             {
                 continue;
@@ -2475,7 +2491,8 @@ impl Squad {
                         .iter()
                         .any(|&m| self.brains[m].hunt_avoid_area.is_some())
                 {
-                    pick = config.closest_area(zone, nation, lo, occ);
+                    let claims = &self.claims;
+                    pick = config.closest_area(zone, nation, lo, occ, &|i| claims.claimed(i));
                     fallback = pick.is_some();
                 }
             } else {
@@ -2535,6 +2552,7 @@ impl Squad {
             let b = &self.brains[slot];
             if let (Some(p), Plan::Visit(_)) = (b.party, b.plan)
                 && !b.trip_member
+                && b.yield_retry <= now
                 && let Some(party) = self.parties.get(&p)
                 && party.leader != b.id
                 && party.members.contains(&party.leader)
@@ -2701,6 +2719,7 @@ impl Squad {
                 .position(|a| a.name == ident.area)
                 .filter(|&a| {
                     config.areas[a].zone == zone
+                        && !self.claims.claimed(a)
                         && config.suits(&config.areas[a], ident.level)
                         && occ[a] < config.settings.max_per_area
                         && config.areas[a].hunters[usize::from(nation) - 1] > 0
@@ -2761,7 +2780,11 @@ impl Squad {
         let mut options: Vec<(usize, u64)> = Vec::new();
         for (i, area) in config.areas.iter().enumerate() {
             let quota = area.hunters[usize::from(nation) - 1];
-            if area.zone != zone || quota == 0 || occ[i] >= config.settings.max_per_area {
+            if area.zone != zone
+                || quota == 0
+                || occ[i] >= config.settings.max_per_area
+                || self.claims.claimed(i)
+            {
                 continue;
             }
             let room = quota.saturating_sub(occ[i]);
@@ -2837,6 +2860,7 @@ impl Squad {
                 !b.natural()
                     && !matches!(b.state, State::Away | State::Dead { .. })
                     && b.plan == Plan::Hunt
+                    && !self.claims.claimed(b.area)
             })
             .collect();
         let want = (hunting.len() * s.party_percent as usize + 50) / 100;
@@ -3001,6 +3025,7 @@ impl Squad {
                 && b.plan == Plan::Hunt
                 && !matches!(b.state, State::Away | State::Dead { .. })
                 && b.area < config.areas.len()
+                && !self.claims.claimed(b.area)
                 && b.back.is_none_or(|(_, until)| until <= now)
                 && !self.regrouping(i)
             {
@@ -3019,6 +3044,7 @@ impl Squad {
                 }
                 let l = &self.brains[Self::slot(p.leader)];
                 !self.held.contains(id)
+                    && !self.claims.claimed(l.area)
                     && p.members.len() < natural::BIG_PARTY[0]
                     && self.humans_in(**id) == 0
                     && l.natural()
@@ -3056,6 +3082,7 @@ impl Squad {
             let leader = Self::slot(party.leader);
             let l = &self.brains[leader];
             if !l.natural()
+                || self.claims.claimed(l.area)
                 || l.plan != Plan::Hunt
                 || matches!(l.state, State::Away | State::Dead { .. })
             {
@@ -3397,6 +3424,9 @@ impl Squad {
     /// until its session ends (its day's budget keeps draining).
     fn seat_lone_priests(&mut self, config: &Config, now: u64) {
         let s = &config.settings;
+        let claimed: HashSet<usize> = (0..config.areas.len())
+            .filter(|&i| self.claims.claimed(i))
+            .collect();
         let free = |b: &Brain, priest: bool| {
             b.natural()
                 && b.party.is_none()
@@ -3404,6 +3434,7 @@ impl Squad {
                 && (priest || b.party_cd <= now)
                 && b.plan == Plan::Hunt
                 && !matches!(b.state, State::Away | State::Dead { .. })
+                && !claimed.contains(&b.area)
         };
         let priests: Vec<usize> = (0..self.brains.len())
             .filter(|&i| self.brains[i].job == 4 && free(&self.brains[i], true))
@@ -3440,6 +3471,7 @@ impl Squad {
                     let leader = &self.brains[Self::slot(party.leader)];
                     let alive = !matches!(leader.state, State::Away | State::Dead { .. });
                     (alive
+                        && !self.claims.claimed(leader.area)
                         && leader.natural()
                         && leader.zone == zone
                         && humans::nations_ok(zone, leader.nation, nation)

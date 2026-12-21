@@ -1525,12 +1525,14 @@ impl Config {
         nation: u8,
         level: u8,
         occ: &[usize],
+        skip: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
         let mut options: Vec<(u8, bool, usize)> = self
             .areas
             .iter()
             .enumerate()
             .filter(|(_, a)| a.zone == zone && a.open(nation, true) && a.min_party <= 1)
+            .filter(|(i, _)| !skip(*i))
             .filter(|(i, _)| {
                 !self.terrain.has_zone(zone) || !self.route_to_area(*i, nation).is_empty()
             })
@@ -2166,6 +2168,7 @@ impl Squad {
             .regroups
             .iter()
             .find(|r| r.zone == zone && r.members.iter().any(|(s, n)| *s == slot && *n == name))
+            .filter(|r| !self.claims.claimed(r.area))
             .map(|r| (r.area, r.safe.clone()));
         let spot = if planned.is_some() {
             None
@@ -2515,6 +2518,7 @@ impl Squad {
             .filter(|&a| {
                 let area = &config.areas[a];
                 config.suits(area, level)
+                    && !self.claims.claimed(a)
                     && area.open(nation, true)
                     && occ[a] < config.area_cap(true)
             });
@@ -2542,10 +2546,19 @@ impl Squad {
         let area = saved
             .filter(|&a| config.areas[a].zone == zone)
             .or_else(|| self.pick_area(config, zone, nation, (level, level), 1, None, &occ, true))
-            .or_else(|| config.closest_area(zone, nation, level, &occ));
+            .or_else(|| {
+                config.closest_area(zone, nation, level, &occ, &|i| self.claims.claimed(i))
+            });
         let Some(area) = area else {
             // No area anywhere for it (a data fault): try again much later
-            // instead of every manage tick.
+            // instead of every manage tick. (Claimed spots open again soon.)
+            if config
+                .closest_area(zone, nation, level, &occ, &|_| false)
+                .is_some()
+            {
+                self.nat_bench[index].next_login = now + claims::NO_SPOT_RETRY_MS;
+                return None;
+            }
             tracing::warn!(name = %ident.name, level, "no hunting area for a natural bot");
             self.nat_bench[index].next_login = now + 10 * 60_000;
             return None;
@@ -2991,6 +3004,7 @@ impl Squad {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
+                || self.claims.claimed(i)
                 || occ
                     .get(i)
                     .is_some_and(|&o| o + size > config.area_cap(true))
@@ -3086,6 +3100,7 @@ impl Squad {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
+                || self.claims.claimed(i)
                 || members.iter().any(|&m| {
                     self.brains[m].banned_from(config, &a.name)
                         || self.brains[m]
@@ -3276,8 +3291,12 @@ impl Squad {
     pub(super) fn natural_zone(&self, config: &Config, slot: usize) -> Option<u8> {
         let b = &self.brains[slot];
         let (nation, level, zone) = (b.nation, b.level, b.zone);
-        if self.profiles.is_empty() {
+        // (A claimed spot is given up by `yield_claimed`, not by a zone move.)
+        if self.profiles.is_empty() && !self.claims.claimed(b.area) {
             return config.best_zone(nation, level, zone);
+        }
+        if self.claims.claimed(b.area) {
+            return Some(zone);
         }
         let mut occ = self.occupancy_of(config, true);
         occ[b.area] = occ[b.area].saturating_sub(1);
@@ -3385,6 +3404,9 @@ impl Squad {
                 continue;
             }
             self.make_party(config, &here, now);
+            if self.claims.claimed(r.area) {
+                continue;
+            }
             let [lo, hi] = config.settings.area_minutes;
             let until = now + self.rng.range(lo, hi) * 60_000;
             for &m in &here {
@@ -3418,12 +3440,15 @@ impl Squad {
         let (nation, level) = (self.brains[slot].nation, self.brains[slot].level);
         let zones = Self::natural_zones(nation, level);
         let occ = vec![0; config.areas.len()];
-        // What it can hunt alone first.
+        // What it can hunt alone first, claimed spots included: a quest is not
+        // dropped as unhuntable while a player has the spot.
+        let claims = std::mem::take(&mut self.claims);
         let mut all: Vec<u16> = self
             .candidates(config, nation, &zones, &[slot], &occ)
             .into_iter()
             .flat_map(|c| c.safe)
             .collect();
+        self.claims = claims;
         // The spots only a party may choose count too: it takes their quests
         // alone, keeps them when its party ends and finds companions for them
         // (`quest_kin`). Without this every such quest was given up the
@@ -3843,7 +3868,7 @@ impl Config {
         level: u8,
         occ: &[usize],
     ) -> Option<usize> {
-        self.closest_area(zone, nation, level, occ)
+        self.closest_area(zone, nation, level, occ, &|_| false)
     }
 
     pub(crate) fn natural_cap_for_test(&self) -> usize {

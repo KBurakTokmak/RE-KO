@@ -203,6 +203,15 @@ impl Link {
         }
         (members, levels)
     }
+    /// The bots and bot parties with an unanswered invitation (a solo bot's
+    /// invitation names no party).
+    pub(super) fn pending_invites(&self, now: u64) -> (HashSet<u16>, HashSet<u32>) {
+        let open = self.invites.values().filter(|i| i.2 > now);
+        (
+            open.clone().map(|i| i.0).collect(),
+            open.map(|i| i.1).filter(|&p| p != SOLO).collect(),
+        )
+    }
     fn busy(&self) -> bool {
         !(self.asks.is_empty()
             && self.answers.is_empty()
@@ -245,7 +254,7 @@ struct Task {
 /// A slot a full party keeps free for a player: the bot of the player's class
 /// stepped out for it and takes its old place back if the player does not join.
 #[derive(Clone, Copy)]
-struct Room {
+pub(super) struct Room {
     player: u16,
     bot: u16,
     until: u64,
@@ -267,7 +276,7 @@ fn job_of_class(class: u16) -> Option<u8> {
 #[derive(Default)]
 pub(super) struct Favours {
     /// Bot party -> the slot it keeps for a player (one per party).
-    rooms: HashMap<u32, Room>,
+    pub(super) rooms: HashMap<u32, Room>,
     tasks: Vec<Task>,
     player_cd: HashMap<u16, u64>,
     /// Favours have their own limit, so a favour never blocks an invitation.
@@ -376,6 +385,14 @@ fn level_ok(a: u8, b: u8) -> bool {
 }
 
 impl Favours {
+    /// How long a player of a bot party has neither moved nor acted (0 when
+    /// not followed yet).
+    pub(super) fn idle_ms(&self, player: u16, now: u64) -> u64 {
+        self.activity
+            .get(&player)
+            .map_or(0, |a| now.saturating_sub(a.4))
+    }
+
     /// Forgets the favours asked of bots that were removed (a reset).
     pub(super) fn drop_bots(&mut self, bots: &[u16]) {
         self.tasks.retain(|t| !bots.contains(&t.bot));
@@ -532,6 +549,7 @@ impl Squad {
 
     /// Runs after each step with the lobby: answers the players' requests.
     pub(crate) fn human_tick(&mut self, config: &Config, lobby: &crate::lobby::Lobby, now: u64) {
+        self.say_farewells(lobby);
         if let Some(catalog) = lobby.skills.as_ref() {
             self.party_summons(config, &mut lobby.social.lock().unwrap(), catalog, now);
         }
@@ -880,7 +898,10 @@ impl Squad {
             }
             let size = party.members.len() + self.humans_in(pid);
             let leader = &self.brains[Self::slot(party.leader)];
-            if size >= room || !alive(leader) || (!held_only && party.until <= now) {
+            if size >= room
+                || !alive(leader)
+                || (!held_only && (party.until <= now || self.claims.claimed(leader.area)))
+            {
                 continue;
             }
             let (zone, nation, natural, level, area) = (
@@ -1212,16 +1233,23 @@ impl Squad {
         }
     }
 
-    fn say_all(&self, lobby: &crate::lobby::Lobby, bot: u16, text: &str) {
+    pub(super) fn say_all(&self, lobby: &crate::lobby::Lobby, bot: u16, text: &str) {
+        let position = self.brains[Self::slot(bot)].pos();
+        self.say_from(lobby, bot, position, text);
+    }
+
+    /// All chat of a bot as heard around `position`.
+    pub(super) fn say_from(
+        &self,
+        lobby: &crate::lobby::Lobby,
+        bot: u16,
+        position: Position,
+        text: &str,
+    ) {
         let b = &self.brains[Self::slot(bot)];
         let _ = lobby.chat.send(chat::Message {
             channel: 1,
-            position: Position {
-                zone: b.zone,
-                x: b.x as u16,
-                z: b.z as u16,
-                y: b.y,
-            },
+            position,
             packet: chat::packet(1, b.nation, b.id, &b.name, text.as_bytes()),
         });
     }
