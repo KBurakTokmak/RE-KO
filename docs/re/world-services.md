@@ -427,6 +427,10 @@ Kekurikekukaka boss tables keep 7500/10000. Migration 071 (owner rule) lowers it
 3/10000 (about 1 in 3300; the table counts in 1/10000 steps) for basic Kecoons and
 the weaker kinds, 4/10000 (1 in 2500) for captains, berserkers, mages and dragoons.
 
+Owner rule: "... of Destruction" armour and "Talia skin" are quest rewards and never
+drop. The generated armour numbers of some Karus races matched them, so that roll
+now gives nothing (`loot_generation::quest_armour`).
+
 Owner rule: unique accessories (Elf-Metal, Golden, Silver Earring, Belt of Life,
 Elf Belt, Warrior Pendant and the like) drop only from bosses' own tables; the
 Kekuri Ring from Kecoons is the one exception. The fixed tables and item groups

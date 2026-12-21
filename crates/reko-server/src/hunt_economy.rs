@@ -54,6 +54,10 @@ pub(super) const UPGRADE_PERCENT: u64 = 45;
 pub(super) const UPGRADE_GAMBLE_PERCENT: u64 = 10;
 /// The share of its Noah an item may be worth for a try at +8, +9 or +10.
 const HIGH_PLUS_PERCENT: u64 = 50;
+/// Owner rule: now and then a bot tries +8 with a dearer spare it has a use
+/// for: one bot in this many for each item, at odds of at least `DARE_CHANCE`.
+const DARE_ONE_IN: u64 = 5;
+const DARE_CHANCE: f64 = 0.3;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
@@ -120,6 +124,9 @@ struct Offer {
 pub(crate) struct Economy {
     market: Option<Market>,
     upgrades: upgrading::Book,
+    /// Per plain piece of armour the market lists: the alterations that cannot
+    /// fail at Moradon's anvil, as (scroll, result).
+    alterations: HashMap<u32, Vec<(u32, u32)>>,
     /// Per town zone: the anvil objects a player could use there.
     anvils: HashMap<u8, Vec<u16>>,
     /// Where those anvil objects stand (decimetres), as the player's range
@@ -360,12 +367,16 @@ impl Economy {
                 });
             }
         }
+        let market = Market::load(db, catalog).unwrap_or_else(|error| {
+            tracing::warn!(%error, "merchant market not loaded");
+            None
+        });
+        let upgrades = upgrading::Book::load(db).unwrap_or_default();
+        let alterations = alterations(catalog, market.as_ref(), &upgrades, anvils.get(&21));
         Self {
-            market: Market::load(db, catalog).unwrap_or_else(|error| {
-                tracing::warn!(%error, "merchant market not loaded");
-                None
-            }),
-            upgrades: upgrading::Book::load(db).unwrap_or_default(),
+            market,
+            upgrades,
+            alterations,
             anvils,
             anvil_spots,
             anvil_npcs,
@@ -518,16 +529,44 @@ const NPC_DIRECT: [u32; 6] = [
 const NPC_DIRECT_MIN: u64 = 4_000;
 
 fn npc_direct(catalog: &Catalog, id: u32) -> bool {
-    NPC_DIRECT.contains(&id)
-        && npc_payout(
-            catalog,
-            &Item {
-                id,
-                durability: 1,
-                count: 1,
-                flag: 0,
-            },
-        ) > NPC_DIRECT_MIN
+    super::builds::dead_end_armour(catalog, id)
+        || NPC_DIRECT.contains(&id)
+            && npc_payout(
+                catalog,
+                &Item {
+                    id,
+                    durability: 1,
+                    count: 1,
+                    flag: 0,
+                },
+            ) > NPC_DIRECT_MIN
+}
+
+/// See `Economy::alterations`.
+fn alterations(
+    catalog: &Catalog,
+    market: Option<&Market>,
+    upgrades: &upgrading::Book,
+    anvils: Option<&Vec<u16>>,
+) -> HashMap<u32, Vec<(u32, u32)>> {
+    let (Some(market), Some(anvils)) = (market, anvils) else {
+        return HashMap::new();
+    };
+    let ids: HashSet<u32> = market
+        .listed_gear()
+        .filter(|&id| id / 100_000_000 == 2)
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| {
+            let safe: Vec<(u32, u32)> = upgrades
+                .options(catalog, id, anvils)
+                .into_iter()
+                .filter(|p| upgrading::success_chance(p.rate, false) >= 1.0)
+                .map(|p| (p.scroll, p.upgraded))
+                .collect();
+            (!safe.is_empty()).then_some((id, safe))
+        })
+        .collect()
 }
 
 fn stall_worthy(econ: Option<&Economy>, catalog: &Catalog, id: u32) -> bool {
@@ -545,6 +584,18 @@ fn stall_worthy(econ: Option<&Economy>, catalog: &Catalog, id: u32) -> bool {
         unit > npc_payout(catalog, &one)
             && unit.saturating_mul(u64::from(STACK_KEEP)) >= TRADE_MIN_VALUE
     })
+}
+
+/// Whether this bot is one of the few that try +8 with this item although it
+/// is worth more than `HIGH_PLUS_PERCENT` of its Noah (see `DARE_ONE_IN`). Fixed
+/// per bot and item, so the town trip check and the anvil visit agree.
+fn dares(catalog: &Catalog, name: &str, item: u32, plan: &upgrading::Plan) -> bool {
+    let seed = name.bytes().fold(u64::from(item), |h, b| {
+        h.wrapping_mul(1_099_511_628_211) ^ u64::from(b)
+    });
+    upgrading::plus_level(catalog, plan.upgraded) == upgrading::HIGH_PLUS
+        && upgrading::success_chance(plan.rate, false) >= DARE_CHANCE
+        && Rng::new(seed).range(0, DARE_ONE_IN - 1) == 0
 }
 
 /// Whether a try at +8, +9 or +10 pays on average at market prices: a bot rich
@@ -1422,12 +1473,12 @@ impl NatData {
         &self,
         econ: &Economy,
         catalog: &Catalog,
-        level: u8,
-        zone: u8,
+        at: &Anvil,
         target: Target,
         budget: u64,
         stalls: &[merchant::Offer],
     ) -> Option<Step> {
+        let (level, zone) = (at.level, at.zone);
         let item = match target {
             Target::Worn(slot) => self.equip[slot],
             Target::Bag(index) => *self.bag.get(index)?,
@@ -1513,7 +1564,10 @@ impl NatData {
                     && (floor.is_none_or(|f| score > f)
                         || high_plus_pays(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
-                    && (safe || self.worth_the_risk(econ, catalog, item.id, &plan, cost)))
+                    && (safe
+                        || self.worth_the_risk(econ, catalog, item.id, &plan, cost)
+                        || (floor.is_some_and(|f| score > f)
+                            && dares(catalog, at.name, item.id, &plan))))
                 .then_some(Step {
                     plan,
                     cost,
@@ -1601,8 +1655,7 @@ impl NatData {
         let mut need: HashMap<u32, u32> = HashMap::new();
         let mut left = self.upgrade_budget(at.reserve);
         for target in self.targets() {
-            let Some(step) = self.next_upgrade(econ, catalog, at.level, at.zone, target, left, &[])
-            else {
+            let Some(step) = self.next_upgrade(econ, catalog, at, target, left, &[]) else {
                 continue;
             };
             if !matches!(step.source, Source::Carried) {
@@ -1648,8 +1701,7 @@ impl NatData {
             self.next_upgrade(
                 econ,
                 catalog,
-                at.level,
-                at.zone,
+                at,
                 target,
                 self.upgrade_budget(at.reserve),
                 &[],
@@ -1674,9 +1726,9 @@ impl NatData {
     ) -> bool {
         let Anvil {
             name,
-            level,
             zone,
             reserve,
+            ..
         } = *at;
         let mut changed = false;
         let cap = self.upgrade_budget(reserve);
@@ -1694,7 +1746,7 @@ impl NatData {
                     cost,
                     tax,
                     source,
-                }) = self.next_upgrade(econ, catalog, level, zone, target, cap - spent, offers)
+                }) = self.next_upgrade(econ, catalog, at, target, cap - spent, offers)
                 else {
                     break;
                 };
@@ -1817,6 +1869,31 @@ impl NatData {
         !any(false) || (job != 1 && !any(true)) || (archer && self.arrows() < 20)
     }
 
+    /// Whether a plain piece of armour becomes better than what the bot wears by
+    /// an alteration that cannot fail and that `noah` pays the scroll for: then
+    /// it is kept (or bought) for the anvil, not sold.
+    fn better_altered(
+        &self,
+        econ: &Economy,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        id: u32,
+        noah: u64,
+    ) -> bool {
+        econ.alterations.get(&id).is_some_and(|list| {
+            list.iter().any(|&(scroll, result)| {
+                (self.carries_scroll(scroll)
+                    || econ
+                        .quote(catalog, 21, scroll)
+                        .is_some_and(|(price, _)| price <= noah))
+                    && self
+                        .better_slot(catalog, result, character, level)
+                        .is_some()
+            })
+        })
+    }
+
     /// Lists what the bot does not need in a stall: items of the bag it
     /// does not need and that are worth trading, and items out of the inn
     /// (taken into the bag), at most 12, the dearest first, priced by the
@@ -1860,15 +1937,18 @@ impl NatData {
                 || self
                     .better_slot(catalog, item.id, character, level)
                     .is_some()
+                || self.better_altered(
+                    econ,
+                    catalog,
+                    character,
+                    level,
+                    item.id,
+                    u64::from(self.coins) * UPGRADE_PERCENT / 100,
+                )
             {
                 continue;
             }
-            // (A +7 or better variant sells as its plain item does, not at the
-            // NPC price.)
-            let Some(price) = market
-                .high_plus_value(catalog, item.id, rng)
-                .or_else(|| market.price_item(catalog, item.id, rng))
-            else {
+            let Some(price) = market.price_item(catalog, item.id, rng) else {
                 continue;
             };
             let total = u64::from(price) * u64::from(item.count);
@@ -2053,9 +2133,17 @@ fn wants(
     let price = u64::from(offer.price);
     let coins = u64::from(nat.coins);
     if price <= coins * BUY_UPGRADE_PERCENT / 100
-        && nat
+        && (nat
             .better_slot(catalog, item.id, character, level)
             .is_some()
+            || nat.better_altered(
+                econ,
+                catalog,
+                character,
+                level,
+                item.id,
+                (coins - price) * UPGRADE_PERCENT / 100,
+            ))
     {
         return Some(true);
     }
@@ -3499,8 +3587,15 @@ mod tests {
                 ..NatData::default()
             };
             bot.equip[slot] = ring(id);
-            bot.next_upgrade(&econ, catalog, 10, 21, Target::Worn(slot), 500_000, &[])
-                .map(|s| s.plan.upgraded)
+            bot.next_upgrade(
+                &econ,
+                catalog,
+                &at("Ring", 21),
+                Target::Worn(slot),
+                500_000,
+                &[],
+            )
+            .map(|s| s.plan.upgraded)
         };
         // A rogue's DEX ring: of its two enchants only the STA+1 one raises
         // its score (STR+1 counts nothing for a rogue), so that one is taken.
@@ -4288,6 +4383,119 @@ mod tests {
             assert!(!with(value * 2 - 2).worth_the_risk(&econ, catalog, item, &plan, 0));
             assert!(with(value * 2).worth_the_risk(&econ, catalog, item, &plan, 0));
         }
+    }
+
+    #[test]
+    fn quest_armour_gives_way_to_chitin_and_goes_to_the_npc_and_a_bonus_counts() {
+        let Some((lobby, _)) = setup(10_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let econ = {
+            let db = lobby.db.lock().unwrap();
+            let rules: serde_json::Value =
+                serde_json::from_str(include_str!("../../../data/merchant-bots.json")).unwrap();
+            for (index, rule) in rules["rules"].as_array().unwrap().iter().enumerate() {
+                db.execute(
+                    "INSERT INTO world_reference_rules VALUES('MERCHANT_BOT',?1,?2)",
+                    rusqlite::params![index, rule.to_string()],
+                )
+                .unwrap();
+            }
+            db.execute(
+                "INSERT INTO world_upgrade_item_types VALUES(205001000,3,13)",
+                [],
+            )
+            .unwrap();
+            // Chitin +5 takes a STR +8 bonus with a scroll, without risk.
+            let mut row: serde_json::Value =
+                serde_json::from_str(&recipe(200428, 1005, 10_000, 0)).unwrap();
+            row["nReqItem1"] = 379017000.into();
+            row["nGiveItem"] = 10.into();
+            db.execute(
+                "INSERT INTO world_reference_rules VALUES('ITEM_UPGRADE',200428,?1)",
+                [row.to_string()],
+            )
+            .unwrap();
+            let mut econ = Economy::build(&db, catalog, None);
+            econ.shops.entry(21).or_default().insert(379017000, 240_000);
+            econ
+        };
+        let one = |id| Item {
+            id,
+            durability: 1,
+            count: 1,
+            flag: 0,
+        };
+        let (destruction, chitin, bonus) = (203011003, 205001005, 205001015);
+        let ch = Character {
+            race: 1,
+            class: 106,
+            stats: [255; 5],
+            slot: 0,
+            name: "Warrior".into(),
+            face: 0,
+            hair: 0,
+        };
+        let slot = (0..14).find(|&s| catalog.equip_slot(chitin, s)).unwrap();
+        let wearing = |id| {
+            let mut nat = NatData {
+                coins: 5_000_000,
+                gear: super::super::builds::GearPref::for_bot(1, 1),
+                ..NatData::default()
+            };
+            nat.equip[slot] = one(id);
+            nat
+        };
+        // Chitin beats the quest armour, which only an NPC takes; the version
+        // made by the quest itself stays ordinary gear.
+        assert!(
+            wearing(destruction)
+                .better_slot(catalog, chitin, &ch, 60)
+                .is_some()
+        );
+        assert!(
+            wearing(chitin)
+                .better_slot(catalog, destruction, &ch, 60)
+                .is_none()
+        );
+        assert!(npc_direct(catalog, destruction) && !npc_direct(catalog, chitin));
+        assert!(!npc_direct(catalog, 203011337));
+        // The bonus never makes a piece cheaper than the plain one.
+        assert_eq!(
+            econ.unit_value(catalog, bonus),
+            econ.unit_value(catalog, chitin)
+        );
+        // Plain chitin +5 is no better than the unique +0 one worn, but it is with
+        // its bonus: kept for the anvil when the scroll can be paid.
+        let nat = wearing(205001289);
+        assert!(nat.better_slot(catalog, chitin, &ch, 60).is_none());
+        assert!(nat.better_altered(&econ, catalog, &ch, 60, chitin, 240_000));
+        assert!(!nat.better_altered(&econ, catalog, &ch, 60, chitin, 239_999));
+        assert!(!wearing(bonus).better_altered(&econ, catalog, &ch, 60, chitin, 240_000));
+    }
+
+    #[test]
+    fn one_bot_in_five_dares_plus_eight_and_never_more_or_at_poor_odds() {
+        let Some((lobby, econ)) = setup(5_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let dared = |upgraded: u32, rate: u32| {
+            let mut plan = econ
+                .upgrades
+                .options(catalog, 110110001, econ.anvils.get(&21).unwrap())
+                .remove(0);
+            plan.upgraded = upgraded;
+            plan.rate = rate;
+            (0..1000)
+                .filter(|i| dares(catalog, &format!("Bot{i}"), 110110007, &plan))
+                .count()
+        };
+        let few = dared(110110008, 7_000);
+        assert!((120..=280).contains(&few), "{few}");
+        assert_eq!(dared(110110009, 7_000), 0);
+        assert_eq!(dared(110110008, 500), 0);
     }
 
     #[test]

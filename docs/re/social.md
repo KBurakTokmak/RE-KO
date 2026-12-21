@@ -924,7 +924,15 @@ It shares the movement, combat, party and support code of the seeded hunters
     at most half of the bot's Noah (`HIGH_PLUS_PERCENT`) at the market's list price
     (`Market::high_plus_value`: a variant counts as the plain item of its plus, +7
     from 30 million up), to wear the result or, when the odds pay at those prices,
-    to sell it; stalls ask the same price for such variants. In a one-hour
+    to sell it. Now and then a bot also tries +8 with a dearer spare it would wear:
+    one bot in five per item (`DARE_ONE_IN`), at odds of 30 % or more. An altered
+    piece (element or stat bonus) costs what the plain piece of its plus costs
+    (`Market::variant_value`). A plain piece of armour that would beat the worn one
+    with a safe bonus scroll the bot can pay is kept, or bought, for the anvil
+    (`Economy::alterations`, `NatData::better_altered`). Owner rule: looted
+    "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
+    40 % of their defence, wears upgradeable armour instead and sells them to an
+    NPC, never on a stall (`builds::dead_end_armour`). In a one-hour
     simulation on a save copy this halved the attempts (640 to 308); before
     it about 37 % of the live attempts burned the item. A bot upgrades
     only where a player could: a town with a type 8 anvil object and an anvil

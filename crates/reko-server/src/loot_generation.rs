@@ -9,6 +9,13 @@ pub(crate) struct Generator {
 /// Accessory rarity digit whose items are uniques (ids ending 101-109).
 const UNIQUE_ACCESSORY_RARITY: u32 = 10;
 
+/// Whether a generated armour number is a quest reward ("... of Destruction",
+/// "Talia skin"): those share the numbers the legacy roll builds for some Karus
+/// races. Owner rule: they never drop, the roll gives nothing.
+fn quest_armour(id: u32) -> bool {
+    id / 100_000_000 == 2 && matches!(id / 1000 % 10_000, 3011 | 3012 | 2013 | 3014 | 3015 | 3021)
+}
+
 fn choose(weights: &[u32], value: u32) -> Option<u32> {
     let mut sum = 0;
     for (i, &weight) in weights.iter().enumerate() {
@@ -170,7 +177,11 @@ impl Generator {
             let Some(rarity) = self.rarity(level / 5, 2, seed) else {
                 return 0;
             };
-            200000000 + job + class * 1000000 + race + part + rarity * 10 + grade
+            let id = 200000000 + job + class * 1000000 + race + part + rarity * 10 + grade;
+            if quest_armour(id) {
+                return 0;
+            }
+            id
         } else {
             let kind = (roll(seed, 0, 10000) / 2500 + 1).min(4) * 10000000;
             let nation = if roll(seed, 1, 10000) < 5000 {
@@ -329,16 +340,17 @@ impl Generator {
                     for ((job, race), pj) in &job_race {
                         for (part, pp) in &parts {
                             for (r, pr) in &rarities {
-                                add(
-                                    200_000_000
-                                        + job
-                                        + class * 1_000_000
-                                        + race
-                                        + part
-                                        + r * 10
-                                        + grade,
-                                    0.4 * pg * pc * pj * pp * pr,
-                                );
+                                let id = 200_000_000
+                                    + job
+                                    + class * 1_000_000
+                                    + race
+                                    + part
+                                    + r * 10
+                                    + grade;
+                                if quest_armour(id) {
+                                    continue;
+                                }
+                                add(id, 0.4 * pg * pc * pj * pp * pr);
                             }
                         }
                     }
@@ -380,6 +392,23 @@ mod tests {
         weights.insert((2, 2), vec![200, 200, 200, 100, 100, 100, 100]);
         weights.insert((3, 4), vec![400, 300, 200]);
         Generator { weights }
+    }
+
+    #[test]
+    fn quest_armour_never_drops() {
+        let generator = synthetic();
+        let all = generator.distribution(1, 24, 1);
+        // Class 3 of the other Karus parts and races still drops.
+        assert!(
+            all.iter()
+                .any(|(id, _)| id / 1_000_000 == 203 || id / 1_000_000 == 243)
+        );
+        assert!(all.iter().all(|(id, _)| !quest_armour(*id)));
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..200_000 {
+            let id = generator.generate(1, 24, 1, &mut seed);
+            assert!(!quest_armour(id), "{id}");
+        }
     }
 
     #[test]

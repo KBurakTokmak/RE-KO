@@ -420,13 +420,33 @@ impl GearPref {
     /// compared by this, with `significantly_better` as hysteresis. A build
     /// without a job (0) scores attack plus defence only.
     pub(super) fn item_score(&self, catalog: &Catalog, id: u32) -> i32 {
-        let defence = super::natural::power(catalog, id).1;
+        let mut defence = super::natural::power(catalog, id).1;
+        if dead_end_armour(catalog, id) {
+            defence = defence * DEAD_END_PERCENT / 100;
+        }
         // A priest values defence over attack.
         let (attack_weight, defence_weight) = if self.job == 4 { (5, 15) } else { (10, 10) };
         attack_weight * self.weapon_score(catalog, id)
             + defence_weight * defence
             + self.stat_score(catalog, id)
     }
+}
+
+/// What the defence of a `dead_end_armour` piece counts for a bot, in percent.
+const DEAD_END_PERCENT: i32 = 40;
+
+/// Looted armour without an upgrade grade ("... of Destruction" and "Talia
+/// skin", which monsters once dropped by mistake, see `loot_generation`): no
+/// anvil recipe raises it or gives it a stat bonus. Owner rule: upgradeable
+/// armour is worn instead, and the piece is sold to an NPC, never on a stall.
+/// The quest-made versions (extension 300 and up) are ordinary gear.
+pub(super) fn dead_end_armour(catalog: &Catalog, id: u32) -> bool {
+    id % 1000 < 300
+        && catalog.item(id).is_some_and(|(row, _)| {
+            matches!(integer(row, 10), 210 | 220 | 230 | 240)
+                && integer(row, 36) == 0
+                && integer(row, 21) == 2
+        })
 }
 
 /// Whether the `new` score is a real step above the `worn` one: more than the

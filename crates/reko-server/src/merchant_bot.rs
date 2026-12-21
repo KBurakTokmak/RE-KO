@@ -855,6 +855,9 @@ impl Market {
         if let Some(h) = self.high_plus.iter().find(|g| g.product.id == id) {
             return u32::try_from(self.high_plus_price(h, rng)).ok();
         }
+        if let Some(price) = self.variant_value(catalog, id, rng) {
+            return Some(price);
+        }
         let pools = [
             &self.scrolls,
             &self.materials,
@@ -872,6 +875,33 @@ impl Market {
             }
         };
         Some(self.ordinary(product, rng).price)
+    }
+
+    /// The market price of an altered piece (an anvil's element or stat bonus,
+    /// extension kind 5) or of any variant from +7 up: that of the plain item of
+    /// the same plus, so the bonus never makes it cheaper.
+    fn variant_value(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(price) = self.high_plus_value(catalog, id, rng) {
+            return Some(price);
+        }
+        let (_, ext) = catalog.item(id)?;
+        if combat::integer(ext?, 7) != 5 {
+            return None;
+        }
+        let plus = crate::upgrading::plus_level(catalog, id);
+        let gear = self
+            .equipment
+            .iter()
+            .find(|g| g.product.id / 1000 == id / 1000 && g.plus == plus)?;
+        u32::try_from(self.gear_price(gear)).ok()
+    }
+
+    /// The ids of the plain gear the market lists.
+    pub(crate) fn listed_gear(&self) -> impl Iterator<Item = u32> + '_ {
+        self.equipment
+            .iter()
+            .chain(self.high_plus.iter())
+            .map(|g| g.product.id)
     }
 
     /// The market price of a high-plus item (+7 to +10): the listed one, and for
