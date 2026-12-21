@@ -1854,6 +1854,8 @@ struct Brain {
     party: Option<u32>,
     /// Earliest time a new party may take this hunter (ms).
     party_cd: u64,
+    /// Until then it is not gathered into another quest party.
+    gather_cd: u64,
     /// While a player's party slot is made for it (it stepped out of its
     /// party for 30 s): when that ends (ms), else 0. No party may take it.
     room_until: u64,
@@ -2089,6 +2091,7 @@ impl Brain {
             session_end: 0,
             party: None,
             party_cd: 0,
+            gather_cd: 0,
             room_until: 0,
             anchor: None,
             back: None,
@@ -2200,6 +2203,8 @@ pub(crate) struct Squad {
     next_save: u64,
     /// Next periodic write of the natural bots' rows.
     next_nat_save: u64,
+    /// When the quest parties are next gathered (`gather_quest_parties`).
+    next_gather: u64,
     /// Names to remove from the roster table.
     deleted: Vec<String>,
     /// Hunters monsters must forget (left a zone or the world).
@@ -3145,6 +3150,7 @@ fn realize(
         session_end: ident.session_end.max(now + 60_000),
         party: None,
         party_cd: 0,
+        gather_cd: 0,
         room_until: 0,
         anchor: None,
         back: None,
@@ -3316,6 +3322,7 @@ pub(crate) fn spawn(
         next_manage: now + 5_000,
         next_save: now + config.settings.save_seconds * 1000,
         next_nat_save: now + 15_000,
+        next_gather: 0,
         deleted: dropped,
         forget: Vec::new(),
         purge: Vec::new(),

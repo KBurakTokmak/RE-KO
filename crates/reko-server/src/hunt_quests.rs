@@ -26,6 +26,12 @@ use rusqlite::Connection;
 pub(super) const OUTLEVELED_BY: u8 = 4;
 /// A quest the bot has made progress on is kept this many levels longer.
 const KEPT_EXTRA_LEVELS: u8 = 4;
+/// How often quest parties are gathered (`Squad::gather_quest_parties`).
+pub(super) const GATHER_EVERY_MS: u64 = 60_000;
+/// A bot gathered into a quest party is not called into another one so long.
+const GATHER_CD_MS: u64 = 20 * 60_000;
+/// Monsters of a party-only spot per quest party gathered for it.
+const MOBS_PER_GATHER: u32 = 4;
 /// A quest is only taken when the bot has at least this many levels left
 /// before it counts as outgrown (it would race past it otherwise).
 const MIN_HEADROOM: u8 = 2;
@@ -470,7 +476,9 @@ impl Book {
                     && self
                         .find(d.flag, who.job, who.nation)
                         .is_some_and(|f| std::ptr::eq(f, *d))
-                    && self.reachable(config, d, who.nation, who.level, huntable)
+                    && (self.reachable(config, d, who.nation, who.level, huntable)
+                        || (nat.gear_reaches(d)
+                            && nat.gear_quest(catalog, character, who.level, d)))
             })
             .map(|d| (nat.reward_score(econ, catalog, character, who.level, d), d))
             .collect();
@@ -498,6 +506,11 @@ pub(crate) struct Who {
 impl NatData {
     pub(crate) fn quest(&self, flag: u16) -> Option<&BotQuest> {
         self.quests.iter().find(|q| q.flag == flag)
+    }
+
+    /// Whether some spot open to it for a gear quest holds a monster of `d`.
+    fn gear_reaches(&self, d: &Def) -> bool {
+        d.protos().iter().any(|p| self.gear_huntable.contains(p))
     }
 
     pub(crate) fn active_quests(&self) -> usize {
@@ -615,7 +628,7 @@ impl NatData {
                 let gear =
                     d.pays_gear() && (!self.gear_known || self.gear_quests.contains(&q.flag));
                 let reason = if gear {
-                    if unhuntable {
+                    if unhuntable && !self.gear_reaches(d) {
                         6
                     } else {
                         return false;
@@ -1039,8 +1052,164 @@ impl Brain {
                     && book
                         .find(d.flag, self.job, self.nation)
                         .is_some_and(|f| std::ptr::eq(f, d))
-                    && book.reachable(config, d, self.nation, self.level, self.quest_huntable())
+                    && (book.reachable(config, d, self.nation, self.level, self.quest_huntable())
+                        || (d.pays_gear() && nat.gear_reaches(d)))
             })
+    }
+}
+
+impl Squad {
+    /// Whether the bot may be called out of what it does now into a quest
+    /// party: hunting, alive, not fighting, on no trip, and alone or in a
+    /// party of natural bots only.
+    fn may_gather(&self, slot: usize, now: u64) -> bool {
+        let b = &self.brains[slot];
+        b.natural()
+            && b.nat.is_some()
+            && b.plan == Plan::Hunt
+            && b.hp > 0
+            && matches!(b.state, State::Idle { .. } | State::Walk)
+            && !b.trip_member
+            && b.room_until == 0
+            && b.gather_cd <= now
+            && b.back.is_none_or(|(_, until)| until <= now)
+            && !self.regrouping(slot)
+            && b.party.is_none_or(|p| {
+                !self.held.contains(&p)
+                    && self.humans_in(p) == 0
+                    && self.parties.get(&p).is_some_and(|party| {
+                        party
+                            .members
+                            .iter()
+                            .all(|&m| self.brains[Self::slot(m)].natural())
+                    })
+            })
+    }
+
+    /// Owner rule: bots who need the same party-only monster for a
+    /// gear-upgrade quest hunt it together. For every spot only a party may
+    /// choose, those of its zone and nation whose level its band holds leave
+    /// their mixed parties and form one party of the spot's `min_party` to
+    /// eight members; the spot is chosen by `best_spot`, which prefers the one
+    /// every member needs. With too few of them nobody is moved. Members of a
+    /// party that already hunts such a monster together, bots in a fight or on
+    /// a trip and parties with a player are left alone, and a bot is called at
+    /// most once per `GATHER_CD_MS`.
+    pub(super) fn gather_quest_parties(&mut self, config: &Config, now: u64) {
+        if self.profiles.is_empty() || config.quests().is_none() {
+            return;
+        }
+        let spread = config.settings.party_level_spread;
+        let gear: Vec<Vec<u16>> = (0..self.brains.len())
+            .map(|i| self.gear_of(config, i))
+            .collect();
+        for (at, area) in config.areas.iter().enumerate() {
+            if area.min_party <= 1
+                || area.min_party > super::natural::BIG_PARTY[1]
+                || self.boss_areas.iter().any(|&(a, _)| a == at)
+            {
+                continue;
+            }
+            let Some(kinds) = self.profiles.get(&at) else {
+                continue;
+            };
+            let protos: Vec<u16> = kinds.iter().map(|k| k.proto).collect();
+            let mobs: u32 = kinds.iter().map(|k| k.count).sum();
+            let needs = |i: usize| gear[i].iter().any(|t| protos.contains(t));
+            // Quest parties already together for this monster.
+            let mut together: HashSet<u32> = HashSet::new();
+            for (&id, party) in &self.parties {
+                let needing = party
+                    .members
+                    .iter()
+                    .filter(|&&m| needs(Self::slot(m)))
+                    .count();
+                if needing >= area.min_party {
+                    together.insert(id);
+                }
+            }
+            let here = together
+                .iter()
+                .filter(|id| {
+                    let b = &self.brains[Self::slot(self.parties[id].leader)];
+                    b.zone == area.zone
+                })
+                .count();
+            if here >= (mobs / MOBS_PER_GATHER).max(1) as usize {
+                continue;
+            }
+            let mut free: Vec<usize> = (0..self.brains.len())
+                .filter(|&i| {
+                    let b = &self.brains[i];
+                    needs(i)
+                        && b.zone == area.zone
+                        && area.open(b.nation, true)
+                        && b.level >= area.level[0]
+                        && b.level <= area.level[1].saturating_add(super::natural::GEAR_QUEST_OVER)
+                        && b.party.is_none_or(|p| !together.contains(&p))
+                        && !b.banned_from(config, &area.name)
+                        && b.hunt_avoid_area.is_none_or(|(a, _)| a != at)
+                        && self.may_gather(i, now)
+                })
+                .collect();
+            if free.len() < area.min_party {
+                continue;
+            }
+            // The level most of them are near, then the closest to it.
+            free.sort_by_key(|&i| (self.brains[i].level, self.brains[i].id));
+            let near = |i: usize, o: usize| {
+                let (a, b) = (&self.brains[i], &self.brains[o]);
+                a.nation == b.nation && a.level.abs_diff(b.level) <= spread
+            };
+            let anchor = *free
+                .iter()
+                .max_by_key(|&&i| {
+                    let mates = free.iter().filter(|&&o| near(i, o)).count();
+                    (self.brains[i].job != 4, mates)
+                })
+                .expect("a bot");
+            let level = self.brains[anchor].level;
+            let mut pool: Vec<usize> = free
+                .iter()
+                .copied()
+                .filter(|&i| i != anchor && near(anchor, i))
+                .collect();
+            pool.sort_by_key(|&i| self.brains[i].level.abs_diff(level));
+            // One priest first, attackers next, a second priest last.
+            let healer = pool.iter().position(|&i| self.brains[i].job == 4);
+            let mut members = vec![anchor];
+            if self.brains[anchor].job != 4
+                && let Some(k) = healer
+            {
+                members.push(pool.remove(k));
+            }
+            pool.sort_by_key(|&i| self.brains[i].job == 4);
+            for i in pool {
+                if members.len() >= super::natural::BIG_PARTY[1] {
+                    break;
+                }
+                let priests = members.iter().filter(|&&m| self.brains[m].job == 4);
+                if self.brains[i].job != 4
+                    || priests.count() < super::life::priest_cap(members.len() + 1)
+                {
+                    members.push(i);
+                }
+            }
+            if members.len() < area.min_party || members.iter().all(|&m| self.brains[m].job == 4) {
+                continue;
+            }
+            for &m in &members {
+                self.leave_party(m, now, true);
+                self.brains[m].party_cd = 0;
+                self.brains[m].gather_cd = now + GATHER_CD_MS;
+            }
+            self.make_party(config, &members, now);
+            tracing::info!(
+                spot = area.name,
+                members = members.len(),
+                "natural bots gathered for a quest"
+            );
+        }
     }
 }
 
@@ -1284,6 +1453,19 @@ impl Squad {
     /// Sets the monsters some spot holds safe for the bot (tests).
     pub(crate) fn set_huntable_for_test(&mut self, id: u16, huntable: Option<Vec<u16>>) {
         self.brains[Self::slot(id)].huntable = huntable;
+    }
+
+    /// One gathering pass (tests).
+    pub(crate) fn gather_for_test(&mut self, config: &Config, now: u64) {
+        self.gather_quest_parties(config, now);
+    }
+
+    /// The bot hunts and stands between two fights (tests).
+    pub(crate) fn set_idle_for_test(&mut self, id: u16, now: u64) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.plan = Plan::Hunt;
+        b.state = State::Idle { until: now };
+        b.hp = b.hp.max(1);
     }
 
     /// Works out what the bot can hunt (tests).

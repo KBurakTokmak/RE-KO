@@ -874,6 +874,18 @@ impl Market {
         Some(self.ordinary(product, rng).price)
     }
 
+    /// The market price of a high-plus item (+7 to +10): the listed one, and for
+    /// its elemental or stat variant that of the plain item of the same plus.
+    /// `None` for lower plus levels and gear the market does not list.
+    pub(crate) fn high_plus_value(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
+        let plus = crate::upgrading::plus_level(catalog, id);
+        let gear = self
+            .high_plus
+            .iter()
+            .find(|g| g.product.id / 1000 == id / 1000 && g.plus == plus)?;
+        u32::try_from(self.high_plus_price(gear, rng)).ok()
+    }
+
     /// The stall price of one unit of an item the market really lists: a
     /// product pool (scrolls, materials, chests, uniques, fragments) or the
     /// gear lists (normal and high-plus gear); `None` for anything else

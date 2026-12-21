@@ -4975,6 +4975,64 @@ fn a_quest_party_fills_from_its_own_solos_before_mixing_with_other_parties() {
 }
 
 #[test]
+fn bots_with_the_same_party_quest_leave_mixed_parties_and_hunt_it_together() {
+    let Some((env, mut squad, ids, now)) = merge_squad(6) else {
+        return;
+    };
+    squad.natural_party(&[ids[0], ids[1], ids[4]], u64::MAX);
+    squad.natural_party(&[ids[2], ids[3], ids[5]], u64::MAX);
+    for &id in &ids {
+        squad.set_job_for_test(id, 1);
+        squad.set_idle_for_test(id, now);
+    }
+    // Three of them are too few for a spot that asks for four: nobody moves.
+    for &id in &ids[..3] {
+        squad.set_quest_for_test(id, 9802, &[941], true);
+    }
+    squad.gather_for_test(&env.config, now);
+    assert_eq!(squad.party_members_for_test(ids[0]).len(), 3);
+    assert!(squad.party_members_for_test(ids[0]).contains(&ids[4]));
+    // The fourth makes it a party, which goes to the quest's spot.
+    squad.set_quest_for_test(ids[3], 9802, &[941], true);
+    squad.gather_for_test(&env.config, now);
+    let mut party = squad.party_members_for_test(ids[0]);
+    party.sort_unstable();
+    let mut want = ids[..4].to_vec();
+    want.sort_unstable();
+    assert_eq!(party, want);
+    assert_eq!(squad.natural_group_spot(&env.config, &party, 21), Some(0));
+    assert!(!squad.party_members_for_test(ids[4]).contains(&ids[0]));
+    // Once together the next passes leave them alone.
+    squad.gather_for_test(&env.config, now + 30 * 60_000);
+    let mut again = squad.party_members_for_test(ids[0]);
+    again.sort_unstable();
+    assert_eq!(again, want);
+}
+
+#[test]
+fn only_a_gear_quest_opens_a_spot_a_little_below_the_bot() {
+    let Some((mut env, mut squad, ids, now)) = quest_party_squad(1) else {
+        return;
+    };
+    let id = ids[0];
+    squad.make_for_test(id, 1, 30);
+    squad.set_area_for_test(id, 1);
+    squad.set_job_for_test(id, 1);
+    env.config.areas[0].level = [5, 10];
+    // Twenty levels above the band of the quest's spot: no plain quest leads there.
+    squad.set_quest_for_test(id, 9802, &[941], false);
+    assert_eq!(squad.natural_group_spot(&env.config, &[id], 21), Some(1));
+    squad.set_quest_for_test(id, 9802, &[941], true);
+    assert_eq!(squad.natural_group_spot(&env.config, &[id], 21), Some(0));
+    squad.refresh_huntable_for_test(&env.config, id, now);
+    squad.drop_stale_for_test(&env.config, id);
+    assert_eq!(squad.quest_state_for_test(id, 9802), Some(1), "kept");
+    // Twenty-one levels above it is out of reach.
+    env.config.areas[0].level = [5, 9];
+    assert_eq!(squad.natural_group_spot(&env.config, &[id], 21), Some(1));
+}
+
+#[test]
 fn a_lone_bot_keeps_a_quest_whose_monsters_only_a_party_may_hunt() {
     let Some((env, mut squad, ids, now)) = merge_squad(1) else {
         return;
@@ -4986,9 +5044,9 @@ fn a_lone_bot_keeps_a_quest_whose_monsters_only_a_party_may_hunt() {
     squad.refresh_huntable_for_test(&env.config, id, now);
     squad.drop_stale_for_test(&env.config, id);
     assert_eq!(squad.quest_state_for_test(id, 9802), Some(1), "kept alone");
-    // Far outside the spots' bands no party could take it there either.
+    // Far above the spots' bands no party could take it there either.
     let top = env.config.areas.iter().map(|a| a.level[1]).max().unwrap();
-    squad.make_for_test(id, 1, top + 1);
+    squad.make_for_test(id, 1, top + 21);
     squad.refresh_huntable_for_test(&env.config, id, now + 6 * 60_000);
     squad.drop_stale_for_test(&env.config, id);
     assert_eq!(squad.quest_state_for_test(id, 9802), Some(4), "given up");

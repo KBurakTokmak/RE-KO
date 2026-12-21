@@ -3016,6 +3016,10 @@ impl Squad {
         let s = &config.settings;
         let spread = s.party_level_spread;
         self.shed_extra_priests(now);
+        if now >= self.next_gather {
+            self.next_gather = now + quests::GATHER_EVERY_MS;
+            self.gather_quest_parties(config, now);
+        }
         let mut solos: Vec<usize> = Vec::new();
         for i in 0..self.brains.len() {
             let b = &self.brains[i];

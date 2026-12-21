@@ -774,7 +774,17 @@ It shares the movement, combat, party and support code of the seeded hunters
   parties of different kinds merge only after the solos have joined their
   kin, and never into a party that already has its spot's size or that grew
   by a same-kind merge; a gathering takes the other kind only to reach its
-  minimum size. A bot without the quest can stay solo when the only open
+  minimum size. Owner rule, gathering (`gather_quest_parties`, once a minute):
+  for each party-only spot the bots of its zone, nation and band that need its
+  monster for a gear-upgrade quest leave their mixed parties and form one of
+  the spot's `min_party` to eight members (one new party per spot and pass, at
+  most one per four monsters of the spot at a time). With too few of them nobody
+  moves; bots in a fight, resting, on a trip or in a party with a player are left
+  alone, a bot is called at most every 20 minutes, and a party prefers the spot
+  every member has a gear quest at. Only a gear-upgrade quest of every member
+  (a solo bot: its own) also opens a spot whose band ended up to 20 levels below
+  the group (`GEAR_QUEST_OVER`): several gear quests want monsters whose spots
+  end below the quest's own level. A bot without the quest can stay solo when the only open
   parties are pure quest parties (and a quest bot with no kin joins a mixed
   party instead of staying solo). A bot whose level is inside a band with party-only spots (4 from
   level 40, 6 at the top) aims at `Config::party_need` (4 or 6) to 8 members
@@ -908,7 +918,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     the bag or inn (`NatData::spares`: a piece it may wear now or within
     five levels), and only when the result beats the weakest worn piece of
     the slots it fits (`Target`, `next_upgrade`). A spare that becomes better
-    than the worn piece is put on at the next refit. In a one-hour
+    than the worn piece is not risked any further and is put on at the next refit;
+    the old one becomes the spare. +8, +9 and +10 are only tried with an item worth
+    at most half of the bot's Noah (`HIGH_PLUS_PERCENT`) at the market's list price
+    (`Market::high_plus_value`: a variant counts as the plain item of its plus, +7
+    from 30 million up), to wear the result or, when the odds pay at those prices,
+    to sell it; stalls ask the same price for such variants. In a one-hour
     simulation on a save copy this halved the attempts (640 to 308); before
     it about 37 % of the live attempts burned the item. A bot upgrades
     only where a player could: a town with a type 8 anvil object and an anvil

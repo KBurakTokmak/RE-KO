@@ -338,9 +338,23 @@ impl Book {
     }
 }
 
+/// The lowest plus level whose attempts are announced to everybody and that a
+/// bot only tries with an item it can afford to lose.
+pub(crate) const HIGH_PLUS: u32 = 8;
+
+/// The plus level of a normal (not rebirth) item, 0 when it has none.
+pub(crate) fn plus_level(catalog: &combat::Catalog, id: u32) -> u32 {
+    match catalog.item(id) {
+        Some((base, Some(ext))) if !matches!(combat::integer(ext, 7), 11 | 12) => {
+            combat::extension_level(combat::integer(base, 1), ext).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
 /// Global upgrade notices use the target item and grade even when it
-/// burns. Only normal +7 to +8 upgrades and existing rebirth level upgrades
-/// are publicly announced.
+/// burns. Only normal upgrades to +8, +9 and +10 (owner rule) and existing
+/// rebirth level upgrades are publicly announced.
 pub(crate) fn upgrade_notice(
     catalog: &combat::Catalog,
     name: &str,
@@ -360,7 +374,7 @@ pub(crate) fn upgrade_notice(
     let rebirth = matches!(combat::integer(ext, 7), 11 | 12);
     if old_rebirth != rebirth
         || level != old_level + 1
-        || (!rebirth && (old_level, level) != (7, 8))
+        || (!rebirth && !(HIGH_PLUS..=10).contains(&level))
     {
         return None;
     }
@@ -820,7 +834,15 @@ mod tests {
             Some("PlayerName has succeeded to upgrade Chitin Shield (+5) (Rebirth).")
         );
         assert!(notice(156210006, 156210007, true).is_none());
-        assert!(notice(156210008, 156210009, false).is_none());
+        assert_eq!(
+            notice(156210008, 156210009, false).as_deref(),
+            Some("PlayerName has failed to upgrade Raptor (+9).")
+        );
+        assert_eq!(
+            notice(156210009, 156210010, true).as_deref(),
+            Some("PlayerName has succeeded to upgrade Raptor (+10).")
+        );
+        assert_eq!(plus_level(&catalog, 156210009), 9);
         assert!(notice(156210007, 156211001, true).is_none());
     }
 

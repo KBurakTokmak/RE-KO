@@ -171,6 +171,9 @@ pub(crate) struct NatData {
     /// choice counts none (`gear_targets`). Never saved.
     pub gear_quests: Vec<u16>,
     pub gear_known: bool,
+    /// The monsters it may hunt for a gear-upgrade quest: `Brain::huntable` and
+    /// those of spots whose band ended up to `GEAR_QUEST_OVER` levels below it.
+    pub gear_huntable: Vec<u16>,
     pub coins: u32,
     pub bag: [Item; 28],
     pub equip: [Item; 14],
@@ -607,6 +610,9 @@ fn family(catalog: &Catalog, id: u32) -> i32 {
 
 /// The least share of its monsters a quest spot must offer to hold a bot.
 const QUEST_SPOT_SHARE: f64 = 0.3;
+/// How many levels above a spot's band a group may be whose members all have a
+/// gear-upgrade quest there.
+pub(super) const GEAR_QUEST_OVER: u8 = 20;
 
 /// The worn slots that break the rules of the worn set, in the order they
 /// should be taken off (one at a time: ask again after each):
@@ -2938,7 +2944,7 @@ impl Squad {
 
     /// Hunting groups (parties and solo natural bots) in each area, leaving
     /// out `members`.
-    fn groups_per_area(&self, config: &Config, members: &[usize]) -> Vec<usize> {
+    pub(super) fn groups_per_area(&self, config: &Config, members: &[usize]) -> Vec<usize> {
         let mut seen: HashSet<(usize, bool, u32)> = HashSet::new();
         // The members' own party is no other group.
         let own: Vec<u32> = members
@@ -3018,7 +3024,7 @@ impl Squad {
             {
                 continue;
             }
-            if level < a.level[0] || level > a.level[1] {
+            if level < a.level[0] || level > a.level[1].saturating_add(GEAR_QUEST_OVER) {
                 continue;
             }
             let (safe, mobs) = match self.profiles.get(&i) {
@@ -3050,6 +3056,11 @@ impl Squad {
                     .filter(|g| g.iter().any(|t| safe.contains(t)))
                     .count()
             };
+            // Above the band only for a gear quest of every member (the reward
+            // is worth the easier monsters).
+            if level > a.level[1] && gear_wanting < members.len() {
+                continue;
+            }
             let candidate = Candidate {
                 area: i,
                 safe,
@@ -3265,6 +3276,11 @@ impl Squad {
             // random one.
             spots.retain(|c| groups[c.area] == least);
         }
+        // A party goes where every one of its members has a gear quest before
+        // a spot only some of them need.
+        if members.len() > 1 && spots.iter().any(quest_party) {
+            spots.retain(quest_party);
+        }
         if members.len() == 1
             && spots
                 .iter()
@@ -3453,22 +3469,34 @@ impl Squad {
         // alone, keeps them when its party ends and finds companions for them
         // (`quest_kin`). Without this every such quest was given up the
         // moment the bot stood alone.
+        // `gear` also holds those of the spots it has outgrown a little, which
+        // only a gear-upgrade quest leads it to (`candidates`).
+        let mut gear = Vec::new();
         for (i, area) in config.areas.iter().enumerate() {
-            if area.min_party > 1
-                && area.min_party <= BIG_PARTY[1]
+            let inside = level <= area.level[1];
+            if area.min_party <= BIG_PARTY[1]
+                && (area.min_party > 1 || !inside)
                 && zones.contains(&area.zone)
                 && area.open(nation, true)
-                && (area.level[0]..=area.level[1]).contains(&level)
+                && level >= area.level[0]
+                && level <= area.level[1].saturating_add(GEAR_QUEST_OVER)
                 && !self.brains[slot].banned_from(config, &area.name)
                 && !(config.terrain.has_zone(area.zone)
                     && config.route_to_area(i, nation).is_empty())
                 && let Some(kinds) = self.profiles.get(&i)
             {
-                all.extend(kinds.iter().map(|k| k.proto));
+                let to = if inside { &mut all } else { &mut gear };
+                to.extend(kinds.iter().map(|k| k.proto));
             }
         }
         all.sort_unstable();
         all.dedup();
+        gear.extend(all.iter().copied());
+        gear.sort_unstable();
+        gear.dedup();
+        if let Some(nat) = self.brains[slot].nat.as_mut() {
+            nat.gear_huntable = gear;
+        }
         self.brains[slot].huntable = Some(all);
     }
 

@@ -52,6 +52,8 @@ pub(super) const UPGRADE_PERCENT: u64 = 45;
 /// the loss: the item's value and the cost together at most this share
 /// (percent) of its Noah.
 pub(super) const UPGRADE_GAMBLE_PERCENT: u64 = 10;
+/// The share of its Noah an item may be worth for a try at +8, +9 or +10.
+const HIGH_PLUS_PERCENT: u64 = 50;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
@@ -459,6 +461,16 @@ impl Economy {
             .map_or(npc, u64::from)
     }
 
+    /// The value of a piece at stake in a high-plus attempt (owner rule: the
+    /// market's list price, not the NPC's): `Market::high_plus_value`, else
+    /// `unit_value`.
+    fn high_plus_value(&self, catalog: &Catalog, id: u32) -> u64 {
+        self.market
+            .as_ref()
+            .and_then(|m| m.high_plus_value(catalog, id, &mut Rng::new(u64::from(id))))
+            .map_or_else(|| self.unit_value(catalog, id), u64::from)
+    }
+
     /// What the market pays above the NPC for one unit of an item in a
     /// merchant product pool or the market's equipment / high-plus gear lists
     /// (0 for anything else or without a market): the
@@ -533,6 +545,21 @@ fn stall_worthy(econ: Option<&Economy>, catalog: &Catalog, id: u32) -> bool {
         unit > npc_payout(catalog, &one)
             && unit.saturating_mul(u64::from(STACK_KEEP)) >= TRADE_MIN_VALUE
     })
+}
+
+/// Whether a try at +8, +9 or +10 pays on average at market prices: a bot rich
+/// enough for the risk also makes one to sell (owner rule), not only to wear.
+fn high_plus_pays(
+    econ: &Economy,
+    catalog: &Catalog,
+    item: u32,
+    plan: &upgrading::Plan,
+    cost: u64,
+) -> bool {
+    upgrading::plus_level(catalog, plan.upgraded) >= upgrading::HIGH_PLUS
+        && upgrading::success_chance(plan.rate, false)
+            * econ.high_plus_value(catalog, plan.upgraded) as f64
+            >= econ.high_plus_value(catalog, item).saturating_add(cost) as f64
 }
 
 /// Owner rule: a natural bot throws away loot it cannot stack that is worth
@@ -1421,7 +1448,7 @@ impl NatData {
                 Some(
                     (0..14)
                         .filter(|&s| catalog.equip_slot(item.id, s))
-                        .map(|s| match self.equip[s].id {
+                        .map(|s| match self.held_at(catalog, s) {
                             0 => i32::MIN,
                             id => self.upgrade_score(catalog, id),
                         })
@@ -1429,6 +1456,17 @@ impl NatData {
                 )
             }
         };
+        // Once it beats what is worn the spare is the next piece to wear: it is
+        // not risked any more (owner rule). An empty slot beside a filled one it
+        // fits (the free hand) does not count: what may go there is worn already.
+        let prize = floor.is_some()
+            && (0..14)
+                .filter(|&s| catalog.equip_slot(item.id, s))
+                .map(|s| self.held_at(catalog, s))
+                .filter(|&id| id != 0)
+                .map(|id| self.upgrade_score(catalog, id))
+                .min()
+                .is_none_or(|worn| self.upgrade_score(catalog, item.id) > worn);
         econ.upgrades
             .options(catalog, item.id, anvils)
             .into_iter()
@@ -1470,9 +1508,10 @@ impl NatData {
                 let cost = scroll + coins;
                 let safe = upgrading::success_chance(plan.rate, false) >= 1.0;
                 let score = self.upgrade_score(catalog, plan.upgraded);
-                ((safe || floor.is_some())
+                ((safe || (floor.is_some() && !prize))
                     && score > self.upgrade_score(catalog, item.id)
-                    && floor.is_none_or(|f| score > f)
+                    && (floor.is_none_or(|f| score > f)
+                        || high_plus_pays(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
                     && (safe || self.worth_the_risk(econ, catalog, item.id, &plan, cost)))
                 .then_some(Step {
@@ -1489,6 +1528,21 @@ impl NatData {
                     std::cmp::Reverse(s.plan.scroll),
                 )
             })
+    }
+
+    /// The item that fills a worn slot: a two-handed weapon fills both hands.
+    fn held_at(&self, catalog: &Catalog, slot: usize) -> u32 {
+        let id = self.equip[slot].id;
+        let other = match slot {
+            6 => self.equip[8].id,
+            8 => self.equip[6].id,
+            _ => 0,
+        };
+        if id == 0 && other != 0 && catalog.two_handed(other) {
+            other
+        } else {
+            id
+        }
     }
 
     /// What an upgrade result is worth to the bot: its job's score (attack,
@@ -1522,6 +1576,13 @@ impl NatData {
             return true;
         }
         let now = econ.unit_value(catalog, item);
+        // Owner rule: +8, +9 and +10 are tried whenever the item is worth at most
+        // `HIGH_PLUS_PERCENT` of its Noah on the market; a dearer one is kept or
+        // sold.
+        if upgrading::plus_level(catalog, plan.upgraded) >= upgrading::HIGH_PLUS {
+            return econ.high_plus_value(catalog, item).saturating_mul(100)
+                <= u64::from(self.coins) * HIGH_PLUS_PERCENT;
+        }
         let after = econ.unit_value(catalog, plan.upgraded);
         let at_stake = now.saturating_add(cost);
         chance * after as f64 >= at_stake as f64
@@ -1802,7 +1863,12 @@ impl NatData {
             {
                 continue;
             }
-            let Some(price) = market.price_item(catalog, item.id, rng) else {
+            // (A +7 or better variant sells as its plain item does, not at the
+            // NPC price.)
+            let Some(price) = market
+                .high_plus_value(catalog, item.id, rng)
+                .or_else(|| market.price_item(catalog, item.id, rng))
+            else {
                 continue;
             };
             let total = u64::from(price) * u64::from(item.count);
@@ -3482,11 +3548,21 @@ mod tests {
             bot.spares = vec![110110001];
             assert!(bot.upgrade_gear(&econ, catalog, &at("Spare", 21), &mut Rng::new(seed), None));
             assert_eq!(bot.equip[6].id, 110110001, "the worn sword is untouched");
-            assert!(
-                matches!(bot.bag[0].id, 0 | 110110002..=110110009),
-                "{:?}",
-                bot.bag[0]
-            );
+            assert!(matches!(bot.bag[0].id, 0 | 110110002), "{:?}", bot.bag[0]);
+        }
+        // A spare that already beats the worn sword is the next one to wear and
+        // is not risked, in the bag or the inn (a bot once burned a +8 hammer
+        // one attempt after it had outgrown the weapon in its hand).
+        for seed in 0..20 {
+            let mut bot = NatData {
+                coins: 1_000_000,
+                ..NatData::default()
+            };
+            bot.equip[6] = sword(110110001);
+            bot.bag[0] = sword(110110002);
+            bot.spares = vec![110110002];
+            assert!(!bot.upgrade_gear(&econ, catalog, &at("Prize", 21), &mut Rng::new(seed), None));
+            assert_eq!(bot.bag[0].id, 110110002, "the better sword is kept");
         }
         // A piece it could not wear is no spare.
         let mut stranger = NatData {
@@ -3551,8 +3627,8 @@ mod tests {
             return;
         };
         let catalog = lobby.combat.as_ref().unwrap();
-        // No shop sells the scroll, but the bot carries two: it pays only the
-        // anvil's Noah (100 each) and tries the 30 % recipe too (no rate floor).
+        // No shop sells the scroll, but the bot carries one: it pays only the
+        // anvil's Noah (100) and tries the 30 % recipe too (no rate floor).
         econ.shops.clear();
         // (Rich enough to take the 30 % risk: `UPGRADE_GAMBLE_PERCENT`.)
         let carrier = Anvil {
@@ -3561,21 +3637,22 @@ mod tests {
         };
         for seed in 0..40 {
             let mut b = NatData {
-                coins: RICH_RESERVE as u32 + 200,
+                coins: RICH_RESERVE as u32 + 100,
                 ..NatData::default()
             };
-            b.bag[1] = sword(110110001);
-            b.spares = vec![110110001];
+            b.equip[6] = sword(110110002);
+            b.bag[1] = sword(110110002);
+            b.spares = vec![110110002];
             b.bag[0] = Item {
                 id: 379021000,
                 durability: 1,
-                count: 2,
+                count: 1,
                 flag: 0,
             };
             assert!(b.upgrade_gear(&econ, catalog, &carrier, &mut Rng::new(seed), None));
-            // The first (certain) upgrade always happens; the second recipe
-            // (30 %) follows with the second scroll and ends on +3 or burns.
-            assert_eq!(u64::from(b.coins), RICH_RESERVE, "both attempts paid");
+            // The spare copy ends on +3 or burns; the worn sword is untouched.
+            assert_eq!(u64::from(b.coins), RICH_RESERVE, "the attempt is paid");
+            assert_eq!(b.equip[6].id, 110110002);
             assert_eq!(b.count_of(379021000), 0);
             assert!(matches!(b.bag[1].id, 110110003 | 0), "{}", b.bag[1].id);
         }
@@ -4023,6 +4100,8 @@ mod tests {
                 coins: RICH_RESERVE as u32 + 1_100,
                 ..NatData::default()
             };
+            // (The same sword in its hand: the copy is a spare to risk.)
+            bot.equip[6] = sword(110110001);
             bot.bag[1] = sword(110110001);
             bot.spares = vec![110110001];
             let twin = Anvil {
@@ -4183,6 +4262,35 @@ mod tests {
     }
 
     #[test]
+    fn plus_eight_and_above_is_tried_only_with_an_item_worth_half_its_noah_at_most() {
+        let Some((lobby, econ)) = setup(5_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        for (item, upgraded) in [
+            (110110007u32, 110110008u32),
+            (110110008, 110110009),
+            (110110009, 110110010),
+        ] {
+            let mut plan = econ
+                .upgrades
+                .options(catalog, 110110001, econ.anvils.get(&21).unwrap())
+                .remove(0);
+            plan.upgraded = upgraded;
+            // (Odds so good that only the money rule can refuse it.)
+            plan.rate = 9_500;
+            let value = econ.high_plus_value(catalog, item);
+            let with = |coins: u64| NatData {
+                coins: u32::try_from(coins).unwrap(),
+                ..NatData::default()
+            };
+            assert!(value > 0);
+            assert!(!with(value * 2 - 2).worth_the_risk(&econ, catalog, item, &plan, 0));
+            assert!(with(value * 2).worth_the_risk(&econ, catalog, item, &plan, 0));
+        }
+    }
+
+    #[test]
     fn a_failed_upgrade_destroys_the_item_and_the_rate_is_the_players() {
         let Some((lobby, econ)) = setup(5_000) else {
             return;
@@ -4201,6 +4309,8 @@ mod tests {
                 coins: reserve as u32 + 1_100,
                 ..NatData::default()
             };
+            // (The same sword in its hand: the copy is a spare to risk.)
+            bot.equip[6] = sword(110110001);
             bot.bag[1] = sword(110110001);
             bot.spares = vec![110110001];
             bot.upgrade_gear(&econ, catalog, &anvil, &mut Rng::new(seed), None);
