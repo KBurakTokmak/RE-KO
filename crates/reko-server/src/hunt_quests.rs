@@ -1072,6 +1072,7 @@ impl Squad {
             && !b.trip_member
             && b.room_until == 0
             && b.gather_cd <= now
+            && b.yield_retry <= now
             && b.back.is_none_or(|(_, until)| until <= now)
             && !self.regrouping(slot)
             && b.party.is_none_or(|p| {
@@ -1107,6 +1108,7 @@ impl Squad {
             if area.min_party <= 1
                 || area.min_party > super::natural::BIG_PARTY[1]
                 || self.boss_areas.iter().any(|&(a, _)| a == at)
+                || self.claims.claimed(at)
             {
                 continue;
             }

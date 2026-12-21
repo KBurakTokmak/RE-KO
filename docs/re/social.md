@@ -780,7 +780,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   the spot's `min_party` to eight members (one new party per spot and pass, at
   most one per four monsters of the spot at a time). With too few of them nobody
   moves; bots in a fight, resting, on a trip or in a party with a player are left
-  alone, a bot is called at most every 20 minutes, and a party prefers the spot
+  alone, a spot claimed by a player gathers
+  nobody, a bot is called at most every 20 minutes, and a party prefers the spot
   every member has a gear quest at. Only a gear-upgrade quest of every member
   (a solo bot: its own) also opens a spot whose band ended up to 20 levels below
   the group (`GEAR_QUEST_OVER`): several gear quests want monsters whose spots
