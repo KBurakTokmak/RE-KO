@@ -127,6 +127,8 @@ pub(crate) struct Economy {
     /// Per plain piece of armour the market lists: the alterations that cannot
     /// fail at Moradon's anvil, as (scroll, result).
     alterations: HashMap<u32, Vec<(u32, u32)>>,
+    /// Weapons and armour the gear quests pay that no anvil can upgrade.
+    quest_gear: std::sync::OnceLock<HashSet<u32>>,
     /// Per town zone: the anvil objects a player could use there.
     anvils: HashMap<u8, Vec<u16>>,
     /// Where those anvil objects stand (decimetres), as the player's range
@@ -377,6 +379,7 @@ impl Economy {
             market,
             upgrades,
             alterations,
+            quest_gear: std::sync::OnceLock::new(),
             anvils,
             anvil_spots,
             anvil_npcs,
@@ -386,6 +389,23 @@ impl Economy {
             tariff: Mutex::new(HashMap::new()),
             tax: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Notes the gear quest rewards that cannot be upgraded (see `quest_gear`).
+    pub(super) fn note_quest_gear(&self, catalog: &Catalog, rewards: impl Iterator<Item = u32>) {
+        let anvils: Vec<u16> = self.anvils.values().flatten().copied().collect();
+        self.quest_gear.get_or_init(|| {
+            rewards
+                .filter(|&id| {
+                    matches!(id / 100_000_000, 1 | 2)
+                        && self.upgrades.options(catalog, id, &anvils).is_empty()
+                })
+                .collect()
+        });
+    }
+
+    fn is_quest_gear(&self, id: u32) -> bool {
+        self.quest_gear.get().is_some_and(|set| set.contains(&id))
     }
 
     /// Town zones that have an anvil a player could use.
@@ -528,8 +548,18 @@ const NPC_DIRECT: [u32; 6] = [
 ];
 const NPC_DIRECT_MIN: u64 = 4_000;
 
+/// A white +0 weapon or piece of armour: no bonus and no upgrade. Owner rule:
+/// it goes to an NPC, never on a stall.
+fn white_gear(catalog: &Catalog, id: u32) -> bool {
+    matches!(id / 100_000_000, 1 | 2)
+        && id.is_multiple_of(1000)
+        && stack_limit(catalog, id) <= 1
+        && matches!(catalog.item(id), Some((_, Some(ext))) if integer(ext, 7) == 0)
+}
+
 fn npc_direct(catalog: &Catalog, id: u32) -> bool {
     super::builds::dead_end_armour(catalog, id)
+        || white_gear(catalog, id)
         || NPC_DIRECT.contains(&id)
             && npc_payout(
                 catalog,
@@ -584,6 +614,22 @@ fn stall_worthy(econ: Option<&Economy>, catalog: &Catalog, id: u32) -> bool {
         unit > npc_payout(catalog, &one)
             && unit.saturating_mul(u64::from(STACK_KEEP)) >= TRADE_MIN_VALUE
     })
+}
+
+/// Whether an alteration puts a stat, HP or MP bonus on a weapon. Owner rule:
+/// bots give weapons elements only (a shield counts as armour).
+fn stat_bonus_on_weapon(catalog: &Catalog, item: u32, result: u32) -> bool {
+    let bonus = |id: u32| {
+        catalog.item(id).map_or(0, |(_, ext)| {
+            ext.map_or(0, |row| {
+                (30..=36).map(|c| integer(row, c).max(0)).sum::<i32>()
+            })
+        })
+    };
+    item / 100_000_000 == 1
+        && super::natural::power(catalog, item).0 > 0
+        && upgrading::plus_level(catalog, item) == upgrading::plus_level(catalog, result)
+        && bonus(result) > bonus(item)
 }
 
 /// Whether this bot is one of the few that try +8 with this item although it
@@ -1000,7 +1046,8 @@ impl NatData {
             {
                 continue;
             }
-            if self.worth_trading(econ, catalog, &item, worth)
+            if econ.is_some_and(|e| self.keeps_backup(e, catalog, character, level, &item))
+                || self.worth_trading(econ, catalog, &item, worth)
                 || self.worth_keeping(econ, catalog, &item)
             {
                 if self.store(catalog, index) {
@@ -1038,10 +1085,39 @@ impl NatData {
         sold
     }
 
+    /// Owner rule: quest gear that cannot be upgraded (a quest dagger, say) is
+    /// never sold when something better replaces it. The best piece of each
+    /// kind waits in the inn and is worn again if the better one is lost.
+    fn keeps_backup(
+        &self,
+        econ: &Economy,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        item: &Item,
+    ) -> bool {
+        let kind = |id: u32| {
+            (
+                catalog.item(id).map_or(0, |(row, _)| integer(row, 10)),
+                (0..14).find(|&s| catalog.equip_slot(id, s)),
+            )
+        };
+        let rank = |id: u32| (self.upgrade_score(catalog, id), id);
+        econ.is_quest_gear(item.id)
+            && catalog.eligible(item.id, character, level).is_ok()
+            && !self.bag.iter().chain(self.inn.iter()).any(|other| {
+                econ.is_quest_gear(other.id)
+                    && rank(other.id) > rank(item.id)
+                    && kind(other.id) == kind(item.id)
+                    && catalog.eligible(other.id, character, level).is_ok()
+            })
+    }
+
     /// A piece an upgrade replaced goes to the inn rather than to an NPC when
     /// it is worth that much and the inn has room to spare.
     fn worth_keeping(&self, econ: Option<&Economy>, catalog: &Catalog, item: &Item) -> bool {
         self.replaced.contains(&item.id)
+            && !npc_direct(catalog, item.id)
             && stack_value(econ, catalog, item) >= INN_KEEP_VALUE
             && crate::trade::tradable(catalog, item.id).is_ok()
             && self.inn.iter().filter(|i| i.id == 0).count()
@@ -1521,6 +1597,7 @@ impl NatData {
         econ.upgrades
             .options(catalog, item.id, anvils)
             .into_iter()
+            .filter(|plan| !stat_bonus_on_weapon(catalog, item.id, plan.upgraded))
             .filter_map(|plan| {
                 let coins = u64::from(plan.coins);
                 let (scroll, tax, source) = if self.carries_scroll(plan.scroll) {
@@ -1910,7 +1987,10 @@ impl NatData {
         let market = econ.market()?;
         let worth = self.net_worth(Some(econ), catalog);
         let mut inn: Vec<usize> = (0..self.inn.len())
-            .filter(|&s| self.inn[s].id != 0)
+            .filter(|&s| {
+                let item = &self.inn[s];
+                item.id != 0 && !self.keeps_backup(econ, catalog, character, level, item)
+            })
             .collect();
         inn.sort_by_key(|&s| std::cmp::Reverse(stack_value(Some(econ), catalog, &self.inn[s])));
         for slot in inn.into_iter().take(12) {
@@ -1934,6 +2014,7 @@ impl NatData {
                 || econ.plain_shop_gear(catalog, item.id)
                 || crate::trade::tradable(catalog, item.id).is_err()
                 || self.needed_soon(catalog, character, level, item)
+                || self.keeps_backup(econ, catalog, character, level, item)
                 || self
                     .better_slot(catalog, item.id, character, level)
                     .is_some()
@@ -4461,11 +4542,63 @@ mod tests {
         );
         assert!(npc_direct(catalog, destruction) && !npc_direct(catalog, chitin));
         assert!(!npc_direct(catalog, 203011337));
+        // So does white +0 gear, which no anvil takes; +1 is worth trading.
+        assert!(npc_direct(catalog, 120910000) && !npc_direct(catalog, 120910001));
+        let anvils = econ.anvils.get(&21).unwrap();
+        assert!(econ.upgrades.options(catalog, 120910000, anvils).is_empty());
         // The bonus never makes a piece cheaper than the plain one.
         assert_eq!(
             econ.unit_value(catalog, bonus),
             econ.unit_value(catalog, chitin)
         );
+        // A weapon with an element or a stat costs what the plain one costs, on
+        // the market's list or not.
+        for (variant, plain) in [
+            (120510045, 120510005),
+            (120510015, 120510005),
+            (110110044, 110110004),
+        ] {
+            let price = |id| {
+                let market = econ.market().unwrap();
+                market.price_item(catalog, id, &mut Rng::new(7))
+            };
+            assert!(price(plain).is_some());
+            assert_eq!(price(variant), price(plain), "{variant}");
+        }
+        // Weapons take elements, never stats; armour takes stats.
+        assert!(stat_bonus_on_weapon(catalog, 120510005, 120510015));
+        assert!(!stat_bonus_on_weapon(catalog, 120510005, 120510045));
+        assert!(!stat_bonus_on_weapon(catalog, 120510015, 120510016));
+        assert!(!stat_bonus_on_weapon(catalog, chitin, bonus));
+        // A quest piece that cannot be upgraded stays in the inn as a backup and
+        // is worn again when the better one is gone; the lesser of two goes.
+        econ.note_quest_gear(catalog, [205001289, 204001285].into_iter());
+        let mut nat = wearing(bonus);
+        nat.bag[0] = one(205001289);
+        nat.bag[1] = one(204001285);
+        assert!(nat.keeps_backup(&econ, catalog, &ch, 60, &one(205001289)));
+        assert!(!nat.keeps_backup(&econ, catalog, &ch, 60, &one(204001285)));
+        assert!(!nat.keeps_backup(&econ, catalog, &ch, 60, &one(chitin)));
+        nat.dispose(Some(&econ), catalog, &ch, 60);
+        assert!(nat.inn.iter().any(|i| i.id == 205001289));
+        let listed = nat.plan_stall(&econ, catalog, &ch, 60, 1, &mut Rng::new(1));
+        assert!(
+            nat.inn.iter().any(|i| i.id == 205001289),
+            "{}",
+            listed.is_some()
+        );
+        // What the NPC takes is sold at once, also when it was just taken off.
+        let mut off = wearing(bonus);
+        off.bag[0] = one(destruction);
+        off.bag[1] = one(120910000);
+        off.replaced = vec![destruction, 120910000];
+        off.dispose(Some(&econ), catalog, &ch, 60);
+        assert!(off.bag.iter().chain(off.inn.iter()).all(|i| i.id == 0));
+        assert!(off.coins > 5_000_000);
+        nat.equip[slot] = Item::default();
+        nat.retrieve_wearable(catalog, &ch, 60);
+        nat.equip_better(catalog, &ch, 60, false);
+        assert_eq!(nat.equip[slot].id, 205001289);
         // Plain chitin +5 is no better than the unique +0 one worn, but it is with
         // its bonus: kept for the anvil when the scroll can be paid.
         let nat = wearing(205001289);

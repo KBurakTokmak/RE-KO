@@ -755,6 +755,17 @@ It shares the movement, combat, party and support code of the seeded hunters
   walk through the exit separately (`regroup_to`) and gather again on arrival
   (`gather_regroups`). Login still falls back to the closest area
   (`Config::closest_area`), and when none exists the bot retries in 10 minutes.
+  **Quest spots** (`quests::quest_areas`, owner rule: nobody has to define them)
+  are made at start from the spawns: up to four per monster and nation for every
+  monster a gear quest wants where no `HUNT_BOT` spot covers its spawns at the
+  quest's level (`Area::quest`, natural-only, party of four, centre on the
+  densest spawns). Only a party whose members all have the quest goes there, and
+  it returns to an ordinary spot once no member needs the monster
+  (`Brain::quest_stay`). Another party may take one of its level only when no
+  ordinary spot has room (`Candidate::overflow`); lone bots, seeded hunters and
+  the fallback never use them. Burning Skeletons spawn over some 100 by 100
+  metres, so their spots cover the whole field (migration 073), in Karus also
+  the field beside the Death Knights.
   A zone change walks to the exit of the zone's route (where no gate is mapped,
   as in Eslant, the arrival point). 6 % of area changes of homeland bots from
   level 25 are a visit to Moradon (1 to 2 minutes) and back. Natural-only areas
@@ -925,14 +936,18 @@ It shares the movement, combat, party and support code of the seeded hunters
     (`Market::high_plus_value`: a variant counts as the plain item of its plus, +7
     from 30 million up), to wear the result or, when the odds pay at those prices,
     to sell it. Now and then a bot also tries +8 with a dearer spare it would wear:
-    one bot in five per item (`DARE_ONE_IN`), at odds of 30 % or more. An altered
-    piece (element or stat bonus) costs what the plain piece of its plus costs
-    (`Market::variant_value`). A plain piece of armour that would beat the worn one
-    with a safe bonus scroll the bot can pay is kept, or bought, for the anvil
+    one bot in five per item (`DARE_ONE_IN`), at odds of 30 % or more. A weapon
+    or armour variant (element or stat bonus) costs what the plain piece of its plus
+    costs (`Market::variant_value`). Bots put only elements on weapons, never stats
+    (`stat_bonus_on_weapon`). The best quest piece of each kind that no anvil can
+    upgrade is not sold when a better one replaces it: it waits in the inn and is
+    worn again if the better one is lost (`NatData::keeps_backup`).
+    A plain piece of armour that would beat the worn one with a safe bonus scroll the bot can pay is kept, or bought, for the anvil
     (`Economy::alterations`, `NatData::better_altered`). Owner rule: looted
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
-    NPC, never on a stall (`builds::dead_end_armour`). In a one-hour
+    NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,
+    which no anvil takes, go to the NPC too (`white_gear`). In a one-hour
     simulation on a save copy this halved the attempts (640 to 308); before
     it about 37 % of the live attempts burned the item. A bot upgrades
     only where a player could: a town with a type 8 anvil object and an anvil

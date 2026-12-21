@@ -159,6 +159,142 @@ pub(crate) struct Book {
     pub skipped: Vec<(&'static str, usize)>,
 }
 
+impl Book {
+    /// The items the gear quests pay.
+    pub(super) fn gear_rewards(&self) -> impl Iterator<Item = u32> + '_ {
+        self.defs
+            .iter()
+            .filter(|d| d.pays_gear())
+            .flat_map(|d| d.rewards.iter().map(|&(id, _)| id))
+            .filter(|&id| is_item(id))
+    }
+}
+
+/// Smallest party a quest spot takes (owner rule: only parties go there).
+const QUEST_SPOT_PARTY: usize = 4;
+/// Metres around a quest spot's centre that count as the spot, at most.
+const QUEST_SPOT_RADIUS: f32 = 55.0;
+/// Quest spots of one monster and nation, at most, and the fewest spawns that
+/// make one (a lone group is used whatever its size).
+const QUEST_SPOTS: usize = 4;
+const QUEST_SPOT_MOBS: usize = 3;
+/// How far below a monster's level a quest party may be.
+const QUEST_SPOT_BELOW: u8 = 8;
+
+/// Hunting spots for the gear quests (owner rule: nobody has to define them):
+/// each group of spawns of a monster such a quest wants that no spot of the
+/// data covers at the quest's level. Only bots with the quest go there, in a
+/// party, and others when every ordinary spot is full (`Squad::best_spot`).
+pub(super) fn quest_areas(book: &Book, db: &Connection, areas: &[Area]) -> Vec<Area> {
+    struct Spawn {
+        proto: u16,
+        zone: u8,
+        x: f32,
+        z: f32,
+        level: u8,
+        name: String,
+    }
+    let spawns: Vec<Spawn> = db
+        .prepare(
+            "SELECT prototype,zone,(x0+x1)/20.0,(z0+z1)/20.0,level,name FROM world_spawns
+             WHERE monster=1 AND kind=0 AND regen_type=0 AND respawn_ms<=120000 ORDER BY id",
+        )
+        .and_then(|mut q| {
+            q.query_map([], |r| {
+                Ok(Spawn {
+                    proto: r.get(0)?,
+                    zone: r.get(1)?,
+                    x: r.get::<_, f64>(2)? as f32,
+                    z: r.get::<_, f64>(3)? as f32,
+                    level: r.get(4)?,
+                    name: r.get(5)?,
+                })
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    // The lowest level a gear quest wants each monster at, per nation.
+    let mut wanted: std::collections::BTreeMap<(u8, u16), u8> = Default::default();
+    for def in book.defs.iter().filter(|d| d.pays_gear()) {
+        for nation in [1u8, 2] {
+            if !matches!(def.nation, 0 | 3) && def.nation != nation {
+                continue;
+            }
+            for proto in def.protos() {
+                let level = wanted.entry((nation, proto)).or_insert(def.level);
+                *level = (*level).min(def.level);
+            }
+        }
+    }
+    let mut out: Vec<Area> = Vec::new();
+    for ((nation, proto), quest_level) in wanted {
+        let near = |s: &Spawn, x: f32, z: f32, r: f32| (s.x - x).hypot(s.z - z) <= r;
+        let mut free: Vec<&Spawn> = spawns
+            .iter()
+            .filter(|s| s.proto == proto && Squad::natural_zones(nation, 80).contains(&s.zone))
+            .collect();
+        let Some(monster) = free.first().map(|s| s.level) else {
+            continue;
+        };
+        let low = quest_level
+            .max(monster.saturating_sub(QUEST_SPOT_BELOW))
+            .clamp(1, 80);
+        free.retain(|s| {
+            !areas.iter().any(|a| {
+                a.zone == s.zone
+                    && a.open(nation, true)
+                    && a.protos.contains(&proto)
+                    && a.level[0] <= low.saturating_add(OUTLEVELED_BY)
+                    && near(s, a.x, a.z, a.radius + 10.0)
+            })
+        });
+        for n in 1..=QUEST_SPOTS {
+            // The spawn with the most others around it is the centre.
+            let count = |c: &Spawn| {
+                free.iter()
+                    .filter(|s| s.zone == c.zone && near(s, c.x, c.z, QUEST_SPOT_RADIUS - 10.0))
+                    .count()
+            };
+            let mut best: Option<(usize, &Spawn)> = None;
+            for &s in &free {
+                let here = count(s);
+                if best.is_none_or(|(most, _)| here > most) {
+                    best = Some((here, s));
+                }
+            }
+            let Some((mobs, centre)) = best else { break };
+            let covered = n > 1
+                || areas.iter().any(|a| {
+                    a.open(nation, true)
+                        && a.protos.contains(&proto)
+                        && a.level[0] <= low.saturating_add(OUTLEVELED_BY)
+                });
+            if mobs < QUEST_SPOT_MOBS && covered {
+                break;
+            }
+            let (zone, x, z) = (centre.zone, centre.x, centre.z);
+            out.push(Area {
+                name: format!("Quest {} {proto} {n}", centre.name.trim()),
+                zone,
+                nation,
+                x,
+                z,
+                radius: QUEST_SPOT_RADIUS,
+                level: [low, low.max(monster).saturating_add(OUTLEVELED_BY).min(80)],
+                hunters: [0, 0],
+                protos: vec![proto],
+                natural: true,
+                min_party: QUEST_SPOT_PARTY,
+                removed: false,
+                quest: true,
+            });
+            free.retain(|s| s.zone != zone || !near(s, x, z, QUEST_SPOT_RADIUS));
+        }
+    }
+    tracing::info!(spots = out.len(), "quest spots made from the spawns");
+    out
+}
+
 fn number(v: &serde_json::Value, key: &str) -> i64 {
     v[key]
         .as_str()
@@ -1550,5 +1686,59 @@ impl Book {
             .iter()
             .find(|(w, _)| *w == why)
             .map_or(0, |(_, n)| *n)
+    }
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_groups_without_a_spot_become_quest_spots() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE world_spawns(id INTEGER PRIMARY KEY,prototype,zone,x0,z0,x1,z1,level,name,monster,respawn_ms,kind DEFAULT 0,regen_type DEFAULT 0);
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<4)
+             INSERT INTO world_spawns(prototype,zone,x0,z0,x1,z1,level,name,monster,respawn_ms)
+             SELECT 700,1,1000+i*50,1000,1000+i*50,1000,57,'covered',1,45000 FROM n
+             UNION ALL SELECT 700,1,6000+i*50,6000,6000+i*50,6000,57,'open',1,45000 FROM n
+             UNION ALL SELECT 701,1,3000,3000,3000,3000,50,'boss',1,7200000 FROM n
+             UNION ALL SELECT 700,2,3000,3000,3000,3000,57,'other nation',1,45000 FROM n;",
+        )
+        .unwrap();
+        let def = |proto: u16, reward: u32| Def {
+            flag: 1,
+            npc: 1,
+            zone: 1,
+            level: 46,
+            exp: 0,
+            class: 0,
+            nation: 1,
+            exchange: 1,
+            kills: vec![(vec![proto], 10)],
+            items: Vec::new(),
+            noah: 0,
+            kind: 0,
+            rewards: vec![(reward, 1)],
+            repeatable: false,
+        };
+        let covering: Area = serde_json::from_value(serde_json::json!({
+            "name": "Covered", "zone": 1, "nation": 1, "x": 110, "z": 100, "radius": 30,
+            "level": [46, 57], "hunters": [0, 0], "protos": [700], "natural": true
+        }))
+        .unwrap();
+        let mut book = Book {
+            defs: vec![def(700, 110110001), def(701, 110110001)],
+            ..Default::default()
+        };
+        let spots = quest_areas(&book, &db, std::slice::from_ref(&covering));
+        assert_eq!(spots.len(), 1, "only the uncovered group of the nation");
+        let spot = &spots[0];
+        assert!((spot.x - 610.0).abs() < 11.0 && (spot.z - 600.0).abs() < 1.0);
+        assert_eq!((spot.zone, spot.nation, spot.level[0]), (1, 1, 49));
+        assert!(spot.quest && spot.natural && spot.min_party == 4);
+        // A quest that pays no item makes no spot.
+        book.defs = vec![def(700, 900_000_000)];
+        assert!(quest_areas(&book, &db, &[]).is_empty());
     }
 }

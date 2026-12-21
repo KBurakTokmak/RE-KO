@@ -877,23 +877,22 @@ impl Market {
         Some(self.ordinary(product, rng).price)
     }
 
-    /// The market price of an altered piece (an anvil's element or stat bonus,
-    /// extension kind 5) or of any variant from +7 up: that of the plain item of
-    /// the same plus, so the bonus never makes it cheaper.
+    /// The market price of a weapon or armour variant with a stat bonus or an
+    /// element (extension kinds 1, 2 and 5): that of the plain item of the same
+    /// plus, listed or not (owner rule). `None` for anything else, uniques too.
     fn variant_value(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
         if let Some(price) = self.high_plus_value(catalog, id, rng) {
             return Some(price);
         }
         let (_, ext) = catalog.item(id)?;
-        if combat::integer(ext?, 7) != 5 {
+        if !matches!(id / 100_000_000, 1 | 2) || !matches!(combat::integer(ext?, 7), 1 | 2 | 5) {
             return None;
         }
-        let plus = crate::upgrading::plus_level(catalog, id);
-        let gear = self
-            .equipment
-            .iter()
-            .find(|g| g.product.id / 1000 == id / 1000 && g.plus == plus)?;
-        u32::try_from(self.gear_price(gear)).ok()
+        let plain = id / 1000 * 1000 + crate::upgrading::plus_level(catalog, id);
+        if plain == id || !matches!(catalog.item(plain), Some((_, Some(_)))) {
+            return None;
+        }
+        self.price_item(catalog, plain, rng)
     }
 
     /// The ids of the plain gear the market lists.

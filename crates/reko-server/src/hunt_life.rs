@@ -1904,7 +1904,7 @@ impl Squad {
                 || !area.open(nation, natural)
                 // (A party-only spot binds the natural bots; the seeded hunters, whose
                 // rotation, transfers and logins must always find a spot, may take any.)
-                || (natural && area.min_party > size)
+                || (natural && (area.min_party > size || area.quest))
                 || !config.suits(area, levels.0)
                 || !config.suits(area, levels.1)
                 || occ[i] + size > config.area_cap(natural)
@@ -2356,6 +2356,8 @@ impl Squad {
         }
         let group = self.party_slots(slot);
         group.len() >= area.min_party
+            // The quest is done: back to an ordinary spot.
+            && !(area.quest && b.quest_stay && !self.quest_wanted_at(config, &group, b.area))
             && !group
                 .iter()
                 .any(|&m| self.brains[m].banned_from(config, &area.name))
@@ -2405,6 +2407,7 @@ impl Squad {
                 occ[self.brains[m].area] = occ[self.brains[m].area].saturating_sub(1);
             }
             let mut safe = None;
+            let mut quest_stay = false;
             let mut pick;
             let mut fallback = false;
             if natural {
@@ -2485,6 +2488,9 @@ impl Squad {
                     continue;
                 }
                 safe = spot.as_ref().map(|c| c.safe.clone());
+                quest_stay = spot
+                    .as_ref()
+                    .is_some_and(|c| config.areas[c.area].quest && !c.overflow);
                 pick = spot.map(|c| c.area);
                 if pick.is_none()
                     && !members
@@ -2534,6 +2540,7 @@ impl Squad {
                 brain.area = area;
                 brain.area_until = next_time;
                 brain.fallback_area = fallback;
+                brain.quest_stay = quest_stay;
                 brain.row_dirty = true;
                 if visit {
                     brain.plan = Plan::Visit(None);

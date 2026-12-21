@@ -2847,6 +2847,9 @@ pub(crate) struct Candidate {
     /// it is every member (a quest party, or a solo bot with the quest) may
     /// the group join a full spot.
     pub gear_wanted: usize,
+    /// A quest spot (`Area::quest`) not every member has the quest of: taken
+    /// only when no ordinary spot has room.
+    pub overflow: bool,
 }
 
 /// Whether two bots (or parties) belong in one party by their gear-upgrade
@@ -2869,6 +2872,14 @@ impl Squad {
             (Some(n), Some(book)) if !n.targets.is_empty() => n.gear_targets(book, b.job, b.nation),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether a member still needs a monster of the area for a gear quest.
+    pub(super) fn quest_wanted_at(&self, config: &Config, members: &[usize], area: usize) -> bool {
+        let protos = &config.areas[area].protos;
+        members
+            .iter()
+            .any(|&m| self.gear_of(config, m).iter().any(|t| protos.contains(t)))
     }
 
     fn group_fighters(&self, members: &[usize]) -> Vec<Fighter> {
@@ -3067,6 +3078,7 @@ impl Squad {
                 mobs,
                 wanted: wanting,
                 gear_wanted: gear_wanting,
+                overflow: a.quest && gear_wanting < members.len(),
             };
             if self.boss_areas.iter().any(|&(area, _)| area == i) {
                 marked.push(candidate);
@@ -3111,6 +3123,7 @@ impl Squad {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
+                || a.quest
                 || self.claims.claimed(i)
                 || members.iter().any(|&m| {
                     self.brains[m].banned_from(config, &a.name)
@@ -3175,6 +3188,7 @@ impl Squad {
             mobs,
             wanted: 0,
             gear_wanted: 0,
+            overflow: false,
         })
     }
 
@@ -3269,6 +3283,10 @@ impl Squad {
         // quest there) lifts the capacity rule; other quests rank among the
         // spots with room below.
         let open = |c: &Candidate| enough(c) || quest_party(c);
+        // Quest spots take other groups only when no ordinary spot has room.
+        if spots.iter().any(|c| !c.overflow && open(c)) {
+            spots.retain(|c| !c.overflow);
+        }
         if spots.iter().any(open) {
             spots.retain(open);
         } else if let Some(least) = spots.iter().map(|c| groups[c.area]).min() {
@@ -3473,7 +3491,8 @@ impl Squad {
         // only a gear-upgrade quest leads it to (`candidates`).
         let mut gear = Vec::new();
         for (i, area) in config.areas.iter().enumerate() {
-            let inside = level <= area.level[1];
+            // (A quest spot serves the gear quests only.)
+            let inside = level <= area.level[1] && !area.quest;
             if area.min_party <= BIG_PARTY[1]
                 && (area.min_party > 1 || !inside)
                 && zones.contains(&area.zone)

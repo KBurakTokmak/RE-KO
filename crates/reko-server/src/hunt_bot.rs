@@ -109,6 +109,7 @@ impl Config {
     /// Reads the quest tables once per start (an edit of them takes a restart).
     pub(crate) fn load_quests(&self, db: &rusqlite::Connection, catalog: &Catalog) {
         self.quests.get_or_init(|| quests::Book::build(db, catalog));
+        self.link_quest_gear(catalog);
     }
 
     /// Reads the economy tables once (the save's shop rules, upgrade table
@@ -121,6 +122,7 @@ impl Config {
     ) {
         self.economy
             .get_or_init(|| economy::Economy::build(db, catalog, merchants));
+        self.link_quest_gear(catalog);
         let mut spots = self.shop_spots.lock().unwrap();
         spots.clear();
         for m in merchants.into_iter().flatten() {
@@ -134,6 +136,13 @@ impl Config {
                     nation: m.nation(),
                 });
             }
+        }
+    }
+
+    /// Tells the economy what the gear quests pay, once both are loaded.
+    fn link_quest_gear(&self, catalog: &Catalog) {
+        if let (Some(economy), Some(quests)) = (self.economy.get(), self.quests.get()) {
+            economy.note_quest_gear(catalog, quests.gear_rewards());
         }
     }
 
@@ -452,6 +461,10 @@ pub(crate) struct Area {
     /// Marked in the shipped data so area numbers stay; never loaded.
     #[serde(default)]
     pub removed: bool,
+    /// Made from the spawns of a gear quest's monster (`quests::quest_areas`),
+    /// not from the data: chosen for that quest, or when all others are full.
+    #[serde(skip)]
+    pub quest: bool,
 }
 
 fn default_min_party() -> usize {
@@ -817,6 +830,15 @@ impl Config {
             #[cfg(test)]
             no_town_first: std::sync::atomic::AtomicBool::new(false),
         };
+        // Quest spots come last (area numbers of the data stay) and only where
+        // the nation has a route.
+        let book = quests::Book::build(db, catalog);
+        let spots = quests::quest_areas(&book, db, &config.areas);
+        for spot in spots {
+            if config.route(spot.zone, spot.nation).is_some() {
+                config.areas.push(spot);
+            }
+        }
         config.info = config.check(catalog, creation, spells)?;
         config.load_experience(db);
         let zones: Vec<u8> = {
@@ -1670,13 +1692,21 @@ impl Config {
 
     /// Computes every route path now (startup warm-up off the tick).
     pub(crate) fn warm_routes(&self) {
-        for index in 0..self.areas.len() {
-            for nation in [1u8, 2] {
-                if self.areas[index].open(nation, true) {
-                    self.route_to_area(index, nation);
-                }
+        // Four searches at a time: the bots wait for all of them at start.
+        const THREADS: usize = 4;
+        std::thread::scope(|scope| {
+            for first in 0..THREADS {
+                scope.spawn(move || {
+                    for index in (first..self.areas.len()).step_by(THREADS) {
+                        for nation in [1u8, 2] {
+                            if self.areas[index].open(nation, true) {
+                                self.route_to_area(index, nation);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
     }
 
     /// Head count per zone and nation (Karus, El Morad).
@@ -1846,6 +1876,9 @@ struct Brain {
     /// A natural bot sent to an unprofiled area because nothing profiled was
     /// open: it stays there until its area time ends instead of re-picking.
     pub(super) fallback_area: bool,
+    /// It took its quest spot (`Area::quest`) for the quest: it leaves when the
+    /// monsters are done.
+    pub(super) quest_stay: bool,
     done: Option<Done>,
     /// Time to look for another area (ms).
     area_until: u64,
@@ -2086,6 +2119,7 @@ impl Brain {
             retire: false,
             parked: false,
             fallback_area: false,
+            quest_stay: false,
             done: None,
             area_until: 0,
             session_end: 0,
@@ -3145,6 +3179,7 @@ fn realize(
         retire: false,
         parked: false,
         fallback_area: false,
+        quest_stay: false,
         done: None,
         area_until: now + rng.range(lo, hi) * 60_000,
         session_end: ident.session_end.max(now + 60_000),

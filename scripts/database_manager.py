@@ -1316,6 +1316,26 @@ def quest_spots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
 
 
+# Owner rule (073): Burning Skeletons spawn over about 100 by 100 metres, so their
+# spots cover the whole field (rule offset: old radius), and Karus gets the second
+# field, beside the Death Knights. Owner-edited radii stay.
+BURNING_SKELETON_SPOTS = {HUNT_UNCOVERED_FIRST + 11: 35, HUNT_UNCOVERED_FIRST + 12: 30}
+BURNING_SKELETON_NEW_SPOT = HUNT_UNCOVERED_FIRST + 13
+
+
+def burning_skeleton_spots(db, template):
+    rows = dict(hunt_bot_rows())
+    for rule_id, old in BURNING_SKELETON_SPOTS.items():
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        if row and json.loads(row[0]).get("radius") == old:
+            data = {**json.loads(row[0]), "radius": json.loads(rows[rule_id])["radius"]}
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                       (json.dumps(data, ensure_ascii=False, separators=(",", ":")), rule_id))
+    db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+               (BURNING_SKELETON_NEW_SPOT, rows[BURNING_SKELETON_NEW_SPOT]))
+
+
 # Owner rule (071): the Kekuri Ring stays the only unique an ordinary monster drops:
 # 1 in 3000 from a basic Kecoon (3/10000, the nearest the 1/10000 table allows),
 # 1 in 2500 from a Kecoon captain, and the rest in between. Rows still at the
@@ -1615,7 +1635,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('069-merchant-adverts-varied', merchant_adverts_varied),
               ('070-quest-spots', quest_spots),
               ('071-kecoon-ring-owner-rates', kecoon_ring_owner_rates),
-              ('072-burning-skeleton-group', burning_skeleton_group))
+              ('072-burning-skeleton-group', burning_skeleton_group),
+              ('073-burning-skeleton-spots', burning_skeleton_spots))
 
 
 def migrate_content(db, template=None):
