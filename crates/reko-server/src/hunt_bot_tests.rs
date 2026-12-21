@@ -491,8 +491,8 @@ fn shipped_rules_load_with_the_owner_head_counts() {
     // The owner's spots cut into one spot per spawn group of their monsters
     // (migration 064, mostly five); a spot without a seeded hunter is natural-only.
     // Migration 066 removed the 34 spots of two monsters or fewer; 067 added 3 natural-only.
-    assert_eq!(env.config.areas.len(), 290);
-    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 215);
+    assert_eq!(env.config.areas.len(), 300);
+    assert_eq!(env.config.areas.iter().filter(|a| a.natural).count(), 225);
     for area in &env.config.areas {
         assert!(
             area.hunters.iter().sum::<usize>() <= 10,
@@ -722,7 +722,7 @@ fn areas_hold_only_eligible_prototypes_within_the_band() {
             "area {rule} has {hunters} seeded hunters on {inside} monsters"
         );
     }
-    assert_eq!(areas, 290, "the spots of migrations 064, 066 and 067");
+    assert_eq!(areas, 300, "the spots of migrations 064, 066, 067 and 070");
 }
 
 #[test]
@@ -3916,7 +3916,7 @@ fn natural_bots_go_where_their_level_belongs() {
 }
 
 /// Natural-only spots (migration 064).
-const NATURAL_AREAS: usize = 215;
+const NATURAL_AREAS: usize = 225;
 
 #[test]
 fn natural_only_areas_are_never_used_by_seeded_hunters_and_are_reachable() {
@@ -14336,7 +14336,7 @@ fn a_bot_leaving_moradon_walks_to_its_nation_gate_and_pays_the_fee() {
     squad.zone_exit_for_test(&env.config, id, goal, now);
     squad.finish_transfer_for_test(&env.config, id, now);
     assert_eq!(squad.walk_goal_for_test(id).1, 95_000);
-    // Without the fee it takes the plain way out.
+    // Without the whole fee it still takes its gate and pays what it has.
     let Some((mut env, mut squad, now, id)) = supply_env(&[10.0]) else {
         return;
     };
@@ -14344,12 +14344,14 @@ fn a_bot_leaving_moradon_walks_to_its_nation_gate_and_pays_the_fee() {
         .add_zone_gate_for_test((21, spot.0 + 25.0, spot.1, nation, nation, 5000));
     squad.set_coins_for_test(id, 100);
     squad.zone_exit_for_test(&env.config, id, spot, now);
-    if let Some(goal) = squad.walk_goal_for_test(id).0 {
-        assert!(
-            (goal.0 - (spot.0 + 25.0)).hypot(goal.1 - spot.1) > 13.0,
-            "no gate: {goal:?}"
-        );
-    }
+    let goal = squad
+        .walk_goal_for_test(id)
+        .0
+        .expect("a poor bot walks too");
+    assert!(
+        (goal.0 - (spot.0 + 25.0)).hypot(goal.1 - spot.1) <= 13.0,
+        "to its gate: {goal:?}"
+    );
 }
 
 #[test]

@@ -685,6 +685,21 @@ impl NatData {
     /// (by what shops charge for it) and a tenth of the experience.
     /// Whether a quest's reward is a gear upgrade it would wear: a castle
     /// town's quest (`Def::pays_gear`) with an item that `better_slot` takes.
+    /// Whether a choice reward is the class's own kind: a bow for an
+    /// archer, a weapon that is no bow for an assassin, a shield for a
+    /// priest (`rewards_for`). Warriors and mages take the strongest weapon.
+    pub(super) fn fits_class(&self, catalog: &Catalog, id: u32) -> bool {
+        if !is_item(id) || catalog.item(id).is_none() {
+            return false;
+        }
+        let (attack, armour) = super::natural::power(catalog, id);
+        match self.gear.job {
+            2 => attack > 0 && is_bow(catalog, id) == self.gear.archer,
+            4 => attack == 0 && armour > 0 && catalog.equip_slot(id, 8),
+            _ => attack > 0 && !is_bow(catalog, id),
+        }
+    }
+
     pub(crate) fn gear_quest(
         &self,
         catalog: &Catalog,
@@ -761,17 +776,24 @@ impl NatData {
         match d.kind {
             0 | 10 | 11 => all.clone(),
             12 => {
+                // The class's own kind of reward first (owner: an archer's bow,
+                // an assassin's dagger, a priest's shield, a warrior's or a
+                // mage's strongest weapon), then what it is worth to the bot.
                 let best = all.iter().max_by_key(|&&(id, count)| {
-                    self.reward_score(
-                        econ,
-                        catalog,
-                        character,
-                        level,
-                        &Def {
-                            rewards: vec![(id, count)],
-                            kind: 0,
-                            ..d.clone()
-                        },
+                    (
+                        self.fits_class(catalog, id),
+                        self.reward_score(
+                            econ,
+                            catalog,
+                            character,
+                            level,
+                            &Def {
+                                rewards: vec![(id, count)],
+                                kind: 0,
+                                ..d.clone()
+                            },
+                        ),
+                        self.gear.weapon_score(catalog, id),
                     )
                 });
                 best.map(|&r| vec![r]).unwrap_or_default()

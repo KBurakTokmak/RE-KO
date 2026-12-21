@@ -1182,7 +1182,8 @@ class DatabaseTests(unittest.TestCase):
                           "060-hunt-bots-quick-revive", "061-hunt-bot-varied-names",
                           "062-natural-spots", "063-owner-spots", "064-split-spots",
                           "065-natural-classes", "066-party-spots", "067-death-knight-spots",
-                          "068-keilan-hp", "069-merchant-adverts-varied"])
+                          "068-keilan-hp", "069-merchant-adverts-varied",
+                          "070-quest-spots"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1382,7 +1383,7 @@ class DatabaseTests(unittest.TestCase):
     def test_death_knight_spots_are_added_once_keep_edits_and_leave_earlier_ids(self):
         areas = [r for r in json.loads(manager.HUNT_BOTS.read_text(encoding="utf-8"))["rules"] if r["kind"] == "area"]
         first = manager.HUNT_UNCOVERED_FIRST
-        new = areas[first - manager.HUNT_BOT_BASES["area"]:]
+        new = areas[first - manager.HUNT_BOT_BASES["area"]:][:3]
         self.assertEqual([r["name"] for r in new], ["Luferson Death Knight 2", "Luferson Death Knight 3", "Luferson Death Knight 4"])
         self.assertEqual(len({r["name"] for r in areas if not r.get("removed")}),
                          sum(1 for r in areas if not r.get("removed")), "live names are unique")

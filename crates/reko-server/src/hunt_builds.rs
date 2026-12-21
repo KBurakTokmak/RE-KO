@@ -1394,6 +1394,37 @@ mod tests {
     }
 
     #[test]
+    fn a_quest_choice_goes_to_the_class_own_kind_of_reward() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let nat = |job, archer| NatData {
+            gear: GearPref {
+                archer,
+                ..GearPref::for_bot(job, 1)
+            },
+            ..NatData::default()
+        };
+        let (crossbow, cleaver) = (168210003, 111010003);
+        assert!(nat(2, true).fits_class(&combat, crossbow));
+        assert!(!nat(2, true).fits_class(&combat, cleaver));
+        assert!(nat(2, false).fits_class(&combat, cleaver));
+        assert!(!nat(2, false).fits_class(&combat, crossbow));
+        let shield = combat
+            .base_ids()
+            .filter(|&id| {
+                combat.equip_slot(id, 8)
+                    && crate::hunt_bot::natural::power(&combat, id).0 == 0
+                    && crate::hunt_bot::natural::power(&combat, id).1 > 0
+            })
+            .min()
+            .unwrap();
+        assert!(nat(4, false).fits_class(&combat, shield));
+        assert!(!nat(4, false).fits_class(&combat, cleaver));
+        assert!(nat(1, false).fits_class(&combat, cleaver));
+    }
+
+    #[test]
     fn an_archer_takes_a_bow_over_its_knife_and_only_a_better_bow_after() {
         let Some((combat, _)) = catalogs() else {
             return;

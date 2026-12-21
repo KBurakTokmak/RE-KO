@@ -1185,13 +1185,13 @@ impl Brain {
     /// a walk out of the town), when it can pay the fee. False when there is
     /// no such gate or no walk to it (the plain way out then).
     fn go_zone_gate(&mut self, config: &Config, now: u64) -> bool {
-        let Some((spot, fee)) = config.zone_gate(self.zone, self.nation, self.transfer_zone())
+        // Every bot leaves through its nation's gate (owner rule): one that
+        // cannot pay the whole fee pays what it has (`finish_transfer`),
+        // rather than walking out of town and vanishing at the exit.
+        let Some((spot, _fee)) = config.zone_gate(self.zone, self.nation, self.transfer_zone())
         else {
             return false;
         };
-        if self.nat.as_ref().is_none_or(|n| n.coins < fee) {
-            return false;
-        }
         let here = self.at();
         let far = (here.0 - spot.0).hypot(here.1 - spot.1);
         if far <= 6.0 {

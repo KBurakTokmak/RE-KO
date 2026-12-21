@@ -1304,6 +1304,18 @@ def death_knight_spots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
 
 
+# Owner: bots must finish their armour and weapon quests. Ten quest monsters
+# (Dark Eyes, Skeleton, Lard Orc, Scolar, Kongau, Burning Skeleton) had no
+# spot of the quest's nation, so those quests were never taken.
+HUNT_QUEST_SPOTS = (HUNT_UNCOVERED_FIRST + 3, 10)
+
+
+def quest_spots(db, template):
+    first, count = HUNT_QUEST_SPOTS
+    rows = [row for row in hunt_bot_rows() if first <= row[0] < first + count]
+    db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
+
+
 # Owner: the Keilan of prototype 256 carries 13,420 HP where the original has
 # 1,610 (the other Keilan row, 206, is right). Only an untouched value changes.
 KEILAN_PROTOTYPE, KEILAN_WRONG_HP, KEILAN_HP = 256, 13420, 1610
@@ -1576,7 +1588,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('066-party-spots', party_spots),
               ('067-death-knight-spots', death_knight_spots),
               ('068-keilan-hp', keilan_hp),
-              ('069-merchant-adverts-varied', merchant_adverts_varied))
+              ('069-merchant-adverts-varied', merchant_adverts_varied),
+              ('070-quest-spots', quest_spots))
 
 
 def migrate_content(db, template=None):

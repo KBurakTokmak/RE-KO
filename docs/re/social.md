@@ -1267,8 +1267,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   HISTORICAL_WARP by group: Luferson Castle for Karus, El Morad Castle for
   El Morad) and pays the warp's 5,000 Noah, as a player does
   (`Brain::go_zone_gate`, `Config::zone_gate`). Before, it walked the old
-  exit route out of town and vanished there. A bot that cannot pay uses the
-  old exit.
+  exit route out of town and vanished there. A bot that cannot pay the
+  whole fee pays what it has; the old exit is used only when no path to the
+  gate exists.
 - Gear rating per class (`builds::stat_score`): warriors weigh STR, then
   HP; rogues DEX, then HP; mages HP and MP with INT only as gear asks;
   priests HP and INT. A priest weighs defence three times its attack
@@ -1282,6 +1283,15 @@ It shares the movement, combat, party and support code of the seeded hunters
   and stalls offer it bows too. Before, only `take_bow` looked at bows, so
   quests paying a dagger or a crossbow were judged as no gear and given up
   once outgrown, and an archer could stay on its starter knife.
+- Quest choices (exchange kind 12): the class's own kind of reward wins
+  first (`NatData::fits_class`: an archer's bow, an assassin's non-bow
+  weapon, a priest's shield, a warrior's or mage's weapon), then its value
+  to the bot, then the weapon score.
+- Quest spots: migration 070 adds ten natural spots (Dark Eyes, Skeleton,
+  Lard Orc, Scolar, Kongau and Burning Skeleton, by nation) for the armour
+  and weapon quests whose monsters no spot of the quest's nation held, so
+  those quests were never taken (Lard Orc and Burning Skeleton need a
+  party of four).
 - Party summons: a party mage standing at the spot summons a member still
   walking there more than 100 m away (`Squad::party_summons`, once a
   minute per member), with the real summon spell and mana. Rogues cast
