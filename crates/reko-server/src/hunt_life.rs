@@ -2311,7 +2311,8 @@ impl Squad {
                     !humans::nations_ok(first.zone, first.nation, b.nation)
                 })
             });
-            if split || (now >= until && !held) || alive.len() < if held { 1 } else { 2 } {
+            let ends = now >= until && !held && self.humans_in(id) == 0;
+            if split || ends || alive.len() < if held { 1 } else { 2 } {
                 for m in alive {
                     let slot = Self::slot(m);
                     self.brains[slot].party = None;
@@ -2362,6 +2363,7 @@ impl Squad {
             if matches!(b.state, State::Away)
                 || b.plan != Plan::Hunt
                 || (now < b.area_until && self.stay_ok(config, slot))
+                || b.room_until != 0
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
                 || self.held_party(b.party)
                 || self.regrouping(slot)
@@ -3398,6 +3400,7 @@ impl Squad {
         let free = |b: &Brain, priest: bool| {
             b.natural()
                 && b.party.is_none()
+                && b.room_until <= now
                 && (priest || b.party_cd <= now)
                 && b.plan == Plan::Hunt
                 && !matches!(b.state, State::Away | State::Dead { .. })

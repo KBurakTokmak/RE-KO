@@ -8892,6 +8892,15 @@ fn a_full_bot_party_answers_party_full_once_in_all_chat() {
         return;
     };
     let (mut squad, mut now, _pid, ids) = bot_party(&env, 8);
+    // No bot of the player's class (a mage) is in the party.
+    for &id in &ids {
+        squad.set_job_for_test(id, 2);
+    }
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let c = &mut hub.players.get_mut(&env.player).unwrap().s.character;
+        c.class = c.class / 100 * 100 + 3;
+    }
     let mut rx = env.lobby.chat.subscribe();
     env.lobby
         .social
@@ -8915,6 +8924,304 @@ fn a_full_bot_party_answers_party_full_once_in_all_chat() {
     now += 1000;
     human_tick(&env, &mut squad, now);
     assert!(rx.try_recv().is_err(), "rate limited");
+}
+
+/// A full party of rogues with one warrior (not the leader), and a warrior
+/// player next to it. Returns the warrior bot.
+fn full_party_with_a_warrior(env: &Env, squad: &mut Squad, ids: &[u16], class_job: u16) -> u16 {
+    for &id in ids {
+        squad.set_job_for_test(id, 2);
+    }
+    squad.set_job_for_test(ids[3], 1);
+    let mut hub = env.lobby.social.lock().unwrap();
+    let c = &mut hub.players.get_mut(&env.player).unwrap().s.character;
+    c.class = c.class / 100 * 100 + class_job;
+    ids[3]
+}
+
+fn ask_party(env: &Env, squad: &mut Squad, now: u64) {
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"add pls");
+    human_tick(env, squad, now);
+}
+
+#[test]
+fn a_full_party_makes_room_for_the_player_and_releases_the_bot_when_joined() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 8);
+    let out = full_party_with_a_warrior(&env, &mut squad, &ids, 1);
+    let mut rx = env.lobby.chat.subscribe();
+    now += 1000;
+    ask_party(&env, &mut squad, now);
+    let said = rx.try_recv().expect("the bot speaks");
+    assert_eq!(chat_text(&said.packet), "making room for you");
+    assert_eq!(packets_with(&env, &[0x2f, 2]).len(), 1, "party invites");
+    assert_eq!(squad.rooms_for_test(), vec![(pid, out)]);
+    let members = squad.party_members_for_test(ids[0]);
+    assert_eq!(members.len(), 7);
+    assert!(!members.contains(&out));
+    assert_eq!(squad.party_of_for_test(out), None);
+    assert_eq!(squad.humans_in_for_test(pid), 1, "the slot counts as taken");
+    // Another ask at once does not stack a second reservation.
+    now += 6000;
+    ask_party(&env, &mut squad, now);
+    assert_eq!(squad.rooms_for_test().len(), 1);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 1]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(
+        env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .party_of(env.player),
+        Some(pid)
+    );
+    assert!(squad.rooms_for_test().is_empty(), "released");
+    // The bot does not go back, even after the reservation would have ended.
+    now += 40_000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.party_of_for_test(out), None);
+    assert_eq!(squad.party_members_for_test(ids[0]).len(), 7);
+}
+
+#[test]
+fn the_bot_takes_its_place_back_when_the_player_does_not_join() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 8);
+    let out = full_party_with_a_warrior(&env, &mut squad, &ids, 1);
+    now += 1000;
+    ask_party(&env, &mut squad, now);
+    assert_eq!(squad.rooms_for_test(), vec![(pid, out)]);
+    now += 10_000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.rooms_for_test().len(), 1, "still waiting");
+    now += 25_000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.rooms_for_test().is_empty());
+    assert_eq!(squad.party_of_for_test(out), Some(pid));
+    let members = squad.party_members_for_test(ids[0]);
+    assert_eq!(members.len(), 8);
+    assert_eq!(members[3], out, "its old slot");
+    assert!(
+        !env.lobby
+            .social
+            .lock()
+            .unwrap()
+            .bot_link
+            .invited(env.player)
+    );
+    // A declined invitation puts it back at once.
+    now += 31_000;
+    ask_party(&env, &mut squad, now);
+    assert_eq!(squad.rooms_for_test().len(), 1);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 0]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.rooms_for_test().is_empty());
+    assert_eq!(squad.party_members_for_test(ids[0]).len(), 8);
+}
+
+#[test]
+fn a_full_party_without_a_bot_of_the_class_still_says_party_full() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, _pid, ids) = bot_party(&env, 8);
+    // The only warrior is the leader, who never steps out; the player is a mage.
+    for &id in &ids {
+        squad.set_job_for_test(id, 2);
+    }
+    squad.set_job_for_test(ids[0], 1);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let c = &mut hub.players.get_mut(&env.player).unwrap().s.character;
+        c.class = c.class / 100 * 100 + 3;
+    }
+    let mut rx = env.lobby.chat.subscribe();
+    now += 1000;
+    ask_party(&env, &mut squad, now);
+    assert_eq!(
+        chat_text(&rx.try_recv().expect("answer").packet),
+        "party full"
+    );
+    now += 6000;
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let c = &mut hub.players.get_mut(&env.player).unwrap().s.character;
+        c.class = c.class / 100 * 100 + 1;
+    }
+    ask_party(&env, &mut squad, now);
+    assert_eq!(
+        chat_text(&rx.try_recv().expect("answer").packet),
+        "party full",
+        "the leader stays"
+    );
+    assert!(squad.rooms_for_test().is_empty());
+    assert!(packets_with(&env, &[0x2f, 2]).is_empty());
+}
+
+#[test]
+fn a_bot_that_logs_out_during_the_wait_is_not_put_back() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, _pid, ids) = bot_party(&env, 8);
+    let out = full_party_with_a_warrior(&env, &mut squad, &ids, 1);
+    now += 1000;
+    ask_party(&env, &mut squad, now);
+    assert_eq!(squad.rooms_for_test().len(), 1);
+    squad.set_away_for_test(out);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.rooms_for_test().is_empty());
+    now += 40_000;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.party_of_for_test(out), None);
+    assert_eq!(squad.party_members_for_test(ids[0]).len(), 7);
+}
+
+#[test]
+fn a_natural_bot_waits_through_full_steps_with_a_crowded_bag_and_rejoins() {
+    let Some(env) = natural_env_with(0, 8, Some(8)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..6 {
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+        if squad.natural_ids().len() >= 8 {
+            break;
+        }
+    }
+    run(&env, &mut squad, &mut now, 4);
+    let ids: Vec<u16> = squad.natural_ids().into_iter().take(8).collect();
+    assert_eq!(ids.len(), 8, "natural bots logged in");
+    squad.force_party(&ids);
+    let pid = squad.party_of_for_test(ids[0]).unwrap();
+    let probe = squad.probe();
+    let job = probe.iter().find(|p| p.id == ids[3]).unwrap().job;
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.progress.level = squad.level_of(ids[0]);
+        let c = &mut p.s.character;
+        c.class = c.class / 100 * 100 + [1, 2, 3, 4][usize::from(job) - 1];
+    }
+    // Put every bot next to the player so that it hears the ask.
+    let at = env.session.position;
+    for &id in &ids {
+        squad.move_for_test(id, f32::from(at.x) / 10.0, f32::from(at.z) / 10.0);
+    }
+    now += 1000;
+    ask_party(&env, &mut squad, now);
+    let rooms = squad.rooms_for_test();
+    assert_eq!(rooms.len(), 1, "a natural bot of the class steps out");
+    let out = rooms[0].1;
+    assert_ne!(out, ids[0], "not the leader");
+    let item = |n: u32| crate::starter::Item {
+        flag: 0,
+        id: 120150001 + n,
+        durability: 100,
+        count: 1,
+    };
+    squad.natural_edit(out, |nat| {
+        for (slot, entry) in nat.bag.iter_mut().enumerate().take(26) {
+            *entry = item(slot as u32 % 3);
+        }
+    });
+    for _ in 0..40 {
+        run(&env, &mut squad, &mut now, 1);
+        human_tick(&env, &mut squad, now);
+        assert_eq!(squad.rooms_for_test().len(), 1, "still waiting");
+        assert_eq!(squad.plan_of(out), "hunt", "no trip to town");
+        assert_eq!(squad.party_of_for_test(out), None);
+    }
+    for _ in 0..40 {
+        run(&env, &mut squad, &mut now, 1);
+        human_tick(&env, &mut squad, now);
+    }
+    eprintln!(
+        "DBG {:?} plan {} members {:?} pid {} ids {:?} out {}",
+        squad.party_ids(),
+        squad.plan_of(out),
+        squad.party_members_for_test(ids[0]),
+        pid,
+        ids,
+        out
+    );
+    assert!(squad.rooms_for_test().is_empty());
+    assert_eq!(squad.party_of_for_test(out), Some(pid), "back in its party");
+}
+
+#[test]
+fn a_bot_returning_from_town_cannot_take_the_reserved_slot() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, pid, ids) = bot_party(&env, 8);
+    let out = full_party_with_a_warrior(&env, &mut squad, &ids, 1);
+    // One bot is out for supplies (it will come back), a player is in the party:
+    // seven places are taken, so the party is full.
+    // (Out of the player's level range, so it is no solo inviter either.)
+    squad.set_level(ids[7], 70);
+    squad.leave_for_test(ids[7], now);
+    assert!(squad.back_for_test(ids[7]));
+    let ally = add_ally(&env, "Ally", Some(pid), 0, 100);
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    let _ = packets_with(&env, &[0x2f]);
+    ask_party(&env, &mut squad, now + 6000);
+    assert_eq!(squad.rooms_for_test(), vec![(pid, out)], "room is made");
+    for i in 0..5 {
+        human_tick(&env, &mut squad, now + 7000 + i * 500);
+    }
+    assert_eq!(squad.party_of_for_test(ids[7]), None, "slot not taken");
+    assert_eq!(squad.party_members_for_test(ids[0]).len(), 6);
+    let _ = ally;
+}
+
+#[test]
+fn a_declined_room_is_not_made_again_for_a_while() {
+    let Some(env) = natural_env(8, 0) else {
+        return;
+    };
+    let (mut squad, mut now, _pid, ids) = bot_party(&env, 8);
+    full_party_with_a_warrior(&env, &mut squad, &ids, 1);
+    now += 1000;
+    ask_party(&env, &mut squad, now);
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        crate::party::process(&mut hub, env.player, &[0x2f, 2, 0]);
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    assert!(squad.rooms_for_test().is_empty());
+    let mut rx = env.lobby.chat.subscribe();
+    now += 10_000;
+    ask_party(&env, &mut squad, now);
+    assert!(squad.rooms_for_test().is_empty(), "no new room after 10 s");
+    assert!(rx.try_recv().is_err(), "and nobody talks");
+    now += 30_000;
+    ask_party(&env, &mut squad, now);
+    assert_eq!(squad.rooms_for_test().len(), 1, "later it may again");
 }
 
 #[test]

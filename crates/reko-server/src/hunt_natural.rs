@@ -1804,6 +1804,12 @@ impl Squad {
     /// the administrator's lower head count, the zone its level belongs in
     /// (through the gates) and now and then a trip to Moradon.
     pub(super) fn decide_natural(&mut self, config: &Config, slot: usize, now: u64) {
+        // A bot that stepped out of its party for a player waits where it is
+        // (it is not a lone bot: no town trip, stranding or zone move) until
+        // `humans_rooms` releases it, which is at most a tick after the wait.
+        if self.brains[slot].room_until != 0 {
+            return;
+        }
         if self.brains[slot]
             .hunt_avoid_area
             .is_some_and(|(_, until)| now >= until)

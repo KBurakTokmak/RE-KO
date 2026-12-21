@@ -1852,6 +1852,9 @@ struct Brain {
     party: Option<u32>,
     /// Earliest time a new party may take this hunter (ms).
     party_cd: u64,
+    /// While a player's party slot is made for it (it stepped out of its
+    /// party for 30 s): when that ends (ms), else 0. No party may take it.
+    room_until: u64,
     /// Where the leader was when a follower planned its walk (decimetres).
     follow_at: Option<(f32, f32)>,
     /// Time a leader has waited for stragglers (ms).
@@ -2080,6 +2083,7 @@ impl Brain {
             session_end: 0,
             party: None,
             party_cd: 0,
+            room_until: 0,
             anchor: None,
             back: None,
             hold_since: None,
@@ -3129,6 +3133,7 @@ fn realize(
         session_end: ident.session_end.max(now + 60_000),
         party: None,
         party_cd: 0,
+        room_until: 0,
         anchor: None,
         back: None,
         hold_since: None,

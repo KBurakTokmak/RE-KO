@@ -1710,7 +1710,18 @@ Phrases are exact, ignoring case, spacing and a trailing `?`, `!` or `.`.
   new party with the player when accepted; the bot then stays and hunts with
   the player like any bot of a held party, and the party ends when the player
   leaves, goes away or disconnects, or the bot logs out or dies for good. A
-  full party makes one of its bots say `party full` in all chat instead. With
+  full party makes room for a real player (owner rule: players come first): a
+  living non-leader bot of the player's class steps out for 30 s
+  (`MAKE_ROOM_MS`), says `making room for you` and the party invites the
+  player (the invitation expires with the reservation). The slot is kept in
+  `Favours.rooms` (one per party; it counts as a taken slot in `humans_in`, so
+  top-ups, merges and dissolving skip it) and the bot is barred from other
+  parties (`Brain.room_until`, `party_cd`). `humans_rooms` ends it each tick:
+  when the player joins the bot is released and carries on solo; on decline,
+  timeout, disconnect, death, zone change or another party the bot takes its
+  old place back if the party still exists with room; if the bot died, logged
+  out or left for town, or the party is gone, it just continues solo. With no
+  such bot (the leader never steps out) a bot says `party full` instead. With
   neither, and no hunting bot within hearing inside the level rule, the
   nearest hunting bot says `level too low` (or `level too high`). If the solo
   bot was seated in a bot party between the invitation and the accept, the

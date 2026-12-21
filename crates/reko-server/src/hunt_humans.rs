@@ -15,6 +15,9 @@ use std::collections::VecDeque;
 
 /// How long a bot party invitation can be answered.
 const INVITE_MS: u64 = 60_000;
+/// How long a full party keeps a slot free for a player that asked for a
+/// party (a same-class bot steps out); then the bot goes back.
+pub(super) const MAKE_ROOM_MS: u64 = 30_000;
 /// Range (metres) within which a bot answers a party request (all chat
 /// itself carries 50 m; owner choice: only bots close by invite).
 const HEAR_M: u16 = 30;
@@ -239,8 +242,32 @@ struct Task {
     free: bool,
 }
 
+/// A slot a full party keeps free for a player: the bot of the player's class
+/// stepped out for it and takes its old place back if the player does not join.
+#[derive(Clone, Copy)]
+struct Room {
+    player: u16,
+    bot: u16,
+    until: u64,
+    /// The bot's place in the party's member list.
+    index: usize,
+}
+
+/// The bot job (1 warrior, 2 rogue, 3 mage, 4 priest) of a player class.
+fn job_of_class(class: u16) -> Option<u8> {
+    match class % 100 {
+        1 | 5 | 6 => Some(1),
+        2 | 7 | 8 => Some(2),
+        3 | 9 | 10 => Some(3),
+        4 | 11 | 12 => Some(4),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Favours {
+    /// Bot party -> the slot it keeps for a player (one per party).
+    rooms: HashMap<u32, Room>,
     tasks: Vec<Task>,
     player_cd: HashMap<u16, u64>,
     /// Favours have their own limit, so a favour never blocks an invitation.
@@ -352,6 +379,7 @@ impl Favours {
     /// Forgets the favours asked of bots that were removed (a reset).
     pub(super) fn drop_bots(&mut self, bots: &[u16]) {
         self.tasks.retain(|t| !bots.contains(&t.bot));
+        self.rooms.retain(|_, r| !bots.contains(&r.bot));
     }
 }
 
@@ -508,7 +536,11 @@ impl Squad {
             self.party_summons(config, &mut lobby.social.lock().unwrap(), catalog, now);
         }
         let busy = lobby.social.lock().unwrap().bot_link.busy();
-        if !busy && self.held.is_empty() && self.humans.tasks.is_empty() {
+        if !busy
+            && self.held.is_empty()
+            && self.humans.tasks.is_empty()
+            && self.humans.rooms.is_empty()
+        {
             return;
         }
         // Lock order: db, then social.
@@ -525,6 +557,7 @@ impl Squad {
             self.humans_answer(config, hub, player, accept, now);
         }
         self.humans_sync(hub, now);
+        self.humans_rooms(hub, now);
         for (player, kind) in asks {
             match kind {
                 Kind::Invite => self.humans_invite(hub, lobby, player, now),
@@ -823,7 +856,9 @@ impl Squad {
 
     /// Players in a held party (none in a plain bot party).
     pub(super) fn humans_in(&self, party: u32) -> usize {
+        // (A slot kept for a player counts as taken: no bot or merge fills it.)
         self.humans.counts.get(&party).copied().unwrap_or(0)
+            + usize::from(self.humans.rooms.contains_key(&party))
     }
 
     /// Tops up the parties that have room: a free bot of the same zone,
@@ -933,7 +968,8 @@ impl Squad {
                 || !alive(b)
                 || human_zone != Some(b.zone)
                 || self.brains[leader].zone != b.zone
-                || party.members.len() + humans >= FULL
+                || party.members.len() + humans + usize::from(self.humans.rooms.contains_key(&pid))
+                    >= FULL
                 || !nations_ok(b.zone, b.nation, self.brains[leader].nation)
             {
                 continue;
@@ -961,6 +997,130 @@ impl Squad {
             }
             let _ = config;
         }
+    }
+
+    /// Ends the slots kept for players: released once the player joined (or
+    /// the bot cannot rejoin anyway), else the bot takes its old place back
+    /// when the player declined, left, died, changed zone, joined another
+    /// party or did not answer in time.
+    fn humans_rooms(&mut self, hub: &mut Hub, now: u64) {
+        let pids: Vec<u32> = self.humans.rooms.keys().copied().collect();
+        for pid in pids {
+            let room = self.humans.rooms[&pid];
+            let slot = Self::slot(room.bot);
+            let b = &self.brains[slot];
+            let joined = hub.bot_link.party_of(room.player) == Some(pid);
+            let lost = !self.parties.contains_key(&pid)
+                || !alive(b)
+                || b.plan != Plan::Hunt
+                || b.party.is_some();
+            let waiting = hub
+                .bot_link
+                .invites
+                .get(&room.player)
+                .is_some_and(|i| i.1 == pid);
+            let player_ok = hub.players.get(&room.player).is_some_and(|p| {
+                p.s.skills.hp > 0 && p.s.entered && !p.s.zone_loading && p.s.position.zone == b.zone
+            }) && hub.party(room.player).is_none()
+                && hub.bot_link.party_of(room.player).is_none();
+            if !(joined || lost) && now < room.until && waiting && player_ok {
+                // Waits near its party and does not move to another spot.
+                let b = &mut self.brains[slot];
+                b.area_until = b.area_until.max(room.until);
+                continue;
+            }
+            self.humans.rooms.remove(&pid);
+            let b = &mut self.brains[slot];
+            b.room_until = 0;
+            b.party_cd = b.party_cd.min(now);
+            if joined || lost {
+                continue;
+            }
+            // Declined or unanswered: this party does not make room again for
+            // a while, and the player is not sent back to it.
+            self.humans
+                .party_cd
+                .insert(pid, now + MAKE_ROOM_MS.max(PARTY_COOLDOWN));
+            if let Some(t) = self.humans.tried.get_mut(&room.player)
+                && !t.0.contains(&pid)
+            {
+                t.0.push(pid);
+            }
+            if waiting {
+                hub.bot_link.invites.remove(&room.player);
+            }
+            self.rejoin_old_party(pid, slot, room.index, hub, now);
+        }
+    }
+
+    /// A bot that stepped out takes its old place back if the party still
+    /// exists with room; otherwise it carries on solo.
+    fn rejoin_old_party(&mut self, pid: u32, slot: usize, index: usize, hub: &Hub, now: u64) {
+        let Some(party) = self.parties.get(&pid) else {
+            return;
+        };
+        let Some(leader) = party
+            .members
+            .contains(&party.leader)
+            .then(|| Self::slot(party.leader))
+        else {
+            return;
+        };
+        let b = &self.brains[slot];
+        if party.members.len() + hub.bot_link.humans_of(pid).len() >= FULL
+            || self.brains[leader].zone != b.zone
+            || !nations_ok(b.zone, b.nation, self.brains[leader].nation)
+        {
+            return;
+        }
+        let (area, safe, until) = (
+            self.brains[leader].area,
+            self.brains[leader]
+                .safe_here()
+                .map(<[u16]>::to_vec)
+                .unwrap_or_default(),
+            self.brains[leader].area_until,
+        );
+        let id = b.id;
+        let members = &mut self.parties.get_mut(&pid).expect("party").members;
+        members.insert(index.min(members.len()), id);
+        let b = &mut self.brains[slot];
+        b.party = Some(pid);
+        b.back = None;
+        b.area = area;
+        b.area_until = until;
+        b.row_dirty = true;
+        b.interrupt(now);
+        if b.natural() {
+            b.safe = safe;
+            b.safe_area = area;
+        }
+    }
+
+    /// The bot a full party can send out for a player of this class: alive,
+    /// in the player's zone, not the leader, the lowest level first. None
+    /// while the party already keeps a slot for someone.
+    fn room_bot(&self, pid: u32, job: u8, zone: u8, now: u64) -> Option<u16> {
+        let party = self.parties.get(&pid)?;
+        if self.humans.rooms.contains_key(&pid) {
+            return None;
+        }
+        party
+            .members
+            .iter()
+            .copied()
+            .filter(|&m| {
+                let b = &self.brains[Self::slot(m)];
+                m != party.leader
+                    && b.party == Some(pid)
+                    && b.job == job
+                    && alive(b)
+                    && b.zone == zone
+                    && b.plan == Plan::Hunt
+                    && !b.trip_member
+                    && b.room_until <= now
+            })
+            .min_by_key(|&m| (self.brains[Self::slot(m)].level, m))
     }
 
     /// Keeps the party window of the players in step with the bots: leavers,
@@ -1094,17 +1254,20 @@ impl Squad {
             return;
         }
         let (zone, nation, level) = (s.position.zone, s.character.nation(), s.progress.level);
+        let job = job_of_class(s.character.class);
         let at = (f32::from(s.position.x), f32::from(s.position.z));
         let range = f32::from(HEAR_M) * 10.0;
         // (distance, party, the near bot) of every party with room, and the
         // nearest full one.
         let mut open: Vec<(f32, u32, u16)> = Vec::new();
-        let mut full: Option<(f32, u32, u16)> = None;
+        let mut fulls: Vec<(f32, u32, u16)> = Vec::new();
         for (&pid, party) in &self.parties {
             if self.humans.party_cd.get(&pid).is_some_and(|&t| t > now) {
                 continue;
             }
-            let size = party.members.len() + hub.bot_link.humans_of(pid).len();
+            let size = party.members.len()
+                + hub.bot_link.humans_of(pid).len()
+                + usize::from(self.humans.rooms.contains_key(&pid));
             let near = party
                 .members
                 .iter()
@@ -1122,10 +1285,12 @@ impl Squad {
             let Some((d, bot)) = near else { continue };
             if size < FULL {
                 open.push((d, pid, bot));
-            } else if full.is_none_or(|(best, ..)| d < best) {
-                full = Some((d, pid, bot));
+            } else {
+                fulls.push((d, pid, bot));
             }
         }
+        fulls.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let full = fulls.first().copied();
         // Hunting bots that hear the player: when none of them is within the
         // party level rule, the nearest says why nobody invites.
         let mut matched = false;
@@ -1152,6 +1317,7 @@ impl Squad {
             let b = &self.brains[slot];
             let d = (b.x - at.0).hypot(b.z - at.1);
             (b.party.is_none()
+                && b.room_until <= now
                 && b.plan == Plan::Hunt
                 && alive(b)
                 && b.zone == zone
@@ -1223,8 +1389,20 @@ impl Squad {
             );
             hub.send(player, packet);
         } else if let Some((_, pid, bot)) = full {
-            self.humans.party_cd.insert(pid, now + PARTY_COOLDOWN);
-            self.say_all(lobby, bot, "party full");
+            // A real player comes first: the bot of its class steps out for
+            // a while and the party invites the player into the slot.
+            let room = job.and_then(|job| {
+                fulls
+                    .iter()
+                    .find_map(|&(_, p, _)| self.room_bot(p, job, zone, now).map(|out| (p, out)))
+            });
+            if let Some((rpid, out)) = room {
+                self.humans.party_cd.insert(rpid, now + PARTY_COOLDOWN);
+                self.make_room(hub, lobby, player, rpid, out, now);
+            } else {
+                self.humans.party_cd.insert(pid, now + PARTY_COOLDOWN);
+                self.say_all(lobby, bot, "party full");
+            }
         } else if let Some((_, bot, bot_level)) = gap
             && !self
                 .humans
@@ -1242,6 +1420,55 @@ impl Squad {
             };
             self.say_all(lobby, bot, text);
         }
+    }
+
+    /// `out` steps out of the full party `pid` for `MAKE_ROOM_MS` and the
+    /// party invites the player into the free slot.
+    fn make_room(
+        &mut self,
+        hub: &mut Hub,
+        lobby: &crate::lobby::Lobby,
+        player: u16,
+        pid: u32,
+        out: u16,
+        now: u64,
+    ) {
+        let until = now.max(skills::now_ms()) + MAKE_ROOM_MS;
+        let slot = Self::slot(out);
+        let index = self.parties[&pid]
+            .members
+            .iter()
+            .position(|&m| m == out)
+            .unwrap_or(0);
+        self.say_all(lobby, out, "making room for you");
+        self.leave_party(slot, now, false);
+        let b = &mut self.brains[slot];
+        b.back = None;
+        b.room_until = until;
+        b.party_cd = until;
+        self.humans.rooms.insert(
+            pid,
+            Room {
+                player,
+                bot: out,
+                until,
+                index,
+            },
+        );
+        let party = &self.parties[&pid];
+        let inviter = if party.members.contains(&party.leader)
+            && alive(&self.brains[Self::slot(party.leader)])
+        {
+            party.leader
+        } else {
+            party.members[0]
+        };
+        let name = self.brains[Self::slot(inviter)].name.clone();
+        let mut packet = vec![0x2f, 2];
+        packet.extend(inviter.to_le_bytes());
+        string(&mut packet, &name);
+        hub.bot_link.invites.insert(player, (inviter, pid, until));
+        hub.send(player, packet);
     }
 
     /// Party-chat favours: Swift, a summon, or the three priest buffs.
@@ -1886,6 +2113,16 @@ impl Squad {
         b.level = level;
         b.supplies.max_mana = 3000;
         b.supplies.mana = 3000;
+    }
+    /// The bot out of each party for a player, with the party (tests).
+    pub(crate) fn rooms_for_test(&self) -> Vec<(u32, u16)> {
+        self.humans.rooms.iter().map(|(&p, r)| (p, r.bot)).collect()
+    }
+    pub(crate) fn humans_in_for_test(&self, party: u32) -> usize {
+        self.humans_in(party)
+    }
+    pub(crate) fn set_away_for_test(&mut self, id: u16) {
+        self.brains[Self::slot(id)].state = State::Away;
     }
     pub(crate) fn keep_parties_for_test(&mut self, now: u64) {
         self.keep_parties(now);
