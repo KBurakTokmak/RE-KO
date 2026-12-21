@@ -1209,17 +1209,27 @@ impl NatData {
         true
     }
 
-    /// Takes out of the inn what the character may wear now and that beats what it wears.
-    fn retrieve_wearable(&mut self, catalog: &Catalog, character: &Character, level: u8) {
+    /// Takes out of the inn what the character may wear now and that beats what
+    /// it wears, one-handed weapons that only together beat a two-hander too.
+    pub(super) fn retrieve_wearable(
+        &mut self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+    ) {
+        let pair = self
+            .better_pair(catalog, character, level, true)
+            .unwrap_or_default();
         let wanted: Vec<usize> = self
             .inn
             .iter()
             .enumerate()
-            .filter(|(_, i)| {
+            .filter(|&(slot, i)| {
                 i.id != 0
                     && !i.sealed()
                     && i.count == 1
-                    && self.better_slot(catalog, i.id, character, level).is_some()
+                    && (pair.contains(&(self.bag.len() + slot))
+                        || self.better_slot(catalog, i.id, character, level).is_some())
             })
             .map(|(slot, _)| slot)
             .collect();

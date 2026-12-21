@@ -1289,9 +1289,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     temporarily avoids the old spot.
   - Gear (`NatData::gear`, `better_slot`): only items the real stats, class and level allow
     (a bot strips what it can no longer wear at login). Warriors choose one-handed
-    or two-handed per seed (a two-hander sends a worn shield to the bag), one-handers
+    or two-handed per seed as a preference only: the stronger hands win (see Weapons
+    below; a two-hander sends a worn shield to the bag), one-handers
     carry a shield 25 % of the time; priests always do; others never. Rogues (not archers)
-    and one-handed warriors also hold a second one-handed weapon in the left hand (best
+    and warriors without a two-hander also hold a second one-handed weapon in the left hand (best
     in the right, second best in the left, swapped when the left one is stronger; a
     better find pushes the old main hand over;
     never beside a two-hander or bow); a shield build takes a weapon until it finds a
@@ -1337,9 +1338,16 @@ It shares the movement, combat, party and support code of the seeded hunters
   priests HP and INT. A priest weighs defence three times its attack
   (`item_score`). An accessory with more of the wanted stats replaces a
   weaker one.
-- Weapons: a warrior or mage takes a two-hander when it beats the main hand
-  plus half the off hand (`hands_score`), and a warrior wearing a
-  two-hander keeps it against a one-hander. Bows are never paired.
+- Weapons: a warrior or mage takes a two-hander when it beats both hands
+  (`hands_score`: the main weapon, plus half the attack and all the element
+  damage of the off hand, as the server adds them up). The way back is
+  `better_pair`: one-handed weapons of the bag, or at a town visit of the
+  inn, that together beat the two-hander by the 5 % margin are worn instead
+  (not by a shield build). Element damage counts half a point of attack for
+  warriors and rogues (`weapon_score`). Bows are never paired.
+- A natural bot's hit adds the fire, ice, lightning and poison damage of its
+  equipment less the monster's resistance (`Power::elemental`), as a
+  player's hit and scaled spells do. Before, element weapons gave it nothing.
 - Archer bows: `better_slot` counts a bow for an archer (any usable bow
   when it holds none, else one that beats its bow), so shops, gear quests
   and stalls offer it bows too. Before, only `take_bow` looked at bows, so

@@ -1478,6 +1478,9 @@ pub(crate) struct SpawnView {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Power {
     pub attack: u16,
+    /// Its equipment's fire, ice, lightning and poison damage, added to each
+    /// hit less the monster's resistance, as to a player's.
+    pub elemental: [u16; 4],
     pub accuracy: f32,
     /// Percent of the basic hit (skills hit harder).
     pub percent: u16,
@@ -3449,6 +3452,10 @@ impl World {
         seed ^= seed >> 29;
         seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         seed ^= seed >> 32;
+        let elemental = crate::combat::elemental_bonus(
+            power.elemental,
+            [1, 2, 3, 6].map(|kind| mob.resistance(kind)),
+        );
         if let Some(magic) = power.magic {
             // A spell always lands (as a player's does); a raw table amount
             // is not scaled.
@@ -3457,7 +3464,13 @@ impl World {
             } else {
                 magic.sample(magic.first, seed >> 16, mob.resistance(magic.element))
             };
-            return u32::from(amount).max(1);
+            // (Equipment elements join a scaled spell only, as a player's.)
+            let extra = if !magic.raw_first && magic.first > 0 {
+                elemental
+            } else {
+                0
+            };
+            return (u32::from(amount) + extra).max(1);
         }
         if let Some(evade) = mob
             .definition
@@ -3472,7 +3485,7 @@ impl World {
         let base = u32::from(power.attack) * 200 / (mob.defence() + 240);
         let hit = base * u32::from(power.percent) / 100;
         let roll = (seed % (u64::from(hit) + 1)) as f32;
-        ((0.85 * hit as f32 + 0.3 * roll) as u32).max(1)
+        ((0.85 * hit as f32 + 0.3 * roll) as u32 + elemental).max(1)
     }
     /// Forgets what a natural bot logged out with: its pending credit and
     /// loot, and its damage on living monsters, so a new character that gets

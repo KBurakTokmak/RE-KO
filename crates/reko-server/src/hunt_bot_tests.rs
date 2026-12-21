@@ -3490,6 +3490,7 @@ fn natural_bots_earn_experience_by_the_player_rules_from_kills() {
     let swing = |attack: u16| BotStrike {
         bot: id,
         power: Some(crate::monsters::Power {
+            elemental: [0; 4],
             attack,
             accuracy: f32::INFINITY,
             percent: 100,
@@ -4164,11 +4165,34 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
     // one member is paid to both through the normal queue.
     run(&env, &mut squad, &mut now, 60);
     place(&env.world, MONSTER, 150, 60);
+    // The elements of its weapon join each hit, as they do for a player.
+    let hit = |elemental| {
+        let strike = BotStrike {
+            bot: ids[0],
+            power: Some(crate::monsters::Power {
+                attack: 1,
+                elemental,
+                accuracy: f32::INFINITY,
+                percent: 1,
+                magic: None,
+            }),
+            from: Position {
+                x: POST.x + 150,
+                ..POST
+            },
+            ..strike(0)
+        };
+        env.world.bot_strikes(&[strike], now)[0].damage
+    };
+    assert_eq!(hit([0; 4]), 1);
+    let burning = hit([0, 0, 0, 20]);
+    assert!((10..=20).contains(&burning), "{burning}");
     let kill = env.world.bot_strikes(
         &[BotStrike {
             bot: ids[0],
             power: Some(crate::monsters::Power {
                 attack: u16::MAX,
+                elemental: [0; 4],
                 accuracy: f32::INFINITY,
                 percent: 100,
                 magic: None,
@@ -4409,6 +4433,7 @@ fn a_natural_spell_is_rolled_by_the_player_magic_formula_not_attack_against_defe
     let spell = |first: u16, attack: u16, raw: bool| BotStrike {
         bot: crate::bots::NATURAL_FIRST,
         power: Some(crate::monsters::Power {
+            elemental: [0; 4],
             attack,
             accuracy: f32::INFINITY,
             percent: 100,
@@ -7241,6 +7266,7 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
         bot,
         power: Some(crate::monsters::Power {
             attack: u16::MAX,
+            elemental: [0; 4],
             accuracy: f32::INFINITY,
             percent: 100,
             magic: None,
@@ -7262,6 +7288,7 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
             bot: id,
             power: Some(crate::monsters::Power {
                 attack: u16::MAX,
+                elemental: [0; 4],
                 accuracy: f32::INFINITY,
                 percent: 100,
                 magic: None,
