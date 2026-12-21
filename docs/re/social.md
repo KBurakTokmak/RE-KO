@@ -1057,7 +1057,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     paying gear counts); finished ones in this
     town are handed in, then new eligible ones are taken, at most three at
     once, best first (a quest is only taken when some spot of its zones holds a
-    monster it wants that is safe for the bot, `Brain::huntable`; in a party, and
+    monster it wants that is safe for the bot, `Brain::huntable`, which also
+    counts the party-only spots whose band holds its level, so a bot takes and
+    keeps their quests while it is alone and looks for companions; in a party, and
     also for a priest looking for a party, any monster counts, see
     `Brain::quest_huntable`; and when the
     bot has two or more levels left before it outgrows it): the Noah and the gear it would wear that the rewards

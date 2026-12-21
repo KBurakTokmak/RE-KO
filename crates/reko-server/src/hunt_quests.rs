@@ -932,7 +932,8 @@ impl Brain {
     }
 
     /// The monsters that decide whether a quest is worth taking or keeping:
-    /// what it can hunt alone, or nothing (any) in a party, where the party
+    /// what it can hunt alone or in the party a spot of its band asks for
+    /// (`Squad::refresh_huntable`), or nothing (any) in a party, where the party
     /// hunts what its members' quests want (`party_focus`). A priest never
     /// hunts alone (it waits for a party), so its solo strength never decides.
     pub(super) fn quest_huntable(&self) -> Option<&[u16]> {
@@ -1283,6 +1284,17 @@ impl Squad {
     /// Sets the monsters some spot holds safe for the bot (tests).
     pub(crate) fn set_huntable_for_test(&mut self, id: u16, huntable: Option<Vec<u16>>) {
         self.brains[Self::slot(id)].huntable = huntable;
+    }
+
+    /// Works out what the bot can hunt (tests).
+    pub(crate) fn refresh_huntable_for_test(&mut self, config: &Config, id: u16, now: u64) {
+        self.refresh_huntable(config, Self::slot(id), now);
+    }
+
+    /// The state of one of the bot's quests (tests).
+    pub(crate) fn quest_state_for_test(&self, id: u16, flag: u16) -> Option<u8> {
+        let nat = self.brains[Self::slot(id)].nat.as_ref()?;
+        nat.quest(flag).map(|q| q.state)
     }
 
     /// Gives up the quests that are not worth carrying on (tests).

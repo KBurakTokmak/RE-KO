@@ -4975,6 +4975,26 @@ fn a_quest_party_fills_from_its_own_solos_before_mixing_with_other_parties() {
 }
 
 #[test]
+fn a_lone_bot_keeps_a_quest_whose_monsters_only_a_party_may_hunt() {
+    let Some((env, mut squad, ids, now)) = merge_squad(1) else {
+        return;
+    };
+    // Both spots ask for a party of four; the quest wants monster 941.
+    let id = ids[0];
+    squad.set_job_for_test(id, 1);
+    squad.set_quest_for_test(id, 9802, &[941], true);
+    squad.refresh_huntable_for_test(&env.config, id, now);
+    squad.drop_stale_for_test(&env.config, id);
+    assert_eq!(squad.quest_state_for_test(id, 9802), Some(1), "kept alone");
+    // Far outside the spots' bands no party could take it there either.
+    let top = env.config.areas.iter().map(|a| a.level[1]).max().unwrap();
+    squad.make_for_test(id, 1, top + 1);
+    squad.refresh_huntable_for_test(&env.config, id, now + 6 * 60_000);
+    squad.drop_stale_for_test(&env.config, id);
+    assert_eq!(squad.quest_state_for_test(id, 9802), Some(4), "given up");
+}
+
+#[test]
 fn a_solo_bot_without_the_quest_does_not_join_a_party_of_quest_bots() {
     let Some((env, mut squad, ids, now)) = quest_party_squad(3) else {
         return;

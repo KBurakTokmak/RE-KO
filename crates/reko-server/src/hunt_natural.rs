@@ -3404,7 +3404,8 @@ impl Squad {
     }
 
     /// Every few minutes: the monsters some spot of its zones holds that are
-    /// safe for the bot (`Brain::huntable`), ignoring how crowded the spots are.
+    /// safe for the bot, alone or in the party the spot asks for
+    /// (`Brain::huntable`), ignoring how crowded the spots are.
     pub(super) fn refresh_huntable(&mut self, config: &Config, slot: usize, now: u64) {
         if now < self.brains[slot].huntable_at {
             return;
@@ -3417,13 +3418,30 @@ impl Squad {
         let (nation, level) = (self.brains[slot].nation, self.brains[slot].level);
         let zones = Self::natural_zones(nation, level);
         let occ = vec![0; config.areas.len()];
-        // What it can hunt alone (a quest is not dropped as unhuntable
-        // while it is in a party: see `Brain::drop_stale_quests`).
+        // What it can hunt alone first.
         let mut all: Vec<u16> = self
             .candidates(config, nation, &zones, &[slot], &occ)
             .into_iter()
             .flat_map(|c| c.safe)
             .collect();
+        // The spots only a party may choose count too: it takes their quests
+        // alone, keeps them when its party ends and finds companions for them
+        // (`quest_kin`). Without this every such quest was given up the
+        // moment the bot stood alone.
+        for (i, area) in config.areas.iter().enumerate() {
+            if area.min_party > 1
+                && area.min_party <= BIG_PARTY[1]
+                && zones.contains(&area.zone)
+                && area.open(nation, true)
+                && (area.level[0]..=area.level[1]).contains(&level)
+                && !self.brains[slot].banned_from(config, &area.name)
+                && !(config.terrain.has_zone(area.zone)
+                    && config.route_to_area(i, nation).is_empty())
+                && let Some(kinds) = self.profiles.get(&i)
+            {
+                all.extend(kinds.iter().map(|k| k.proto));
+            }
+        }
         all.sort_unstable();
         all.dedup();
         self.brains[slot].huntable = Some(all);
