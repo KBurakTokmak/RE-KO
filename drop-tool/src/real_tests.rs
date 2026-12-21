@@ -44,7 +44,7 @@ fn kecoon_drops_kekuri_ring() {
         .iter()
         .find(|d| d["item"] == 330310014)
         .expect("Kekuri Ring");
-    // Live data: migration 031 set ordinary Kecoons to 1 in 1000.
+    // Live data: migration 071 set basic Kecoons to 3 in 10000.
     let chance: u32 = rusqlite::Connection::open_with_flags(
         repo().join("reko.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -56,9 +56,9 @@ fn kecoon_drops_kekuri_ring() {
         |r| r.get(0),
     )
     .unwrap();
-    assert_eq!(chance, 10);
-    assert_eq!(ring["pct"], "0.10%");
-    assert_eq!(ring["one_in"], "1 in 1000");
+    assert_eq!(chance, 3);
+    assert_eq!(ring["pct"], "0.03%");
+    assert_eq!(ring["one_in"], "1 in 3333");
     let chances: Vec<f64> = drops
         .iter()
         .map(|d| d["chance"].as_f64().unwrap())
@@ -127,7 +127,7 @@ fn filtered_and_full_exports() {
             .iter()
             .all(|l| l.to_lowercase().starts_with("kecoon") || l.to_lowercase().contains("kecoon"))
     );
-    assert!(text.contains("Kekuri Ring,0.10"));
+    assert!(text.contains("Kekuri Ring,0.03"));
     let all = app.handle("GET", "/api/export/monsters.csv", "all=1");
     let all_text = String::from_utf8(all.body).unwrap();
     assert!(all_text.lines().count() > lines.len());
