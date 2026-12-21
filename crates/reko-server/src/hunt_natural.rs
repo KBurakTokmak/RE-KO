@@ -807,7 +807,28 @@ impl NatData {
     ) -> Option<usize> {
         let pref = self.gear;
         let two = catalog.two_handed(id);
-        // A bow is taken up by `take_bow`; a two-handed weapon only by a
+        // An archer's bow (any bow it may use when it has none, else one that
+        // beats the bow it holds): so shops, quest rewards and stalls offer
+        // it bows too, not only the loot `take_bow` finds in its bag.
+        if is_bow(catalog, id) {
+            if !pref.archer || catalog.eligible(id, character, level).is_err() {
+                return None;
+            }
+            let held = [6usize, 8]
+                .into_iter()
+                .find(|&s| is_bow(catalog, self.equip[s].id));
+            if let Some(s) = held {
+                let score = pref.weapon_score(catalog, id);
+                if score <= pref.weapon_score(catalog, self.equip[s].id) {
+                    return None;
+                }
+                if catalog.equip_slot(id, s) {
+                    return Some(s);
+                }
+            }
+            return [6usize, 8].into_iter().find(|&s| catalog.equip_slot(id, s));
+        }
+        // A two-handed weapon only by a
         // warrior (one that chose one-handed weapons too, when it beats both
         // hands) or by a mage (its staff).
         let mage = pref.job == 3;

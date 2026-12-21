@@ -1394,6 +1394,52 @@ mod tests {
     }
 
     #[test]
+    fn an_archer_takes_a_bow_over_its_knife_and_only_a_better_bow_after() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let ch = character(2, 107, [255, 255, 255, 255, 255]);
+        let mut nat = NatData {
+            gear: GearPref {
+                archer: true,
+                ..GearPref::for_bot(2, 1)
+            },
+            ..NatData::default()
+        };
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        nat.equip[6] = item(110410001);
+        let (weak, strong) = (168110002, 168210003);
+        assert_eq!(
+            nat.better_slot(&combat, weak, &ch, 47),
+            Some(6),
+            "a bow over a knife"
+        );
+        nat.equip[6] = item(strong);
+        assert_eq!(
+            nat.better_slot(&combat, weak, &ch, 47),
+            None,
+            "never a weaker bow"
+        );
+        nat.equip[6] = item(weak);
+        assert_eq!(
+            nat.better_slot(&combat, strong, &ch, 47),
+            Some(6),
+            "a better bow"
+        );
+        nat.gear.archer = false;
+        assert_eq!(
+            nat.better_slot(&combat, strong, &ch, 47),
+            None,
+            "an assassin takes none"
+        );
+    }
+
+    #[test]
     fn warriors_choose_one_or_two_handed_and_shields_by_chance_and_priests_always() {
         let n = 10_000u64;
         let prefs: Vec<GearPref> = (0..n).map(|s| GearPref::for_bot(1, s)).collect();

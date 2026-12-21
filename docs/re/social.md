@@ -1277,6 +1277,11 @@ It shares the movement, combat, party and support code of the seeded hunters
 - Weapons: a warrior or mage takes a two-hander when it beats the main hand
   plus half the off hand (`hands_score`), and a warrior wearing a
   two-hander keeps it against a one-hander. Bows are never paired.
+- Archer bows: `better_slot` counts a bow for an archer (any usable bow
+  when it holds none, else one that beats its bow), so shops, gear quests
+  and stalls offer it bows too. Before, only `take_bow` looked at bows, so
+  quests paying a dagger or a crossbow were judged as no gear and given up
+  once outgrown, and an archer could stay on its starter knife.
 - Party summons: a party mage standing at the spot summons a member still
   walking there more than 100 m away (`Squad::party_summons`, once a
   minute per member), with the real summon spell and mana. Rogues cast
