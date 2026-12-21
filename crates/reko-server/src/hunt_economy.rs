@@ -2971,6 +2971,32 @@ impl Squad {
         )
     }
 
+    /// A bot's visit and trip state with the time left on its visit (stuck
+    /// report of the simulation).
+    pub(crate) fn trip_detail_for_test(&self, id: u16, now: u64) -> String {
+        let b = &self.brains[Self::slot(id)];
+        let left = match b.plan {
+            Plan::Visit(Some(until)) => format!("{} s", (until as i64 - now as i64) / 1000),
+            _ => "-".to_owned(),
+        };
+        format!(
+            "{} name {} visit_left {left} rest_visit {} stall_trip {} field_visit {} after {:?} done {:?} retire {} parked {} idle_until {:?}",
+            self.where_for_test(id),
+            b.name,
+            b.rest_visit,
+            b.stall_trip,
+            b.field_visit,
+            b.after,
+            b.done,
+            b.retire,
+            b.parked,
+            match b.state {
+                State::Idle { until } => Some(until as i64 - now as i64),
+                _ => None,
+            }
+        )
+    }
+
     /// Moves a bot to a spot (metres) without changing its plan (tests).
     pub(crate) fn move_for_test(&mut self, id: u16, x: f32, z: f32) {
         let b = &mut self.brains[Self::slot(id)];

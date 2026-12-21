@@ -1101,6 +1101,42 @@ fn hunters_keep_fighting_a_monster_a_player_hits_and_the_player_alone_is_rewarde
 }
 
 #[test]
+fn a_spots_capacity_follows_its_spawns_even_when_most_are_dead() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    let alive = env.world.hunt_view(&[21]).len();
+    assert!(alive > 0);
+    // The spot around the fixture monster.
+    let at = env.world.hunt_view(&[21])[0].clone();
+    env.config.areas[0].x = f32::from(at.x) / 10.0;
+    env.config.areas[0].z = f32::from(at.z) / 10.0;
+    let before = Squad::profile_areas(&env.config, &env.world.hunt_view(&[21]));
+    assert!(!before.is_empty(), "the area holds the monster");
+    // Every monster dead and waiting to respawn: the spawn view still shows
+    // each slot, the hunt view none.
+    {
+        let mut inner = env.world.inner.lock().unwrap();
+        for m in inner.mobs.values_mut() {
+            m.hp = 0;
+        }
+    }
+    assert!(env.world.hunt_view(&[21]).is_empty());
+    let slots = env.world.spawn_view(&[21]);
+    assert_eq!(slots.len(), alive, "one slot per spawned monster");
+    let profiles = Squad::profile_areas(&env.config, &slots);
+    let counted: u32 = profiles
+        .values()
+        .map(|kinds| kinds.iter().map(|k| k.count).sum::<u32>())
+        .sum();
+    assert!(counted > 0, "the spots keep their monsters");
+    assert!(
+        Squad::profile_areas(&env.config, &env.world.hunt_view(&[21])).is_empty(),
+        "an alive-only view would empty them"
+    );
+}
+
+#[test]
 fn boss_pool_members_are_not_hunted() {
     let Some(env) = small(1, |_| {}) else {
         return;
@@ -4747,6 +4783,215 @@ fn only_a_gear_upgrade_quest_may_join_a_full_spot() {
     // A gear-upgrade quest there may join the full spot.
     squad.set_quest_for_test(me, 9802, &[941], true);
     assert_eq!(squad.natural_spot(&env.config, me, 21).unwrap().0, 0);
+}
+
+/// Natural bots for the quest-party tests: two spots ("Few" holds 7 monsters
+/// of 941, "Many" 30 of 942), castle-town gear quests 9802 (target 941) in
+/// the book, `count` bots of level 30 logged in.
+fn quest_party_squad(count: usize) -> Option<(Env, Squad, Vec<u16>, u64)> {
+    let mut env = spots_env_with(&["Few", "Many"], count)?;
+    with_economy(&mut env);
+    {
+        let db = env.lobby.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS world_merchants (
+             id INTEGER PRIMARY KEY,prototype INTEGER NOT NULL,appearance INTEGER NOT NULL,name TEXT NOT NULL,
+             selling_group INTEGER NOT NULL,nation INTEGER NOT NULL,level INTEGER NOT NULL,kind INTEGER NOT NULL,
+             zone INTEGER NOT NULL,x INTEGER NOT NULL,z INTEGER NOT NULL,y INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO world_merchants VALUES(11002,13009,0,'Q1',0,0,1,34,1,1,1,0);
+             INSERT INTO world_merchants VALUES(11003,13009,0,'Q2',0,0,1,34,21,1,1,0);",
+        )
+        .unwrap();
+    }
+    with_quests(
+        &mut env,
+        941,
+        &[TestQuest {
+            zone: 1,
+            ..TestQuest::kills(9802, 30, 941, 5, &[(SCROLL, 1)])
+        }],
+    );
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        if squad.natural_ids().len() >= count {
+            break;
+        }
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+    }
+    let ids = squad.natural_ids();
+    if ids.len() < count {
+        return None;
+    }
+    for party in squad.party_ids() {
+        squad.expire_party(party);
+    }
+    run(&env, &mut squad, &mut now, 4);
+    now += 6 * 60_000;
+    for &id in &ids[..count] {
+        squad.natural_set_progress(id, 30, 0);
+        squad.natural_strength(id, 3000, 1500, 6000);
+    }
+    squad.natural_profiles(std::collections::HashMap::from([
+        (
+            0,
+            vec![hunt_bot::PoolMob {
+                count: 7,
+                ..mob(941, 30)
+            }],
+        ),
+        (
+            1,
+            vec![hunt_bot::PoolMob {
+                count: 30,
+                ..mob(942, 28)
+            }],
+        ),
+    ]));
+    Some((env, squad, ids, now))
+}
+
+#[test]
+fn only_a_party_whose_members_all_have_the_gear_quest_may_join_a_full_spot() {
+    // Owner rule: those with the quest form a quest party; one questing
+    // member does not take the whole party onto a full spot.
+    let Some((env, mut squad, ids, _)) = quest_party_squad(5) else {
+        return;
+    };
+    let (party, others) = (&ids[..3], &ids[3..5]);
+    // Two other groups on the 7 monsters of "Few": full.
+    for &id in others {
+        squad.set_area_for_test(id, 0);
+    }
+    for &id in party {
+        squad.set_area_for_test(id, 1);
+    }
+    squad.natural_party(party, u64::MAX);
+    // One member with the quest: the party takes a spot with room.
+    squad.set_quest_for_test(party[0], 9802, &[941], true);
+    assert_eq!(squad.natural_group_spot(&env.config, party, 21), Some(1));
+    // Two of three: still not a quest party.
+    squad.set_quest_for_test(party[1], 9802, &[941], true);
+    assert_eq!(squad.natural_group_spot(&env.config, party, 21), Some(1));
+    // All three: a quest party may join the full spot (the only quest spot).
+    squad.set_quest_for_test(party[2], 9802, &[941], true);
+    assert_eq!(squad.natural_group_spot(&env.config, party, 21), Some(0));
+    // A member whose quest is no gear upgrade breaks it again.
+    squad.set_quest_for_test(party[2], 9802, &[941], false);
+    assert_eq!(squad.natural_group_spot(&env.config, party, 21), Some(1));
+}
+
+#[test]
+fn natural_parties_form_by_gear_quest_those_with_it_together_and_the_others_apart() {
+    let Some((env, mut squad, ids, now)) = quest_party_squad(4) else {
+        return;
+    };
+    for &id in &ids {
+        squad.make_for_test(id, 1, 30);
+        squad.set_area_for_test(id, 1);
+    }
+    squad.set_quest_for_test(ids[0], 9802, &[941], true);
+    squad.set_quest_for_test(ids[2], 9802, &[941], true);
+    squad.natural_form_parties(&env.config, now);
+    let mut with = squad.party_members_for_test(ids[0]);
+    with.sort_unstable();
+    let mut want = vec![ids[0], ids[2]];
+    want.sort_unstable();
+    assert_eq!(with, want, "the quest bots party together");
+    let mut without = squad.party_members_for_test(ids[1]);
+    without.sort_unstable();
+    let mut want = vec![ids[1], ids[3]];
+    want.sort_unstable();
+    assert_eq!(without, want, "the others party together");
+}
+
+/// A squad for the party-merge tests: one nation, party-only spots from four.
+fn merge_squad(count: usize) -> Option<(Env, Squad, Vec<u16>, u64)> {
+    let (mut env, mut squad, ids, now) = quest_party_squad(count)?;
+    for a in &mut env.config.areas {
+        a.min_party = 4;
+    }
+    let first = squad
+        .probe()
+        .into_iter()
+        .find(|p| p.id == ids[0])
+        .unwrap()
+        .nation;
+    for &id in &ids {
+        squad.set_nation_for_test(id, first);
+        squad.make_for_test(id, 1, 30);
+        squad.set_area_for_test(id, 1);
+    }
+    Some((env, squad, ids, now))
+}
+
+#[test]
+fn a_merged_quest_party_does_not_take_in_a_party_without_the_quest() {
+    let Some((env, mut squad, ids, now)) = merge_squad(7) else {
+        return;
+    };
+    for &id in &ids[..4] {
+        squad.set_quest_for_test(id, 9802, &[941], true);
+    }
+    squad.natural_party(&ids[..2], u64::MAX);
+    squad.natural_party(&ids[2..4], u64::MAX);
+    squad.natural_party(&ids[4..7], u64::MAX);
+    squad.natural_form_parties(&env.config, now);
+    let mut quest = squad.party_members_for_test(ids[0]);
+    quest.sort_unstable();
+    let mut want = ids[..4].to_vec();
+    want.sort_unstable();
+    assert_eq!(quest, want, "the two quest parties merge, and stop at four");
+    assert_eq!(
+        squad.party_members_for_test(ids[4]).len(),
+        3,
+        "the rest keep"
+    );
+}
+
+#[test]
+fn a_quest_party_fills_from_its_own_solos_before_mixing_with_other_parties() {
+    let Some((env, mut squad, ids, now)) = merge_squad(6) else {
+        return;
+    };
+    for &id in &[ids[0], ids[1], ids[2], ids[5]] {
+        squad.set_quest_for_test(id, 9802, &[941], true);
+    }
+    squad.natural_party(&ids[..3], u64::MAX);
+    squad.natural_party(&ids[3..5], u64::MAX);
+    // ids[5], a solo with the quest, completes the quest party (four).
+    squad.natural_form_parties(&env.config, now);
+    let mut quest = squad.party_members_for_test(ids[0]);
+    quest.sort_unstable();
+    let mut want = vec![ids[0], ids[1], ids[2], ids[5]];
+    want.sort_unstable();
+    assert_eq!(quest, want);
+    assert_eq!(squad.party_members_for_test(ids[3]).len(), 2);
+}
+
+#[test]
+fn a_solo_bot_without_the_quest_does_not_join_a_party_of_quest_bots() {
+    let Some((env, mut squad, ids, now)) = quest_party_squad(3) else {
+        return;
+    };
+    for &id in &ids {
+        squad.make_for_test(id, 1, 30);
+        squad.set_area_for_test(id, 1);
+    }
+    squad.set_quest_for_test(ids[0], 9802, &[941], true);
+    squad.set_quest_for_test(ids[1], 9802, &[941], true);
+    squad.natural_party(&ids[..2], u64::MAX);
+    squad.natural_form_parties(&env.config, now);
+    assert!(
+        !squad.natural_in_party(ids[2]),
+        "a bot without the quest stays out of the quest party"
+    );
+    // A third bot with the quest joins it.
+    squad.set_quest_for_test(ids[2], 9802, &[941], true);
+    squad.natural_form_parties(&env.config, now);
+    assert_eq!(squad.party_members_for_test(ids[2]).len(), 3);
 }
 
 #[test]
@@ -12102,7 +12347,8 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     let wall = std::time::Instant::now();
     // Bots found in a visit or transfer at each hourly sample: one that stays so for
     // two samples in a row is stuck.
-    let mut trips: std::collections::HashMap<u16, (&'static str, u32)> = Default::default();
+    let mut trips: std::collections::HashMap<u16, (&'static str, u32, String, String)> =
+        Default::default();
     let mut stuck_max = 0usize;
     for tick in 0..ticks {
         now += 500;
@@ -12133,7 +12379,8 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                         .get(&id)
                         .filter(|t| t.0 == plan)
                         .map_or(1, |t| t.1 + 1);
-                    seen.insert(id, (plan, n));
+                    let before = trips.get(&id).map(|t| t.2.clone()).unwrap_or_default();
+                    seen.insert(id, (plan, n, squad.trip_detail_for_test(id, now), before));
                 }
             }
             trips = seen;
@@ -12142,7 +12389,8 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
             println!("stuck in a visit or transfer for 2 h: {stuck}");
             for (id, t) in &trips {
                 if t.1 >= 2 {
-                    println!("STUCK {}", squad.where_for_test(*id));
+                    println!("STUCK id {id} {}", squad.trip_detail_for_test(*id, now));
+                    println!("  previous sample: {}", t.3);
                 }
             }
             println!(

@@ -2977,7 +2977,12 @@ impl Squad {
     /// (clanmates and a priest first, distinct jobs before repeats). Parties
     /// of bots whose level has party-only spots aim at `BIG_PARTY`; one that
     /// cannot get that big yet forms smaller and grows by joiners. A bot
-    /// stays solo only when nobody fits. Parties with a player (`held`) are
+    /// stays solo only when nobody fits. Bots on a gear-upgrade quest form
+    /// quest parties among themselves (owner rule: those who share a quest
+    /// monster party up and hunt it until the quest is done), the others party
+    /// with each other (`natural::quest_kin`); a bot takes the other kind only
+    /// when nobody of its own fits, and a party whose members all have the
+    /// quest takes only bots who share it. Parties with a player (`held`) are
     /// never touched. A party takes at most `priest_cap` priests (one up to
     /// six members, two at seven and eight; attackers fill first) and sheds
     /// extra ones; priests alone never form a party.
@@ -3025,58 +3030,23 @@ impl Squad {
             .map(|(&id, _)| id)
             .collect();
         small.sort_by_key(|id| std::cmp::Reverse(self.parties[id].members.len()));
+        // Each bot's gear-quest monsters, worked out once for the whole pass.
+        let gear: Vec<Vec<u16>> = (0..self.brains.len())
+            .map(|i| self.gear_of(config, i))
+            .collect();
         let mut gone: HashSet<u32> = HashSet::new();
-        for k in 0..small.len() {
-            let a = small[k];
-            if gone.contains(&a) {
-                continue;
-            }
-            for &b in &small[k + 1..] {
-                if gone.contains(&b) {
-                    continue;
-                }
-                let (la, lb) = (
-                    &self.brains[Self::slot(self.parties[&a].leader)],
-                    &self.brains[Self::slot(self.parties[&b].leader)],
-                );
-                let total = self.parties[&a].members.len() + self.parties[&b].members.len();
-                let need = config.party_need(la.nation, la.level);
-                if la.zone != lb.zone
-                    || !humans::nations_ok(la.zone, la.nation, lb.nation)
-                    || la.level.abs_diff(lb.level) > spread
-                    || total > natural::BIG_PARTY[1]
-                {
-                    // (Two priests may merge: the next pass sheds the extra
-                    // one, so small parties still grow to their spot's size.)
-                    continue;
-                }
-                let moving = self.parties.remove(&b).expect("party").members;
-                let leader = Self::slot(self.parties[&a].leader);
-                let (to_area, until) = (self.brains[leader].area, self.brains[leader].area_until);
-                for m in moving {
-                    self.parties.get_mut(&a).expect("party").members.push(m);
-                    self.adopt_spot(Self::slot(m), leader);
-                    let br = &mut self.brains[Self::slot(m)];
-                    br.party = Some(a);
-                    br.row_dirty = true;
-                    br.area = to_area;
-                    br.area_until = until;
-                }
-                gone.insert(b);
-                if total >= need {
-                    for m in self.party_slots(leader) {
-                        self.brains[m].area_until = now;
-                    }
-                    break;
-                }
-            }
-        }
+        let mut merged: HashSet<u32> = HashSet::new();
+        // Parties of the same quest kind merge first (owner rule); the others
+        // only after the solos have joined their kin (below).
+        self.merge_small(config, now, true, &small, &gear, &mut gone, &mut merged);
         if solos.is_empty() {
+            self.merge_small(config, now, false, &small, &gear, &mut gone, &mut merged);
             return;
         }
         // 1. Join a natural party with room.
         let full = s.party_size[1].min(humans::FULL);
         let mut open: Vec<(u32, usize, usize)> = Vec::new();
+        let mut gears: HashMap<u32, (Vec<u16>, bool)> = HashMap::new();
         for (&id, party) in &self.parties {
             if self.held.contains(&id) || !party.members.contains(&party.leader) {
                 continue;
@@ -3093,6 +3063,7 @@ impl Squad {
             let room = if big { natural::BIG_PARTY[1] } else { full };
             if party.members.len() + self.humans_in(id) < room {
                 open.push((id, leader, room - party.members.len() - self.humans_in(id)));
+                gears.insert(id, self.party_gear(&gear, id));
             }
         }
         let mut left: Vec<usize> = Vec::new();
@@ -3101,11 +3072,14 @@ impl Squad {
                 let b = &self.brains[i];
                 (b.zone, b.nation, b.level)
             };
+            let mine = &gear[i];
             let best = open
                 .iter()
                 .enumerate()
                 .filter(|(_, (id, leader, room))| {
                     let l = &self.brains[*leader];
+                    // A party of bots who all have the quest keeps to them.
+                    let (theirs, pure) = &gears[id];
                     *room > 0
                         && (self.brains[i].job != 4
                             || self.priests_in_party(*id)
@@ -3113,10 +3087,15 @@ impl Squad {
                         && l.zone == zone
                         && humans::nations_ok(zone, l.nation, nation)
                         && l.level.abs_diff(level) <= spread
+                        && (!*pure || natural::quest_kin(mine, theirs))
                 })
-                .min_by_key(|(_, (_, leader, _))| {
+                .min_by_key(|(_, (id, leader, _))| {
                     let l = &self.brains[*leader];
-                    (l.level.abs_diff(level), l.area != self.brains[i].area)
+                    (
+                        !natural::quest_kin(mine, &gears[id].0),
+                        l.level.abs_diff(level),
+                        l.area != self.brains[i].area,
+                    )
                 })
                 .map(|(k, _)| k);
             let Some(k) = best else {
@@ -3136,6 +3115,7 @@ impl Squad {
                 .members
                 .push(member);
             let size = self.parties[&id].members.len();
+            gears.insert(id, self.party_gear(&gear, id));
             self.adopt_spot(i, leader);
             let b = &mut self.brains[i];
             b.party = Some(id);
@@ -3155,6 +3135,9 @@ impl Squad {
             }
             self.counters.parties_formed += 1;
         }
+        // Short parties of different quest kinds merge only now, when no solo
+        // of their own kind was left to fill them.
+        self.merge_small(config, now, false, &small, &gear, &mut gone, &mut merged);
         // 2. The rest gather by zone and nation, level by level.
         let mut groups: BTreeMap<(u8, u8), Vec<usize>> = BTreeMap::new();
         for i in left {
@@ -3172,12 +3155,12 @@ impl Squad {
                 let at = self.rng.range(0, group.len() as u64 - 1) as usize;
                 let anchor = group[at];
                 let level = self.brains[anchor].level;
-                let mut near: Vec<usize> = group
+                let near_all: Vec<usize> = group
                     .iter()
                     .copied()
                     .filter(|&i| i != anchor && self.brains[i].level.abs_diff(level) <= spread)
                     .collect();
-                if near.is_empty() {
+                if near_all.is_empty() {
                     group.retain(|&i| i != anchor);
                     continue;
                 }
@@ -3193,6 +3176,9 @@ impl Squad {
                 let size = self.rng.range(lo as u64, hi as u64) as usize;
                 let mut members = vec![anchor];
                 let clan = self.brains[anchor].clan;
+                // Same quest kind as the anchor first (owner rule); the other
+                // kind only when that cannot make a party of `lo` members.
+                let mut near = near_all;
                 near.sort_by_cached_key(|&i| {
                     let job = self.brains[i].job;
                     let priest_missing =
@@ -3211,27 +3197,41 @@ impl Squad {
                         || members.iter().filter(|&&m| this.brains[m].job == 4).count()
                             < priest_cap(members.len() + 1)
                 };
-                let mut rest = Vec::new();
-                for i in near {
-                    if members.len() >= size {
-                        break;
-                    }
-                    if members
-                        .iter()
-                        .any(|&m| self.brains[m].job == self.brains[i].job)
+                let mine = &gear[anchor];
+                let (near, other): (Vec<usize>, Vec<usize>) = near
+                    .into_iter()
+                    .partition(|&i| natural::quest_kin(mine, &gear[i]));
+                let least = lo.max(2);
+                for (pool, want) in [(near, size), (other, least)] {
+                    if members.len() >= want
+                        || (want == least
+                            && members.len() >= least
+                            && members.iter().any(|&m| self.brains[m].job != 4))
                     {
-                        rest.push(i);
-                    } else if fits(self, &members, i) {
-                        members.push(i);
+                        continue;
                     }
-                }
-                rest.sort_by_key(|&i| self.brains[i].job == 4);
-                for i in rest {
-                    if members.len() >= size {
-                        break;
+                    let mut rest = Vec::new();
+                    for i in pool {
+                        if members.len() >= want {
+                            break;
+                        }
+                        if members
+                            .iter()
+                            .any(|&m| self.brains[m].job == self.brains[i].job)
+                        {
+                            rest.push(i);
+                        } else if fits(self, &members, i) {
+                            members.push(i);
+                        }
                     }
-                    if fits(self, &members, i) {
-                        members.push(i);
+                    rest.sort_by_key(|&i| self.brains[i].job == 4);
+                    for i in rest {
+                        if members.len() >= want {
+                            break;
+                        }
+                        if fits(self, &members, i) {
+                            members.push(i);
+                        }
                     }
                 }
                 // (Priests alone never form a party.)
@@ -3244,6 +3244,103 @@ impl Squad {
                 }
                 group.retain(|i| !members.contains(i));
                 self.make_party(config, &members, now);
+            }
+        }
+    }
+
+    /// The monsters the gear-upgrade quests of a party's members want, and
+    /// whether every member has such a quest (a quest party).
+    pub(super) fn party_gear(&self, gear: &[Vec<u16>], party: u32) -> (Vec<u16>, bool) {
+        let mut all = Vec::new();
+        let mut pure = true;
+        for &m in &self.parties[&party].members {
+            let g = &gear[Self::slot(m)];
+            pure &= !g.is_empty();
+            all.extend(g.iter().copied());
+        }
+        all.sort_unstable();
+        all.dedup();
+        (all, pure)
+    }
+
+    /// Merges short parties of bots whose level has party-only spots (same
+    /// zone and nation, leaders within the level spread, at most eight
+    /// together). `strict`: only parties of the same quest kind (`quest_kin`);
+    /// otherwise the other kinds too, but never into a party that already has
+    /// the size its spot needs or that the strict pass grew (a quest party
+    /// keeps its members).
+    #[allow(clippy::too_many_arguments)]
+    fn merge_small(
+        &mut self,
+        config: &Config,
+        now: u64,
+        strict: bool,
+        small: &[u32],
+        gear: &[Vec<u16>],
+        gone: &mut HashSet<u32>,
+        merged: &mut HashSet<u32>,
+    ) {
+        let spread = config.settings.party_level_spread;
+        for k in 0..small.len() {
+            let a = small[k];
+            if gone.contains(&a) || !self.parties.contains_key(&a) {
+                continue;
+            }
+            for &b in &small[k + 1..] {
+                if gone.contains(&b) || !self.parties.contains_key(&b) {
+                    continue;
+                }
+                let (la, lb) = (
+                    &self.brains[Self::slot(self.parties[&a].leader)],
+                    &self.brains[Self::slot(self.parties[&b].leader)],
+                );
+                let total = self.parties[&a].members.len() + self.parties[&b].members.len();
+                let need = config.party_need(la.nation, la.level);
+                if !strict
+                    && (self.parties[&a].members.len() >= need
+                        || self.parties[&b].members.len() >= need
+                        || merged.contains(&a)
+                        || merged.contains(&b)
+                        || self.parties[&a].members.len() >= natural::BIG_PARTY[0])
+                {
+                    continue;
+                }
+                if la.zone != lb.zone
+                    || !humans::nations_ok(la.zone, la.nation, lb.nation)
+                    || la.level.abs_diff(lb.level) > spread
+                    || total > natural::BIG_PARTY[1]
+                {
+                    // (Two priests may merge: the next pass sheds the extra
+                    // one, so small parties still grow to their spot's size.)
+                    continue;
+                }
+                if strict
+                    && !natural::quest_kin(&self.party_gear(gear, a).0, &self.party_gear(gear, b).0)
+                {
+                    continue;
+                }
+                let moving = self.parties.remove(&b).expect("party").members;
+                let leader = Self::slot(self.parties[&a].leader);
+                let (to_area, until) = (self.brains[leader].area, self.brains[leader].area_until);
+                for m in moving {
+                    self.parties.get_mut(&a).expect("party").members.push(m);
+                    self.adopt_spot(Self::slot(m), leader);
+                    let br = &mut self.brains[Self::slot(m)];
+                    br.party = Some(a);
+                    br.row_dirty = true;
+                    br.area = to_area;
+                    br.area_until = until;
+                }
+                gone.insert(b);
+                if strict {
+                    merged.insert(a);
+                }
+                if total >= need {
+                    for m in self.party_slots(leader) {
+                        self.brains[m].area_until = now;
+                    }
+                    break;
+                }
             }
         }
     }

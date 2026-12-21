@@ -547,10 +547,13 @@ impl NatData {
     pub(super) fn gear_targets(&self, book: &Book, job: u8, nation: u8) -> Vec<u16> {
         let mut targets = Vec::new();
         for q in self.quests.iter().filter(|q| q.state == 1) {
+            if !(self.gear_known && self.gear_quests.contains(&q.flag)) {
+                continue;
+            }
             let Some(d) = book.find(q.flag, job, nation) else {
                 continue;
             };
-            if !(d.pays_gear() && self.gear_known && self.gear_quests.contains(&q.flag)) {
+            if !d.pays_gear() {
                 continue;
             }
             for (g, (protos, need)) in d.kills.iter().enumerate() {

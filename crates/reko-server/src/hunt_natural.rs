@@ -2765,11 +2765,34 @@ pub(crate) struct Candidate {
     pub mobs: u32,
     /// Members whose active quests want a safe monster of the area.
     pub wanted: usize,
-    /// Of those, the members whose quest there pays a gear upgrade.
+    /// Of those, the members whose quest there pays a gear upgrade. Only when
+    /// it is every member (a quest party, or a solo bot with the quest) may
+    /// the group join a full spot.
     pub gear_wanted: usize,
 }
 
+/// Whether two bots (or parties) belong in one party by their gear-upgrade
+/// quests (owner rule: those with the quest form a quest party and hunt until
+/// it is done, the others form their own): both hold none, or they share a
+/// monster the quests want.
+pub(super) fn quest_kin(a: &[u16], b: &[u16]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    a.iter().any(|t| b.contains(t))
+}
+
 impl Squad {
+    /// The monsters wanted by the bot's active gear-upgrade quests (none for a
+    /// bot without a quest, or before its gear notes are made).
+    pub(super) fn gear_of(&self, config: &Config, slot: usize) -> Vec<u16> {
+        let b = &self.brains[slot];
+        match (b.nat.as_ref(), config.quests()) {
+            (Some(n), Some(book)) if !n.targets.is_empty() => n.gear_targets(book, b.job, b.nation),
+            _ => Vec::new(),
+        }
+    }
+
     fn group_fighters(&self, members: &[usize]) -> Vec<Fighter> {
         let mixed = members.iter().any(|&m| self.brains[m].job != 4);
         members
@@ -2787,7 +2810,9 @@ impl Squad {
     }
 
     /// Reads the monsters of every natural area from the world (every five
-    /// minutes): what they hit for and how many there are.
+    /// minutes): which kinds there are and how many spawn slots each has (owner
+    /// rule: a spot's capacity follows its spawns, not the monsters alive at
+    /// the moment, `World::spawn_view`).
     pub(super) fn refresh_profiles(&mut self, world: &World, config: &Config, now: u64) {
         if now < self.next_profiles {
             return;
@@ -2796,12 +2821,13 @@ impl Squad {
         let mut zones: Vec<u8> = config.areas.iter().map(|a| a.zone).collect();
         zones.sort_unstable();
         zones.dedup();
-        let view = world.hunt_view(&zones);
+        let view = world.spawn_view(&zones);
         self.profiles = Self::profile_areas(config, &view);
     }
 
     /// What every area (seeded ones too: a natural bot may hunt in them) holds
-    /// of each monster kind in a world view.
+    /// of each monster kind in a world view (count: one per slot in the view,
+    /// so a spawn view gives the area's capacity).
     pub(crate) fn profile_areas(
         config: &Config,
         view: &[crate::monsters::MobView],
@@ -2901,18 +2927,7 @@ impl Squad {
         // Spots a rare boss stands near: used only when nothing else suits.
         let mut marked = Vec::new();
         // Each member's gear-quest monsters, worked out once for all areas.
-        let gear: Vec<Vec<u16>> = members
-            .iter()
-            .map(|&m| {
-                let b = &self.brains[m];
-                match (b.nat.as_ref(), config.quests()) {
-                    (Some(n), Some(book)) if !n.targets.is_empty() => {
-                        n.gear_targets(book, b.job, b.nation)
-                    }
-                    _ => Vec::new(),
-                }
-            })
-            .collect();
+        let gear: Vec<Vec<u16>> = members.iter().map(|&m| self.gear_of(config, m)).collect();
         for (i, a) in config.areas.iter().enumerate() {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
@@ -2952,8 +2967,9 @@ impl Squad {
                         .is_some_and(|n| n.targets.iter().any(|t| safe.contains(t)))
                 })
                 .count();
-            // Those whose quest there pays a gear upgrade (owner rule: they
-            // may join a full spot, any number of them).
+            // Those whose quest there pays a gear upgrade (owner rule: a
+            // quest party, all of whose members have one there, may join a
+            // full spot, see `best_spot`).
             let gear_wanting = if wanting == 0 {
                 0
             } else {
@@ -3133,9 +3149,11 @@ impl Squad {
     /// for each suitable one (owner rule: an even spread over the spots).
     /// Crowding only filters: a spot `spot_fits` refuses (another group with
     /// fewer than `MOBS_PER_GROUP` monsters each) is skipped for every
-    /// group, unless no spot has room (then the fewest groups); only a member
-    /// with a gear-upgrade quest there (`gear_wanted`, owner rule) may join a
-    /// full spot, an XP or Noah quest only ranks among the spots with room. For a
+    /// group, unless no spot has room (then the fewest groups); only a quest
+    /// party (owner rule: every member, or the solo bot, has a gear-upgrade
+    /// quest there, `gear_wanted`) may join a full spot (a party with one
+    /// questing member does not: those with the quest form their own party,
+    /// see `form_natural_parties`), an XP or Noah quest only ranks among the spots with room. For a
     /// solo bot a spot with fewer than `QUEST_SPOT_SHARE` of three monsters
     /// per bot is left to the groups with a quest there (unless none remains).
     /// Among the spots with room, a group with quests there chooses among the
@@ -3160,11 +3178,12 @@ impl Squad {
         let groups = self.groups_per_area(config, members);
         let enough = |c: &Candidate| spot_fits(c.mobs, groups[c.area]);
         // A gear-upgrade quest spot also passes the share rule (owner rule).
-        let share = |c: &Candidate| if c.gear_wanted > 0 { 1.0 } else { share(c) };
-        // Owner rule: only a gear-upgrade quest lifts the capacity rule (50
-        // bots may crowd a spot for one); other quests rank among the spots
-        // with room below.
-        let open = |c: &Candidate| enough(c) || c.gear_wanted > 0;
+        let quest_party = |c: &Candidate| c.gear_wanted == members.len();
+        let share = |c: &Candidate| if quest_party(c) { 1.0 } else { share(c) };
+        // Owner rule: only a quest party (all members on a gear-upgrade
+        // quest there) lifts the capacity rule; other quests rank among the
+        // spots with room below.
+        let open = |c: &Candidate| enough(c) || quest_party(c);
         if spots.iter().any(open) {
             spots.retain(open);
         } else if let Some(least) = spots.iter().map(|c| groups[c.area]).min() {

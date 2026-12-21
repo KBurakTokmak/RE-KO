@@ -725,15 +725,23 @@ It shares the movement, combat, party and support code of the seeded hunters
   (`spot_fits`, owner rule): an empty spot takes any one group, a party of
   eight on five monsters included (the spots are made for that, and a hard
   spot may need only three), and another group joins only while the spot has
-  three monsters for every group (a second group from six monsters). When
+  three monsters for every group (a second group from six monsters). A spot's
+  monster count is its spawn slots (`World::spawn_view`, dead ones waiting to
+  respawn included, owner rule), never the monsters alive at the last read. When
   every spot is taken the ones with the fewest groups are chosen; for a solo
   bot the share of three monsters per bot also applies. A group
   with a quest for monsters of a suitable spot chooses among those spots
   that have room (a quest never overrides the bands, and an XP or Noah quest
   never overrides the capacity rule: a full spot is skipped for it; owner rule:
-  only a gear-upgrade quest, `NatData::gear_quests`, may take a group to a full
-  spot, however many are there; quests for monsters outside the bands are given
-  up as unhuntable). With
+  only a **quest party**, a group in which every member (a solo bot: itself)
+  has a gear-upgrade quest, `NatData::gear_quests`, for a monster of the spot,
+  may take it when it is full, however many are there. One questing member does
+  not take a whole party onto a full spot: the bots with the quest form their
+  own parties (below), the others form theirs and move on. A quest party keeps
+  to its quest spot until the quest is handed in: capacity is not checked
+  again while every member still needs a monster there, and once a member no
+  longer does the normal rules apply at the next area change; quests for
+  monsters outside the bands are given up as unhuntable). With
   no suitable spot the group falls back (`fallback_spot`) to the band closest
   below its level (else above), ignoring the crowd and never a spot a smaller
   group may not choose; a party with no suitable spot splits. All monsters of a
@@ -758,7 +766,17 @@ It shares the movement, combat, party and support code of the seeded hunters
   party) first joins a natural party with room of its zone and nation (leader
   within `party_level_spread`, wherever it hunts; parties with a player are never
   touched), then the rest of each zone and nation gather by level (clanmates and a
-  priest first). A bot whose level is inside a band with party-only spots (4 from
+  priest first). Owner rule, quest parties: bots with a gear-upgrade
+  quest (`gear_quests` and a monster still needed) party with bots who share a
+  quest monster, the others with bots who have none (`quest_kin`): a joiner
+  prefers a party of its kind and never joins a party whose members all have
+  the quest unless it shares it, small parties of the same kind merge first,
+  parties of different kinds merge only after the solos have joined their
+  kin, and never into a party that already has its spot's size or that grew
+  by a same-kind merge; a gathering takes the other kind only to reach its
+  minimum size. A bot without the quest can stay solo when the only open
+  parties are pure quest parties (and a quest bot with no kin joins a mixed
+  party instead of staying solo). A bot whose level is inside a band with party-only spots (4 from
   level 40, 6 at the top) aims at `Config::party_need` (4 or 6) to 8 members
   (`BIG_PARTY`) and its party grows to 8 by joiners; reaching that need
   makes the leader choose a spot at once. A level-40 to 55 bot still has spots
