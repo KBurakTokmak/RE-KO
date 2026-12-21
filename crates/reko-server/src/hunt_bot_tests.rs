@@ -12112,6 +12112,10 @@ fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
 /// saves) without clans and player favours. `SIM_NATURAL` is the head count.
 /// Natural bots are always simulated in detail, players or not (`SIM_PLAYERS=1`
 /// only adds three players in the towns, which matters for seeded hunters).
+/// `SIM_CONCURRENT=<ms>` runs the world on its own thread in real time (every
+/// 250 ms, first tick after that offset) against bot ticks every 500 ms, as the
+/// server does: the phases then show the waits for the world's locks (offset 0
+/// is the worst alignment, 130 ms the best).
 /// Never point it at the live save: it writes the copy.
 #[test]
 #[ignore = "long simulation on a save copy: run with --ignored --nocapture"]
@@ -12350,57 +12354,84 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     let mut trips: std::collections::HashMap<u16, (&'static str, u32, String, String)> =
         Default::default();
     let mut stuck_max = 0usize;
-    for tick in 0..ticks {
-        now += 500;
-        if players || sim_world {
-            world.tick(now);
-        }
-        hunt_bot::tick_once(&lobby, &mut squad, now);
-        if tick % 7200 == 7199 {
-            let (mut low, mut holding, mut moving) = (0, 0, 0);
-            for ident in squad.natural_idents(config) {
-                let Some(nat) = ident
-                    .nat
-                    .as_deref()
-                    .filter(|_| (5..=28).contains(&ident.level))
-                else {
-                    continue;
-                };
-                low += 1;
-                let active: Vec<_> = nat.quests.iter().filter(|q| q.state == 1).collect();
-                holding += usize::from(!active.is_empty());
-                moving += usize::from(active.iter().any(|q| q.counts.iter().any(|&c| c > 0)));
-            }
-            let mut seen = std::collections::HashMap::new();
-            for id in squad.natural_ids() {
-                let plan = squad.plan_of(id);
-                if matches!(plan, "visit" | "transfer") {
-                    let n = trips
-                        .get(&id)
-                        .filter(|t| t.0 == plan)
-                        .map_or(1, |t| t.1 + 1);
-                    let before = trips.get(&id).map(|t| t.2.clone()).unwrap_or_default();
-                    seen.insert(id, (plan, n, squad.trip_detail_for_test(id, now), before));
+    let conc: Option<u64> = std::env::var("SIM_CONCURRENT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let mut last_tick = std::time::Instant::now();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let world_ref = lobby.monsters.as_ref().unwrap().clone();
+    std::thread::scope(|scope| {
+        if let Some(offset) = conc {
+            let (w, stop) = (world_ref.clone(), &stop);
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(offset));
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    w.tick(skills::now_ms());
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(250).saturating_sub(t.elapsed()),
+                    );
                 }
-            }
-            trips = seen;
-            let stuck = trips.values().filter(|t| t.1 >= 2).count();
-            stuck_max = stuck_max.max(stuck);
-            println!("stuck in a visit or transfer for 2 h: {stuck}");
-            for (id, t) in &trips {
-                if t.1 >= 2 {
-                    println!("STUCK id {id} {}", squad.trip_detail_for_test(*id, now));
-                    println!("  previous sample: {}", t.3);
-                }
-            }
-            println!(
-                "[{:?} wall] {:.1} h, online {}; levels 5-28: {low} bots, {holding} hold a quest, {moving} with progress",
-                wall.elapsed(),
-                (tick + 1) as f64 / 7200.0,
-                squad.natural_ids().len()
-            );
+            });
         }
-    }
+        for tick in 0..ticks {
+            now += 500;
+            if conc.is_some() {
+                std::thread::sleep(
+                    std::time::Duration::from_millis(500).saturating_sub(last_tick.elapsed()),
+                );
+                last_tick = std::time::Instant::now();
+            } else if players || sim_world {
+                world.tick(now);
+            }
+            hunt_bot::tick_once(&lobby, &mut squad, now);
+            if tick % 7200 == 7199 {
+                let (mut low, mut holding, mut moving) = (0, 0, 0);
+                for ident in squad.natural_idents(config) {
+                    let Some(nat) = ident
+                        .nat
+                        .as_deref()
+                        .filter(|_| (5..=28).contains(&ident.level))
+                    else {
+                        continue;
+                    };
+                    low += 1;
+                    let active: Vec<_> = nat.quests.iter().filter(|q| q.state == 1).collect();
+                    holding += usize::from(!active.is_empty());
+                    moving += usize::from(active.iter().any(|q| q.counts.iter().any(|&c| c > 0)));
+                }
+                let mut seen = std::collections::HashMap::new();
+                for id in squad.natural_ids() {
+                    let plan = squad.plan_of(id);
+                    if matches!(plan, "visit" | "transfer") {
+                        let n = trips
+                            .get(&id)
+                            .filter(|t| t.0 == plan)
+                            .map_or(1, |t| t.1 + 1);
+                        let before = trips.get(&id).map(|t| t.2.clone()).unwrap_or_default();
+                        seen.insert(id, (plan, n, squad.trip_detail_for_test(id, now), before));
+                    }
+                }
+                trips = seen;
+                let stuck = trips.values().filter(|t| t.1 >= 2).count();
+                stuck_max = stuck_max.max(stuck);
+                println!("stuck in a visit or transfer for 2 h: {stuck}");
+                for (id, t) in &trips {
+                    if t.1 >= 2 {
+                        println!("STUCK id {id} {}", squad.trip_detail_for_test(*id, now));
+                        println!("  previous sample: {}", t.3);
+                    }
+                }
+                println!(
+                    "[{:?} wall] {:.1} h, online {}; levels 5-28: {low} bots, {holding} hold a quest, {moving} with progress",
+                    wall.elapsed(),
+                    (tick + 1) as f64 / 7200.0,
+                    squad.natural_ids().len()
+                );
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
     report(&squad, &format!("after {hours} h"));
     println!("{}", squad.spread_report_for_test(config));
     println!("{}", squad.priest_party_report_for_test());

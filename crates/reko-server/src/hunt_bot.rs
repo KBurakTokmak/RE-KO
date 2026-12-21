@@ -5416,12 +5416,18 @@ pub(crate) fn step(
         let view = world.hunt_view(&hunt_zones);
         // Rare bosses: only a large natural party with a priest fights one
         // near its level (`Squad::boss_parties`).
-        let boss_view = world.boss_view(&hunt_zones);
-        let boss_parties = if boss_view.is_empty() {
-            HashMap::new()
+        // (Without such a party nothing below reads the boss view: it is not
+        // fetched then, which saves a monster scan and world locks on every
+        // tick.)
+        let mut boss_parties = squad.boss_parties();
+        let boss_view = if boss_parties.is_empty() {
+            Vec::new()
         } else {
-            squad.boss_parties()
+            world.boss_view(&hunt_zones)
         };
+        if boss_view.is_empty() {
+            boss_parties.clear();
+        }
         let boss_of = |party: Option<u32>, npc: u16| -> Option<&MobView> {
             let level = *boss_parties.get(&party?)?;
             boss_view
