@@ -601,6 +601,24 @@ pub(crate) fn power(catalog: &Catalog, id: u32) -> (i32, i32) {
     )
 }
 
+/// Which stored items `NatData::best_hands` looks at next to the worn ones: none,
+/// the bag's, or the bag's and the inn's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stores {
+    Worn,
+    Bag,
+    Inn,
+}
+
+/// Where a weapon `NatData::best_hands` chose is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    Worn(usize),
+    Bag(usize),
+    Inn(usize),
+    New,
+}
+
 /// The weapon family of an item (its kind without the grade digit).
 fn family(catalog: &Catalog, id: u32) -> i32 {
     catalog
@@ -845,6 +863,21 @@ impl NatData {
         }
         let (attack, armour) = power(catalog, id);
         let score = pref.weapon_score(catalog, id);
+        // A one-handed weapon is judged by what both hands hit for with it: next
+        // to either weapon it holds, or, when it holds a two-hander, next to
+        // the others it has stored.
+        if !two && attack > 0 && self.dual_wields() {
+            let from = if catalog.two_handed(self.equip[6].id) {
+                Stores::Inn
+            } else {
+                Stores::Worn
+            };
+            return self
+                .best_hands(catalog, character, level, from, Some(id))?
+                .iter()
+                .position(|h| *h == Held::New)
+                .map(|n| [6, 8][n]);
+        }
         (0..14)
             .filter(|&s| catalog.equip_slot(id, s))
             .find(|&slot| {
@@ -854,13 +887,20 @@ impl NatData {
                     // two-handed warrior takes a two-handed weapon over any one-handed.
                     // A mage's weapon is the one with the most attack plus main
                     // element damage, of any kind it may wield.
+                    // A priest's: the one that defends best (owner), by defence
+                    // and its stats, its attack only between equals.
+                    6 if pref.job == 4 => {
+                        attack > 0
+                            && (worn.id == 0
+                                || pref.item_score(catalog, id) > pref.item_score(catalog, worn.id))
+                    }
                     6 if mage => worn.id == 0 || score > pref.weapon_score(catalog, worn.id),
                     // A warrior's two-hander: over another two-hander by more
                     // attack (any kind of weapon); over one-handed weapons
                     // when it beats what both hands hold together (owner: two
                     // poor swords give way to a better two-hander), by the
                     // margin unless the build prefers two-handers. The way
-                    // back is `better_pair`.
+                    // back is `best_hands`.
                     6 if two => {
                         if worn.id != 0 && catalog.two_handed(worn.id) {
                             score > pref.weapon_score(catalog, worn.id)
@@ -881,7 +921,7 @@ impl NatData {
                             return pref.job != 0 && attack > 0;
                         }
                         // One weapon alone never replaces a two-hander here:
-                        // `better_pair` weighs both hands.
+                        // `best_hands` weighs both hands.
                         if pref.job == 1 && catalog.two_handed(worn.id) {
                             return false;
                         }
@@ -890,15 +930,17 @@ impl NatData {
                         score > pref.weapon_score(catalog, worn.id)
                             && (pref.job == 1 || family(catalog, id) == family(catalog, worn.id))
                     }
-                    // Left hand: only a shield (defence, no attack), and only
-                    // for a build that carries one (never beside a two-hander).
+                    // Left hand: a shield (defence, no attack), for a build that
+                    // carries one, never beside a two-hander. A warrior takes one
+                    // only into an empty hand: a second weapon goes first.
                     8 if attack == 0 => {
                         armour > 0
-                            && (pref.job == 0 || pref.shield)
+                            && (pref.job <= 1 || pref.shield)
                             && !catalog.two_handed(self.equip[6].id)
                             && (worn.id == 0
-                                || power(catalog, worn.id).0 > 0
-                                || if pref.job == 0 {
+                                || if power(catalog, worn.id).0 > 0 {
+                                    pref.job != 1
+                                } else if pref.job == 0 {
                                     armour > power(catalog, worn.id).1
                                 } else {
                                     // A shield like armour: defence plus the
@@ -957,60 +999,174 @@ impl NatData {
         let off = match off {
             0 => 0,
             id if power(catalog, id).0 > 0 => pref.off_hand_score(catalog, id),
-            // (A build of two-handers does not weigh a shield.)
-            _ if pref.two_handed => 0,
+            // (A warrior's hands go by attack: a shield counts nothing.)
+            _ if pref.job == 1 => 0,
             id => pref.item_score(catalog, id),
         };
         main + off
     }
 
-    /// The one-handed weapons (main hand first, then the off hand if there is
-    /// one) that together beat the two-hander a warrior holds, by the margin.
-    /// They are places in the bag, or from the bag's length on in the inn
-    /// when `inn` is set. A shield build keeps its two-hander.
-    pub(super) fn better_pair(
+    /// Whether the bot fights with a weapon in each hand (or may): a warrior or
+    /// a rogue, but not an archer.
+    pub(super) fn dual_wields(&self) -> bool {
+        let pref = self.gear;
+        pref.job == 1 || (pref.job == 2 && !pref.archer)
+    }
+
+    /// The one-handed weapons (main hand, then the off hand if there is one)
+    /// that together hit harder than what the hands hold now: strictly, or by
+    /// the margin when they hold a two-hander. Chosen among the worn ones, those
+    /// `from` adds (bag, inn) and `new`, an item it does not have yet.
+    pub(super) fn best_hands(
         &self,
         catalog: &Catalog,
         character: &Character,
         level: u8,
-        inn: bool,
-    ) -> Option<Vec<usize>> {
-        let pref = self.gear;
-        if pref.job != 1 || pref.shield || !catalog.two_handed(self.equip[6].id) {
+        from: Stores,
+        new: Option<u32>,
+    ) -> Option<Vec<Held>> {
+        if !self.dual_wields() {
             return None;
         }
-        let stored: &[Item] = if inn { &self.inn } else { &[] };
-        let weapons: Vec<(usize, u32)> = self
-            .bag
-            .iter()
-            .chain(stored)
-            .enumerate()
-            .filter(|(_, i)| {
-                i.id != 0
-                    && i.count == 1
-                    && !i.sealed()
-                    && !catalog.two_handed(i.id)
-                    && !is_bow(catalog, i.id)
-                    && power(catalog, i.id).0 > 0
-                    && catalog.eligible(i.id, character, level).is_ok()
+        let pref = self.gear;
+        let worn_main = self.equip[6].id;
+        let two = catalog.two_handed(worn_main);
+        let usable = |i: &Item| {
+            i.id != 0
+                && i.count == 1
+                && !i.sealed()
+                && catalog.eligible(i.id, character, level).is_ok()
+        };
+        let bag: &[Item] = if from == Stores::Worn { &[] } else { &self.bag };
+        let inn: &[Item] = if from == Stores::Inn { &self.inn } else { &[] };
+        let weapons: Vec<(Held, u32)> = [6usize, 8]
+            .into_iter()
+            .map(|s| (Held::Worn(s), self.equip[s].id))
+            .chain(
+                bag.iter()
+                    .enumerate()
+                    .filter(|(_, i)| usable(i))
+                    .map(|(n, i)| (Held::Bag(n), i.id)),
+            )
+            .chain(
+                inn.iter()
+                    .enumerate()
+                    .filter(|(_, i)| usable(i))
+                    .map(|(n, i)| (Held::Inn(n), i.id)),
+            )
+            .chain(new.map(|id| (Held::New, id)))
+            .filter(|&(_, id)| {
+                id != 0
+                    && !catalog.two_handed(id)
+                    && !is_bow(catalog, id)
+                    && power(catalog, id).0 > 0
             })
-            .map(|(place, i)| (place, i.id))
             .collect();
-        let mut best: Option<(i32, Vec<usize>)> = None;
-        for &(main, id) in weapons.iter().filter(|w| catalog.equip_slot(w.1, 6)) {
-            let off = weapons
-                .iter()
-                .filter(|w| w.0 != main && catalog.equip_slot(w.1, 8))
-                .map(|w| (pref.off_hand_score(catalog, w.1), w.0))
-                .max();
-            let score = 10 * pref.weapon_score(catalog, id) + off.map_or(0, |o| o.0);
+        // A warrior's main hand takes any kind of weapon, a rogue's keeps to its
+        // daggers' kind.
+        let main_fits = |id: u32| {
+            catalog.equip_slot(id, 6)
+                && (pref.job == 1
+                    || worn_main == 0
+                    || family(catalog, id) == family(catalog, worn_main))
+        };
+        let current = self.hands_score(catalog);
+        let mut best: Option<(i32, Vec<Held>)> = None;
+        for &(main, id) in weapons.iter().filter(|w| main_fits(w.1)) {
+            let mut score = 10 * pref.weapon_score(catalog, id);
+            let mut hands = vec![main];
+            let mut off: Option<(i32, Held)> = None;
+            for &(held, id) in &weapons {
+                if held != main && catalog.equip_slot(id, 8) {
+                    let adds = pref.off_hand_score(catalog, id);
+                    if off.is_none_or(|o| adds > o.0) {
+                        off = Some((adds, held));
+                    }
+                }
+            }
+            if let Some((adds, held)) = off {
+                score += adds;
+                hands.push(held);
+            }
             if best.as_ref().is_none_or(|b| score > b.0) {
-                let places = std::iter::once(main).chain(off.map(|o| o.1)).collect();
-                best = Some((score, places));
+                best = Some((score, hands));
             }
         }
-        best.filter(|b| builds::significantly_better(b.0, self.hands_score(catalog)))
-            .map(|b| b.1)
+        best.filter(|b| {
+            if two {
+                builds::significantly_better(b.0, current)
+            } else {
+                b.0 > current
+            }
+        })
+        .map(|b| b.1)
+    }
+
+    /// Whether a warrior that holds a two-hander has no better one-handed
+    /// weapon than this one: it is kept until a second one makes the pair.
+    pub(super) fn keeps_partner(
+        &self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        id: u32,
+    ) -> bool {
+        if !catalog.two_handed(self.equip[6].id) || !self.dual_wields() {
+            return false;
+        }
+        let score = |id: u32| {
+            (id != 0
+                && !catalog.two_handed(id)
+                && !is_bow(catalog, id)
+                && power(catalog, id).0 > 0
+                && catalog.equip_slot(id, 6)
+                && catalog.eligible(id, character, level).is_ok())
+            .then(|| self.gear.weapon_score(catalog, id))
+        };
+        score(id).is_some_and(|own| {
+            self.bag
+                .iter()
+                .chain(&self.inn)
+                .filter_map(|i| score(i.id))
+                .all(|other| other <= own)
+        })
+    }
+
+    /// Puts the best pair of the worn and carried one-handed weapons into the
+    /// hands (`best_hands`), what it replaces into the bag.
+    fn arrange_hands(&mut self, catalog: &Catalog, character: &Character, level: u8) -> bool {
+        let Some(hands) = self.best_hands(catalog, character, level, Stores::Bag, None) else {
+            return false;
+        };
+        let before = [self.equip[6], self.equip[8]];
+        // (At least one weapon comes out of the bag or only the hands change
+        // places; a second one taken off needs a free place more.)
+        let from_bag = hands.iter().filter(|h| matches!(h, Held::Bag(_))).count();
+        let off = before
+            .iter()
+            .zip([6usize, 8])
+            .filter(|(i, s)| i.id != 0 && !hands.contains(&Held::Worn(*s)))
+            .count();
+        if off > from_bag + self.bag.iter().filter(|i| i.id == 0).count() {
+            return false;
+        }
+        let chosen: Vec<Item> = hands
+            .iter()
+            .map(|h| match *h {
+                Held::Worn(s) => self.equip[s],
+                Held::Bag(n) => std::mem::take(&mut self.bag[n]),
+                Held::Inn(_) | Held::New => Item::default(),
+            })
+            .collect();
+        for (slot, item) in [6usize, 8].into_iter().zip(before) {
+            if item.id != 0 && !hands.contains(&Held::Worn(slot)) {
+                self.replaced.push(item.id);
+                self.put_away(item);
+            }
+        }
+        self.equip[6] = chosen[0];
+        self.equip[8] = chosen.get(1).copied().unwrap_or_default();
+        true
     }
 
     /// Wears every item of the bag that the character may wear and that beats
@@ -1029,6 +1185,13 @@ impl NatData {
             let mut swap: Option<(usize, usize)> = None;
             for (index, item) in self.bag.iter().enumerate() {
                 if item.id == 0 || item.sealed() || item.count != 1 {
+                    continue;
+                }
+                // (`arrange_hands` below.)
+                if self.dual_wields()
+                    && !catalog.two_handed(item.id)
+                    && power(catalog, item.id).0 > 0
+                {
                     continue;
                 }
                 if let Some(slot) = self.better_slot(catalog, item.id, character, level) {
@@ -1063,22 +1226,14 @@ impl NatData {
             };
             changed = true;
         }
-        // Two one-handed weapons that together beat the two-hander it holds.
-        if let Some(places) = self.better_pair(catalog, character, level, false) {
-            let two = std::mem::take(&mut self.equip[6]);
-            for (slot, place) in [6usize, 8].into_iter().zip(places) {
-                self.equip[slot] = std::mem::take(&mut self.bag[place]);
-            }
-            self.replaced.push(two.id);
-            // (A weapon just left the bag, so there is room.)
-            self.put_away(two);
-            changed = true;
-        }
+        // One-handed weapons are chosen as a pair, not one by one.
+        changed |= self.arrange_hands(catalog, character, level);
         // The stronger of two one-handed weapons belongs in the main hand
         // (the off hand counts half): a better weapon of another family
         // could only take the off hand.
         let (main, off) = (self.equip[6], self.equip[8]);
-        if main.id != 0
+        if !self.dual_wields()
+            && main.id != 0
             && off.id != 0
             && power(catalog, off.id).0 > 0
             && catalog.equip_slot(off.id, 6)

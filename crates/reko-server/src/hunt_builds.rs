@@ -22,8 +22,6 @@ const STAT_CAP: u32 = 255;
 /// A new armour piece must score more than this share above the worn one
 /// (`GearPref::item_score`) to replace it.
 pub(super) const SIGNIFICANT_PERCENT: i64 = 5;
-/// Share (percent) of one-handed warriors that carry a shield.
-const WARRIOR_SHIELD_PERCENT: u64 = 25;
 /// Level range in which a priest opens Malice (and only Malice) of the
 /// debuff tree.
 const MALICE_LEVEL: [u8; 2] = [30, 40];
@@ -301,7 +299,8 @@ pub(crate) struct GearPref {
     pub job: u8,
     /// A warrior's weapon: two-handed, else one-handed.
     pub two_handed: bool,
-    /// Wears a shield (priests always, one-handed warriors by chance).
+    /// Wears a shield: a priest, always. A warrior holds one only while
+    /// it has no second weapon (owner rule: its hands go by attack).
     pub shield: bool,
     /// A rogue of the archer build: a bow, never a second weapon.
     pub archer: bool,
@@ -321,11 +320,7 @@ impl GearPref {
             base: [0; 5],
             element: 0,
             archer: false,
-            shield: match job {
-                4 => true,
-                1 => !two_handed && hash(seed, 2) % 100 < WARRIOR_SHIELD_PERCENT,
-                _ => false,
-            },
+            shield: job == 4,
         }
     }
 
@@ -345,8 +340,8 @@ impl GearPref {
 
     /// What a weapon is worth to the build: its attack, and the bonus damage of
     /// its elements (Item_Ext columns 21 fire, 22 glacier, 23 lightning, 24
-    /// poison). A mage counts only the damage of its main element (its other
-    /// elements do not help it); a warrior or rogue gets every element on each
+    /// poison). A mage counts them all with the staff's attack, its main element
+    /// a little more; a warrior or rogue gets every element on each
     /// hit, so a fire or poison variant of the same weapon beats the plain one.
     /// A point of attack adds about twice what a point of element does to such
     /// a hit (its stats multiply only the attack), so elements count half.
@@ -358,7 +353,10 @@ impl GearPref {
             })
         };
         match self.job {
-            3 => attack + element(21 + usize::from(self.element)),
+            3 => {
+                let main = element(21 + usize::from(self.element));
+                attack + main + ((21..25).map(element).sum::<i32>() - main) * 9 / 10
+            }
             1 | 2 => attack + (21..25).map(element).sum::<i32>() / 2,
             _ => attack,
         }
@@ -432,8 +430,8 @@ impl GearPref {
         if dead_end_armour(catalog, id) {
             defence = defence * DEAD_END_PERCENT / 100;
         }
-        // A priest values defence over attack.
-        let (attack_weight, defence_weight) = if self.job == 4 { (5, 15) } else { (10, 10) };
+        // A priest is a defender: its weapon's attack only decides between equals.
+        let (attack_weight, defence_weight) = if self.job == 4 { (1, 15) } else { (10, 10) };
         attack_weight * self.weapon_score(catalog, id)
             + defence_weight * defence
             + self.stat_score(catalog, id)
@@ -1499,17 +1497,12 @@ mod tests {
     }
 
     #[test]
-    fn warriors_choose_one_or_two_handed_and_shields_by_chance_and_priests_always() {
+    fn warriors_choose_one_or_two_handed_and_priests_a_shield() {
         let n = 10_000u64;
         let prefs: Vec<GearPref> = (0..n).map(|s| GearPref::for_bot(1, s)).collect();
         let two = prefs.iter().filter(|p| p.two_handed).count() as f64 / n as f64;
         assert!((two - 0.5).abs() < 0.03);
-        assert!(prefs.iter().all(|p| !(p.two_handed && p.shield)));
-        let shield = prefs.iter().filter(|p| p.shield).count() as f64 / n as f64;
-        assert!(
-            (shield - 0.125).abs() < 0.03,
-            "shield among one-handers: 25 %"
-        );
+        assert!(prefs.iter().all(|p| !p.shield));
         assert!((0..500).all(|s| GearPref::for_bot(4, s).shield));
         assert!(
             (0..500).all(|s| !GearPref::for_bot(3, s).shield && !GearPref::for_bot(2, s).shield)
@@ -1530,11 +1523,11 @@ mod tests {
             })
         };
         let one = find(1, &|row| integer(row, 15) > 0 && integer(row, 14) <= 1).unwrap();
-        let both = find(3, &|row| integer(row, 15) > 0 && integer(row, 14) <= 1).unwrap();
+        let attack = integer(combat.item(one).unwrap().0, 15);
+        let both = find(3, &|row| integer(row, 15) > attack && integer(row, 14) <= 1).unwrap();
         let shield = find(2, &|row| integer(row, 22) > 0 && integer(row, 15) == 0).unwrap();
         let two_seed = pref_seed(1, |p| p.two_handed);
-        let one_seed = pref_seed(1, |p| !p.two_handed && !p.shield);
-        let shield_seed = pref_seed(1, |p| p.shield);
+        let one_seed = pref_seed(1, |p| !p.two_handed);
         let wearing = |seed, id| {
             let mut nat = NatData {
                 gear: GearPref::for_bot(1, seed),
@@ -1555,14 +1548,15 @@ mod tests {
         );
         // (A one-handed build takes a two-hander only when it clearly beats
         // both hands: `a_one_handed_warrior_takes_a_two_hander_that_beats_both_hands`.)
-        assert_eq!(wearing(shield_seed, shield), Some(8));
         assert_eq!(
             wearing(one_seed, shield),
-            None,
-            "no shield without the choice"
+            Some(8),
+            "an empty hand takes a shield"
         );
+        let mut big = worn_in(6, both);
+        big.gear = GearPref::for_bot(1, two_seed);
         assert_eq!(
-            wearing(two_seed, shield),
+            big.better_slot(&combat, shield, &ch, 60),
             None,
             "no shield beside a two-hander"
         );
@@ -1688,7 +1682,7 @@ mod tests {
         }
         // A one-handed warrior without a shield build: a weapon in the off hand.
         let warrior = character(1, 106, [255, 255, 255, 255, 255]);
-        let plain = pref_seed(1, |p| !p.two_handed && !p.shield);
+        let plain = pref_seed(1, |p| !p.two_handed);
         let mut nat = NatData {
             gear: GearPref::for_bot(1, plain),
             ..NatData::default()
@@ -1708,7 +1702,8 @@ mod tests {
         };
         nat.equip[6] = item(b);
         assert_eq!(nat.better_slot(&combat, a, &warrior, 60), Some(8));
-        // A shield build takes a weapon while it has no shield, and a shield replaces it.
+        // An empty hand takes a shield; it gives way to a second weapon and
+        // does not come back while there is one.
         let shield = combat.base_ids().filter(|id| id % 1000 == 0).find(|&id| {
             let (row, ext) = combat.item(id).unwrap();
             ext.is_some()
@@ -1718,21 +1713,22 @@ mod tests {
                 && combat.eligible(id, &warrior, 60).is_ok()
         });
         let Some(shield) = shield else { return };
-        let shield_seed = pref_seed(1, |p| p.shield);
-        let mut nat = NatData {
-            gear: GearPref::for_bot(1, shield_seed),
-            ..NatData::default()
-        };
-        nat.equip[6] = item(b);
-        nat.bag[0] = item(a);
-        assert!(nat.equip_better(&combat, &warrior, 60, false));
-        assert_eq!(nat.equip[8].id, a);
-        nat.bag[1] = item(shield);
-        assert!(nat.equip_better(&combat, &warrior, 60, false));
-        assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, shield));
-        assert!(nat.bag.iter().any(|i| i.id == a));
-        // The shield is never swapped back for a weapon.
-        assert!(!nat.equip_better(&combat, &warrior, 60, false));
+        for seed in [plain, two] {
+            let mut nat = NatData {
+                gear: GearPref::for_bot(1, seed),
+                ..NatData::default()
+            };
+            nat.equip[6] = item(b);
+            nat.bag[1] = item(shield);
+            assert!(nat.equip_better(&combat, &warrior, 60, false));
+            assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, shield));
+            assert!(!nat.equip_better(&combat, &warrior, 60, false));
+            nat.bag[0] = item(a);
+            assert!(nat.equip_better(&combat, &warrior, 60, false));
+            assert_eq!((nat.equip[6].id, nat.equip[8].id), (b, a));
+            assert!(nat.bag.iter().any(|i| i.id == shield));
+            assert!(!nat.equip_better(&combat, &warrior, 60, false));
+        }
     }
 
     #[test]
@@ -1752,7 +1748,7 @@ mod tests {
         let Some([a, b, _]) = dual_weapons(&combat, &warrior) else {
             return;
         };
-        let pref = GearPref::for_bot(1, pref_seed(1, |p| !p.two_handed && !p.shield));
+        let pref = GearPref::for_bot(1, pref_seed(1, |p| !p.two_handed));
         let hands = 10 * pref.weapon_score(&combat, b) + 5 * pref.weapon_score(&combat, a);
         let big = combat
             .base_ids()
@@ -1780,6 +1776,141 @@ mod tests {
         assert!(nat.bag.iter().any(|i| i.id == a) && nat.bag.iter().any(|i| i.id == b));
         // Settled: the swords never come back.
         assert!(!nat.equip_better(&combat, &warrior, 60, false));
+    }
+
+    /// Owner report: a rogue with two Sword breakers left its quest's Cleaver
+    /// in the inn, though the two together hit harder.
+    #[test]
+    fn a_rogue_judges_every_weapon_by_what_both_hands_add_up_to() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        let (breaker, cleaver) = (110810165, 111010043);
+        let rogue = character(1, 107, [60, 110, 208, 60, 60]);
+        let hands = |nat: &NatData| (nat.equip[6].id, nat.equip[8].id);
+        let mut nat = NatData {
+            gear: GearPref::for_bot(2, 1),
+            ..NatData::default()
+        };
+        nat.equip[6] = item(breaker);
+        nat.equip[8] = item(breaker);
+        nat.inn = vec![item(cleaver)];
+        nat.retrieve_wearable(&combat, &rogue, 55);
+        assert!(nat.equip_better(&combat, &rogue, 55, false));
+        assert_eq!(hands(&nat), (cleaver, breaker));
+        assert!(!nat.equip_better(&combat, &rogue, 55, false), "settled");
+        let bagged = nat.bag.iter().filter(|i| i.id == breaker).count();
+        assert_eq!(bagged, 1, "nothing is lost");
+        // Any other weapon (a quest's, a shop's) is wanted exactly when the best
+        // pair with it adds up to more, and goes into that hand.
+        let pref = nat.gear;
+        let total = |main: u32, off: u32| {
+            10 * pref.weapon_score(&combat, main) + pref.off_hand_score(&combat, off)
+        };
+        let now = total(cleaver, breaker);
+        let (mut left, mut right) = (0, 0);
+        for id in combat.item_ids().filter(|&id| {
+            id / 10_000_000 == 11
+                && !combat.two_handed(id)
+                && combat.equip_slot(id, 6)
+                && combat.equip_slot(id, 8)
+                && super::super::natural::power(&combat, id).0 > 0
+                && combat.eligible(id, &rogue, 55).is_ok()
+        }) {
+            let main = total(id, breaker).max(total(id, cleaver));
+            let off = total(cleaver, id).max(total(breaker, id));
+            match nat.better_slot(&combat, id, &rogue, 55) {
+                None => assert!(main.max(off) <= now, "{id}"),
+                Some(slot) => {
+                    assert!(main.max(off) > now, "{id}");
+                    if main != off {
+                        assert_eq!(slot, if main > off { 6 } else { 8 }, "{id}");
+                    }
+                    *(if slot == 6 { &mut right } else { &mut left }) += 1;
+                }
+            }
+        }
+        assert!(left > 0 && right > 0, "{left} {right}");
+        // Whatever it carries, the hands end as the best of all pairs.
+        let ids = [110810165, 111010043, 111010003, 110610167, 110410045];
+        for skip in 0..ids.len() {
+            let mut nat = NatData {
+                gear: GearPref::for_bot(2, 1),
+                ..NatData::default()
+            };
+            let has: Vec<u32> = (0..ids.len())
+                .filter(|&i| i != skip)
+                .map(|i| ids[i])
+                .collect();
+            for (n, &id) in has.iter().enumerate() {
+                nat.bag[n] = item(id);
+            }
+            nat.equip_better(&combat, &rogue, 55, false);
+            let pref = nat.gear;
+            let total = |main: u32, off: u32| {
+                10 * pref.weapon_score(&combat, main) + pref.off_hand_score(&combat, off)
+            };
+            let usable: Vec<u32> = has
+                .into_iter()
+                .filter(|&id| combat.eligible(id, &rogue, 55).is_ok())
+                .collect();
+            let best = usable
+                .iter()
+                .flat_map(|&a| usable.iter().map(move |&b| (a, b)))
+                .filter(|(a, b)| a != b)
+                .map(|(a, b)| total(a, b))
+                .max()
+                .unwrap();
+            let (main, off) = hands(&nat);
+            assert_eq!(total(main, off), best);
+        }
+    }
+
+    /// Owner rule: a priest's weapon is the one that defends best.
+    #[test]
+    fn a_priest_takes_the_weapon_that_defends_best_whatever_its_attack() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let priest = character(1, 111, [255; 5]);
+        let pref = GearPref::for_bot(4, 1);
+        let weapons: Vec<u32> = combat
+            .item_ids()
+            .filter(|&id| {
+                !combat.two_handed(id)
+                    && !is_bow(&combat, id)
+                    && combat.equip_slot(id, 6)
+                    && super::super::natural::power(&combat, id).0 > 0
+                    && combat.eligible(id, &priest, 60).is_ok()
+            })
+            .collect();
+        let defends =
+            |id| 15 * super::super::natural::power(&combat, id).1 + pref.stat_score(&combat, id);
+        let attack = |id| super::super::natural::power(&combat, id).0;
+        // One that defends clearly better and hits clearly softer.
+        let (guard, blade) = weapons
+            .iter()
+            .flat_map(|&a| weapons.iter().map(move |&b| (a, b)))
+            .find(|&(a, b)| {
+                defends(a) > defends(b) + 100
+                    && attack(a) + 5 < attack(b)
+                    && attack(b) < attack(a) + 50
+            })
+            .expect("a defensive weapon and a stronger one");
+        let mut nat = NatData {
+            gear: pref,
+            ..NatData::default()
+        };
+        nat.equip[6].id = blade;
+        assert_eq!(nat.better_slot(&combat, guard, &priest, 60), Some(6));
+        nat.equip[6].id = guard;
+        assert_eq!(nat.better_slot(&combat, blade, &priest, 60), None);
     }
 
     #[test]
@@ -1812,8 +1943,7 @@ mod tests {
         };
         let (ones, twos) = (usable(false), usable(true));
         for two_handed in [false, true] {
-            let pref =
-                GearPref::for_bot(1, pref_seed(1, |p| p.two_handed == two_handed && !p.shield));
+            let pref = GearPref::for_bot(1, pref_seed(1, |p| p.two_handed == two_handed));
             let score = |id| pref.weapon_score(&combat, id);
             // A two-hander stronger than either weapon, weaker than both.
             let (a, b, weak) = ones
@@ -1837,7 +1967,15 @@ mod tests {
             nat.equip[6] = item(weak);
             nat.inn = vec![item(a), item(b)];
             assert!(!nat.equip_better(&combat, &warrior, 60, false));
-            let slots = nat.better_pair(&combat, &warrior, 60, true).unwrap();
+            let slots = nat
+                .best_hands(
+                    &combat,
+                    &warrior,
+                    60,
+                    super::super::natural::Stores::Inn,
+                    None,
+                )
+                .unwrap();
             assert_eq!(slots.len(), 2);
             nat.retrieve_wearable(&combat, &warrior, 60);
             assert!(nat.equip_better(&combat, &warrior, 60, false));
@@ -1889,7 +2027,11 @@ mod tests {
     fn fire_and_ice_picks(staffs: &[(u32, i32, [i32; 3])]) -> Option<(u32, u32)> {
         for a in staffs {
             for b in staffs {
-                if a.1 + a.2[0] > b.1 + b.2[0] && a.1 + a.2[1] < b.1 + b.2[1] {
+                let score = |s: &(u32, i32, [i32; 3]), main: usize| {
+                    let all: i32 = s.2.iter().sum();
+                    s.1 + s.2[main] + (all - s.2[main]) * 9 / 10
+                };
+                if score(a, 0) > score(b, 0) && score(a, 1) < score(b, 1) {
                     return Some((a.0, b.0));
                 }
             }
@@ -1898,7 +2040,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mage_takes_the_staff_with_the_most_attack_plus_main_element_damage() {
+    fn a_mage_takes_the_staff_with_the_most_attack_and_element_damage_together() {
         let Some((combat, _)) = catalogs() else {
             return;
         };
@@ -1924,7 +2066,7 @@ mod tests {
         assert!(bare.equip_better(&combat, &ch, 80, false));
         assert_eq!(bare.equip[6].id, staffs[0].0);
         assert_eq!(bare.equip[8].id, 0);
-        // Fire main: a staff counts attack and fire damage, never the others.
+        // Fire main: of two staffs alike the one with fire, the other for glacier.
         let (fire_pick, ice_pick) = fire_and_ice_picks(&staffs).expect("a fire/glacier trade-off");
         let wear = |spec: &str, worn: u32, offer: u32| {
             let nat = NatData {

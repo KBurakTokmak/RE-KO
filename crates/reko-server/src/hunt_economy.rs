@@ -13,7 +13,7 @@
 //! extension factor; the zone tariff and the shop's durability on a bought
 //! piece are not simulated, see `docs/re/social.md`). Stall prices come from
 //! the merchant bots' own price rules (`Market::price_item`).
-use super::natural::{INN_SLOTS, MAX_COINS, NatData, StallRec};
+use super::natural::{Held, INN_SLOTS, MAX_COINS, NatData, StallRec, Stores};
 use super::*;
 use crate::combat::integer;
 use crate::merchant;
@@ -873,6 +873,7 @@ impl NatData {
         self.keep.iter().any(|&(id, need)| {
             id == item.id && self.count_of(id).saturating_sub(u32::from(item.count)) < need
         }) || self.gear.grows_into(catalog, character, level, item.id)
+            || self.keeps_partner(catalog, character, level, item.id)
             || catalog.level_bound(item.id).is_some_and(|(low, _)| {
                 low > level
                     && low <= level.saturating_add(5)
@@ -1218,8 +1219,14 @@ impl NatData {
         level: u8,
     ) {
         let pair = self
-            .better_pair(catalog, character, level, true)
+            .best_hands(catalog, character, level, Stores::Inn, None)
             .unwrap_or_default();
+        // (A weapon for either hand is judged only as part of the pair.)
+        let paired = |id: u32| {
+            self.dual_wields()
+                && !catalog.two_handed(id)
+                && super::natural::power(catalog, id).0 > 0
+        };
         let wanted: Vec<usize> = self
             .inn
             .iter()
@@ -1228,8 +1235,9 @@ impl NatData {
                 i.id != 0
                     && !i.sealed()
                     && i.count == 1
-                    && (pair.contains(&(self.bag.len() + slot))
-                        || self.better_slot(catalog, i.id, character, level).is_some())
+                    && (pair.contains(&Held::Inn(slot))
+                        || (!paired(i.id)
+                            && self.better_slot(catalog, i.id, character, level).is_some()))
             })
             .map(|(slot, _)| slot)
             .collect();
@@ -4350,7 +4358,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mage_buys_the_staff_with_the_best_attack_plus_main_element_not_the_dearest() {
+    fn a_mage_buys_the_staff_with_the_best_attack_and_elements_not_the_dearest() {
         let Some((lobby, mut econ)) = setup(10_000) else {
             return;
         };
@@ -4383,10 +4391,14 @@ mod tests {
                 }
             }
         }
+        let worth = |spec: &str, s: &(u32, i32, [i32; 3])| {
+            let pref = super::super::builds::GearPref::for_bot(3, 1).with_spec(spec);
+            pref.weapon_score(catalog, s.0)
+        };
         let pick = staffs.iter().find_map(|a| {
             staffs
                 .iter()
-                .find(|b| a.1 + a.2[0] > b.1 + b.2[0] && a.1 + a.2[1] < b.1 + b.2[1])
+                .find(|b| worth("fire", a) > worth("fire", b) && worth("ice", a) < worth("ice", b))
                 .map(|b| (a.0, b.0))
         });
         let Some((fire_pick, ice_pick)) = pick else {

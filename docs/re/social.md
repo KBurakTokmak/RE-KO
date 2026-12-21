@@ -1292,13 +1292,13 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Gear (`NatData::gear`, `better_slot`): only items the real stats, class and level allow
     (a bot strips what it can no longer wear at login). Warriors choose one-handed
     or two-handed per seed as a preference only: the stronger hands win (see Weapons
-    below; a two-hander sends a worn shield to the bag), one-handers
-    carry a shield 25 % of the time; priests always do; others never. Rogues (not archers)
+    below; a two-hander or a second weapon sends a worn shield to the bag).
+    Priests always want a shield; a warrior holds one only while it has no second
+    weapon (owner rule: its hands go by attack). Rogues (not archers)
     and warriors without a two-hander also hold a second one-handed weapon in the left hand (best
     in the right, second best in the left, swapped when the left one is stronger; a
     better find pushes the old main hand over;
-    never beside a two-hander or bow); a shield build takes a weapon until it finds a
-    shield, which replaces it. One rule holds for every way an item gets
+    never beside a two-hander or bow). One rule holds for every way an item gets
     worn (`hand_conflicts`/`enforce_hands`, run at every refit and login, so a
     saved set is repaired too): a bow or two-handed weapon (the item table's
     two-handed flag) leaves the other hand empty, a shield never sits beside
@@ -1337,15 +1337,21 @@ It shares the movement, combat, party and support code of the seeded hunters
   gate exists.
 - Gear rating per class (`builds::stat_score`): warriors weigh STR, then
   HP; rogues DEX, then HP; mages HP and MP with INT only as gear asks;
-  priests HP and INT. A priest weighs defence three times its attack
+  priests HP and INT. A priest weighs defence fifteen times its attack
   (`item_score`). An accessory with more of the wanted stats replaces a
   weaker one.
 - Weapons: a warrior or mage takes a two-hander when it beats both hands
   (`hands_score`: the main weapon, plus half the attack and all the element
-  damage of the off hand, as the server adds them up). The way back is
-  `better_pair`: one-handed weapons of the bag, or at a town visit of the
-  inn, that together beat the two-hander by the 5 % margin are worn instead
-  (not by a shield build). Element damage counts half a point of attack for
+  damage of the off hand, as the server adds them up). One-handed weapons of
+  a warrior or rogue are never judged one by one: `best_hands` takes the pair
+  that adds up to most of those worn, in the bag and, at a town visit, in the
+  inn; a quest reward, shop or stall weapon counts when the pair with it
+  is better (`better_slot`). A pair must beat a two-hander by the 5 % margin,
+  and a warrior with a
+  two-hander keeps its best one-handed weapon until a second one completes the
+  pair (`keeps_partner`). A mage's staff counts attack and all its element
+  damage together; a priest's weapon counts what it defends (defence and the
+  priest's stats), its attack only between equals. Element damage counts half a point of attack for
   warriors and rogues (`weapon_score`). Bows are never paired.
 - A natural bot's hit adds the fire, ice, lightning and poison damage of its
   equipment less the monster's resistance (`Power::elemental`), as a

@@ -5611,6 +5611,27 @@ fn item_of(id: u32, count: u16) -> crate::starter::Item {
     }
 }
 
+/// An item worth a stall that asks for more of a stat than any other: no bot
+/// of a middling level keeps it to wear soon, whatever its job.
+fn far_off_item(env: &Env) -> crate::starter::Item {
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let (need, id) = catalog
+        .base_ids()
+        .flat_map(|base| base + 1..=base + 4)
+        .filter(|&id| {
+            env.config
+                .economy_value(catalog, id)
+                .is_some_and(|v| (100_000..=3_000_000).contains(&v))
+                && catalog.item(id).is_some_and(|(_, ext)| ext.is_some())
+                && crate::trade::tradable(catalog, id).is_ok()
+        })
+        .filter_map(|id| Some((catalog.stat_needs(id)?.into_iter().max()?, id)))
+        .max()
+        .unwrap();
+    assert!(need >= 170, "{id} needs only {need}");
+    item_of(id, 1)
+}
+
 /// An item a level 1 bot cannot wear that merchants price at 100,000 or more.
 fn pricey_item(env: &Env) -> crate::starter::Item {
     let catalog = env.lobby.combat.as_ref().unwrap();
@@ -11777,7 +11798,7 @@ fn a_spent_bot_with_goods_stands_as_a_merchant_until_its_next_day() {
     squad.wake();
     let mut now = skills::now_ms();
     let ids = level_naturals(&env, &mut squad, &mut now, &[30; 8]);
-    let item = pricey_item(&env);
+    let item = far_off_item(&env);
     let started = now;
     let (with_goods, without) = ids.split_at(6);
     for &id in &ids {
