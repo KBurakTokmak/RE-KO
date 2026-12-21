@@ -710,6 +710,19 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT drop_id,slot,chance FROM world_drop_rules ORDER BY drop_id,slot").fetchall(),
                              [(111, 3, 7500), (150, 3, 200), (150, 4, 10), (152, 4, 500), (159, 4, 10), (161, 3, 7500)])
 
+    def test_kecoon_ring_owner_rates_keep_bosses_and_edited_rows(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+            db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [
+                (100, 3, 330310014, 10), (150, 3, 330310014, 10), (105, 3, 330310014, 10),
+                (159, 3, 330310014, 10), (115, 3, 330310014, 10), (152, 3, 330310014, 500),
+                (161, 3, 330310014, 7500), (150, 4, 379251000, 10)])
+            for _ in range(2):
+                manager.kecoon_ring_owner_rates(db, None)
+            self.assertEqual(db.execute("SELECT drop_id,slot,chance FROM world_drop_rules ORDER BY drop_id,slot").fetchall(),
+                             [(100, 3, 3), (105, 3, 3), (115, 3, 4), (150, 3, 3), (150, 4, 10), (152, 3, 500),
+                              (159, 3, 4), (161, 3, 7500)])
+
     def test_neutral_sources_rewrite_reference_paths_once(self):
         with closing(sqlite3.connect(':memory:')) as db:
             db.execute("CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT,PRIMARY KEY(table_name,rule_id))")
@@ -1183,7 +1196,7 @@ class DatabaseTests(unittest.TestCase):
                           "062-natural-spots", "063-owner-spots", "064-split-spots",
                           "065-natural-classes", "066-party-spots", "067-death-knight-spots",
                           "068-keilan-hp", "069-merchant-adverts-varied",
-                          "070-quest-spots"])
+                          "070-quest-spots", "071-kecoon-ring-owner-rates"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")

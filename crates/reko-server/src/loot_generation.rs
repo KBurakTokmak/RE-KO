@@ -6,6 +6,9 @@ use std::collections::HashMap;
 pub(crate) struct Generator {
     weights: HashMap<(u8, u32), Vec<u32>>,
 }
+/// Accessory rarity digit whose items are uniques (ids ending 101-109).
+const UNIQUE_ACCESSORY_RARITY: u32 = 10;
+
 fn choose(weights: &[u32], value: u32) -> Option<u32> {
     let mut sum = 0;
     for (i, &weight) in weights.iter().enumerate() {
@@ -178,6 +181,12 @@ impl Generator {
             let Some(rarity) = self.rarity(level / 5, 3, seed) else {
                 return 0;
             };
+            // Owner rule: rarity 10 makes the unique accessories (Elf-Metal,
+            // Golden or Silver Earring, Belt of Life, Iron Belt, ...). Those
+            // come only from bosses' own tables, so this roll drops nothing.
+            if rarity == UNIQUE_ACCESSORY_RARITY {
+                return 0;
+            }
             300000000 + kind + nation + rarity * 10 + grade
         }
     }
@@ -342,6 +351,9 @@ impl Generator {
                 for (kind, pk) in &kinds {
                     for (n, pn) in &nations {
                         for (r, pr) in &rarities {
+                            if *r == UNIQUE_ACCESSORY_RARITY {
+                                continue;
+                            }
                             add(
                                 300_000_000 + kind + n + r * 10 + grade,
                                 0.2 * pg * pk * pn * pr,
@@ -402,6 +414,29 @@ mod tests {
             for id in seen.keys().filter(|id| **id != 0) {
                 assert!(exact.contains_key(id), "generated unknown item {id}");
             }
+        }
+    }
+
+    #[test]
+    fn generated_drops_never_make_a_unique_accessory() {
+        let generator = synthetic();
+        let unique = |id: u32| (300_000_000..400_000_000).contains(&id) && id % 1000 >= 100;
+        let mut seed = 0x0bad_5eed_u64;
+        let mut accessories = 0;
+        for _ in 0..200_000 {
+            let id = generator.generate(1, 24, 1, &mut seed);
+            assert!(!unique(id), "generated unique accessory {id}");
+            accessories += u32::from((300_000_000..400_000_000).contains(&id));
+        }
+        assert!(accessories > 1000, "the test reaches the accessory branch");
+        for nation in [1u8, 2] {
+            assert!(
+                generator
+                    .distribution(1, 24, nation)
+                    .iter()
+                    .all(|(id, _)| !unique(*id)),
+                "the drop tool shows no unique accessory"
+            );
         }
     }
 

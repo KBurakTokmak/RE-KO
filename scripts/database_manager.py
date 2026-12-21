@@ -1316,6 +1316,19 @@ def quest_spots(db, template):
     db.executemany("INSERT OR IGNORE INTO world_reference_rules VALUES('HUNT_BOT',?,?)", rows)
 
 
+# Owner rule (071): the Kekuri Ring stays the only unique an ordinary monster drops:
+# 1 in 3000 from a basic Kecoon (3/10000, the nearest the 1/10000 table allows),
+# 1 in 2500 from a Kecoon captain, and the rest in between. Rows still at the
+# 031 value (10) change; owner-edited rows and the Kekurikekukaka boss stay.
+KECOON_RING_CHANCE = {**{t: 3 for t in KECOON_DROP_TABLES},
+                      **{t: 4 for t in (109, 112, 159, 113, 114, 115)}}
+
+
+def kecoon_ring_owner_rates(db, template):
+    db.executemany("UPDATE world_drop_rules SET chance=? WHERE item=? AND drop_id=? AND chance=10",
+                   [(chance, KEKURI_RING, table) for table, chance in KECOON_RING_CHANCE.items()])
+
+
 # Owner: the Keilan of prototype 256 carries 13,420 HP where the original has
 # 1,610 (the other Keilan row, 206, is right). Only an untouched value changes.
 KEILAN_PROTOTYPE, KEILAN_WRONG_HP, KEILAN_HP = 256, 13420, 1610
@@ -1589,7 +1602,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('067-death-knight-spots', death_knight_spots),
               ('068-keilan-hp', keilan_hp),
               ('069-merchant-adverts-varied', merchant_adverts_varied),
-              ('070-quest-spots', quest_spots))
+              ('070-quest-spots', quest_spots),
+              ('071-kecoon-ring-owner-rates', kecoon_ring_owner_rates))
 
 
 def migrate_content(db, template=None):

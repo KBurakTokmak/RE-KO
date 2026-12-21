@@ -423,7 +423,17 @@ The former opt-in command `cmd autoloot ranged` is an alias for `cmd autoloot on
 
 Owner drop-rate rule (migration 031): ordinary Kecoon drop tables drop the
 Kekuri Ring at 10/10000 (1 in 1000) instead of the source 200/10000 (2%); the
-Kekurikekukaka boss tables keep 7500/10000.
+Kekurikekukaka boss tables keep 7500/10000. Migration 071 (owner rule) lowers it again:
+3/10000 (about 1 in 3300; the table counts in 1/10000 steps) for basic Kecoons and
+the weaker kinds, 4/10000 (1 in 2500) for captains, berserkers, mages and dragoons.
+
+Owner rule: unique accessories (Elf-Metal, Golden, Silver Earring, Belt of Life,
+Elf Belt, Warrior Pendant and the like) drop only from bosses' own tables; the
+Kekuri Ring from Kecoons is the one exception. The fixed tables and item groups
+hold uniques on bosses only. Generated drops (slots 0-1, grade code) never make an
+earring or belt of rarity 10 (item ids ending 101-109, the Bronze to Agate Earrings
+and Belt of Life to Glass Belt): that roll gives nothing (`loot_generation.rs`).
+The generator cannot reach rarity 11 and up (Elf Belt, Warrior Pendant, ...).
 
 Troll, Troll Warrior, Troll Berserker and Troll Captain (drop tables 1721-1724, 1741-1744, 1771-1774, 6915, 6918) drop their generated item (slot 0, grade code 8) at 3800 instead of 7200, like other grade-8 monsters such as Apostle and Harpy (migration `040-troll-generated-drop`; Troll King is unchanged).
 Scolar and Cardinal (drop tables 1204, 1211, 1250, 1254, 6910) also drop their generated item at 3800 at most (migration `043-scholar-cardinal-generated-drop`; owner rule, Scolar 1200 was already 3800).
