@@ -1,14 +1,16 @@
 //! Natural bots use the travel gates of a zone like players do: to reach a
-//! far hunting spot of the zone they stand in, a bot may walk to the nearest
+//! far hunting spot of the zone they stand in (or the gate to another zone), a
+//! bot may take several gates in a row: it walks to the nearest
 //! gate, pay the fee, appear at the gate group's destination closest to the
 //! spot and walk on from there. Only destinations the player gate list offers
 //! the bot are used (same zone, its nation, the home-nation rule), and only
-//! when the walk is shortened clearly (`MIN_SAVING_M`). Seeded hunters and
+//! when the walk is shortened (`MIN_SAVING_M`). Seeded hunters and
 //! cross-zone travel are untouched.
 use super::*;
 
-/// The walking distance a gate must save (metres).
-pub(super) const MIN_SAVING_M: f32 = 300.0;
+/// The walking distance a gate must save (metres; owner rule: a gate that is
+/// nearer is used).
+pub(super) const MIN_SAVING_M: f32 = 50.0;
 /// A bot pays a fee only when it has this many times the fee, so a warp
 /// never spends the money it needs for potions and repairs.
 pub(super) const FEE_SHARE: u32 = 4;
@@ -16,6 +18,9 @@ pub(super) const FEE_SHARE: u32 = 4;
 pub(super) fn affords(coins: u32, fee: u32) -> bool {
     u64::from(fee) * u64::from(FEE_SHARE) <= u64::from(coins)
 }
+/// Gates a bot takes one after another at most (from a castle to Lunar Valley
+/// it takes three).
+const MAX_HOPS: usize = 4;
 /// How near the gate a bot must stand to use it (metres).
 const AT_GATE_M: f32 = 15.0;
 /// How far from a gate object its walkable standing point may be (metres).
@@ -89,6 +94,23 @@ pub(super) struct Hop {
     /// A walk to a point (town start, a party leader) instead of an area:
     /// the target and the planned walk from the destination to it.
     pub to: Option<HopTarget>,
+    /// Whether the walk goes on from this gate's exit; otherwise the bot
+    /// plans again there and takes the next gate.
+    pub last: bool,
+    /// The whole way in metres by straight distances.
+    pub walk: f32,
+}
+
+/// The best way over one or more gates (`Config::gate_chain`).
+struct Chain {
+    /// The first gate, its destination and the last destination.
+    gate: (f32, f32),
+    first: usize,
+    last: usize,
+    /// Metres walked up to the last destination, by straight distances, with
+    /// `MIN_SAVING_M` for every further gate, and the same up to the target.
+    to_exit: f32,
+    total: f32,
 }
 
 pub(super) enum Choice {
@@ -313,8 +335,80 @@ impl Config {
 }
 
 impl Config {
+    /// The way from `from` to `to` over the gates of `zone` with the least
+    /// walking, by straight distances: some places are reached only from
+    /// another village's gate (Luferson to Linate through Bellua). The bot must
+    /// afford the fees of all its gates together.
+    fn gate_chain(
+        &self,
+        zone: u8,
+        nation: u8,
+        coins: u32,
+        from: (f32, f32),
+        to: (f32, f32),
+    ) -> Option<Chain> {
+        /// The shortest way found to a destination.
+        #[derive(Clone, Copy)]
+        struct Way {
+            walk: f32,
+            fee: u32,
+            gate: (f32, f32),
+            first: usize,
+            exit: usize,
+        }
+        let options = self.gates.options(zone, nation);
+        let warps = &self.gates.warps;
+        let dist = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let mut best: Option<Chain> = None;
+        let mut ways: Vec<Way> = Vec::new();
+        for hop in 0..MAX_HOPS {
+            let mut next: Vec<Way> = Vec::new();
+            for &(gate, i) in &options {
+                let at = (gate.x, gate.z);
+                let fee = warps[i].coins;
+                let first = Way {
+                    walk: dist(from, at),
+                    fee,
+                    gate: at,
+                    first: i,
+                    exit: i,
+                };
+                let further = ways.iter().map(|w| Way {
+                    walk: w.walk + MIN_SAVING_M + dist((warps[w.exit].x, warps[w.exit].z), at),
+                    fee: w.fee.saturating_add(fee),
+                    exit: i,
+                    ..*w
+                });
+                let way = further
+                    .chain((hop == 0).then_some(first))
+                    .filter(|w| affords(coins, w.fee))
+                    .min_by(|a, b| a.walk.total_cmp(&b.walk));
+                let Some(way) = way else { continue };
+                match next.iter_mut().find(|w| w.exit == i) {
+                    Some(old) if old.walk <= way.walk => {}
+                    Some(old) => *old = way,
+                    None => next.push(way),
+                }
+            }
+            for w in &next {
+                let total = w.walk + dist((warps[w.exit].x, warps[w.exit].z), to);
+                if best.as_ref().is_none_or(|b| total < b.total) {
+                    best = Some(Chain {
+                        gate: w.gate,
+                        first: w.first,
+                        last: w.exit,
+                        to_exit: w.walk,
+                        total,
+                    });
+                }
+            }
+            ways = next;
+        }
+        best
+    }
+
     /// Metres of walking from `p` to `q` in `zone`: the straight line, or the
-    /// walk to the best gate the bot can pay plus the walk from its exit,
+    /// walk over the best gates the bot can pay (`gate_chain`),
     /// whichever is shorter (an estimate; the warp itself counts as no walk).
     pub(super) fn walk_estimate(
         &self,
@@ -324,15 +418,37 @@ impl Config {
         p: (f32, f32),
         q: (f32, f32),
     ) -> f32 {
-        let mut best = (p.0 - q.0).hypot(p.1 - q.1);
-        for (gate, i) in self.gates.options(zone, nation) {
-            let w = &self.gates.warps[i];
-            if affords(coins, w.coins) {
-                let walk = (gate.x - p.0).hypot(gate.z - p.1) + (q.0 - w.x).hypot(q.1 - w.z);
-                best = best.min(walk);
-            }
+        let straight = (p.0 - q.0).hypot(p.1 - q.1);
+        self.gate_chain(zone, nation, coins, p, q)
+            .map_or(straight, |c| straight.min(c.total))
+    }
+
+    /// Metres of walking from `from` to the anchor of `area` through the best
+    /// gates of its zone the bot can pay, and on from the last exit over the
+    /// terrain. Infinite when even the straight walk is not under `bound`
+    /// or no way leads there; an error while that way is still being searched.
+    pub(super) fn gate_walk_from(
+        &self,
+        nation: u8,
+        coins: u32,
+        from: (f32, f32),
+        area: usize,
+        anchor: (f32, f32),
+        bound: f32,
+    ) -> Result<f32, ()> {
+        let zone = self.areas[area].zone;
+        let Some(chain) = self.gate_chain(zone, nation, coins, from, anchor) else {
+            return Ok(f32::INFINITY);
+        };
+        if chain.total + MIN_SAVING_M > bound {
+            return Ok(f32::INFINITY);
         }
-        best
+        let w = &self.gates.warps[chain.last];
+        match self.gate_route(chain.last, area, nation, anchor) {
+            Via::Path(path) => Ok(chain.to_exit + length((w.x, w.z), &path)),
+            Via::Never => Ok(f32::INFINITY),
+            Via::Later => Err(()),
+        }
     }
 
     /// The walk from a destination to a point (not cached here: the search
@@ -365,7 +481,7 @@ impl Brain {
     /// bot heads to when `to_area` is set, else a point such as the town
     /// start): `direct` is what the plain walk covers (metres), infinite when
     /// no plain walk was found (then any gate way is better than none).
-    /// Chooses the pair of gate and destination with the shortest walk, by
+    /// Chooses the gates with the shortest walk (`Config::gate_chain`), by
     /// straight distances, then confirms it with the walk over the terrain:
     /// the walk to the gate plus the walk from its exit against the plain one.
     pub(super) fn gate_choice(
@@ -393,30 +509,18 @@ impl Brain {
             0.0
         };
         let links = &config.gates;
-        let mut best: Option<(f32, &Gate, usize)> = None;
-        for (gate, i) in links.options(self.zone, self.nation) {
-            let w = &links.warps[i];
-            if !affords(nat.coins, w.coins) {
-                continue;
-            }
-            let walk =
-                (gate.x - here.0).hypot(gate.z - here.1) + (target.0 - w.x).hypot(target.1 - w.z);
-            if best.is_none_or(|b| walk < b.0) {
-                best = Some((walk, gate, i));
-            }
-        }
-        let Some((estimate, gate, warp)) = best else {
+        let Some(chain) = config.gate_chain(self.zone, self.nation, nat.coins, here, target) else {
             search::gate_event(1);
             return Choice::No;
         };
-        if direct - estimate < need {
+        if direct - chain.total < need {
             search::gate_event(2);
             return Choice::No;
         }
-        let w = &links.warps[warp];
+        let w = &links.warps[chain.last];
         let exit: Via = match to_area {
-            Some(area) => config.gate_route(warp, area, self.nation, target),
-            None => config.gate_leg(warp, target),
+            Some(area) => config.gate_route(chain.last, area, self.nation, target),
+            None => config.gate_leg(chain.last, target),
         };
         match exit {
             Via::Never => {
@@ -425,7 +529,7 @@ impl Brain {
             }
             Via::Later => Choice::Later,
             Via::Path(path) => {
-                let walk = (gate.x - here.0).hypot(gate.z - here.1) + length((w.x, w.z), &path);
+                let walk = chain.to_exit + length((w.x, w.z), &path);
                 if direct - walk < need {
                     search::gate_event(4);
                     Choice::No
@@ -434,8 +538,8 @@ impl Brain {
                     // to the walkable ground next to it, from where the bot is.
                     let spot = config
                         .terrain
-                        .nearest(self.zone, gate.x, gate.z, GATE_SNAP_M, 2000)
-                        .unwrap_or((gate.x, gate.z));
+                        .nearest(self.zone, chain.gate.0, chain.gate.1, GATE_SNAP_M, 2000)
+                        .unwrap_or(chain.gate);
                     if !config.terrain.connected(self.zone, here, spot) {
                         search::gate_event(3);
                         return Choice::No;
@@ -443,9 +547,11 @@ impl Brain {
                     search::gate_event(5);
                     Choice::Use(Hop {
                         gate: spot,
-                        warp,
+                        warp: chain.first,
                         area: self.area,
                         to: to_area.is_none().then_some((target, path)),
+                        last: chain.first == chain.last,
+                        walk: chain.total,
                     })
                 }
             }
@@ -499,7 +605,7 @@ impl Brain {
         }
     }
 
-    /// The gate could not be used: the plain walk again (a point target
+    /// The gate could not be used, or another follows: plans again (a point target
     /// waits for the plan that asked for it to decide once more).
     fn after_failed_gate(&mut self, config: &Config, now: u64, hop: &Hop) {
         if hop.to.is_none() {
@@ -524,6 +630,8 @@ impl Brain {
             cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z))
         };
         let route = match &hop.to {
+            // On the way to the next gate: planned again at the exit.
+            _ if !hop.last => Some(Arc::new(Vec::new())),
             Some((_, legs)) => Some(legs.clone()),
             None => match config.gate_route(hop.warp, hop.area, self.nation, anchor) {
                 Via::Path(path) => Some(path),
@@ -588,6 +696,11 @@ impl Brain {
         // Monsters that chased it, and its claims, stay behind.
         self.left_claims = true;
         self.dirty = true;
+        if !hop.last {
+            self.packet_due = true;
+            self.after_failed_gate(config, now, &hop);
+            return;
+        }
         let mut legs: Vec<Leg> = route.iter().copied().collect();
         if hop.to.is_none() {
             let end = self.area_point(config, anchor);

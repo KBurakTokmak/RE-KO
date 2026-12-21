@@ -1198,7 +1198,15 @@ impl Brain {
             self.arrive(config, now);
             return true;
         }
-        if self.party_command && far > 100.0 {
+        // Gates from here may already lead there (between two gates of the way,
+        // say): no command then unless the town is nearer still.
+        let coins = self.nat.as_ref().map_or(0, |n| n.coins);
+        let estimate = |p: (f32, f32)| config.walk_estimate(self.zone, self.nation, coins, p, spot);
+        let gated = estimate(here) + gates::MIN_SAVING_M < far
+            && config
+                .route(self.zone, self.nation)
+                .is_some_and(|r| estimate(here) <= estimate(config.start_of(r)) + 20.0);
+        if self.party_command && far > 100.0 && !gated {
             if self.rest_for_town(config, self.zone) {
                 return true;
             }
@@ -1211,6 +1219,12 @@ impl Brain {
         }
         match config.find_path(self.zone, self.at(), spot, 80_000) {
             Found::Path(leg) => {
+                let legs: Vec<Leg> = leg.iter().map(|&(x, z)| (x, z, None)).collect();
+                let direct = Self::legs_length(self.at(), &legs);
+                // (The gate at Luferson leads to the entrance of Eslant.)
+                if self.try_gate_point(config, now, spot, direct) {
+                    return true;
+                }
                 self.set_path(&leg);
                 self.state = State::Walk;
                 self.packet_due = true;

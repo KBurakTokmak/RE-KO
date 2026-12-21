@@ -13054,6 +13054,72 @@ fn a_spot_trip_takes_the_town_command_instead_of_a_gate_to_town() {
 }
 
 #[test]
+fn a_far_bot_takes_the_town_command_and_the_towns_gate_to_a_spot_near_its_exit() {
+    let Some((mut env, mut squad, now, id)) = gate_env(0, &[]) else {
+        return;
+    };
+    env.config
+        .no_town_first
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let town = gate_spot();
+    // A second spot 600 m from the town; a gate in town leads next to it.
+    let mut far = env.config.areas[0].clone();
+    far.name = "Far".into();
+    far.x += 600.0;
+    env.config.areas.push(far);
+    env.config.set_gates_for_test(
+        &[(21, town.0 + 5.0, town.1, 11, 0)],
+        &[(21, town.0 + 590.0, town.1, 5_000, 0, 110)],
+    );
+    let from = (town.0, town.1 + 400.0);
+    squad.set_coins_for_test(id, 20_000);
+    let trip = squad.gate_trip_for_test(&env.config, id, from, 1, now);
+    assert!(
+        (trip.planned_at.0 - town.0).hypot(trip.planned_at.1 - town.1) <= 40.0,
+        "the town command first: {:?}",
+        trip.planned_at
+    );
+    assert!(trip.warped.is_some(), "then the town's gate");
+    assert_eq!(trip.coins_after, 15_000);
+    assert!((trip.end.0 - town.0 - 600.0).hypot(trip.end.1 - town.1) <= 60.0);
+    // Without the money for the gate it walks straight there.
+    squad.set_coins_for_test(id, 1_000);
+    let poor = squad.gate_trip_for_test(&env.config, id, from, 1, now);
+    assert!(poor.warped.is_none() && poor.coins_after == 1_000);
+}
+
+#[test]
+fn a_place_only_another_villages_gate_leads_to_is_reached_over_both_gates() {
+    let Some((mut env, mut squad, now, id)) = gate_env(0, &[]) else {
+        return;
+    };
+    let spot = gate_spot();
+    // The gate at the start leads to a village 700 m north; only the gate there
+    // leads next to the spot.
+    env.config.set_gates_for_test(
+        &[
+            (21, spot.0 + 590.0, spot.1, 11, 0),
+            (21, spot.0 + 610.0, spot.1 + 700.0, 12, 0),
+        ],
+        &[
+            (21, spot.0 + 600.0, spot.1 + 700.0, 5_000, 0, 110),
+            (21, spot.0 + 10.0, spot.1, 5_000, 0, 120),
+        ],
+    );
+    let from = (spot.0 + 600.0, spot.1);
+    let area = squad.area_of(id);
+    squad.set_coins_for_test(id, 40_000);
+    let trip = squad.gate_trip_for_test(&env.config, id, from, area, now);
+    assert_eq!(squad.gate_warps_for_test(id), 2);
+    assert_eq!(trip.coins_after, 30_000, "both fees");
+    assert!((trip.end.0 - spot.0).hypot(trip.end.1 - spot.1) <= 40.0);
+    // Enough for one gate only: it does not set out for the first.
+    squad.set_coins_for_test(id, 39_999);
+    let poor = squad.gate_trip_for_test(&env.config, id, from, area, now);
+    assert!(poor.warped.is_none() && poor.coins_after == 39_999);
+}
+
+#[test]
 fn a_natural_bot_far_from_its_spot_pays_the_gate_and_walks_on_from_the_destination() {
     let Some((env, mut squad, now, id)) = gate_env(0, &[(10.0, 5_000, 0), (200.0, 1_000, 0)])
     else {

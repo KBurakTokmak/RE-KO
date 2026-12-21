@@ -461,9 +461,10 @@ pub(crate) struct Area {
     /// Marked in the shipped data so area numbers stay; never loaded.
     #[serde(default)]
     pub removed: bool,
-    /// Made from the spawns of a gear quest's monster (`quests::quest_areas`),
-    /// not from the data: chosen for that quest, or when all others are full.
-    #[serde(skip)]
+    /// A spot for a gear quest's monster, no grinding spot: chosen for that
+    /// quest, or when all others are full. Set in the data, or made from the
+    /// spawns (`quests::quest_areas`).
+    #[serde(default)]
     pub quest: bool,
 }
 
@@ -3830,9 +3831,10 @@ impl Brain {
                             return;
                         }
                     }
-                    // Not searched yet and no plain walk: wait for the pool.
-                    gates::Choice::Later if direct.is_infinite() => return later(self),
-                    gates::Choice::Later | gates::Choice::No => {}
+                    // The gate looks clearly shorter but the way from its exit
+                    // is still being searched: wait for the pool, not walk.
+                    gates::Choice::Later => return later(self),
+                    gates::Choice::No => {}
                 }
             }
         }
@@ -3856,8 +3858,8 @@ impl Brain {
 
     /// A natural bot on its way to a spot of its own zone takes the town
     /// command first, as a player does, when that beats walking from here:
-    /// the walk out from the town start along the cached route is shorter
-    /// than the plain walk (by 20 m, and the plain walk is over 100 m), or
+    /// the walk out from the town start (along the cached route, or by a gate
+    /// of the town: `Config::gate_walk_from`) is shorter than the plain walk (by 20 m, and the plain walk is over 100 m), or
     /// the best gate here only warps it to town (owner report: a bot walked
     /// to the Bellua gate to reach Luferson town). Under half HP it rests
     /// first. Then the route is planned again from the town start (which may
@@ -3890,8 +3892,10 @@ impl Brain {
             return false;
         };
         let start = config.start_of(route);
-        let from_start = Self::legs_length(start, cached);
+        let mut from_start = Self::legs_length(start, cached);
         let gate_to_town = match choice {
+            // The way from the gate's exit is still being searched.
+            gates::Choice::Later => return false,
             gates::Choice::Use(hop) => {
                 let w = &config.gates.warps[hop.warp];
                 (w.x - start.0).hypot(w.z - start.1) <= 60.0
@@ -3901,15 +3905,23 @@ impl Brain {
         // A gate that does not land in town wins when even its straight
         // walk (here to the gate, its exit to the spot) is not longer.
         let gate_walk = match choice {
-            gates::Choice::Use(hop) if !gate_to_town => {
-                let w = &config.gates.warps[hop.warp];
-                let here = self.at();
-                let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
-                (hop.gate.0 - here.0).hypot(hop.gate.1 - here.1)
-                    + (anchor.0 - w.x).hypot(anchor.1 - w.z)
-            }
+            gates::Choice::Use(hop) if !gate_to_town => hop.walk,
             _ => f32::INFINITY,
         };
+        // The town's own gate may lead nearer to the spot than any walk.
+        let coins = self.nat.as_ref().map_or(0, |n| n.coins);
+        let anchor = cached.last().map_or((area.x, area.z), |&(x, z, _)| (x, z));
+        let bound = from_start.min(direct - 20.0).min(gate_walk - 20.0);
+        if !gate_to_town && direct > 100.0 && now >= self.gate_off_until {
+            match config.gate_walk_from(self.nation, coins, start, self.area, anchor, bound) {
+                Ok(walk) => from_start = from_start.min(walk),
+                // Its way is still being searched: worth the short wait.
+                Err(()) => {
+                    self.pause_for(now, config.settings.tick_ms);
+                    return true;
+                }
+            }
+        }
         if !gate_to_town
             && !(direct > 100.0 && from_start + 20.0 < direct && from_start + 20.0 < gate_walk)
         {

@@ -1208,7 +1208,7 @@ class DatabaseTests(unittest.TestCase):
                 manager.burning_skeleton_spots(db, None)
             rows = {r[0]: json.loads(r[1]) for r in db.execute(
                 "SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT'")}
-        self.assertEqual(rows[first]["radius"], 68)
+        self.assertEqual((rows[first]["radius"], rows[first]["quest"]), (68, True))
         self.assertEqual(rows[second]["radius"], 41, "an owner edit stays")
         self.assertEqual(rows[manager.BURNING_SKELETON_NEW_SPOT]["protos"], [3651])
         self.assertEqual(len(rows), 3)

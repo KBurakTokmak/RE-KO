@@ -1042,7 +1042,8 @@ impl NatData {
                 continue;
             }
             if catalog.item(item.id).is_none_or(|(_, ext)| ext.is_none())
-                || self.needed_soon(catalog, character, level, &item)
+                || (self.needed_soon(catalog, character, level, &item)
+                    && !super::builds::dead_end_armour(catalog, item.id))
             {
                 continue;
             }
@@ -1082,6 +1083,42 @@ impl NatData {
             sold = true;
         }
         self.replaced.clear();
+        self.sell_npc_goods_of_inn(econ, catalog, character, level) || sold
+    }
+
+    /// What only an NPC takes (`npc_direct`: Destruction and Talia pieces, white
+    /// gear) is sold out of the inn too, at every town visit: before, it left
+    /// only with a stall. A piece better than the worn one stays for
+    /// `retrieve_wearable`, a backup of quest gear stays too.
+    fn sell_npc_goods_of_inn(
+        &mut self,
+        econ: Option<&Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+    ) -> bool {
+        let mut sold = false;
+        for index in 0..self.inn.len() {
+            let item = self.inn[index];
+            if item.id == 0
+                || item.sealed()
+                || !npc_direct(catalog, item.id)
+                || (self.needed_soon(catalog, character, level, &item)
+                    && !super::builds::dead_end_armour(catalog, item.id))
+                || econ.is_some_and(|e| self.keeps_backup(e, catalog, character, level, &item))
+                || self
+                    .better_slot(catalog, item.id, character, level)
+                    .is_some()
+            {
+                continue;
+            }
+            self.coins = u32::try_from(u64::from(self.coins) + npc_payout(catalog, &item))
+                .unwrap_or(MAX_COINS)
+                .min(MAX_COINS);
+            self.inn[index] = Item::default();
+            self.inn_dirty = true;
+            sold = true;
+        }
         sold
     }
 
@@ -4595,6 +4632,12 @@ mod tests {
         off.dispose(Some(&econ), catalog, &ch, 60);
         assert!(off.bag.iter().chain(off.inn.iter()).all(|i| i.id == 0));
         assert!(off.coins > 5_000_000);
+        // Out of the inn too, without a stall; what can be upgraded stays there.
+        let mut inn = wearing(bonus);
+        inn.inn = vec![one(destruction), one(chitin)];
+        assert!(inn.dispose(Some(&econ), catalog, &ch, 60));
+        let left: Vec<u32> = inn.inn.iter().map(|i| i.id).filter(|&i| i != 0).collect();
+        assert_eq!(left, [chitin]);
         nat.equip[slot] = Item::default();
         nat.retrieve_wearable(catalog, &ch, 60);
         nat.equip_better(catalog, &ch, 60, false);

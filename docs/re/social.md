@@ -473,11 +473,19 @@ It shares the movement, combat, party and support code of the seeded hunters
   used (same-zone destinations, gate and destination nation, home-nation rule),
   the fee comes out of its Noah (only when it holds four times the fee, so a
   warp never takes its potion money; otherwise it walks), and the gate is
-  taken only when it saves at least 300 m. The warp is an instant move shown like
+  taken when it saves at least 50 m (owner rule: a nearer gate is used; while
+  the way from its exit is still being searched the bot waits instead of
+  walking off). The warp is an instant move shown like
   a respawn; it happens only at the gate (a new plan cancels the walk to it),
   and the bot's claims stay behind. Each party member decides and pays for
   itself, like players, so a poorer member may walk and catch up later. Cross-zone travel and seeded hunters are unchanged; warps and fees are
   counted in `Counters` (`gate_warps`, `gate_coins`) and the natural simulation.
+  Several gates in a row are planned together (`Config::gate_chain`, up to four;
+  owner rule): no gate leads from the castles to Linate or Laiba, so a bot goes
+  through another village, and to Lunar Valley over three gates. The bot must
+  hold four times all the fees together, each further gate must save 50 m, and
+  at every exit it plans again. The walk to another zone's gate uses them too
+  (the castle gate leads to the entrance of Eslant, `Brain::go_zone_gate`).
   Gates are weighed for every long same-zone walk: to a spot, back to town,
   between areas and a far follower's catch-up (`hunt_life.rs`, 120 m or more).
   The choice compares the walk to the gate plus the walk from its exit with the
@@ -495,7 +503,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   zones) it walks or takes a gate as before. Leaving the zone from the fields
   (a transfer) also takes the command first, then the way out from the town
   start. A trip to a spot of the bot's own zone takes the command first too
-  when the walk out from the town start is over 20 m shorter than the plain
+  when the walk out from the town start, on foot or through a gate of the town
+  (`Config::gate_walk_from`), is over 20 m shorter than the plain
   walk (itself over 100 m) and than a gate's straight walk, or when the best
   gate from where it stands only lands at the town start (owner report: a bot
   walked to the Bellua gate to reach Luferson town); under half HP it rests
@@ -765,7 +774,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   ordinary spot has room (`Candidate::overflow`); lone bots, seeded hunters and
   the fallback never use them. Burning Skeletons spawn over some 100 by 100
   metres, so their spots cover the whole field (migration 073), in Karus also
-  the field beside the Death Knights.
+  the field beside the Death Knights; they are quest spots too
+  (`"quest":true` in the rule), never grinding spots.
   A zone change walks to the exit of the zone's route (where no gate is mapped,
   as in Eslant, the arrival point). 6 % of area changes of homeland bots from
   level 25 are a visit to Moradon (1 to 2 minutes) and back. Natural-only areas
@@ -944,6 +954,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     worn again if the better one is lost (`NatData::keeps_backup`).
     A plain piece of armour that would beat the worn one with a safe bonus scroll the bot can pay is kept, or bought, for the anvil
     (`Economy::alterations`, `NatData::better_altered`). Owner rule: looted
+    What only an NPC takes (these pieces, white gear) is sold out of the bag and
+    the inn at every town visit (`sell_npc_goods_of_inn`).
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,
