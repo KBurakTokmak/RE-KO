@@ -1996,7 +1996,7 @@ impl NatData {
     /// Whether a plain piece of armour becomes better than what the bot wears by
     /// an alteration that cannot fail and that `noah` pays the scroll for: then
     /// it is kept (or bought) for the anvil, not sold.
-    fn better_altered(
+    pub(super) fn better_altered(
         &self,
         econ: &Economy,
         catalog: &Catalog,
@@ -4659,6 +4659,26 @@ mod tests {
         assert!(nat.better_altered(&econ, catalog, &ch, 60, chitin, 240_000));
         assert!(!nat.better_altered(&econ, catalog, &ch, 60, chitin, 239_999));
         assert!(!wearing(bonus).better_altered(&econ, catalog, &ch, 60, chitin, 240_000));
+        // A quest that pays it is a gear quest for the same bot.
+        let pays = quests::Def {
+            flag: 857,
+            npc: 1,
+            zone: 1,
+            level: 43,
+            exp: 0,
+            class: 0,
+            nation: 0,
+            exchange: 1,
+            kills: vec![(vec![1], 30)],
+            items: Vec::new(),
+            noah: 0,
+            kind: 0,
+            rewards: vec![(chitin, 1)],
+            repeatable: false,
+        };
+        assert!(nat.gear_quest(Some(&econ), catalog, &ch, 60, &pays));
+        assert!(!nat.gear_quest(None, catalog, &ch, 60, &pays));
+        assert!(!wearing(bonus).gear_quest(Some(&econ), catalog, &ch, 60, &pays));
     }
 
     #[test]

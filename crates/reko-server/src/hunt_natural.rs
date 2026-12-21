@@ -1438,7 +1438,7 @@ pub(super) fn fit(
     if !nat.gear_known
         && let Some(book) = config.quests()
     {
-        nat.note_gear_quests(book, catalog, &session.character, &who);
+        nat.note_gear_quests(config.economy(), book, catalog, &session.character, &who);
     }
     // A shop of a town it may be in sells a piece it would wear and it can
     // pay for: a town trip is due (looked at every 15 minutes at most; Eslant

@@ -5154,6 +5154,7 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
             // (Two kills: one counted is started, not finished.)
             TestQuest::kills(9751, 10, proto, 2, &[(better, 1)]),
             TestQuest::kills(9752, 10, proto, 2, &[(QUEST_COINS, 50_000)]),
+            TestQuest::kills(9753, 12, proto, 2, &[(QUEST_COINS, 50_000)]),
         ],
     );
     squad.natural_edit(id, |nat| {
@@ -5161,6 +5162,18 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
         nat.equip[slot] = item_of(old, 1);
     });
     let catalog = env.lobby.combat.as_ref().unwrap();
+    // Three quests carried and one that pays an upgrade on offer: one that
+    // pays none and was not begun makes room, the lowest level first.
+    let mut left = |carried: &[(u16, u8)], wanted| {
+        squad.make_room_for_test(&env.config, catalog, &character, id, carried, wanted)
+    };
+    assert_eq!(left(&[(9751, 0), (9753, 0), (9752, 0)], 1), [9751, 9753]);
+    assert_eq!(left(&[(9751, 0), (9753, 0), (9752, 1)], 1), [9751, 9752]);
+    assert_eq!(left(&[(9751, 0), (9753, 0), (9752, 0)], 3), [9751]);
+    // Nothing goes with room to spare, or with nothing on offer.
+    assert_eq!(left(&[(9753, 0), (9752, 0)], 1), [9753, 9752]);
+    assert_eq!(left(&[(9751, 0), (9753, 0), (9752, 0)], 0).len(), 3);
+    squad.natural_edit(id, |nat| nat.quests.clear());
     let check = |squad: &Squad, flag, castle| {
         squad.gear_quest_for_test(&env.config, catalog, &character, id, flag, castle, None)
     };

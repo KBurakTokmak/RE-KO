@@ -1103,7 +1103,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     out of reach; a gear quest (a Luferson or El Morad castle quest whose
     reward, or one of its choices, is an item the bot would wear:
     `NatData::gear_quest`; Moradon's pay randomized gear and do not count) is
-    taken and kept at any level difference (owner rule; still given up when no spot it can hunt holds its monsters), noted at each visit
+    (as it is, or armour with a bonus scroll it can pay)
+    taken before any other, in place of a quest the bot carries but never began
+    when its three are full (`NatData::make_room`), and kept at any level difference (owner rule; still given up when no spot it can hunt holds its monsters), noted at each visit
     (`note_gear_quests`; until the first visit after a start every quest
     paying gear counts); finished ones in this
     town are handed in, then new eligible ones are taken, at most three at

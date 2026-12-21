@@ -584,7 +584,7 @@ impl Book {
     }
 
     /// The quests a bot standing in a town of `zone` may take now, best first
-    /// (the Noah and the gear upgrades they reward, then the level closest to
+    /// (the ones that pay a gear upgrade before all others, then the Noah and the gear upgrades they reward, then the level closest to
     /// its own).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn offers<'a>(
@@ -607,19 +607,20 @@ impl Book {
                     // A gear quest whose reward is an upgrade is taken however
                     // far below the bot it is (owner rule).
                     && ((!d.outleveled(who.level) && d.has_headroom(who.level))
-                        || nat.gear_quest(catalog, character, who.level, d))
+                        || nat.gear_quest(econ, catalog, character, who.level, d))
                     && nat.quest(d.flag).is_none_or(|q| matches!(q.state, 0 | 4))
                     && self
                         .find(d.flag, who.job, who.nation)
                         .is_some_and(|f| std::ptr::eq(f, *d))
                     && (self.reachable(config, d, who.nation, who.level, huntable)
                         || (nat.gear_reaches(d)
-                            && nat.gear_quest(catalog, character, who.level, d)))
+                            && nat.gear_quest(econ, catalog, character, who.level, d)))
             })
             .map(|d| (nat.reward_score(econ, catalog, character, who.level, d), d))
             .collect();
         out.sort_by_key(|(score, d)| {
             (
+                !nat.gear_quest(econ, catalog, character, who.level, d),
                 std::cmp::Reverse(*score),
                 std::cmp::Reverse(d.level),
                 d.flag,
@@ -651,6 +652,37 @@ impl NatData {
 
     pub(crate) fn active_quests(&self) -> usize {
         self.quests.iter().filter(|q| q.state == 1).count()
+    }
+
+    /// Gives up as many quests as it takes to have room for `wanted` new ones
+    /// that pay a gear upgrade: active ones that pay none and that the bot has
+    /// not begun, the lowest level first.
+    fn make_room(
+        &mut self,
+        econ: Option<&economy::Economy>,
+        book: &Book,
+        catalog: &Catalog,
+        character: &Character,
+        who: &Who,
+        wanted: usize,
+    ) {
+        let mut idle: Vec<(u8, u16)> = self
+            .quests
+            .iter()
+            .filter(|q| q.state == 1)
+            .filter_map(|q| {
+                let d = book.find(q.flag, who.job, who.nation)?;
+                (!self.quest_started(d, q)
+                    && !self.quest_ready(d, q)
+                    && !self.gear_quest(econ, catalog, character, who.level, d))
+                .then_some((d.level, q.flag))
+            })
+            .collect();
+        idle.sort_unstable();
+        let room = MAX_ACTIVE.saturating_sub(self.active_quests());
+        for (_, flag) in idle.into_iter().take(wanted.saturating_sub(room)) {
+            self.abandon_quest(flag);
+        }
     }
 
     /// Recomputes what the active quests need: the items kept out of the
@@ -849,8 +881,11 @@ impl NatData {
         }
     }
 
+    /// Whether the quest pays something the bot would wear: better than what it
+    /// wears as it is, or armour that is with a bonus scroll it can pay.
     pub(crate) fn gear_quest(
         &self,
+        econ: Option<&economy::Economy>,
         catalog: &Catalog,
         character: &Character,
         level: u8,
@@ -858,7 +893,21 @@ impl NatData {
     ) -> bool {
         d.pays_gear()
             && d.rewards.iter().any(|&(id, _)| {
-                is_item(id) && self.better_slot(catalog, id, character, level).is_some()
+                is_item(id) && self.reward_upgrades(econ, catalog, character, level, id)
+            })
+    }
+
+    fn reward_upgrades(
+        &self,
+        econ: Option<&economy::Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        id: u32,
+    ) -> bool {
+        self.better_slot(catalog, id, character, level).is_some()
+            || econ.is_some_and(|e| {
+                self.better_altered(e, catalog, character, level, id, u64::from(self.coins))
             })
     }
 
@@ -866,6 +915,7 @@ impl NatData {
     /// quest checks between visits read it (they have no character).
     pub(super) fn note_gear_quests(
         &mut self,
+        econ: Option<&economy::Economy>,
         book: &Book,
         catalog: &Catalog,
         character: &Character,
@@ -877,7 +927,7 @@ impl NatData {
             .filter(|q| q.state == 1)
             .filter(|q| {
                 book.find(q.flag, who.job, who.nation)
-                    .is_some_and(|d| self.gear_quest(catalog, character, who.level, d))
+                    .is_some_and(|d| self.gear_quest(econ, catalog, character, who.level, d))
             })
             .map(|q| q.flag)
             .collect();
@@ -897,7 +947,7 @@ impl NatData {
                 COINS => u64::from(count),
                 EXPERIENCE => u64::from(count) / XP_WEIGHT,
                 _ if POINTS.contains(&id) => 0,
-                _ if self.better_slot(catalog, id, character, level).is_some() => {
+                _ if self.reward_upgrades(econ, catalog, character, level, id) => {
                     econ.map_or(1_000, |e| e.unit_value(catalog, id).max(1_000))
                 }
                 _ => 0,
@@ -1369,7 +1419,7 @@ pub(super) fn visit(
     let econ = config.economy();
     let (job, nation) = (brain.job, brain.nation);
     brain.quest_check = now + QUEST_CHECK_MINUTES * 60_000;
-    nat.note_gear_quests(book, catalog, character, &brain.who());
+    nat.note_gear_quests(econ, book, catalog, character, &brain.who());
     // Quests it has outgrown or cannot hunt for (and not finished) are given up.
     let stale = nat.stale_quests(
         book,
@@ -1418,20 +1468,26 @@ pub(super) fn visit(
             experience += f64::from(xp);
         }
     }
-    // New quests, the best first.
+    // New quests, the best first; one that pays a gear upgrade takes the
+    // place of a quest the bot carries but never began.
+    let who = brain.who();
+    let offers = book.offers(
+        config,
+        econ,
+        catalog,
+        character,
+        &who,
+        nat,
+        brain.quest_huntable(),
+    );
+    let gear = offers
+        .iter()
+        .filter(|d| nat.gear_quest(econ, catalog, character, who.level, d))
+        .count();
+    nat.make_room(econ, book, catalog, character, &who, gear);
     let room = MAX_ACTIVE.saturating_sub(nat.active_quests());
     if room > 0 {
-        let who = brain.who();
-        let picks: Vec<(u16, u16, u32)> = book
-            .offers(
-                config,
-                econ,
-                catalog,
-                character,
-                &who,
-                nat,
-                brain.quest_huntable(),
-            )
+        let picks: Vec<(u16, u16, u32)> = offers
             .into_iter()
             .take(room)
             .map(|d| (d.flag, d.npc, d.exchange))
@@ -1450,7 +1506,7 @@ pub(super) fn visit(
         }
     }
     nat.refresh_quests(book, job, nation);
-    nat.note_gear_quests(book, catalog, character, &brain.who());
+    nat.note_gear_quests(econ, book, catalog, character, &brain.who());
     // New quests whose monsters are not at the spot it stands on: it looks
     // for another one as soon as it is back from town.
     if !nat.targets.is_empty() && !nat.targets.iter().any(|t| brain.safe.contains(t)) {
@@ -1575,12 +1631,50 @@ impl Squad {
         if let Some(q) = nat.quests.iter_mut().find(|q| q.flag == flag) {
             q.counts[0] = 1;
         }
-        nat.note_gear_quests(&book, catalog, character, &who);
+        nat.note_gear_quests(config.economy(), &book, catalog, character, &who);
         let zones = Squad::natural_zones(b.nation, b.level);
         let kept = nat
             .stale_quests(&book, who.job, who.nation, who.level, &zones, huntable)
             .is_empty();
         (offered, kept)
+    }
+
+    /// The quests still active after making room for `wanted` gear quests,
+    /// with the NPCs of `castle` in the bot's castle town (tests).
+    pub(crate) fn make_room_for_test(
+        &mut self,
+        config: &Config,
+        catalog: &Catalog,
+        character: &Character,
+        id: u16,
+        carried: &[(u16, u8)],
+        wanted: usize,
+    ) -> Vec<u16> {
+        let b = &mut self.brains[Self::slot(id)];
+        let mut defs = config.quests().unwrap().defs.clone();
+        for d in &mut defs {
+            d.zone = b.nation;
+        }
+        let book = Book {
+            defs,
+            skipped: Vec::new(),
+        };
+        let who = b.who();
+        let nat = b.nat.as_mut().unwrap();
+        nat.quests = carried
+            .iter()
+            .map(|&(flag, kills)| BotQuest {
+                flag,
+                state: 1,
+                counts: [kills, 0, 0, 0],
+            })
+            .collect();
+        nat.make_room(config.economy(), &book, catalog, character, &who, wanted);
+        nat.quests
+            .iter()
+            .filter(|q| q.state == 1)
+            .map(|q| q.flag)
+            .collect()
     }
 
     /// Sets a bot's job (tests).
