@@ -435,6 +435,11 @@ earring or belt of rarity 10 (item ids ending 101-109, the Bronze to Agate Earri
 and Belt of Life to Glass Belt): that roll gives nothing (`loot_generation.rs`).
 The generator cannot reach rarity 11 and up (Elf Belt, Warrior Pendant, ...).
 
+Burning Skeletons (migration 072, owner rule): their slot-1 item group 20777 (stat
+accessories, coins and keys, 1 of 30 each) drops at 300/10000 in El Morad and Karus
+(3601, 3651: each item about 1 in 1000 kills) and 600/10000 in Desperation Abyss
+(3671: about 1 in 500); the source had 1000.
+
 Troll, Troll Warrior, Troll Berserker and Troll Captain (drop tables 1721-1724, 1741-1744, 1771-1774, 6915, 6918) drop their generated item (slot 0, grade code 8) at 3800 instead of 7200, like other grade-8 monsters such as Apostle and Harpy (migration `040-troll-generated-drop`; Troll King is unchanged).
 Scolar and Cardinal (drop tables 1204, 1211, 1250, 1254, 6910) also drop their generated item at 3800 at most (migration `043-scholar-cardinal-generated-drop`; owner rule, Scolar 1200 was already 3800).
 Harpy and Raven Harpy (drop tables 2201, 2221, 2251, 6928, 2202, 2222, 2252, 6919) drop Mirage Dagger(+1) at 500 instead of 1500/1800 (owner rule, migration `044-harpy-dagger-drop`; the 1453 table had 1000).

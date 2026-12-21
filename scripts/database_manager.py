@@ -1329,6 +1329,17 @@ def kecoon_ring_owner_rates(db, template):
                    [(chance, KEKURI_RING, table) for table, chance in KECOON_RING_CHANCE.items()])
 
 
+# Owner rule (072): Burning Skeletons' item group 20777 (stat accessories, coins and
+# keys, 1 of 30 each) gives each item once in 1000 kills in El Morad (3601) and
+# Karus (3651) and once in 500 in Desperation Abyss (3671). Only the source 1000 changes.
+BURNING_SKELETON_GROUP_CHANCE = {3601: 300, 3651: 300, 3671: 600}
+
+
+def burning_skeleton_group(db, template):
+    db.executemany("UPDATE world_drop_rules SET chance=? WHERE drop_id=? AND slot=1 AND item=20777 AND chance=1000",
+                   [(chance, table) for table, chance in BURNING_SKELETON_GROUP_CHANCE.items()])
+
+
 # Owner: the Keilan of prototype 256 carries 13,420 HP where the original has
 # 1,610 (the other Keilan row, 206, is right). Only an untouched value changes.
 KEILAN_PROTOTYPE, KEILAN_WRONG_HP, KEILAN_HP = 256, 13420, 1610
@@ -1603,7 +1614,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('068-keilan-hp', keilan_hp),
               ('069-merchant-adverts-varied', merchant_adverts_varied),
               ('070-quest-spots', quest_spots),
-              ('071-kecoon-ring-owner-rates', kecoon_ring_owner_rates))
+              ('071-kecoon-ring-owner-rates', kecoon_ring_owner_rates),
+              ('072-burning-skeleton-group', burning_skeleton_group))
 
 
 def migrate_content(db, template=None):
