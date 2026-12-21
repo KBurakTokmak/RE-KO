@@ -359,7 +359,10 @@ impl Economy {
             }
         }
         Self {
-            market: Market::load(db, catalog).ok().flatten(),
+            market: Market::load(db, catalog).unwrap_or_else(|error| {
+                tracing::warn!(%error, "merchant market not loaded");
+                None
+            }),
             upgrades: upgrading::Book::load(db).unwrap_or_default(),
             anvils,
             anvil_spots,
@@ -456,6 +459,25 @@ impl Economy {
             .map_or(npc, u64::from)
     }
 
+    /// What the market pays above the NPC for one unit of an item in a
+    /// merchant product pool or the market's equipment / high-plus gear lists
+    /// (0 for anything else or without a market): the
+    /// only market signal; a price derived from the NPC buy price is not.
+    pub(super) fn pool_value(&self, id: u32) -> u64 {
+        self.market
+            .as_ref()
+            .and_then(|m| m.pool_price(id, &mut Rng::new(u64::from(id))))
+            .map_or(0, u64::from)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gear_ids_for_test(&self) -> (Vec<u32>, Vec<u32>) {
+        self.market
+            .as_ref()
+            .map(Market::gear_ids)
+            .unwrap_or_default()
+    }
+
     pub(super) fn market(&self) -> Option<&Market> {
         self.market.as_ref()
     }
@@ -511,6 +533,19 @@ fn stall_worthy(econ: Option<&Economy>, catalog: &Catalog, id: u32) -> bool {
         unit > npc_payout(catalog, &one)
             && unit.saturating_mul(u64::from(STACK_KEEP)) >= TRADE_MIN_VALUE
     })
+}
+
+/// Owner rule: a natural bot throws away loot it cannot stack that is worth
+/// less than this (Noah) to an NPC and on the market, like a player binning
+/// junk, so its bag fills slower and it makes fewer town trips. The limit
+/// grows with the level: 1,000 below level 25, 5,000 from level 25, 10,000
+/// from level 60.
+pub(super) fn trash_below(level: u8) -> u64 {
+    match level {
+        0..=24 => 1_000,
+        25..=59 => 5_000,
+        _ => 10_000,
+    }
 }
 
 /// What an NPC pays for an item.
@@ -666,6 +701,41 @@ impl NatData {
             && value.saturating_mul(100) >= net_worth.saturating_mul(TRADE_NET_WORTH_PERCENT)
             && crate::trade::tradable(catalog, item.id).is_ok()
             && value > npc_payout(catalog, item)
+    }
+
+    /// Whether a looted item is junk a player would bin at once instead of
+    /// carrying to a town (owner rule, `trash_below`): not stackable, worth
+    /// less than `trash_below(level)` both to an NPC and (with a market) as a
+    /// merchant pool product, and not something the bot wears, could wear soon, keeps for a
+    /// quest, or uses as a supply. Items without a catalog row stay as before.
+    pub(super) fn is_litter(
+        &self,
+        econ: Option<&Economy>,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        id: u32,
+    ) -> bool {
+        if id == 0 || is_supply(id) || !matches!(catalog.item(id), Some((_, Some(_)))) {
+            return false;
+        }
+        // Countable as the bag stacks it (`receive`), or non-tradable with a stack limit.
+        let countable = matches!(catalog.item(id), Some((row, _)) if integer(row, 23) != 0);
+        if countable || stack_limit(catalog, id) > 1 || self.keep.iter().any(|&(k, _)| k == id) {
+            return false;
+        }
+        let limit = trash_below(level);
+        let one = Item {
+            id,
+            durability: 1,
+            count: 1,
+            flag: 0,
+        };
+        if npc_payout(catalog, &one) >= limit || econ.is_some_and(|e| e.pool_value(id) >= limit) {
+            return false;
+        }
+        self.better_slot(catalog, id, character, level).is_none()
+            && !self.needed_soon(catalog, character, level, &one)
     }
 
     /// Items it may wear within five levels are kept.
@@ -2726,6 +2796,23 @@ impl NatData {
         self.better_slot(catalog, id, character, level).is_some()
     }
 
+    /// `is_litter` with the configured economy (tests).
+    pub(crate) fn litter_for_test(
+        &self,
+        config: &Config,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        id: u32,
+    ) -> bool {
+        self.is_litter(config.economy(), catalog, character, level, id)
+    }
+
+    /// Whether an item cannot stack (tests).
+    pub(crate) fn unstackable_for_test(catalog: &Catalog, id: u32) -> bool {
+        stack_limit(catalog, id) <= 1
+    }
+
     pub(crate) fn held_for_test(&self, id: u32) -> u32 {
         self.held_units(id)
     }
@@ -2829,6 +2916,13 @@ impl Config {
             }
         }
         slots
+    }
+
+    /// Normal and high-plus gear ids the market lists (tests).
+    pub(crate) fn market_gear_for_test(&self) -> (Vec<u32>, Vec<u32>) {
+        self.economy()
+            .map(|e| e.gear_ids_for_test())
+            .unwrap_or_default()
     }
 
     /// Market value of one unit of an item.

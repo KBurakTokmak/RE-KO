@@ -1160,6 +1160,22 @@ impl Brain {
         self.nat.is_some()
     }
 
+    /// The character as its session holds it (race, class and stats of its
+    /// build at this level), to test what it may wear. `None` while its base
+    /// stats are unknown: nothing is thrown away then.
+    fn litter_character(&self) -> Option<Character> {
+        let base = self.nat.as_ref()?.gear.base;
+        (base != [0; 5]).then(|| Character {
+            slot: 0,
+            name: self.name.clone(),
+            race: self.race,
+            class: class_for(self.nation, self.job, self.level),
+            face: 0,
+            hair: 0,
+            stats: builds::stats(base, self.job, self.level),
+        })
+    }
+
     /// A natural bot without potions (or arrows) it needs.
     pub(super) fn unsupplied(&self, config: &Config) -> bool {
         config.economy().is_some()
@@ -1694,7 +1710,7 @@ impl Squad {
 
     /// Gives natural bots the loot they won; a bot that got an item is refitted
     /// (worn, sold, stats) with its session at the end of the tick.
-    pub(super) fn deliver_loot(&mut self, deps: &Deps, loots: Vec<NaturalLoot>) {
+    pub(super) fn deliver_loot(&mut self, config: &Config, deps: &Deps, loots: Vec<NaturalLoot>) {
         for loot in loots {
             let slot = Self::slot(loot.bot);
             if self
@@ -1702,7 +1718,7 @@ impl Squad {
                 .get(slot)
                 .is_some_and(|b| b.natural() && !matches!(b.state, State::Away))
             {
-                self.distribute(deps, slot, &loot.items);
+                self.distribute(config, deps, slot, &loot.items);
             }
         }
     }
@@ -1737,7 +1753,10 @@ impl Squad {
     /// Hands out the loot of one kill the way players share it: the items go
     /// to the winner, and the coins are split by level between the party
     /// members of the zone (the whole amount to a bot alone).
-    fn distribute(&mut self, deps: &Deps, winner: usize, items: &[(u32, u16)]) {
+    ///
+    /// Junk the winner would bin like a player (`NatData::is_litter`) is
+    /// thrown away instead of bagged: no slot, no coins, no refit.
+    fn distribute(&mut self, config: &Config, deps: &Deps, winner: usize, items: &[(u32, u16)]) {
         let members = self.party_slots(winner);
         let total_levels: u32 = members
             .iter()
@@ -1761,7 +1780,20 @@ impl Squad {
                 mine.push((GOLD, share.min(u32::from(u16::MAX)) as u16));
             }
             if m == winner {
-                mine.extend(items.iter().copied().filter(|(id, _)| *id != GOLD));
+                let wearer = items
+                    .iter()
+                    .any(|&(id, _)| id != GOLD)
+                    .then(|| b.litter_character())
+                    .flatten();
+                let (level, econ) = (b.level, config.economy());
+                let nat = b.nat.as_ref();
+                mine.extend(items.iter().copied().filter(|&(id, _)| {
+                    id != GOLD
+                        && !wearer
+                            .as_ref()
+                            .zip(nat)
+                            .is_some_and(|(c, n)| n.is_litter(econ, deps.catalog, c, level, id))
+                }));
             }
             if mine.is_empty() {
                 continue;
@@ -3492,8 +3524,8 @@ impl Squad {
 #[cfg(test)]
 impl Squad {
     /// Hands the loot a kill queued to the bots (tests).
-    pub(crate) fn deliver(&mut self, deps: &Deps, loots: Vec<NaturalLoot>) {
-        self.deliver_loot(deps, loots);
+    pub(crate) fn deliver(&mut self, config: &Config, deps: &Deps, loots: Vec<NaturalLoot>) {
+        self.deliver_loot(config, deps, loots);
     }
 
     /// Runs the budget clock (tests).

@@ -732,6 +732,13 @@ impl Market {
         })
     }
 
+    /// Ids of the normal and high-plus gear the market lists (tests).
+    #[cfg(test)]
+    pub(crate) fn gear_ids(&self) -> (Vec<u32>, Vec<u32>) {
+        let ids = |list: &[Gear]| list.iter().map(|g| g.product.id).collect();
+        (ids(&self.equipment), ids(&self.high_plus))
+    }
+
     fn ordinary(&self, product: &Product, rng: &mut Rng) -> Line {
         let settings = &self.config.settings;
         let count = rng.range(u64::from(product.min), u64::from(product.max)) as u16;
@@ -864,6 +871,29 @@ impl Market {
                 &own
             }
         };
+        Some(self.ordinary(product, rng).price)
+    }
+
+    /// The stall price of one unit of an item the market really lists: a
+    /// product pool (scrolls, materials, chests, uniques, fragments) or the
+    /// gear lists (normal and high-plus gear); `None` for anything else
+    /// (generic NPC goods are priced from the NPC buy price, which says
+    /// nothing about demand).
+    pub(crate) fn pool_price(&self, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(g) = self.equipment.iter().find(|g| g.product.id == id) {
+            return u32::try_from(self.gear_price(g)).ok();
+        }
+        if let Some(h) = self.high_plus.iter().find(|g| g.product.id == id) {
+            return u32::try_from(self.high_plus_price(h, rng)).ok();
+        }
+        let pools = [
+            &self.scrolls,
+            &self.materials,
+            &self.chests,
+            &self.uniques,
+            &self.fragments,
+        ];
+        let product = pools.iter().find_map(|p| p.iter().find(|p| p.id == id))?;
         Some(self.ordinary(product, rng).price)
     }
 

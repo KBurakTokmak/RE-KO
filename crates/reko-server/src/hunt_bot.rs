@@ -5302,7 +5302,7 @@ pub(crate) fn step(
     // the credit and loot of a kill always reach the bot that earned them.
     let (credits, loots) = world.take_natural();
     squad.credit_natural(config, deps, credits);
-    squad.deliver_loot(deps, loots);
+    squad.deliver_loot(config, deps, loots);
     // Sales of stalls first: a bot that logs out this tick leaves with them.
     squad.apply_sales(&mut social.lock().unwrap());
     // Plans, parties, logins and logouts.
@@ -5752,7 +5752,7 @@ pub(crate) fn step(
     }
     let (credits, loots) = world.take_natural();
     squad.credit_natural(config, deps, credits);
-    squad.deliver_loot(deps, loots);
+    squad.deliver_loot(config, deps, loots);
     // Levels gained or items changed: stats, skills and gear (no lock held).
     let leveled: Vec<usize> = (0..squad.brains.len())
         .filter(|&i| squad.brains[i].leveled || squad.brains[i].refit)

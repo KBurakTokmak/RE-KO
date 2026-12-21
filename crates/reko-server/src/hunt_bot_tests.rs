@@ -3529,6 +3529,7 @@ fn natural_loot_and_coins_enter_the_bag_and_are_refitted() {
     };
     let coins = squad.natural_data(id).coins;
     squad.deliver(
+        &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
             bot: id,
@@ -3544,6 +3545,7 @@ fn natural_loot_and_coins_enter_the_bag_and_are_refitted() {
     );
     // A seeded id or an unknown bot takes nothing.
     squad.deliver(
+        &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
             bot: crate::bots::HUNTER_FIRST,
@@ -4190,6 +4192,7 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
     // Coins of a kill are split by level between the members.
     let before = (squad.coins_of(ids[0]), squad.coins_of(ids[1]));
     squad.deliver(
+        &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
             bot: ids[0],
@@ -7205,11 +7208,11 @@ fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
             items: vec![(SCROLL, n)],
         }]
     };
-    squad.deliver(&deps, drop(2));
+    squad.deliver(&env.config, &deps, drop(2));
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(quest_flags(&squad, id, 1), vec![9501], "two of three");
     assert_eq!(have(&squad, id, SCROLL), 2, "kept, not sold to the NPC");
-    squad.deliver(&deps, drop(1));
+    squad.deliver(&env.config, &deps, drop(1));
     let (xp, coins) = (squad.xp_of(id), squad.coins_of(id));
     visit_town(&env, &mut squad, &mut now, id, 3);
     assert_eq!(quest_flags(&squad, id, 2), vec![9501], "one-time: done");
@@ -14719,5 +14722,164 @@ fn only_a_party_of_seven_with_a_priest_takes_on_a_boss_and_never_after_a_wipe() 
         squad.boss_parties_for_test(&[], Some(ids[2])),
         0,
         "wiped before"
+    );
+}
+
+/// A non-stackable item the character cannot wear now or soon, whose NPC
+/// payout is in `[low, high)` and (with an economy) whose market value is
+/// under `high`.
+fn junk_item(
+    env: &Env,
+    nat: &hunt_bot::NatData,
+    character: &crate::characters::Character,
+    levels: &[u8],
+    low: u64,
+    high: u64,
+) -> Option<u32> {
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let mut ids: Vec<u32> = catalog.item_ids().collect();
+    ids.sort_unstable();
+    ids.into_iter().find(|&id| {
+        let pay = hunt_bot::NatData::payout_for_test(catalog, id, 1);
+        (low..high).contains(&pay)
+            && hunt_bot::NatData::unstackable_for_test(catalog, id)
+            && levels
+                .iter()
+                .all(|&l| !nat.would_wear(catalog, character, l.saturating_add(10), id))
+            && catalog.level_bound(id).is_none_or(|(lo, _)| lo > 80)
+    })
+}
+
+#[test]
+fn natural_bots_bin_cheap_unstackable_loot_by_level() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let (nat, character) = stack_nat(catalog, SCROLL, 0, 0);
+    let litter =
+        |level: u8, id: u32| nat.litter_for_test(&env.config, catalog, &character, level, id);
+    // Bands: 1,000 below level 25, 5,000 from 25, 10,000 from 60.
+    let cheap = junk_item(&env, &nat, &character, &[1, 70], 1, 1_000).expect("a cheap item");
+    assert!(litter(1, cheap) && litter(30, cheap) && litter(60, cheap));
+    let mid = junk_item(&env, &nat, &character, &[1, 70], 2_000, 4_000).expect("a 3k item");
+    assert!(!litter(20, mid), "kept below level 25");
+    assert!(litter(30, mid), "binned from level 25");
+    let high = junk_item(&env, &nat, &character, &[1, 70], 6_000, 9_000).expect("a 7k item");
+    assert!(!litter(40, high), "kept below level 60");
+    assert!(litter(60, high), "binned from level 60");
+    // A stackable item is never binned, nor an unknown one or a quest item.
+    let stack = stack_item(catalog);
+    assert!(!litter(30, stack) && !litter(30, 1));
+    let (mut quest, _) = stack_nat(catalog, SCROLL, 0, 0);
+    quest.keep = vec![(cheap, 1)];
+    assert!(!quest.litter_for_test(&env.config, catalog, &character, 30, cheap));
+    // One the character wears is picked up whatever it is worth.
+    let mut ids: Vec<u32> = catalog.item_ids().collect();
+    ids.sort_unstable();
+    let wearable = ids
+        .into_iter()
+        .find(|&id| {
+            hunt_bot::NatData::unstackable_for_test(catalog, id)
+                && hunt_bot::NatData::payout_for_test(catalog, id, 1) < 1_000
+                && nat.would_wear(catalog, &character, 30, id)
+        })
+        .expect("a cheap wearable");
+    assert!(!litter(30, wearable));
+    // Without a market only the NPC payout counts: a cheap unique is binned.
+    assert!(litter(30, 190250255) || nat.would_wear(catalog, &character, 40, 190250255));
+}
+
+#[test]
+fn a_merchant_pool_price_keeps_a_cheap_to_npc_item_but_a_generic_price_does_not() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_economy(&mut env);
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let (nat, character) = stack_nat(catalog, SCROLL, 0, 0);
+    let litter =
+        |level: u8, id: u32| nat.litter_for_test(&env.config, catalog, &character, level, id);
+    // Not in a pool: the market price comes from the NPC buy price (about
+    // six times the payout) and is no signal, so a 3k item is binned.
+    let mid = junk_item(&env, &nat, &character, &[1, 70], 2_000, 4_000)
+        .expect("an item the NPC pays 2-4k for");
+    assert!(
+        env.config
+            .economy_value(catalog, mid)
+            .is_some_and(|v| v >= 5_000)
+    );
+    assert!(litter(30, mid) && !litter(20, mid));
+    // Gear the market lists (normal and high-plus) is a market signal too:
+    // one an NPC pays under 10,000 for, which the bot cannot wear, is kept.
+    let (normal, plus) = env.config.market_gear_for_test();
+    for (name, list) in [("equipment", normal), ("high_plus", plus)] {
+        let kept = list.iter().copied().find(|&id| {
+            hunt_bot::NatData::unstackable_for_test(catalog, id)
+                && (name == "high_plus"
+                    || hunt_bot::NatData::payout_for_test(catalog, id, 1) < 10_000)
+                && !nat.would_wear(catalog, &character, 70, id)
+                && catalog.level_bound(id).is_none_or(|(lo, _)| lo > 80)
+        });
+        let id = kept.unwrap_or_else(|| panic!("a cheap-to-NPC {name} item"));
+        assert!(!litter(60, id), "{name} item {id} stays in the bag");
+    }
+    // In the unique pool (price bands in the millions): kept at every level
+    // although an NPC pays under 1,000.
+    for id in [330310014u32, 160450255, 190250255, 310310005] {
+        assert!(hunt_bot::NatData::payout_for_test(catalog, id, 1) < 1_000);
+        assert!(hunt_bot::NatData::unstackable_for_test(catalog, id));
+        assert!(
+            !litter(30, id) && !litter(70, id),
+            "unique {id} stays in the bag"
+        );
+    }
+}
+
+#[test]
+fn natural_loot_that_is_binned_takes_no_slot_and_no_refit() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let catalog = env.lobby.combat.as_ref().unwrap();
+    let deps = natural_deps(&env);
+    let (probe, character) = stack_nat(catalog, SCROLL, 0, 0);
+    let cheap = junk_item(&env, &probe, &character, &[1, 70], 1, 1_000).expect("a cheap item");
+    let stack = stack_item(catalog);
+    let used = |squad: &hunt_bot::Squad| {
+        squad
+            .natural_data(id)
+            .bag
+            .iter()
+            .filter(|i| i.id != 0)
+            .count()
+    };
+    let before = used(&squad);
+    squad.deliver(
+        &env.config,
+        &deps,
+        vec![crate::monsters::NaturalLoot {
+            bot: id,
+            items: vec![(cheap, 1), (crate::loot::GOLD, 40)],
+        }],
+    );
+    assert_eq!(used(&squad), before, "the cheap item is thrown away");
+    assert!(squad.natural_data(id).bag.iter().all(|i| i.id != cheap));
+    squad.deliver(
+        &env.config,
+        &deps,
+        vec![crate::monsters::NaturalLoot {
+            bot: id,
+            items: vec![(stack, 3)],
+        }],
+    );
+    assert!(
+        squad.natural_data(id).bag.iter().any(|i| i.id == stack),
+        "a stackable one is bagged"
     );
 }

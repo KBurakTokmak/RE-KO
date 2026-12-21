@@ -831,6 +831,15 @@ It shares the movement, combat, party and support code of the seeded hunters
   come out, an NPC buys what it does not need (or the item is kept, see net
   worth), potions and arrows are bought, a better wearable piece the shops sell
   is bought and worn, and at a town anvil the worn gear is upgraded.
+  Owner rule: loot a bot takes is binned at once (no slot, no Noah) when it
+  is not countable (the bag's stacking test) and is worth less than a level
+  limit (1,000 below level 25, 5,000 from 25, 10,000 from 60) to an NPC and,
+  with a market, as a merchant market line (pool products such as uniques, materials, chests,
+  and the normal and high-plus gear the market lists; a price
+  derived from the NPC buy price is no market signal), unless the bot wears it
+  or could wear it within five levels, a quest keeps it, it is a supply or it
+  has no catalog row (`NatData::is_litter`, `trash_below`); this only slows the
+  bag filling, so fewer town trips.
   Prices are the real NPC unit prices (item price times the extension factor;
   the sell-back value of `shops::sell_value`). What a town sells is built from
   the selling groups of that zone's loaded merchant NPCs (as `shops::trade`
