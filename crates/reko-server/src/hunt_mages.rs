@@ -50,6 +50,10 @@ const RENEW_MS: u64 = 3_500;
 const LATE_MS: u64 = 2_000;
 const FEW_MS: u64 = 15_000;
 const NEAR_M: f32 = 40.0;
+/// They stand still this long before they try something else (ms), and leave a
+/// monster they cannot reach alone this long.
+const STUCK_MS: u64 = 20_000;
+const SHUN_MS: u64 = 60_000;
 /// Metres kept free when a cast begins, beyond what a monster walks during it,
 /// and metres more they step back to.
 const SAFE_M: f32 = 2.0;
@@ -101,6 +105,8 @@ pub(super) struct Order {
     area: usize,
     /// Home of the pack they are after.
     site: (f32, f32),
+    /// The middle of its monsters, as the spells reach it.
+    mid: (f32, f32),
     /// Homes of all packs they hunt.
     homes: Vec<(f32, f32)>,
     foes: Vec<Foe>,
@@ -132,6 +138,10 @@ struct MageParty {
     /// all of them die before the next pack.
     pack: Option<(f32, f32)>,
     begun: HashSet<u16>,
+    /// When they last did something (a spell or a walk to another pack), and the
+    /// monsters after them that they cannot reach, until when.
+    acted: u64,
+    shunned: HashMap<u16, u64>,
     /// Since when a monster is dead.
     dead: HashMap<u16, u64>,
     /// Where the monsters near it were at the last tick, and when.
@@ -388,7 +398,9 @@ impl Brain {
         if !order.go {
             // To its place in the line; round the pack, not through it.
             let goal = self.place_in_line(order);
-            if apart(me, goal) > 1.5 {
+            // (One that stops short of its place may not reach the pack.)
+            let reaches = apart(me, order.mid) <= RANGE_M - 0.3;
+            if apart(me, goal) > if reaches { 1.5 } else { 0.2 } {
                 let goal = round_the_pack(order, me, goal);
                 self.step_to(config, me, goal, now);
                 self.walk(config, step);
@@ -527,13 +539,22 @@ impl Brain {
         acts.counters.area_hits += hits;
     }
 
-    /// Its place in the line at the standing point.
+    /// Its place in the line at the standing point, the pack's middle in reach.
     fn place_in_line(&self, order: &Order) -> (f32, f32) {
         let out = towards(order.site, order.stand);
         let n = f32::from(self.id % 7) - 3.0;
+        let place = (
+            order.stand.0 - out.1 * n * 1.3,
+            order.stand.1 + out.0 * n * 1.3,
+        );
+        let off = apart(place, order.mid);
+        if off <= OPEN_M {
+            return place;
+        }
+        let part = OPEN_M / off;
         (
-            order.stand.0 - out.1 * n * 1.3 + out.0 * f32::from(self.id % 2),
-            order.stand.1 + out.0 * n * 1.3 + out.1 * f32::from(self.id % 2),
+            order.mid.0 + (place.0 - order.mid.0) * part,
+            order.mid.1 + (place.1 - order.mid.1) * part,
         )
     }
 
@@ -776,6 +797,8 @@ impl Squad {
                 side: None,
                 pack: None,
                 begun: HashSet::new(),
+                acted: now,
+                shunned: HashMap::new(),
                 dead: HashMap::new(),
                 seen: HashMap::new(),
                 seen_at: 0,
@@ -900,6 +923,7 @@ impl Squad {
             area: state.area,
             site,
             homes: homes.clone(),
+            mid: site,
             crowd: site,
             stand: site,
             ..Order::default()
@@ -933,7 +957,7 @@ impl Squad {
             .filter_map(|b| b.area_cast)
             .filter(|c| c.spell.slow.is_some())
             .collect();
-        let live: Vec<Foe> = view
+        let mut live: Vec<Foe> = view
             .iter()
             .filter(|m| m.zone == area.zone && m.hp > 0)
             .map(|m| (m, (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)))
@@ -1001,6 +1025,24 @@ impl Squad {
                 state.begun.remove(&m.id);
             }
         }
+        if here.iter().any(|b| b.area_cast.is_some()) || mages.iter().any(|b| !b.path.is_empty()) {
+            state.acted = now;
+        }
+        // Nothing holds them up for long: one after them that no spell reaches is
+        // left alone for a while, and before a pack they try another side.
+        let stuck = now >= state.acted + STUCK_MS;
+        state.shunned.retain(|_, until| now < *until);
+        if stuck {
+            for f in live
+                .iter()
+                .filter(|f| f.awake && apart(f.at, crowd) > RANGE_M)
+            {
+                state.shunned.insert(f.id, now + SHUN_MS);
+            }
+        }
+        for f in &mut live {
+            f.awake &= !state.shunned.contains_key(&f.id);
+        }
         let fighting = live.iter().any(|f| f.awake);
         // What is left of a pack they began with dies first, then the pack that
         // is whole and reached the soonest.
@@ -1039,11 +1081,25 @@ impl Squad {
         let mid = middle(order.foes.iter().map(|f| f.at))
             .filter(|_| whole)
             .unwrap_or(order.site);
+        order.mid = mid;
         if fighting {
             order.go = true;
             state.waiting = None;
             state.side = None;
         } else {
+            if stuck && whole && !order.foes.is_empty() {
+                tracing::info!(
+                    spot = %area.name,
+                    foes = order.foes.len(),
+                    mages = mages.len(),
+                    off = ?mages.iter().map(|b| apart(b.at(), mid)).collect::<Vec<_>>(),
+                    mana = ?mages.iter().map(|b| b.supplies.mana).collect::<Vec<_>>(),
+                    health = ?mages.iter().map(|b| b.hp).collect::<Vec<_>>(),
+                    "a mage party stood still before a pack and changes its side"
+                );
+                state.acted = now;
+                state.side = state.side.map(|s| s + std::f32::consts::FRAC_PI_4);
+            }
             order.stand = self.standing_point(config, area.zone, mid, crowd, state, &live);
             let healthy = |b: &Brain| {
                 u32::from(b.supplies.mana) * 100 >= u32::from(b.supplies.max_mana) * 35
@@ -1388,6 +1444,23 @@ mod tests {
         assert_eq!(pack(&[1, 2, 3]).whole_in(&dead, 20_000), 25_000);
         assert_eq!(pack(&[1, 2]).whole_in(&dead, 42_000), 500, "any moment");
         assert_eq!(pack(&[1, 2]).whole_in(&dead, 50_000), 0, "not coming");
+    }
+
+    #[test]
+    fn everyone_in_the_line_reaches_the_pack() {
+        for turn in 0..8 {
+            let side = turn as f32 * std::f32::consts::FRAC_PI_4;
+            let order = Order {
+                site: (100.0, 100.0),
+                mid: (103.0, 98.0),
+                stand: (103.0 + side.cos() * OPEN_M, 98.0 + side.sin() * OPEN_M),
+                ..Order::default()
+            };
+            for id in 0..14 {
+                let off = apart(Brain::vacant(id).place_in_line(&order), order.mid);
+                assert!(off <= OPEN_M + 0.01, "bot {id}, side {turn}: {off} m");
+            }
+        }
     }
 
     #[test]

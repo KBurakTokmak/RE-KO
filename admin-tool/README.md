@@ -43,8 +43,8 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   with it at once), reset the seal password, set the inn Noah, ban/unban, list the account's characters and
   search other accounts.
 
-- **Bots** (header button): read-only bot roster with name, population, nation, level
-  and online filters, sortable columns and 100-row pages. Select a natural bot to
+- **Bots** (header button): read-only bot roster with name, population, nation, class,
+  zone, level and online filters, zone names, sortable columns and 100-row pages. Select a natural bot to
   view its level, XP, Noah, position, equipment, inventory, bank and quest journal.
   Item names and quest titles come from the client tables. Active quest entries
   include saved kill counters and current bag counts for exchange requirements.

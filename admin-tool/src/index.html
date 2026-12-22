@@ -102,6 +102,8 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
       <label>Population<select id="botKind"><option value="">All saved bots</option><option value="natural" selected>Natural</option><option value="hunter">Seeded hunter</option></select></label>
       <label>Status<select id="botStatus"><option value="">Any</option><option value="online">Online</option><option value="offline">Offline</option></select></label>
       <label>Nation<select id="botNation"><option value="">Any</option><option value="1">Karus</option><option value="2">El Morad</option></select></label>
+      <label>Class<select id="botJob"><option value="">Any</option><option value="1">Warrior</option><option value="2">Rogue</option><option value="3">Mage</option><option value="4">Priest</option></select></label>
+      <label>Zone<select id="botZone"><option value="">Any</option></select></label>
       <label>Min level<input id="botMin" type="number" min="1" max="80" placeholder="1"></label>
       <label>Max level<input id="botMax" type="number" min="1" max="80" placeholder="80"></label>
       <label>Auto-refresh<select id="botAuto"><option value="on">Every 15 s</option><option value="off">Off</option></select></label>
@@ -856,18 +858,27 @@ function renderBotHead() {
       botPage = 1; botSearch();
     }} : {}, label + (key === botSort.key ? (botSort.desc ? ' ↓' : ' ↑') : ''))));
 }
+function botZones(zones) {
+  const box = $('#botZone'), chosen = box.value;
+  const known = [...box.options].slice(1).map(o => o.value).join();
+  if (known === zones.map(z => z.id).join()) return;
+  // The chosen zone stays listed when the last bot has left it.
+  const kept = [...box.options].find(o => o.value === chosen && chosen && !zones.some(z => String(z.id) === chosen));
+  box.replaceChildren(el('option', { value: '' }, 'Any'), ...zones.map(z => el('option', { value: z.id }, z.name)), ...(kept ? [kept] : []));
+  box.value = chosen;
+}
 async function botSearch() {
   const request = ++botListRequest;
   botLoading = true;
   const filters = {
     name: $('#botQ').value, kind: $('#botKind').value, status: $('#botStatus').value,
-    nation: num($('#botNation').value), level_min: num($('#botMin').value), level_max: num($('#botMax').value),
+    nation: num($('#botNation').value), job: num($('#botJob').value), zone: num($('#botZone').value), level_min: num($('#botMin').value), level_max: num($('#botMax').value),
     sort: botSort.key, desc: botSort.desc, page: botPage
   };
   try {
     const r = await api('POST','/api/bots/search', filters);
     if (request !== botListRequest) return;
-    botPage = r.page; botPages = r.pages;
+    botPage = r.page; botPages = r.pages; botZones(r.zones);
     const counts = r.counts;
     const summary = ['natural','hunter'].map(k => {
       const c = counts[k]; return botKindName(k) + ': ' + (c.online === null ? '—' : fmt(c.online)) +
@@ -884,7 +895,7 @@ async function botSearch() {
       onclick: () => openBot(b.kind, b.name, true)
     }, el('td',{},b.name), el('td',{},botKindName(b.kind)), el('td',{},b.level),
       el('td',{},b.class_label.split(',')[0]), el('td',{},b.coins === null ? '—' : fmt(b.coins)),
-      el('td',{},b.zone), el('td',{},botBadge(b,r.status_source)))));
+      el('td',{},b.zone_name), el('td',{},botBadge(b,r.status_source)))));
     $('#botCount').textContent = `${fmt(r.total)} bots · Page ${r.page} of ${r.pages}`;
     $('#botPrev').disabled = botPage <= 1; $('#botNext').disabled = botPage >= botPages;
     if (botSelected) await openBot(botSelected.kind,botSelected.name,false);
@@ -945,7 +956,7 @@ function renderBotDetail() {
   ed.replaceChildren();
   if (botTab === 'overview') {
     const fields = [['Population',botKindName(d.kind)],['Nation',NATION[d.nation]],['Class',d.class_label],['Specialisation',d.spec||'—'],
-      ['Level',d.level],['Experience',fmt(d.xp)],['Noah',d.coins===null?'Not saved':fmt(d.coins)],['Zone',d.zone],
+      ['Level',d.level],['Experience',fmt(d.xp)],['Noah',d.coins===null?'Not saved':fmt(d.coins)],['Zone',d.zone_name],
       ['Hunting area',d.area||'—'],['Position',d.x.toFixed(1)+', '+d.z.toFixed(1)]];
     ed.append(section('Overview',el('div',{class:'grid'},fields.map(([label,value])=>
       el('div',{},el('div',{class:'dim'},label),el('strong',{},value??'—'))))));
@@ -979,7 +990,7 @@ function renderBotDetail() {
 $('#botSearch').onclick = () => {botPage=1;botSearch();};
 $('#botRefresh').onclick = () => botSearch();
 $('#botQ').onkeydown = e => {if(e.key==='Enter'){botPage=1;botSearch();}};
-for(const id of ['botKind','botStatus','botNation','botMin','botMax']){
+for(const id of ['botKind','botStatus','botNation','botJob','botZone','botMin','botMax']){
   $('#'+id).onchange=()=>{botPage=1;botSearch();};
 }
 $('#botPrev').onclick=()=>{if(botPage>1){botPage--;botSearch();}};

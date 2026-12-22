@@ -3,6 +3,7 @@
 use crate::ops::{BAG, INN, Slot, class_label, slot_json};
 use anyhow::{Result, ensure};
 use reko_server::admin_api::{EQUIPMENT_SLOTS, ItemCatalog, QuestTitles};
+use reko_server::drop_api::zone_name;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,6 +36,8 @@ pub(crate) struct Filters {
     kind: String,
     status: String,
     nation: Option<u8>,
+    job: Option<u8>,
+    zone: Option<u8>,
     level_min: Option<u8>,
     level_max: Option<u8>,
     sort: String,
@@ -80,6 +83,7 @@ fn bot_json(row: &Row<'_>, status: Status) -> rusqlite::Result<Value> {
         "xp": row.get::<_, u64>("xp")?,
         "coins": row.get::<_, Option<u64>>("coins")?,
         "zone": row.get::<_, u8>("zone")?,
+        "zone_name": zone_name(row.get("zone")?),
         "area": row.get::<_, String>("area")?,
         "x": row.get::<_, f64>("x")? / 10.0,
         "z": row.get::<_, f64>("z")? / 10.0,
@@ -137,7 +141,7 @@ pub(crate) fn search(conn: &Connection, filters: &Filters, status: Status) -> Re
     let summary = counts(&tx, status)?;
     let Some(roster) = roster_sql(&tx)? else {
         return Ok(
-            json!({"bots": [], "total": 0, "pages": 1, "page": 1, "counts": summary,
+            json!({"bots": [], "zones": [], "total": 0, "pages": 1, "page": 1, "counts": summary,
             "status_source": status.source()}),
         );
     };
@@ -148,7 +152,8 @@ pub(crate) fn search(conn: &Connection, filters: &Filters, status: Status) -> Re
     };
     let predicate = " WHERE instr(lower(name),lower(?1))>0 AND (?2='' OR kind=?2)
         AND (?3 IS NULL OR nation=?3) AND level>=?4 AND level<=?5
-        AND (?6 IS NULL OR (online<>0 AND ?7) = ?6)";
+        AND (?6 IS NULL OR (online<>0 AND ?7) = ?6)
+        AND (?8 IS NULL OR job=?8) AND (?9 IS NULL OR zone=?9)";
     let order = match filters.sort.as_str() {
         "name" => "name COLLATE NOCASE",
         "coins" => "coins",
@@ -162,7 +167,9 @@ pub(crate) fn search(conn: &Connection, filters: &Filters, status: Status) -> Re
         filters.level_min.unwrap_or(1),
         filters.level_max.unwrap_or(80),
         online,
-        status.trust_saved_online()
+        status.trust_saved_online(),
+        filters.job,
+        filters.zone
     ];
     let total: usize = tx.query_row(
         &format!("SELECT count(*) FROM ({roster}){predicate}"),
@@ -186,9 +193,20 @@ pub(crate) fn search(conn: &Connection, filters: &Filters, status: Status) -> Re
         stmt.query_map(args, |row| bot_json(row, status))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    // Every zone with a bot in it, whatever the filters say.
+    let zones = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT DISTINCT zone FROM ({roster}) ORDER BY zone"
+        ))?;
+        stmt.query_map([], |row| {
+            let zone: u8 = row.get(0)?;
+            Ok(json!({"id": zone, "name": zone_name(zone)}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     tx.commit()?;
     Ok(
-        json!({"bots": bots, "total": total, "pages": pages, "page": page, "counts": summary,
+        json!({"bots": bots, "zones": zones, "total": total, "pages": pages, "page": page, "counts": summary,
         "status_source": status.source()}),
     )
 }
@@ -444,6 +462,30 @@ mod tests {
             )
             .unwrap()["total"],
             0
+        );
+    }
+
+    #[test]
+    fn roster_filters_by_class_and_zone_and_names_the_zones() {
+        let db = fixture();
+        let find = |job, zone| {
+            let filters = Filters {
+                job,
+                zone,
+                ..Default::default()
+            };
+            search(&db, &filters, Status::Running).unwrap()
+        };
+        let rogues = find(Some(2), None);
+        assert_eq!(rogues["total"], 1);
+        assert_eq!(rogues["bots"][0]["name"], "NightShift");
+        let moradon = find(None, Some(21));
+        assert_eq!(moradon["total"], 1);
+        assert_eq!(moradon["bots"][0]["zone_name"], "Moradon");
+        assert_eq!(find(Some(2), Some(21))["total"], 0);
+        assert_eq!(
+            moradon["zones"],
+            json!([{"id": 1, "name": "Luferson (Karus)"}, {"id": 21, "name": "Moradon"}])
         );
     }
 
