@@ -5712,9 +5712,10 @@ pub(crate) fn step(
             if brain.hp == 0 {
                 continue;
             }
-            // A natural bot takes what a player would.
+            // A natural bot takes what a player would (less with the master
+            // passives Absoluteness and Matchless).
             let percent = if brain.natural() {
-                100
+                u64::from(brain.received_percent())
             } else {
                 u64::from(config.settings.damage_taken_percent)
             };

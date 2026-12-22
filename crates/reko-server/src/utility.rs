@@ -253,15 +253,19 @@ pub(crate) fn magic_received_percent(
 }
 
 pub(crate) fn damage_received(amount: u16, session: &Session) -> u16 {
-    let mastered = matches!(session.character.class % 100, 6 | 8 | 10 | 12);
-    let percent = if mastered && session.progress.points[8] >= 10 {
-        85
-    } else if mastered && session.progress.points[8] >= 5 {
-        90
-    } else {
-        100
-    };
+    let percent = master_received_percent(session.character.class, session.progress.points[8]);
     (u32::from(amount) * percent / 100) as u16
+}
+
+/// The share of a hit a master takes with its passives: Absoluteness (5 master
+/// points, -10 %) or Matchless (10 points, -15 %).
+pub(crate) fn master_received_percent(class: u16, points: u8) -> u32 {
+    match points {
+        _ if !matches!(class % 100, 6 | 8 | 10 | 12) => 100,
+        10.. => 85,
+        5..=9 => 90,
+        _ => 100,
+    }
 }
 pub(crate) async fn npc_strikes(
     sock: &mut TcpStream,

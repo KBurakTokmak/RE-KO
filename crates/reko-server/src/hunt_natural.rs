@@ -1382,6 +1382,14 @@ impl Brain {
         self.nat.is_some()
     }
 
+    /// The share of a monster's hit it takes, by its master points.
+    pub(super) fn received_percent(&self) -> u32 {
+        crate::utility::master_received_percent(
+            class_for(self.nation, self.job, self.level),
+            self.points[8],
+        )
+    }
+
     /// The character as its session holds it (race, class and stats of its
     /// build at this level), to test what it may wear. `None` while its base
     /// stats are unknown: nothing is thrown away then.

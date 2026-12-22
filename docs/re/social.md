@@ -1248,7 +1248,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     so the lower armour tiers open on the way.
   - Skill points: 2 per level from 10 (the player rule), spent main tree first (a tree
     takes at most its level in points, as the player rule), then the second tree;
-    from 61 the master tree takes points first up to `level - 60`. Master skills that
+    from 61 the master tree takes points first up to `level - 60`. The master passives
+    count as for a player: 10 % less damage from 5 points on, 15 % from 10. Master skills that
     need no scroll item (for example the priest's Helis) join the kit when opened; the
     scroll-fed ones are not cast, except the mage's Absolute power (owner decision: only
     mages use their Master 2 skill, the others' are useless for grinding). At level 62 a

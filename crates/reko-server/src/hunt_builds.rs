@@ -1361,6 +1361,23 @@ mod tests {
     }
 
     #[test]
+    fn a_master_bot_takes_less_damage_by_its_master_points() {
+        let received = |job: u8, level: u8, seed: u64| {
+            crate::utility::master_received_percent(
+                class_for(1, job, level),
+                skill_points(job, "", level, seed)[8],
+            )
+        };
+        for (job, seed) in (1..=4u8).flat_map(|j| (0..20u64).map(move |s| (j, s))) {
+            assert_eq!(received(job, 60, seed), 100);
+            assert_eq!(received(job, 64, seed), 100);
+            assert_eq!(received(job, 65, seed), 90, "Absoluteness");
+            let most = if master_cap(job, seed) >= 10 { 85 } else { 90 };
+            assert_eq!(received(job, 80, seed), most, "Matchless");
+        }
+    }
+
+    #[test]
     fn every_level_of_every_class_spends_at_most_the_points_a_player_has() {
         let Some(rules) = creation() else { return };
         let all = bases(&rules);
