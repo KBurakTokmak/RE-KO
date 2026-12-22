@@ -1277,16 +1277,20 @@ It shares the movement, combat, party and support code of the seeded hunters
     gone on recast, and that spell again at once (`cast_instant`). A priest heals the
     whole party (heal 57 and 60) when three members or more need it. A mage takes its
     second element to 45 at 62, before the master tree goes on (master 2 at 63).
-  - Mage parties (`hunt_mages.rs`, owner rule): every three minutes the bots look for
-    five or six mages with an ice area spell and one or two priests of a level for
-    each Uruk Hai, Uruk Blade, Uruk Tron, Harpy and Raven Harpy spot of the
-    homelands; one party per spot, for 35 to 60 minutes, and a bot is called again
-    after three hours at the earliest. An ordinary party of mages and priests at such
-    a spot fights the same way. They stand 23.5 m from the pack's middle and open
+  - Mage parties (`hunt_mages.rs`, owner rule): now and then five or six mages with an
+    ice area spell and one or two priests of a level meet at an Uruk Hai, Uruk Blade,
+    Uruk Tron, Harpy or Raven Harpy spot of the homelands, for 35 to 60 minutes. A
+    nation has one such party at a time, the next one is made two to four hours after
+    the last (the first 10 to 40 minutes after the server start), and a bot is called
+    again after three hours at the earliest. An ordinary party of mages and priests at
+    such a spot fights the same way. They stand 23.5 m from the pack's middle and open
     together; one of them (more for a wide pack) opens with an ice area spell
     (33: 40 % speed, 15 s; 45: 34 %, 18 s), and it is renewed 3.5 s before it ends.
     Only area spells are cast, the one with the most damage over all it reaches
-    first, and never where a monster that is not slowed would be hit. They step back
+    first. They aim where the monsters will be when the spell lands: on their way to
+    whom they chase, at their speed and with the slow already on its way; a wandering
+    one goes on as it went. One that runs at them is struck slowed or not, one that is
+    not after them only once it is slowed. They step back
     before a slowed monster can reach them during the next cast; priests stay behind
     them. Free spots of the same monsters within 60 m are hunted in turn. The damage
     over time of the 60 and 70 area spells is not applied, as with every bot spell.

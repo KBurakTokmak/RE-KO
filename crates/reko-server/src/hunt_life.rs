@@ -300,6 +300,8 @@ pub(crate) struct Counters {
     /// Area spells of mage parties and the monsters they struck.
     pub area_casts: usize,
     pub area_hits: usize,
+    /// Monsters of the pack when those spells landed.
+    pub area_possible: usize,
     /// Of them on a monster no ice spell had slowed; monsters killed; blows its
     /// members took.
     pub area_unslowed: usize,
