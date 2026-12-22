@@ -252,10 +252,11 @@ pub(super) const LOGOUT: u8 = 7;
 pub(super) const PICKUP: u8 = 8;
 pub(super) const GATE: u8 = 9;
 pub(super) const STALL: u8 = 10;
-pub(super) const KINDS: usize = 11;
+pub(super) const EDGE: u8 = 11;
+pub(super) const KINDS: usize = 12;
 pub(super) const KIND_NAMES: [&str; KINDS] = [
     "other", "to_spot", "wander", "follow", "chase", "town", "transfer", "logout", "pickup",
-    "gate", "stall",
+    "gate", "stall", "edge",
 ];
 
 /// Walks started, and their metres, by purpose (every hunter, all time).

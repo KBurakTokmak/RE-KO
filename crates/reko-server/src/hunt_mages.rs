@@ -7,7 +7,7 @@
 //! great area spell ready casts the quick one of its element.
 
 use super::*;
-use crate::monsters::MobView;
+use crate::monsters::{Home, MobView};
 
 /// Uruk Hai, Uruk Blade, Uruk Tron, and the Harpies and Raven Harpies of both
 /// homelands.
@@ -24,23 +24,32 @@ const GATHER_EVERY_MS: u64 = 3 * 60_000;
 const CALL_CD_MS: u64 = 3 * 60 * 60_000;
 /// How long such a party stays together (ms).
 const TOGETHER_MS: [u64; 2] = [35 * 60_000, 60 * 60_000];
-/// Metres round its spot in which the party plans together.
+/// Metres round a pack of its spot in which the party plans together.
 const FIELD_M: f32 = 75.0;
 /// Metres to the pack's middle they open from, and to its nearest monster.
 const OPEN_M: f32 = 23.5;
 const CLEAR_M: f32 = 16.0;
 /// Reach of the area spells (metres) and what is kept for the monsters' walk.
 const RANGE_M: f32 = 24.5;
-/// Spots this near to theirs are hunted in turn (metres between the middles).
-const ROUND_M: f32 = 60.0;
-/// A pack: monsters this near to one of them (metres).
-const PACK_M: f32 = 15.0;
+/// Packs of the same monsters this near to theirs, or to one of those, are hunted
+/// in turn (metres between their homes); bots or players this near to one's home
+/// hold it.
+const ROUND_M: f32 = 90.0;
+const HELD_M: f32 = 25.0;
+/// Monsters whose homes are this near to one another are a pack (metres).
+const HOME_M: f32 = 14.0;
+/// A monster this long overdue is not waited for (ms).
+const OVERDUE_MS: u64 = 10_000;
+/// Another pack is chosen when it saves this much time (ms).
+const RATHER_MS: u64 = 4_000;
 /// The slow is renewed this long before it ends (ms).
 const RENEW_MS: u64 = 3_500;
 /// They open without those still on their way after this (ms); with fewer than
-/// three mages only after the longer one.
-const LATE_MS: u64 = 12_000;
-const FEW_MS: u64 = 60_000;
+/// three mages only after the longer one. Who is farther than this from the
+/// standing point is not waited for at all (metres).
+const LATE_MS: u64 = 2_000;
+const FEW_MS: u64 = 15_000;
+const NEAR_M: f32 = 40.0;
 /// Metres kept free when a cast begins, beyond what a monster walks during it,
 /// and metres more they step back to.
 const SAFE_M: f32 = 2.0;
@@ -90,8 +99,10 @@ struct Foe {
 #[derive(Debug, Default)]
 pub(super) struct Order {
     area: usize,
-    /// Middle of the spot.
+    /// Home of the pack they are after.
     site: (f32, f32),
+    /// Homes of all packs they hunt.
+    homes: Vec<(f32, f32)>,
     foes: Vec<Foe>,
     /// Other living monsters near the spot: nobody backs into them.
     others: Vec<(f32, f32)>,
@@ -117,6 +128,12 @@ struct MageParty {
     waiting: Option<u64>,
     /// The side they stand on (radians).
     side: Option<f32>,
+    /// Home of the pack they are after, and its monsters they have begun with:
+    /// all of them die before the next pack.
+    pack: Option<(f32, f32)>,
+    begun: HashSet<u16>,
+    /// Since when a monster is dead.
+    dead: HashMap<u16, u64>,
     /// Where the monsters near it were at the last tick, and when.
     seen: HashMap<u16, (f32, f32)>,
     seen_at: u64,
@@ -131,9 +148,32 @@ struct MageParty {
 pub(super) struct MageParties {
     list: HashMap<u32, MageParty>,
     called: HashMap<String, u64>,
+    /// Every spawn of the monsters they hunt.
+    homes: Vec<Home>,
     next: u64,
     /// When the next one may be made, by nation (0: not drawn yet).
     due: [u64; 2],
+}
+
+/// Monsters that appear at one place, dead ones too.
+struct Pack {
+    home: (f32, f32),
+    mobs: Vec<Home>,
+}
+
+impl Pack {
+    /// Milliseconds until all of it stands there again (0: it does); one that is
+    /// long overdue does not count.
+    fn whole_in(&self, dead: &HashMap<u16, u64>, now: u64) -> u64 {
+        self.mobs
+            .iter()
+            .filter_map(|m| {
+                let due = dead.get(&m.id)? + m.respawn_ms;
+                (now < due + OVERDUE_MS).then(|| due.saturating_sub(now).max(500))
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -276,7 +316,7 @@ impl Brain {
             || self.anchor.is_some()
             || self.area != order.area
             || self.trip_member
-            || apart(self.at(), order.site) > FIELD_M
+            || !order.homes.iter().any(|&h| apart(self.at(), h) <= FIELD_M)
         {
             self.area_cast = None;
             return false;
@@ -734,6 +774,9 @@ impl Squad {
                 until,
                 waiting: None,
                 side: None,
+                pack: None,
+                begun: HashSet::new(),
+                dead: HashMap::new(),
                 seen: HashMap::new(),
                 seen_at: 0,
                 #[cfg(test)]
@@ -811,6 +854,13 @@ impl Squad {
         true
     }
 
+    /// Learns where the monsters of the mage parties appear, once.
+    pub(super) fn learn_homes(&mut self, world: &World) {
+        if self.mages.homes.is_empty() && !self.mages.list.is_empty() {
+            self.mages.homes = world.homes_of(&PROTOS);
+        }
+    }
+
     /// The orders of this tick, by party.
     pub(super) fn mage_orders(
         &mut self,
@@ -839,10 +889,17 @@ impl Squad {
         now: u64,
     ) -> Order {
         let area = &config.areas[state.area];
-        let site = (area.x, area.z);
+        let packs = self.mage_packs(area, party, view);
+        let homes: Vec<(f32, f32)> = packs.iter().map(|p| p.home).collect();
+        let site = state
+            .pack
+            .filter(|p| homes.contains(p))
+            .or_else(|| homes.first().copied())
+            .unwrap_or((area.x, area.z));
         let mut order = Order {
             area: state.area,
             site,
+            homes: homes.clone(),
             crowd: site,
             stand: site,
             ..Order::default()
@@ -858,7 +915,7 @@ impl Squad {
                     && b.area == state.area
                     && !matches!(b.state, State::Dead { .. } | State::Away)
                     && b.zone == area.zone
-                    && apart(b.at(), site) <= FIELD_M
+                    && homes.iter().any(|&h| apart(b.at(), h) <= FIELD_M)
             })
             .collect();
         let mages: Vec<&&Brain> = here.iter().filter(|b| b.job == 3).collect();
@@ -880,7 +937,7 @@ impl Squad {
             .iter()
             .filter(|m| m.zone == area.zone && m.hp > 0)
             .map(|m| (m, (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)))
-            .filter(|&(_, at)| apart(at, site) <= FIELD_M + 30.0)
+            .filter(|&(_, at)| homes.iter().any(|&h| apart(at, h) <= FIELD_M))
             .map(|(m, at)| {
                 let after = m
                     .chasing
@@ -920,30 +977,6 @@ impl Squad {
                 }
             })
             .collect();
-        // Its own spot, and those near it of the same monsters where nobody else
-        // hunts: they go round them while the first pack is dead.
-        let spots: Vec<&Area> = config
-            .areas
-            .iter()
-            .enumerate()
-            .filter(|&(i, a)| {
-                i == state.area
-                    || (a.zone == area.zone
-                        && a.natural
-                        && !a.removed
-                        && !a.quest
-                        && a.protos.iter().any(|p| area.protos.contains(p))
-                        && apart((a.x, a.z), site) <= ROUND_M
-                        && !self.claims.claimed(i)
-                        && !self.brains.iter().any(|b| {
-                            b.area == i
-                                && b.zone == a.zone
-                                && b.plan == Plan::Hunt
-                                && !matches!(b.state, State::Away)
-                        }))
-            })
-            .map(|(_, a)| a)
-            .collect();
         #[cfg(test)]
         {
             for &(at, id, guess, awake) in &state.guesses {
@@ -960,40 +993,52 @@ impl Squad {
         }
         state.seen = live.iter().map(|f| (f.id, f.at)).collect();
         state.seen_at = now;
-        let own = |f: &Foe| {
-            view.iter()
-                .any(|m| m.id == f.id && area.protos.contains(&m.prototype))
-                && spots
-                    .iter()
-                    .any(|a| apart(f.at, (a.x, a.z)) <= a.radius + SPOT_MARGIN_M)
-        };
-        let fighting = live.iter().any(|f| f.awake);
-        let seed = live
-            .iter()
-            .filter(|f| own(f))
-            .max_by(|a, b| {
-                let mates = |f: &Foe| {
-                    let near = live
-                        .iter()
-                        .filter(|o| own(o) && apart(o.at, f.at) <= PACK_M);
-                    near.count().min(4)
-                };
-                mates(a)
-                    .cmp(&mates(b))
-                    .then_with(|| apart(b.at, crowd).total_cmp(&apart(a.at, crowd)))
-            })
-            .copied();
-        let in_pack = |f: &Foe| {
-            if fighting {
-                // (And those the spells on them would reach.)
-                f.awake || live.iter().any(|o| o.awake && apart(o.at, f.at) <= 12.0)
+        for m in packs.iter().flat_map(|p| &p.mobs) {
+            if live.iter().any(|f| f.id == m.id) {
+                state.dead.remove(&m.id);
             } else {
-                own(f) && seed.is_some_and(|s| apart(f.at, s.at) <= PACK_M)
+                state.dead.entry(m.id).or_insert(now);
+                state.begun.remove(&m.id);
             }
+        }
+        let fighting = live.iter().any(|f| f.awake);
+        // What is left of a pack they began with dies first, then the pack that
+        // is whole and reached the soonest.
+        let left = live.iter().any(|f| state.begun.contains(&f.id));
+        if !fighting && !left {
+            state.begun.clear();
+            let due = |p: &Pack| {
+                let walk = (apart(p.home, crowd) - OPEN_M).max(0.0) / 4.5 * 1000.0;
+                p.whole_in(&state.dead, now).max(walk as u64) + walk as u64 / 4
+            };
+            let best = packs.iter().min_by_key(|p| due(p));
+            let kept = packs.iter().find(|p| Some(p.home) == state.pack);
+            if let Some(best) = best
+                && kept.is_none_or(|k| due(best) + RATHER_MS < due(k))
+            {
+                state.pack = Some(best.home);
+                state.side = None;
+                state.waiting = None;
+            }
+        }
+        let pack = packs.iter().find(|p| Some(p.home) == state.pack);
+        order.site = pack.map_or(site, |p| p.home);
+        let whole = left || pack.is_some_and(|p| p.whole_in(&state.dead, now) == 0);
+        let in_pack = |f: &Foe| {
+            state.begun.contains(&f.id)
+                || if fighting {
+                    // (And those the spells on them would reach.)
+                    f.awake || live.iter().any(|o| o.awake && apart(o.at, f.at) <= 12.0)
+                } else {
+                    !left && pack.is_some_and(|p| p.mobs.iter().any(|m| m.id == f.id))
+                }
         };
         (order.foes, _) = live.iter().partition::<Vec<Foe>, _>(|f| in_pack(f));
         order.others = live.iter().filter(|f| !in_pack(f)).map(|f| f.at).collect();
-        let mid = middle(order.foes.iter().map(|f| f.at)).unwrap_or(site);
+        // (Until the pack is whole they stand ready for all of it.)
+        let mid = middle(order.foes.iter().map(|f| f.at))
+            .filter(|_| whole)
+            .unwrap_or(order.site);
         if fighting {
             order.go = true;
             state.waiting = None;
@@ -1004,18 +1049,22 @@ impl Squad {
                 u32::from(b.supplies.mana) * 100 >= u32::from(b.supplies.max_mana) * 35
                     && u32::from(b.hp) * 100 >= u32::from(b.max_hp) * 60
             };
-            let ready = mages
+            let near: Vec<&&&Brain> = mages
+                .iter()
+                .filter(|b| apart(b.at(), order.stand) <= NEAR_M)
+                .collect();
+            let ready = near
                 .iter()
                 .filter(|b| b.casts_free(now) && healthy(b) && apart(b.at(), mid) <= RANGE_M)
                 .count();
-            if ready == 0 || order.foes.is_empty() {
+            if ready == 0 || order.foes.is_empty() || !whole {
                 state.waiting = None;
             } else {
                 let waited = now - *state.waiting.get_or_insert(now);
                 let healer = here
                     .iter()
-                    .any(|b| b.job == 4 && apart(b.at(), crowd) <= 25.0);
-                order.go = (ready == mages.len() && ready >= 3 && healer)
+                    .any(|b| b.job == 4 && apart(b.at(), crowd) <= 35.0);
+                order.go = (ready == near.len() && ready >= 3 && healer)
                     || (waited >= LATE_MS && ready >= 3 && healer)
                     || (waited >= FEW_MS && ready >= 2);
             }
@@ -1034,10 +1083,51 @@ impl Squad {
                     order.go = false;
                 } else {
                     state.waiting = None;
+                    state.begun.extend(order.foes.iter().map(|f| f.id));
                 }
             }
         }
         order
+    }
+
+    /// The packs a mage party hunts, by where their monsters appear: the one of
+    /// its spot and those of the same monsters round it, whether or not a spot is
+    /// listed there, unless somebody else hunts them.
+    fn mage_packs(&self, area: &Area, party: &life::Party, view: &[MobView]) -> Vec<Pack> {
+        let mut all: Vec<Pack> = Vec::new();
+        let homes = self.mages.homes.iter();
+        for &m in homes.filter(|h| h.zone == area.zone && area.protos.contains(&h.prototype)) {
+            match all.iter_mut().find(|p| apart(p.home, m.at) <= HOME_M) {
+                Some(p) => p.mobs.push(m),
+                None => all.push(Pack {
+                    home: m.at,
+                    mobs: vec![m],
+                }),
+            }
+        }
+        let held = |p: &Pack| {
+            self.brains.iter().any(|b| {
+                b.zone == area.zone
+                    && b.plan == Plan::Hunt
+                    && !matches!(b.state, State::Away | State::Walk)
+                    && !party.members.contains(&b.id)
+                    && apart(b.at(), p.home) <= HELD_M
+            }) || view.iter().any(|m| {
+                m.chasing.is_some_and(|t| !party.members.contains(&t))
+                    && p.mobs.iter().any(|h| h.id == m.id)
+            })
+        };
+        let near = |p: &Pack| apart(p.home, (area.x, area.z));
+        all.sort_by(|a, b| near(a).total_cmp(&near(b)));
+        let mut mine: Vec<Pack> = Vec::new();
+        for p in all {
+            let own = near(&p) <= area.radius + SPOT_MARGIN_M;
+            let round = mine.iter().any(|m| apart(m.home, p.home) <= ROUND_M);
+            if own || (round && !held(&p)) {
+                mine.push(p);
+            }
+        }
+        mine
     }
 
     /// Where they stand to open: at their reach from the pack's middle, off
@@ -1152,10 +1242,12 @@ impl Squad {
                             .map(|f| apart(f.at, b.at()) - f.reach)
                             .fold(999.0, f32::min);
                         format!(
-                            "{}{}:{:.0}m hp{} mp{}{}{}",
+                            "{}{}:{:.0}m mid{:.0} st{:.0} hp{} mp{}{}{}",
                             if b.job == 3 { "M" } else { "P" },
                             b.level,
                             d,
+                            middle(o.foes.iter().map(|f| f.at)).map_or(0.0, |m| apart(m, b.at())),
+                            apart(b.at(), b.place_in_line(o)),
                             u32::from(b.hp) * 100 / u32::from(b.max_hp.max(1)),
                             u32::from(b.supplies.mana) * 100
                                 / u32::from(b.supplies.max_mana.max(1)),
@@ -1167,8 +1259,13 @@ impl Squad {
                 let slow = o.foes.iter().filter(|f| f.slowed_until > now).count();
                 let awake = o.foes.iter().filter(|f| f.awake).count();
                 format!(
-                    "{} go={} foes {} awake {awake} slowed {slow} | {}",
+                    "{} pack {:.0},{:.0} of {} stand {:.0},{:.0} go={} foes {} awake {awake} slowed {slow} | {}",
                     config.areas[o.area].name,
+                    o.site.0,
+                    o.site.1,
+                    o.homes.len(),
+                    o.stand.0,
+                    o.stand.1,
                     o.go,
                     o.foes.len(),
                     members.join(" | ")
@@ -1271,6 +1368,26 @@ mod tests {
         let on = drift_on(Some((10.0, 10.0)), (11.0, 10.0), 1_500, 1_000);
         assert_eq!(on, (14.0, 10.0));
         assert_eq!(drift_on(None, (11.0, 10.0), 1_500, 1_000), (11.0, 10.0));
+    }
+
+    #[test]
+    fn a_pack_is_whole_when_all_of_it_stands_there_or_is_long_overdue() {
+        let home = |id: u16| Home {
+            id,
+            zone: 2,
+            prototype: 1692,
+            at: (0.0, 0.0),
+            respawn_ms: 30_000,
+        };
+        let pack = |ids: &[u16]| Pack {
+            home: (0.0, 0.0),
+            mobs: ids.iter().map(|&i| home(i)).collect(),
+        };
+        let dead = HashMap::from([(2, 10_000), (3, 15_000)]);
+        assert_eq!(pack(&[1]).whole_in(&dead, 20_000), 0);
+        assert_eq!(pack(&[1, 2, 3]).whole_in(&dead, 20_000), 25_000);
+        assert_eq!(pack(&[1, 2]).whole_in(&dead, 42_000), 500, "any moment");
+        assert_eq!(pack(&[1, 2]).whole_in(&dead, 50_000), 0, "not coming");
     }
 
     #[test]

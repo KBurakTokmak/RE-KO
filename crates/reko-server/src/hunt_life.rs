@@ -201,6 +201,8 @@ pub(super) struct Ally {
     pub fighting: Option<u16>,
     /// Hunting (not travelling to town or out of the zone).
     pub hunting: bool,
+    /// Alive and on its way back to the spot, or in its town for supplies.
+    pub coming: bool,
 }
 
 /// A hunter's party at the start of a tick.
@@ -723,6 +725,7 @@ impl Brain {
             // A member on a trip of its own (walking back included) is no
             // hunter of the party yet: nobody holds or waits for it.
             hunting: self.plan == Plan::Hunt && !self.trip_member,
+            coming: self.trip_member && matches!(self.plan, Plan::Hunt | Plan::Visit(_)),
         }
     }
 
@@ -1888,7 +1891,7 @@ impl Squad {
         for b in &mut self.brains {
             if b.trip_member && b.plan == Plan::Hunt {
                 let area = &config.areas[b.area];
-                let reach = metres(area.radius + SPOT_MARGIN_M);
+                let reach = metres(area.radius + EDGE_M + SPOT_MARGIN_M);
                 if (b.x - metres(area.x)).hypot(b.z - metres(area.z)) <= reach {
                     b.trip_member = false;
                 }

@@ -13016,6 +13016,7 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     let wall = std::time::Instant::now();
     // Bots found in a visit or transfer at each hourly sample: one that stays so for
     // two samples in a row is stuck.
+    let mut escort = crate::hunt_bot::Escort::default();
     let mut trips: std::collections::HashMap<u16, (&'static str, u32, String, String)> =
         Default::default();
     let mut stuck_max = 0usize;
@@ -13050,6 +13051,12 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 world.tick(now);
             }
             hunt_bot::tick_once(&lobby, &mut squad, now);
+            if std::env::var("SIM_ESCORT").is_ok() {
+                squad.escort_for_test(config, &mut escort);
+                if tick % 240 == 0 {
+                    println!("ESCORT {} min: {escort}", tick / 120);
+                }
+            }
             if std::env::var("SIM_MAGES").is_ok() {
                 if tick % 60 == 0 {
                     squad.gather_mages_soon_for_test();

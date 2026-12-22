@@ -6,6 +6,8 @@ const HP: usize = 0;
 const AC: usize = 1;
 const WOLF: usize = 2;
 const SWIFT: usize = 3;
+/// A rogue is not swift itself before the members this near to it (metres).
+const SWIFT_NEAR_M: f32 = 40.0;
 
 #[derive(Clone, Copy)]
 struct Buff {
@@ -693,11 +695,15 @@ impl Brain {
             {
                 continue;
             }
-            if let Some(ally) = group
-                .members
-                .iter()
-                .find(|m| self.can_buff(m, b) && !acts.reserved.buffs.contains(&(m.id, b.slot)))
-            {
+            let wants = |m: &&life::Ally| {
+                self.can_buff(m, b) && !acts.reserved.buffs.contains(&(m.id, b.slot))
+            };
+            let ally = if b.slot == SWIFT {
+                self.swift_first(group, wants)
+            } else {
+                group.members.iter().find(wants)
+            };
+            if let Some(ally) = ally {
                 let target = if b.slot == WOLF { self.id } else { ally.id };
                 self.serial = self.serial.wrapping_add(1).max(1);
                 self.supplies.mana -= b.mana;
@@ -721,9 +727,41 @@ impl Brain {
         }
         false
     }
+    /// Whom a rogue makes swift next: a priest first, then the nearest member,
+    /// itself last. While a member near it still walks without Swift it does
+    /// not run ahead of the party with its own.
+    fn swift_first<'a>(
+        &self,
+        group: &'a life::PartyInfo,
+        wants: impl Fn(&&life::Ally) -> bool,
+    ) -> Option<&'a life::Ally> {
+        let off = |m: &life::Ally| (m.x - self.x).hypot(m.z - self.z);
+        let others = || group.members.iter().filter(|m| m.id != self.id);
+        others()
+            .filter(|m| wants(m))
+            .min_by(|a, b| {
+                (a.job != 4)
+                    .cmp(&(b.job != 4))
+                    .then(off(a).total_cmp(&off(b)))
+            })
+            .or_else(|| {
+                let left = others().any(|m| {
+                    m.alive
+                        && (m.hunting || m.coming)
+                        && m.zone == self.zone
+                        && m.covered & (1 << SWIFT) == 0
+                        && off(m) <= metres(SWIFT_NEAR_M)
+                });
+                group
+                    .members
+                    .iter()
+                    .find(|m| m.id == self.id && !left && wants(m))
+            })
+    }
+
     fn can_buff(&self, m: &life::Ally, b: Buff) -> bool {
         m.alive
-            && m.hunting
+            && (m.hunting || (m.coming && b.slot == SWIFT))
             && m.zone == self.zone
             && m.covered & (1 << b.slot) == 0
             && (m.x - self.x).hypot(m.z - self.z) <= b.range
@@ -1254,5 +1292,131 @@ mod tests {
             (b.hp, b.max_hp, b.defended().defence),
             (150, 150, b.stats.defence)
         );
+    }
+}
+
+#[cfg(test)]
+mod swift_tests {
+    use super::*;
+
+    #[test]
+    fn a_rogue_makes_its_party_swift_before_itself_the_priest_first() {
+        let member = |id: u16, job: u8, x: f32, swift: bool| {
+            let mut b = Brain::vacant(id);
+            b.job = job;
+            b.hp = 100;
+            b.max_hp = 100;
+            b.x = x;
+            b.zone = 1;
+            b.state = State::Idle { until: 0 };
+            b.supplies.buffs[SWIFT].0 = if swift { 150 } else { 0 };
+            let mut ally = b.ally();
+            ally.covered = if swift { 1 << SWIFT } else { 0 };
+            ally
+        };
+        let mut rogue = Brain::vacant(1);
+        rogue.zone = 1;
+        let next = |members: Vec<life::Ally>| {
+            let group = life::PartyInfo {
+                leader: 1,
+                members,
+                human_fighter: false,
+                human_target: None,
+                focus: None,
+                mages: None,
+            };
+            let near = |m: &&life::Ally| m.x <= 100.0 && m.covered & (1 << SWIFT) == 0;
+            rogue.swift_first(&group, near).map(|m| m.id)
+        };
+        let me = member(1, 2, 0.0, false);
+        let all =
+            |warrior, priest| vec![me, member(2, 1, 20.0, warrior), member(3, 4, 60.0, priest)];
+        assert_eq!(next(all(false, false)), Some(3), "the priest");
+        assert_eq!(next(all(false, true)), Some(2));
+        assert_eq!(next(all(true, true)), Some(1), "itself last");
+        // One a little out of reach: it waits with its own.
+        assert_eq!(next(vec![me, member(2, 1, 300.0, false)]), None);
+        assert_eq!(next(vec![me, member(2, 1, 900.0, false)]), Some(1));
+    }
+}
+
+/// Counts for the simulation, one look per call: natural bots of a party with a
+/// living priest in the zone, how they stand and fall while it is far off.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Escort {
+    fights: usize,
+    alone: usize,
+    deaths: usize,
+    alone_deaths: usize,
+    walkers: usize,
+    swift: usize,
+    dead: HashSet<u16>,
+    apart: HashSet<u16>,
+}
+
+#[cfg(test)]
+impl Squad {
+    pub(crate) fn escort_for_test(&self, config: &Config, e: &mut Escort) {
+        for party in self.parties.values() {
+            let all: Vec<&Brain> = party
+                .members
+                .iter()
+                .map(|&m| &self.brains[Self::slot(m)])
+                .collect();
+            if !all.iter().all(|b| b.natural()) {
+                continue;
+            }
+            for b in all.iter().filter(|b| b.job != 4) {
+                let healer = all
+                    .iter()
+                    .filter(|p| {
+                        p.job == 4
+                            && p.hp > 0
+                            && p.zone == b.zone
+                            && matches!(p.plan, Plan::Hunt | Plan::Visit(_))
+                    })
+                    .map(|p| (p.x - b.x).hypot(p.z - b.z))
+                    .min_by(f32::total_cmp);
+                let dead = matches!(b.state, State::Dead { .. });
+                if dead {
+                    if e.dead.insert(b.id) && healer.is_some() {
+                        e.deaths += 1;
+                        e.alone_deaths += usize::from(e.apart.contains(&b.id));
+                    }
+                    continue;
+                }
+                e.dead.remove(&b.id);
+                e.apart.remove(&b.id);
+                if healer.is_some_and(|d| d > metres(40.0)) {
+                    e.apart.insert(b.id);
+                }
+                if b.plan != Plan::Hunt {
+                    continue;
+                }
+                let area = &config.areas[b.area];
+                let near = (b.x - metres(area.x)).hypot(b.z - metres(area.z))
+                    <= metres(area.radius + SPOT_MARGIN_M);
+                if near && healer.is_some() && matches!(b.state, State::Fight { .. }) {
+                    e.fights += 1;
+                    e.alone += usize::from(e.apart.contains(&b.id));
+                }
+                if matches!(b.state, State::Walk) && !near && all.iter().any(|r| r.job == 2) {
+                    e.walkers += 1;
+                    e.swift += usize::from(b.supplies.buffs[SWIFT].0 > 0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Display for Escort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "fighting {} with the priest over 40 m off {} | deaths {} of them so {} | walking {} swift {}",
+            self.fights, self.alone, self.deaths, self.alone_deaths, self.walkers, self.swift
+        )
     }
 }

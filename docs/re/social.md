@@ -1293,7 +1293,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     one goes on as it went. One that runs at them is struck slowed or not, one that is
     not after them only once it is slowed. They step back
     before a slowed monster can reach them during the next cast; priests stay behind
-    them. Free spots of the same monsters within 60 m are hunted in turn. The damage
+    them. They hunt every pack of the same monsters round their spot in turn, listed as
+    a spot or not (`mage_packs`: by where the monsters appear, each within 90 m of the
+    last, none that others hunt). They open only on a whole pack (one 10 s overdue is
+    not waited for), kill all they began with, then take the pack that is whole and
+    reached the soonest, and stand ready there. Who is over 40 m away is not waited
+    for, a slow one near by for two seconds. The damage
     over time of the 60 and 70 area spells is not applied, as with every bot spell.
 Migration `059-natural-builds` re-rolls the
     spec of existing natural rogues and mages to these odds (stable from the seed);
@@ -1435,7 +1440,8 @@ Migration `059-natural-builds` re-rolls the
 - Party summons: a party mage standing at the spot summons a member still
   walking there more than 100 m away (`Squad::party_summons`, once a
   minute per member), with the real summon spell and mana. Rogues cast
-  Swift on party members while walking too.
+  Swift on party members while walking too: a priest first, then the nearest,
+  themselves last, so they do not run ahead of the party (`swift_first`).
 - Rare bosses (owner rule, `hunt_raids.rs`): once a day, from 22:00 to 23:00 local
   time (never in the first 20 minutes after a server start), natural bots are gathered for each living rare boss of zones 1, 2, 11, 12
   and 21. One party of bots up to level 54 goes for a boss below Attila (20 to 45
@@ -1573,7 +1579,10 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   defends itself through `fight_back`, which is not held, and the others join),
   and after four minutes (a member may be stuck): the party is then released for
   that spot and hunts on without waiting again until its spot or its party
-  changes. A waiting member outside the spot walks back into it. Death, a new
+  changes. A party with a priest in the zone also waits for the priest, and members
+  on their way back from town count as missing. They wait at the spot's edge, never
+  inside it: 22 m outside, or before a monster within 18 m (`Brain::edge_wait`). A
+  party that has once gone in does not wait there again. Death, a new
   plan and leaving the party clear the wait. A natural priest leading a party
   never leads the way: its members follow the first fighter (`field_lead`),
   else the priest waits by its fighters and they by it and nobody hunts.

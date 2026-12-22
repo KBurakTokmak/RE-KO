@@ -1469,6 +1469,16 @@ pub(crate) struct MobView {
     pub reach: f32,
 }
 
+/// Where a monster appears: the middle of its box (metres).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Home {
+    pub id: u16,
+    pub zone: u8,
+    pub prototype: u16,
+    pub at: (f32, f32),
+    pub respawn_ms: u64,
+}
+
 /// One spawn of the hunt view's kind (`World::hunt_spawns`).
 #[derive(Clone, Debug)]
 pub(crate) struct SpawnView {
@@ -1756,6 +1766,28 @@ impl World {
     /// whatever is alive at the moment.
     pub(crate) fn spawn_view(&self, zones: &[u8]) -> Vec<MobView> {
         self.mob_views(zones, false, false)
+    }
+
+    /// Every ordinary spawn of these monsters, dead or alive.
+    pub(crate) fn homes_of(&self, prototypes: &[u16]) -> Vec<Home> {
+        let inner = self.inner.lock().unwrap();
+        let mut homes: Vec<Home> = inner
+            .mobs
+            .values()
+            .filter_map(|m| {
+                let d = m.definition.as_ref()?;
+                let [x0, z0, x1, z1] = d.bounds.map(f32::from);
+                prototypes.contains(&d.prototype).then(|| Home {
+                    id: m.id,
+                    zone: m.position.zone,
+                    prototype: d.prototype,
+                    at: ((x0 + x1) / 20.0, (z0 + z1) / 20.0),
+                    respawn_ms: m.respawn_delay(),
+                })
+            })
+            .collect();
+        homes.sort_by_key(|h| h.id);
+        homes
     }
 
     fn mob_views(&self, zones: &[u8], bosses_only: bool, alive_only: bool) -> Vec<MobView> {

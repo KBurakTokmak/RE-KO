@@ -92,6 +92,8 @@ mod support;
 pub(crate) use life::{Closed, Counters, Deps};
 #[cfg(test)]
 pub(crate) use natural::StallRec;
+#[cfg(test)]
+pub(crate) use support::Escort;
 
 impl Config {
     /// The first potion of the HP ladder (tests).
@@ -525,6 +527,10 @@ const AVOID_MS: u64 = 20_000;
 const PARTY_WAIT_MS: u64 = 4 * 60_000;
 /// Metres around a spot's centre that count as being at the spot.
 const SPOT_MARGIN_M: f32 = 8.0;
+/// A party gathers this far outside its spot (metres), and no nearer to a living
+/// monster than the second.
+const EDGE_M: f32 = 22.0;
+const EDGE_CLEAR_M: f32 = 18.0;
 /// How far (decimetres) a party member still turns to its party's focus
 /// target, leaving its own fight or ignoring an attacker.
 const FOCUS_REACH: f32 = 300.0;
@@ -1953,6 +1959,9 @@ struct Brain {
     /// the party then hunts there until the area or its members change.
     party_wait: Option<(u64, usize, u32)>,
     party_release: Option<(usize, u32)>,
+    /// The spot and party it went in with: it does not wait for the priest there
+    /// again until it was away itself.
+    party_entered: Option<(usize, u32)>,
     /// When the current hold for the party ends (the load sample).
     hold_until: u64,
     /// The spot (and until when) the bot left because of a rare boss.
@@ -2184,6 +2193,7 @@ impl Brain {
             beat_until: 0,
             party_wait: None,
             party_release: None,
+            party_entered: None,
             hold_until: 0,
             boss_left: None,
             hurt_by: None,
@@ -3261,6 +3271,7 @@ fn realize(
         beat_until: 0,
         party_wait: None,
         party_release: None,
+        party_entered: None,
         hold_until: 0,
         boss_left: None,
         hurt_by: None,
@@ -3622,6 +3633,7 @@ impl Brain {
     pub(super) fn forget_party_wait(&mut self) {
         self.party_wait = None;
         self.party_release = None;
+        self.party_entered = None;
     }
 
     /// Whether more than half of a party stands at the bot's spot: the natural
@@ -3655,22 +3667,32 @@ impl Brain {
         if self.party_wait.is_some_and(|(_, a, p)| (a, p) != key) {
             self.party_wait = None;
         }
+        if self.party_entered.is_some_and(|e| e != key) {
+            self.party_entered = None;
+        }
         if self.party_release == Some(key) {
             return true;
         }
         let area = &config.areas[self.area];
-        let reach = metres(area.radius + SPOT_MARGIN_M);
+        let reach = metres(area.radius + EDGE_M + SPOT_MARGIN_M);
+        let there = |m: &life::Ally| (m.x - metres(area.x)).hypot(m.z - metres(area.z)) <= reach;
+        let entered = self.party_entered == Some(key);
         let active: Vec<&life::Ally> = info
             .members
             .iter()
-            .filter(|m| m.alive && m.hunting && m.zone == self.zone)
+            .filter(|m| m.alive && m.zone == self.zone && (m.hunting || (m.coming && !entered)))
             .collect();
-        let present = active
-            .iter()
-            .filter(|m| (m.x - metres(area.x)).hypot(m.z - metres(area.z)) <= reach)
-            .count();
-        if present * 2 > active.len() || active.iter().any(|m| m.fighting.is_some()) {
+        let present = active.iter().filter(|m| there(m)).count();
+        // Nobody goes in before the priest is there (owner rule).
+        let healer = entered
+            || self.job == 4
+            || !active.iter().any(|m| m.job == 4)
+            || active.iter().any(|m| m.job == 4 && there(m));
+        if (present * 2 > active.len() && healer)
+            || active.iter().any(|m| m.fighting.is_some() && there(m))
+        {
             self.party_wait = None;
+            self.party_entered = Some(key);
             return true;
         }
         let (since, _, _) = *self.party_wait.get_or_insert((now, key.0, key.1));
@@ -3680,6 +3702,110 @@ impl Brain {
             return true;
         }
         false
+    }
+
+    /// Waits with its party at the edge of the spot, not in it (owner rule):
+    /// true while it may not go in. It stops on its way in at the edge or
+    /// before a monster there; one that stands among them walks out.
+    fn edge_wait(
+        &mut self,
+        config: &Config,
+        info: Option<&life::PartyInfo>,
+        view: &[&MobView],
+        now: u64,
+    ) -> bool {
+        if !self.natural()
+            || self.plan != Plan::Hunt
+            || self.anchor.is_some()
+            || self.anvil_walk
+            || self.raid.is_some()
+            || info.is_none_or(|i| i.mages.is_some())
+        {
+            return false;
+        }
+        if self.support_priest(info) {
+            // On its way to the spot it stops at the first fighter it meets
+            // and stays with it (`choose`), not walking past into the spot.
+            let met = matches!(self.state, State::Walk)
+                && self.walk_tag == search::TO_SPOT
+                && info.is_some_and(|i| {
+                    i.members.iter().any(|m| {
+                        m.job != 4
+                            && m.alive
+                            && m.hunting
+                            && m.zone == self.zone
+                            && (m.x - self.x).hypot(m.z - self.z) <= metres(30.0)
+                    })
+                });
+            if met {
+                self.path.clear();
+                self.pause_for(now, 500);
+            }
+            return met;
+        }
+        if self.party_entered.is_some() && self.party_entered == self.party.map(|p| (self.area, p))
+        {
+            return false;
+        }
+        let area = &config.areas[self.area];
+        if self.zone != area.zone {
+            return false;
+        }
+        let middle = (area.x, area.z);
+        let off = |p: (f32, f32)| (p.0 - middle.0).hypot(p.1 - middle.1);
+        let here = self.at();
+        let away = off(here);
+        if away > area.radius + EDGE_M {
+            return false;
+        }
+        let clear = |p: (f32, f32)| {
+            view.iter().filter(|m| m.hp > 0).all(|m| {
+                (f32::from(m.x) / 10.0 - p.0).hypot(f32::from(m.z) / 10.0 - p.1) >= EDGE_CLEAR_M
+            })
+        };
+        if matches!(self.state, State::Walk) && clear(here) && away > area.radius + SPOT_MARGIN_M {
+            // (On its way out to the edge, or still far enough on its way in.)
+            if self.party_wait.is_none() || self.walk_tag == search::EDGE {
+                return false;
+            }
+        }
+        if self.party_gathered(config, info, now) {
+            return false;
+        }
+        if matches!(self.state, State::Walk) && self.walk_tag == search::EDGE {
+            return false;
+        }
+        self.path.clear();
+        self.pause_for(now, 1_000);
+        self.hold_until = now + 1_000;
+        if clear(here) {
+            return true;
+        }
+        // The nearest free place round the spot.
+        let mut places: Vec<(f32, f32)> = (0..16)
+            .map(|n| n as f32 * std::f32::consts::TAU / 16.0)
+            .map(|a| {
+                let ring = area.radius + EDGE_M - 6.0;
+                (middle.0 + a.cos() * ring, middle.1 + a.sin() * ring)
+            })
+            .filter(|&p| {
+                clear(p)
+                    && config.terrain.walkable(self.zone, p.0, p.1)
+                    && config.terrain.connected(self.zone, here, p)
+            })
+            .collect();
+        let from = |p: &(f32, f32)| (p.0 - here.0).hypot(p.1 - here.1);
+        places.sort_by(|a, b| from(a).total_cmp(&from(b)));
+        if let Some(&place) = places.first()
+            && from(&place) > 2.0
+            && let Found::Path(leg) = config.find_path(self.zone, here, place, 2_500)
+        {
+            self.walk_tag = search::EDGE;
+            self.set_path(&leg);
+            self.state = State::Walk;
+            self.packet_due = true;
+        }
+        true
     }
 
     /// A hunter that stands still and is hit fights back. A resting hunter
@@ -4644,7 +4770,10 @@ impl Brain {
             }
             State::Walk => {
                 self.regen_for(s, tick, 0.2);
-                if !self.hold_for_party(config, info, now) && self.walk(config, step) {
+                if !self.edge_wait(config, info, view, now)
+                    && !self.hold_for_party(config, info, now)
+                    && self.walk(config, step)
+                {
                     self.arrive(config, now);
                 }
             }
@@ -5329,6 +5458,9 @@ impl Brain {
             }
             return;
         }
+        if self.edge_wait(config, info, view, now) {
+            return;
+        }
         if let Some(l) = leader.filter(|_| self.anchor.is_none()) {
             let apart = (l.x - self.x).hypot(l.z - self.z) / 10.0;
             if l.resting {
@@ -5785,6 +5917,7 @@ pub(crate) fn step(
                 info.focus = Some(boss);
             }
         }
+        squad.learn_homes(world);
         for (id, order) in squad.mage_orders(config, &view, now) {
             if let Some(info) = views.get_mut(&id) {
                 info.focus = None;
