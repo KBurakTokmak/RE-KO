@@ -799,7 +799,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   for each party-only spot the bots of its zone, nation and band that need its
   monster for a gear-upgrade quest leave their mixed parties and form one of
   the spot's `min_party` to eight members (one new party per spot and pass, at
-  most one per four monsters of the spot at a time). With too few of them nobody
+  most one per four monsters of the spot at a time). Only a party whose every member
+  needs the monster, or that hunts at such a spot now, counts as already together:
+  the needing members of a mixed party that hunts elsewhere are called. With too few of them nobody
   moves; bots in a fight, resting, on a trip or in a party with a player are left
   alone, a spot claimed by a player gathers
   nobody, a bot is called at most every 20 minutes, and a party prefers the spot

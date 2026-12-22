@@ -1304,19 +1304,36 @@ impl Squad {
             let protos: Vec<u16> = kinds.iter().map(|k| k.proto).collect();
             let mobs: u32 = kinds.iter().map(|k| k.count).sum();
             let needs = |i: usize| gear[i].iter().any(|t| protos.contains(t));
-            // Quest parties already together for this monster.
+            // Quest parties already together for this monster: every member
+            // needs it (such a party is let into the spot), or it hunts it now.
+            // Enough needing members in a mixed party that hunts something
+            // else are not together for it, however many they are.
             let mut together: HashSet<u32> = HashSet::new();
+            // Those of them at such a spot or on their way to one.
+            let mut hunting: HashSet<u32> = HashSet::new();
             for (&id, party) in &self.parties {
                 let needing = party
                     .members
                     .iter()
                     .filter(|&&m| needs(Self::slot(m)))
                     .count();
-                if needing >= area.min_party {
+                if needing < area.min_party {
+                    continue;
+                }
+                let leader = &self.brains[Self::slot(party.leader)];
+                let at_it = self
+                    .profiles
+                    .get(&leader.area)
+                    .is_some_and(|kinds| kinds.iter().any(|k| protos.contains(&k.proto)));
+                let all = needing == party.members.len();
+                if at_it || all {
                     together.insert(id);
                 }
+                if at_it || (all && leader.gather_cd > now) {
+                    hunting.insert(id);
+                }
             }
-            let here = together
+            let here = hunting
                 .iter()
                 .filter(|id| {
                     let b = &self.brains[Self::slot(self.parties[id].leader)];

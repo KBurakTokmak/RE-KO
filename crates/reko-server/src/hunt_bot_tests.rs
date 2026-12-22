@@ -5038,6 +5038,37 @@ fn bots_with_the_same_party_quest_leave_mixed_parties_and_hunt_it_together() {
     assert_eq!(again, want);
 }
 
+/// Four members with the quest in a party of five that hunts something else are
+/// not "together" for it: they are called out. At the quest's spot they stay.
+#[test]
+fn enough_quest_members_in_a_party_that_hunts_elsewhere_are_still_called() {
+    let Some((env, mut squad, ids, now)) = merge_squad(5) else {
+        return;
+    };
+    for &id in &ids[..5] {
+        squad.set_job_for_test(id, 1);
+        squad.set_area_for_test(id, 0);
+        squad.set_idle_for_test(id, now);
+    }
+    squad.natural_party(&ids[..5], u64::MAX);
+    for &id in &ids[..4] {
+        squad.set_quest_for_test(id, 9802, &[941], true);
+    }
+    squad.gather_for_test(&env.config, now);
+    assert_eq!(squad.party_members_for_test(ids[0]).len(), 5, "at the spot");
+    for &id in &ids[..5] {
+        squad.set_area_for_test(id, 1);
+    }
+    squad.natural_party(&ids[..5], u64::MAX);
+    squad.gather_for_test(&env.config, now);
+    let mut party = squad.party_members_for_test(ids[0]);
+    party.sort_unstable();
+    let mut want = ids[..4].to_vec();
+    want.sort_unstable();
+    assert_eq!(party, want);
+    assert_eq!(squad.natural_group_spot(&env.config, &party, 21), Some(0));
+}
+
 #[test]
 fn a_quest_spot_is_for_the_quest_and_for_others_only_when_nothing_else_fits() {
     let Some((mut env, mut squad, ids, _)) = merge_squad(4) else {
