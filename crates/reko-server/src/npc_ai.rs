@@ -1184,6 +1184,16 @@ impl Brain {
                     && self.rules.get(&s.prototype).is_some_and(|r| r.damage > 0)
             })
     }
+    /// Whether a bot sent against this rare boss may fight it: `huntable`
+    /// without the rare-boss exemption, and of any monster kind (Attila's is 3).
+    pub fn boss_target(&self, mob: &Mob) -> bool {
+        mob.role == Role::Monster
+            && mob.event.tag.is_none()
+            && !mob.event.summoned
+            && mob.definition.as_ref().is_some_and(|s| {
+                s.monster && self.rules.get(&s.prototype).is_some_and(|r| r.damage > 0)
+            })
+    }
     #[cfg(test)]
     pub fn observed_bots(&self) -> usize {
         self.players.values().filter(|p| p.bot).count()

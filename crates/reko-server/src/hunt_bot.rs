@@ -81,6 +81,8 @@ mod load;
 mod natural;
 #[path = "hunt_quests.rs"]
 mod quests;
+#[path = "hunt_raids.rs"]
+mod raids;
 #[path = "hunt_search.rs"]
 mod search;
 #[path = "hunt_support.rs"]
@@ -639,6 +641,8 @@ pub(crate) struct Config {
     pub(crate) rewards: HashMap<u16, u32>,
     /// What the skill table says about every skill a rule can resolve to.
     info: HashMap<u32, SkillInfo>,
+    /// Where each rare boss of the bots' zones may stand, by its entity.
+    boss_spots: HashMap<u16, raids::BossSpot>,
     /// The skill table's attacks, heals and Malice by class (natural bots).
     real: HashMap<u16, Vec<builds::Real>>,
     support: support::Book,
@@ -808,6 +812,7 @@ impl Config {
             thresholds: Vec::new(),
             rewards: HashMap::new(),
             info: HashMap::new(),
+            boss_spots: HashMap::new(),
             real: builds::real_skills(spells),
             support: support::Book::load(spells),
             terrain: Arc::new(Terrain::empty()),
@@ -845,6 +850,7 @@ impl Config {
             }
         }
         config.info = config.check(catalog, creation, spells)?;
+        config.boss_spots = raids::boss_spots(db, &mut config.areas);
         config.load_experience(db);
         let zones: Vec<u8> = {
             let mut zones: Vec<u8> = config.areas.iter().map(|a| a.zone).collect();
@@ -2022,9 +2028,8 @@ struct Brain {
     stall_goal: Option<(f32, f32)>,
     /// Natural bots: the earliest next summon by a party mage.
     summon_cd: u64,
-    /// Natural bots: its whole party died to a rare boss; no party with it
-    /// takes on a boss again (owner rule). Not saved.
-    boss_wiped: bool,
+    /// On the daily boss hunt (`hunt_raids.rs`).
+    raid: Option<raids::Raider>,
     gear_check: u64,
     /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
     clan: u16,
@@ -2198,7 +2203,7 @@ impl Brain {
             stall_walk: false,
             stall_goal: None,
             summon_cd: 0,
-            boss_wiped: false,
+            raid: None,
             gear_check: 0,
             clan: 0,
             trade_at: 0,
@@ -2275,6 +2280,8 @@ pub(crate) struct Squad {
     /// Spots a living rare boss stands near, or hit a bot at, with the time the
     /// mark ends (`avoid_bosses`); the spot choice skips them.
     boss_areas: Vec<(usize, u64)>,
+    /// The daily boss hunts.
+    raids: raids::Raids,
     /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
     pick: std::sync::atomic::AtomicU64,
     /// Parties that moved to another zone and gather again on arrival.
@@ -3258,7 +3265,7 @@ fn realize(
         stall_walk: false,
         stall_goal: None,
         summon_cd: 0,
-        boss_wiped: false,
+        raid: None,
         gear_check: 0,
         clan: 0,
         trade_at: 0,
@@ -3381,6 +3388,7 @@ pub(crate) fn spawn(
         next_profiles: 0,
         next_boss_scan: 0,
         boss_areas: Vec::new(),
+        raids: raids::Raids::default(),
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         regroups: Vec::new(),
         nat_exp: 100,
@@ -3527,7 +3535,12 @@ impl Brain {
     fn can_take_focus(&self, config: &Config, m: &MobView, now: u64) -> bool {
         m.hp > 0
             && m.zone == self.zone
-            && (f32::from(m.x) - self.x).hypot(f32::from(m.z) - self.z) <= FOCUS_REACH
+            && (f32::from(m.x) - self.x).hypot(f32::from(m.z) - self.z)
+                <= if self.raid_boss() == Some(m.id) {
+                    raids::BOSS_REACH
+                } else {
+                    FOCUS_REACH
+                }
             && self
                 .avoid
                 .is_none_or(|(id, until)| id != m.id || now >= until)
@@ -3635,7 +3648,8 @@ impl Brain {
     /// ordinary monster, whatever its level or spot: it hunts it like a
     /// player would, then resumes. A walking or travelling bot keeps walking,
     /// a merchant (stall pending or open) keeps its stall, a supporting priest keeps healing, and
-    /// rare bosses (not in the hunt view) are never fought.
+    /// rare bosses (not in the hunt view) are only fought by those sent against
+    /// them (`hunt_raids.rs`).
     ///
     /// A party member with a focus target within reach (`FOCUS_REACH`) does
     /// not turn on its attacker: it stays on (or returns to) the party's
@@ -4280,6 +4294,15 @@ impl Brain {
     ) -> bool {
         let s = &config.settings;
         let area = &config.areas[self.area];
+        if self.raid_boss() == Some(mob.id) {
+            return mob.zone == self.zone
+                && mob.hp > 0
+                && config.terrain.walkable(
+                    self.zone,
+                    f32::from(mob.x) / 10.0,
+                    f32::from(mob.z) / 10.0,
+                );
+        }
         mob.zone == self.zone
             && mob.hp > 0
             && mob.respawn_seconds <= s.max_respawn_seconds
@@ -4904,6 +4927,7 @@ impl Brain {
                 return;
             }
             acts.strikes.push(BotStrike {
+                raid: self.raid.is_some(),
                 bot: self.id,
                 target: target.id,
                 amount: base.clamp(1, u64::from(u32::MAX)) as u32,
@@ -4944,6 +4968,7 @@ impl Brain {
             });
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
+                raid: self.raid.is_some(),
                 bot: self.id,
                 target: target.id,
                 amount,
@@ -5059,6 +5084,7 @@ impl Brain {
             }
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
+                raid: self.raid.is_some(),
                 bot: self.id,
                 target: target.id,
                 amount: cast.amount,
@@ -5129,7 +5155,11 @@ impl Brain {
     /// A group or solo bot with no usable targets for half a minute tries a
     /// different spot. The old spot is eligible again after two minutes.
     pub(super) fn note_empty_hunt(&mut self, now: u64) {
-        if !self.natural() || self.plan != Plan::Hunt || self.anchor.is_some() {
+        if !self.natural()
+            || self.plan != Plan::Hunt
+            || self.anchor.is_some()
+            || self.raid.is_some()
+        {
             return;
         }
         let since = *self.hunt_empty_since.get_or_insert(now);
@@ -5294,6 +5324,7 @@ impl Brain {
             .filter(|m| {
                 self.anchor.is_some()
                     || leader.is_none()
+                    || self.raid_boss() == Some(m.id)
                     || (f32::from(m.x) - anchor.0).hypot(f32::from(m.z) - anchor.1) <= 250.0
             })
             .collect();
@@ -5623,25 +5654,20 @@ pub(crate) fn step(
         hunt_zones.sort_unstable();
         hunt_zones.dedup();
         let view = world.hunt_view(&hunt_zones);
-        // Rare bosses: only a large natural party with a priest fights one
-        // near its level (`Squad::boss_parties`).
-        // (Without such a party nothing below reads the boss view: it is not
+        // Rare bosses: only the bots of the daily hunt fight one, the one they
+        // were sent against (`hunt_raids.rs`).
+        // (Without a hunt nothing below reads the boss view: it is not
         // fetched then, which saves a monster scan and world locks on every
         // tick.)
-        let mut boss_parties = squad.boss_parties();
-        let boss_view = if boss_parties.is_empty() {
-            Vec::new()
-        } else {
+        let boss_view = if squad.brains.iter().any(|b| b.raid_boss().is_some()) {
             world.boss_view(&hunt_zones)
+        } else {
+            Vec::new()
         };
-        if boss_view.is_empty() {
-            boss_parties.clear();
-        }
-        let boss_of = |party: Option<u32>, npc: u16| -> Option<&MobView> {
-            let level = *boss_parties.get(&party?)?;
+        let boss_of = |sent: Option<u16>, npc: u16| -> Option<&MobView> {
             boss_view
                 .iter()
-                .find(|m| m.id == npc && load::boss_fits(level, m))
+                .find(|m| Some(m.id) == sent && m.id == npc && m.hp > 0)
         };
         let observed: Vec<(u16, BotView)> = active
             .iter()
@@ -5664,19 +5690,13 @@ pub(crate) fn step(
         let mut views = squad.party_views();
         for (id, info) in &mut views {
             info.set_focus(&view, squad.focus_prev.get(id).copied());
-            // A boss party fights the boss one of its members fights.
-            if let Some(party) = squad
-                .parties
-                .get(id)
-                .filter(|_| boss_parties.contains_key(id))
-                && let Some(boss) =
-                    party
-                        .members
-                        .iter()
-                        .find_map(|&m| match squad.brains[Squad::slot(m)].state {
-                            State::Fight { mob } => boss_of(Some(*id), mob).map(|b| b.id),
-                            _ => None,
-                        })
+            // A party on the boss hunt fights its boss and nothing else.
+            if !boss_view.is_empty()
+                && let Some(party) = squad.parties.get(id)
+                && let Some(boss) = party.members.iter().find_map(|&m| {
+                    let sent = squad.brains[Squad::slot(m)].raid_boss();
+                    boss_of(sent, sent?).map(|b| b.id)
+                })
             {
                 info.focus = Some(boss);
             }
@@ -5724,7 +5744,7 @@ pub(crate) fn step(
                     && brain.hurt_by.is_some_and(|npc| world.is_boss(npc))
                     && brain
                         .hurt_by
-                        .is_none_or(|npc| boss_of(brain.party, npc).is_none())
+                        .is_none_or(|npc| boss_of(brain.raid_boss(), npc).is_none())
                 {
                     // Only once per spot, and only at the spot itself: a boss
                     // chasing the bot on its way elsewhere marks nothing.
@@ -5743,8 +5763,8 @@ pub(crate) fn step(
                         .party
                         .and_then(|p| views.get(&p))
                         .and_then(|i| i.focus);
-                    match boss_of(brain.party, hit.npc) {
-                        // A boss party member hit by the boss takes it on.
+                    match boss_of(brain.raid_boss(), hit.npc) {
+                        // Hit by the boss it was sent against: it takes it on.
                         Some(boss) => brain.fight_back(
                             config,
                             std::slice::from_ref(boss),
@@ -5805,7 +5825,7 @@ pub(crate) fn step(
                     State::Fight { mob } => Some(mob),
                     _ => None,
                 })
-                .is_some_and(|f| boss_of(brain.party, f).is_some());
+                .is_some_and(|f| boss_of(brain.raid_boss(), f).is_some());
             let zones = if on_boss { &boss_zone } else { &by_zone };
             let zone_view = zones.get(&brain.zone).map_or(&[][..], Vec::as_slice);
             let mut acts = Acts {
@@ -5918,24 +5938,6 @@ pub(crate) fn step(
             }
         }
         stepped.deaths = forgotten.len();
-        // A boss party that died to the last member never tries again.
-        for &pid in boss_parties.keys() {
-            let Some(party) = squad.parties.get(&pid) else {
-                continue;
-            };
-            let slots: Vec<usize> = party.members.iter().map(|&m| Squad::slot(m)).collect();
-            if slots.iter().all(|&s| squad.brains[s].hp == 0)
-                && slots.iter().any(|&s| {
-                    squad.brains[s]
-                        .hurt_by
-                        .is_some_and(|n| boss_view.iter().any(|b| b.id == n))
-                })
-            {
-                for s in slots {
-                    squad.brains[s].boss_wiped = true;
-                }
-            }
-        }
         if !forgotten.is_empty() {
             world.forget_bots(&forgotten);
         }
@@ -6133,6 +6135,17 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         squad.run_reset(config, lobby, now);
         squad.refresh_profiles(world, config, now);
         squad.avoid_bosses(world, config, now);
+        let clock = chrono::Local::now().naive_local();
+        squad.raid_tick(
+            world,
+            config,
+            &lobby.db,
+            now,
+            (
+                i64::from(chrono::Datelike::num_days_from_ce(&clock)),
+                chrono::Timelike::hour(&clock),
+            ),
+        );
         squad.load.lap(load::PRE, &mut mark);
         step(world, &lobby.social, config, &deps, squad, now);
         mark = std::time::Instant::now();

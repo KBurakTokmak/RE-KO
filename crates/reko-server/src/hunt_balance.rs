@@ -438,7 +438,8 @@ impl Squad {
                 && b.plan == Plan::Hunt
                 && !b.stall_trip
                 && b.nat.is_some()
-                && b.party.is_none_or(|p| !self.held.contains(&p))
+                && !self.held_party(b.party)
+                && b.raid.is_none()
             {
                 candidates[band_of(b.level)].push(slot);
             }

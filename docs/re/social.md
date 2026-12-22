@@ -1410,11 +1410,22 @@ It shares the movement, combat, party and support code of the seeded hunters
   walking there more than 100 m away (`Squad::party_summons`, once a
   minute per member), with the real summon spell and mana. Rogues cast
   Swift on party members while walking too.
-- Rare bosses: a natural party of seven or more with a living priest, no
-  player and no earlier boss wipe fights a rare boss within five levels of
-  its mean level (`Squad::boss_parties`, `World::boss_view`); others keep
-  away as before. A party wiped out by a boss never fights one again (the
-  mark lives until the server restarts).
+- Rare bosses (owner rule, `hunt_raids.rs`): once a day, from 22:00 to 23:00 local
+  time (never in the first 20 minutes after a server start), natural bots are gathered for each living rare boss of zones 1, 2, 11, 12
+  and 21. One party of bots up to level 54 goes for a boss below Attila (20 to 45
+  for Kekurikekukaka), two of level 55 and up for Attila, two of level 65 and up in
+  Eslant and three for Troll King, Talos, Snake Queen and Harpy Queen; a boss that
+  asks for more than one party gets one extra when enough bots are free. A party has
+  seven or eight members, the highest levels first, with a priest, two when there
+  are enough. The parties meet at the nearest hunting spot 70 m or more from the boss
+  (15 minutes at most) and go in together (20 minutes at most). A bot that dies
+  comes back while a member of its party still stands, on foot or summoned by the
+  party's mage; a party whose members are all dead goes hunting as usual. No boss and no bot is tried twice a day: table
+  `natural_boss_hunts` (made by the server, kept 30 days) holds the day's tries over
+  a restart. A hunt that never went in does not count and is tried again after three
+  minutes. A bot on a hunt takes no trips and changes no spots; the world refuses
+  the strikes of every other bot at a rare boss (`BotStrike::raid`). The log has
+  "natural bots gather for a boss", "attack a boss", "killed a boss" and "gave a boss up".
 - Loot: Gavolt scales and wing, Blood and Bezoar of Glyptodont, Zombie Eye
   and Cursed Bone go straight to an NPC when it pays more than 4,000 Noah a
   unit (`NPC_DIRECT`); cheaper ones keep the usual ten. Plain gear an NPC
@@ -1614,8 +1625,8 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   priest supporting a party) and is hit by an ordinary monster fights back at
   once, whatever the monster's level or spot (`Brain::fight_back`, the normal
   claims and rewards follow); a resting hunter of any kind stands up and fights.
-  A rare boss is not in the hunt view and is never fought back. A dead hunter shows `0x11`, then respawns at the town start after
-  `corpse_seconds` (1-2 s, owner decision: bots get up at once) and walks back. Rare-boss pool members are never fought.
+  A rare boss is not in the hunt view and is fought only on the daily boss hunt. A dead hunter shows `0x11`, then respawns at the town start after
+  `corpse_seconds` (1-2 s, owner decision: bots get up at once) and walks back. Rare-boss pool members are only fought on the daily boss hunt (`hunt_raids.rs`).
   Guards ignore hunters.
 - Abstract mode (seeded hunters only): in a zone without a real player, seeded
   hunters make no `World` call and no broadcast; they only move timers and

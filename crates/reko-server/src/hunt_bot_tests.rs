@@ -18,6 +18,7 @@ const RULES: &str = include_str!("../../../data/hunt-bots.json");
 
 fn strike(amount: u32) -> BotStrike {
     BotStrike {
+        raid: false,
         power: None,
         bot: BOT,
         target: MONSTER,
@@ -1147,9 +1148,29 @@ fn boss_pool_members_are_not_hunted() {
     };
     assert!(env.world.hunt_view(&[21]).iter().any(|m| m.id == MONSTER));
     *env.world.bosses.lock().unwrap() = Some(crate::bosses::Scheduler::with_member(MONSTER));
+    // (As the population load does.)
+    env.world.ai.lock().unwrap().exempt.insert(MONSTER);
     assert!(env.world.hunt_view(&[21]).iter().all(|m| m.id != MONSTER));
+    assert!(env.world.boss_view(&[21]).iter().any(|m| m.id == MONSTER));
     let outcomes = env.world.bot_strikes(&[strike(1)], skills::now_ms());
     assert!(outcomes[0].refused, "strikes at boss members are refused");
+    let at = env.world.boss_view(&[21]);
+    let at = at.iter().find(|m| m.id == MONSTER).unwrap();
+    let from = Position {
+        x: at.x,
+        z: at.z,
+        ..POST
+    };
+    let near = BotStrike { from, ..strike(1) };
+    assert!(
+        env.world
+            .bot_strikes(std::slice::from_ref(&near), skills::now_ms())[0]
+            .refused,
+        "nor from close by"
+    );
+    let raider = BotStrike { raid: true, ..near };
+    let outcomes = env.world.bot_strikes(&[raider], skills::now_ms());
+    assert!(!outcomes[0].refused, "but for a bot sent against one");
 }
 
 #[test]
@@ -12695,6 +12716,7 @@ fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
 /// `SIM_HOURS` simulated hours and reports quest and gear statistics per level
 /// band: the loop of the server (economy, quests, profiles, step, stalls,
 /// saves) without clans and player favours. `SIM_NATURAL` is the head count.
+/// `SIM_RAID=1` starts the day's boss hunts after three minutes and prints them.
 /// Natural bots are always simulated in detail, players or not (`SIM_PLAYERS=1`
 /// only adds three players in the towns, which matters for seeded hunters).
 /// `SIM_CONCURRENT=<ms>` runs the world on its own thread in real time (every
@@ -12970,6 +12992,15 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 world.tick(now);
             }
             hunt_bot::tick_once(&lobby, &mut squad, now);
+            if std::env::var("SIM_RAID").is_ok() && tick >= 360 && tick % 20 == 0 {
+                squad.raid_tick_for_test(world, config, &lobby.db, now, 1);
+                if tick % 120 == 0 {
+                    println!("RAID {:.1} min [{:?}]", tick as f64 / 120.0, wall.elapsed());
+                    for line in squad.raid_report_for_test(world, config) {
+                        println!("RAID   {line}");
+                    }
+                }
+            }
             if tick % 7200 == 7199 {
                 let (mut low, mut holding, mut moving) = (0, 0, 0);
                 for ident in squad.natural_idents(config) {
@@ -15031,39 +15062,6 @@ fn a_party_mage_at_the_spot_summons_a_member_still_walking_there() {
     let (again, _) =
         squad.party_summon_for_test(&env.config, &env.lobby, ids[0], ids[1], now + 1000);
     assert!(!again);
-}
-
-#[test]
-fn only_a_party_of_seven_with_a_priest_takes_on_a_boss_and_never_after_a_wipe() {
-    let Some(env) = natural_env_with(0, 8, Some(8)) else {
-        return;
-    };
-    let mut squad = env.spawn();
-    squad.wake();
-    let mut now = skills::now_ms();
-    for _ in 0..30 {
-        if squad.natural_ids().len() >= 8 {
-            break;
-        }
-        now += 11 * 60_000;
-        run(&env, &mut squad, &mut now, 24);
-    }
-    let ids = squad.natural_ids();
-    if ids.len() < 8 {
-        return;
-    }
-    squad.make_party_for_test(&env.config, &ids[..8], now);
-    if squad.party_members_for_test(ids[0]).len() < 8 {
-        return;
-    }
-    let warriors: Vec<(u16, u8)> = ids.iter().map(|&id| (id, 1)).collect();
-    assert_eq!(squad.boss_parties_for_test(&warriors, None), 0, "no priest");
-    assert_eq!(squad.boss_parties_for_test(&[(ids[7], 4)], None), 1);
-    assert_eq!(
-        squad.boss_parties_for_test(&[], Some(ids[2])),
-        0,
-        "wiped before"
-    );
 }
 
 /// A non-stackable item the character cannot wear now or soon, whose NPC

@@ -2396,6 +2396,7 @@ impl Squad {
                 || b.room_until != 0
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
                 || self.held_party(b.party)
+                || b.raid.is_some()
                 // (`yield_claimed` moves the groups of a claimed spot.)
                 || self.claims.claimed(b.area)
                 || self.regrouping(slot)
@@ -2991,7 +2992,7 @@ impl Squad {
     fn shed_extra_priests(&mut self, now: u64) {
         let ids: Vec<u32> = self.parties.keys().copied().collect();
         for id in ids {
-            if self.held.contains(&id) || self.humans_in(id) != 0 {
+            if self.held_party(Some(id)) || self.humans_in(id) != 0 {
                 continue;
             }
             while let Some(party) = self.parties.get(&id) {
@@ -3068,7 +3069,7 @@ impl Squad {
                     return false;
                 }
                 let l = &self.brains[Self::slot(p.leader)];
-                !self.held.contains(id)
+                !self.held_party(Some(**id))
                     && !self.claims.claimed(l.area)
                     && p.members.len() < natural::BIG_PARTY[0]
                     && self.humans_in(**id) == 0
@@ -3101,7 +3102,7 @@ impl Squad {
         let mut open: Vec<(u32, usize, usize)> = Vec::new();
         let mut gears: HashMap<u32, (Vec<u16>, bool)> = HashMap::new();
         for (&id, party) in &self.parties {
-            if self.held.contains(&id) || !party.members.contains(&party.leader) {
+            if self.held_party(Some(id)) || !party.members.contains(&party.leader) {
                 continue;
             }
             let leader = Self::slot(party.leader);

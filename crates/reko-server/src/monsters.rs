@@ -1503,6 +1503,8 @@ pub(crate) struct Power {
 /// One hunting bot swing, validated and applied by `World::bot_strikes`.
 #[derive(Clone, Debug)]
 pub(crate) struct BotStrike {
+    /// The bot is on a boss hunt: its target may be a rare boss.
+    pub raid: bool,
     pub bot: u16,
     pub target: u16,
     /// Fixed damage of a seeded hunter (ignored when `power` is set).
@@ -1733,8 +1735,8 @@ impl World {
     pub(crate) fn hunt_view(&self, zones: &[u8]) -> Vec<MobView> {
         self.mob_views(zones, false, true)
     }
-    /// The rare bosses alive in the given zones, in the hunt view's form: a
-    /// large natural party with a priest may fight one near its level.
+    /// The rare bosses alive in the given zones, in the hunt view's form, for
+    /// the daily boss hunt.
     pub(crate) fn boss_view(&self, zones: &[u8]) -> Vec<MobView> {
         self.mob_views(zones, true, true)
     }
@@ -1763,7 +1765,11 @@ impl World {
                 (m.hp > 0 || !alive_only)
                     && zones.contains(&m.position.zone)
                     && bosses.contains(&m.id) == bosses_only
-                    && ai.huntable(m)
+                    && if bosses_only {
+                        ai.boss_target(m)
+                    } else {
+                        ai.huntable(m)
+                    }
             })
             .map(|m| {
                 let prototype = m.definition.as_ref().map_or(0, |d| d.prototype);
@@ -1880,8 +1886,12 @@ impl World {
                 };
                 let huntable = mob.hp > 0
                     && mob.position.zone == strike.from.zone
-                    && !self.is_boss(mob.id)
-                    && self.ai.lock().unwrap().huntable(mob)
+                    // (A rare boss only for the bots sent against it.)
+                    && if self.is_boss(mob.id) {
+                        strike.raid && self.ai.lock().unwrap().boss_target(mob)
+                    } else {
+                        self.ai.lock().unwrap().huntable(mob)
+                    }
                     && f32::from(mob.position.x.abs_diff(strike.from.x))
                         .hypot(f32::from(mob.position.z.abs_diff(strike.from.z)))
                         <= (strike.reach + 2.0) * 10.0;

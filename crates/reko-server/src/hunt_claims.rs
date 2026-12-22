@@ -323,6 +323,7 @@ impl Squad {
                 || b.room_until != 0
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
                 || self.held_party(b.party)
+                || b.raid.is_some()
                 // Back from supplies to a player's party: it rejoins it.
                 || b.party.is_none() && b.back.is_some_and(|(p, _)| self.held.contains(&p))
                 || self.regrouping(slot)

@@ -430,7 +430,13 @@ impl Squad {
                 .collect();
             let at_spot = |b: &Brain| {
                 let area = &config.areas[b.area];
-                (b.x - metres(area.x)).hypot(b.z - metres(area.z)) <= metres(area.radius)
+                // (Beside a rare boss, which may stand well off the middle.)
+                let reach = if b.raid_boss().is_some() {
+                    super::raids::BOSS_REACH
+                } else {
+                    metres(area.radius)
+                };
+                (b.x - metres(area.x)).hypot(b.z - metres(area.z)) <= reach
             };
             for &m in &members {
                 let walker = &self.brains[m];
@@ -542,9 +548,10 @@ impl Squad {
         )
     }
 
-    /// Whether a bot party has a player in it (its bots then stay put).
+    /// Whether a bot party has a player in it, or is on the boss hunt (its
+    /// bots then stay put).
     pub(super) fn held_party(&self, party: Option<u32>) -> bool {
-        party.is_some_and(|p| self.held.contains(&p))
+        party.is_some_and(|p| self.held.contains(&p) || self.raids.holds(p))
     }
 
     /// Runs after each step with the lobby: answers the players' requests.

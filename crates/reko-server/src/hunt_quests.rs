@@ -1267,11 +1267,12 @@ impl Squad {
             && !b.trip_member
             && b.room_until == 0
             && b.gather_cd <= now
+            && b.raid.is_none()
             && b.yield_retry <= now
             && b.back.is_none_or(|(_, until)| until <= now)
             && !self.regrouping(slot)
             && b.party.is_none_or(|p| {
-                !self.held.contains(&p)
+                !self.held_party(Some(p))
                     && self.humans_in(p) == 0
                     && self.parties.get(&p).is_some_and(|party| {
                         party

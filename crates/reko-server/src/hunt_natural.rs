@@ -2102,7 +2102,8 @@ impl Squad {
         // A bot that stepped out of its party for a player waits where it is
         // (it is not a lone bot: no town trip, stranding or zone move) until
         // `humans_rooms` releases it, which is at most a tick after the wait.
-        if self.brains[slot].room_until != 0 {
+        // On a boss hunt nothing else is decided (`hunt_raids.rs`).
+        if self.brains[slot].room_until != 0 || self.brains[slot].raid.is_some() {
             return;
         }
         if self.brains[slot]

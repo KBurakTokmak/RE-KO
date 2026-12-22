@@ -793,57 +793,6 @@ const BOSS_LEFT_MS: u64 = 10 * 60_000;
 const BOSS_MARK_MS: u64 = 6_000;
 /// A mark from a boss hit on a bot (ms); dropped with the last living boss.
 pub(super) const BOSS_HIT_MARK_MS: u64 = 60_000;
-/// Members a natural party needs to fight a rare boss (owner: seven or eight
-/// with a priest), and how far from the party's mean level the boss may be.
-pub(super) const BOSS_PARTY: usize = 7;
-const BOSS_LEVEL_GAP: u8 = 5;
-
-/// Whether a boss is near enough a party's level to fight.
-pub(super) fn boss_fits(level: u8, boss: &MobView) -> bool {
-    boss.level.abs_diff(level) <= BOSS_LEVEL_GAP
-}
-
-impl Squad {
-    /// The natural parties that may fight a rare boss, with their mean level:
-    /// at least `BOSS_PARTY` natural members with a living priest, no player,
-    /// and no member whose party was wiped by a boss before.
-    pub(super) fn boss_parties(&self) -> HashMap<u32, u8> {
-        self.parties
-            .iter()
-            .filter(|(id, p)| p.members.len() >= BOSS_PARTY && !self.held.contains(id))
-            .filter_map(|(&id, p)| {
-                let members: Vec<&Brain> = p
-                    .members
-                    .iter()
-                    .map(|&m| &self.brains[Self::slot(m)])
-                    .collect();
-                let able = members.iter().all(|b| b.natural() && !b.boss_wiped)
-                    && members.iter().any(|b| b.job == 4 && b.hp > 0);
-                let mean =
-                    members.iter().map(|b| u32::from(b.level)).sum::<u32>() / members.len() as u32;
-                able.then(|| (id, u8::try_from(mean).unwrap_or(u8::MAX)))
-            })
-            .collect()
-    }
-
-    /// The boss parties after setting the jobs of party members and marking
-    /// one as wiped by a boss (tests).
-    #[cfg(test)]
-    pub(crate) fn boss_parties_for_test(
-        &mut self,
-        jobs: &[(u16, u8)],
-        wiped: Option<u16>,
-    ) -> usize {
-        for &(id, job) in jobs {
-            self.brains[Self::slot(id)].job = job;
-        }
-        if let Some(id) = wiped {
-            self.brains[Self::slot(id)].boss_wiped = true;
-        }
-        self.boss_parties().len()
-    }
-}
-
 impl Squad {
     /// Natural bots keep away from a spot while a rare boss stands within its
     /// radius plus `BOSS_MARGIN_M` (owner: an aggressive boss is no place to
@@ -851,7 +800,7 @@ impl Squad {
     /// avoidance of a bot, which can overwrite its own mark; spot choice skips
     /// marked spots unless that leaves none), and every party standing at a
     /// marked spot leaves it once. A mark is gone with the boss. Bots in a
-    /// player's party (anchored) are left alone. Looked at every five seconds.
+    /// player's party (anchored) and those sent against a boss are left alone. Looked at every five seconds.
     pub(super) fn avoid_bosses(&mut self, world: &World, config: &Config, now: u64) {
         if now < self.next_boss_scan {
             return;
@@ -885,17 +834,11 @@ impl Squad {
         if self.boss_areas.is_empty() {
             return;
         }
-        // A boss party stays where every boss nearby fits its level.
-        let fighters = self.boss_parties();
-        let levels = if fighters.is_empty() {
-            Vec::new()
-        } else {
-            world.boss_view(&zones)
-        };
         for slot in 0..self.brains.len() {
             let b = &self.brains[slot];
             if !b.natural()
                 || b.anchor.is_some()
+                || b.raid.is_some()
                 || b.plan != Plan::Hunt
                 || matches!(b.state, State::Away | State::Dead { .. })
                 || b.area >= config.areas.len()
@@ -904,20 +847,6 @@ impl Squad {
                     .is_some_and(|(area, until)| area == b.area && until > now)
             {
                 continue;
-            }
-            if let Some(&level) = b.party.and_then(|p| fighters.get(&p)) {
-                let a = &config.areas[b.area];
-                if levels
-                    .iter()
-                    .filter(|m| {
-                        m.zone == a.zone
-                            && (f32::from(m.x) / 10.0 - a.x).hypot(f32::from(m.z) / 10.0 - a.z)
-                                <= a.radius + BOSS_MARGIN_M
-                    })
-                    .all(|m| boss_fits(level, m))
-                {
-                    continue;
-                }
             }
             for m in self.party_slots(slot) {
                 let member = &mut self.brains[m];
