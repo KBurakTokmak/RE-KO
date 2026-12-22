@@ -881,16 +881,18 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Supplies: potions (items 389xxx) and arrows (391xxx) are real bag items. A
     drink uses one (`Brain::drink`), an archer's shot uses its arrows (a skill
     its listed number), and no potion means no drink, no arrow no shot. A
-    visit buys up to 15 HP potions, 10 MP potions (a warrior up to 100,
-    see below) and 300
+    visit buys up to 15 HP potions, 10 MP potions (warriors and
+    priests more, see below) and 300
     arrows (archers), spending at most 35 % of its Noah. The grade is the
     cost-effective one (`support::wanted_rung`): the cheapest per point among
     the potions that restore at least 18 % of the pool, never above the third
     grade (Water of Grace, Potion of Sagacity), a priest takes Sagacity for
     mana from level 35. A warrior takes Sagacity too once its pool has room for one
     when it drinks (about 740 MP, else the usual grade, never a dearer one) and stocks up
-    to 100 mana potions for at most 15 % of its Noah a visit, but at least the usual 10
-    (`WARRIOR_MP_TARGET`); running out of them alone sends it to no town. Typical pools (HP warrior about 1,000 at level 30-40 and
+    to 100 mana potions for at most 15 % of its Noah a visit; running out of them alone
+    sends it to no town. A priest, whose empty bag would take its party to town, stocks up
+    to 100 mana (20 %) and 50 health potions (12 %), mana first. None of them wants fewer
+    than the usual kit, and the upgrade reserve counts only that kit (`large_stock`). Typical pools (HP warrior about 1,000 at level 30-40 and
     1,300 at 45; mage MP 1,600-2,200) give Life below ~500 HP, Love to ~1,000,
     Grace above; MP Spirit/Intelligence/Sagacity by pool. A grade whose small
     kit (a third of the target) does not fit the supply share is skipped for a

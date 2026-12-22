@@ -61,11 +61,20 @@ const DARE_CHANCE: f64 = 0.3;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
-/// Owner rule: a warrior lives on its skills and carries far more mana, up to
-/// this many potions, as long as they cost at most this share (percent) of its
-/// Noah; never fewer than `MP_TARGET` are wanted.
-const WARRIOR_MP_TARGET: u32 = 100;
-const WARRIOR_MP_PERCENT: u64 = 15;
+
+/// The large potion stock of a job (owner rules): the most it carries and the
+/// share (percent) of its Noah it may cost a visit; never fewer than the usual
+/// target are wanted. A warrior lives on its skills, and a priest that runs dry
+/// takes its party to town. `None`: the usual target alone.
+fn large_stock(job: u8, mp: bool) -> Option<(u32, u64)> {
+    match (job, mp) {
+        (1, true) => Some((100, 15)),
+        (4, true) => Some((100, 20)),
+        (4, false) => Some((50, 12)),
+        _ => None,
+    }
+}
+
 const ARROW_TARGET: u32 = 300;
 /// Minutes between two supply trips of one bot.
 pub(super) const RESTOCK_MINUTES: u64 = 20;
@@ -1303,12 +1312,11 @@ impl NatData {
             };
             let item = options[pick].0;
             let have: u32 = options.iter().map(|(i, _)| self.count_of(*i)).sum();
-            let target = if mp && pool.job == 1 {
-                let share = u64::from(self.coins) * WARRIOR_MP_PERCENT / 100;
+            let target = if let Some((most, percent)) = large_stock(pool.job, mp) {
+                let share = u64::from(self.coins) * percent / 100;
                 let paid = u32::try_from(share / price(item).max(1)).unwrap_or(u32::MAX);
                 // (What it carries is paid already.)
-                have.saturating_add(paid)
-                    .clamp(MP_TARGET, WARRIOR_MP_TARGET)
+                have.saturating_add(paid).clamp(target, most)
             } else {
                 target
             };
@@ -1412,13 +1420,16 @@ impl NatData {
         pool: &Pool,
         zone: u8,
     ) -> u64 {
-        let mana = book.potions(true);
+        let (health, mana) = (book.potions(false), book.potions(true));
+        let among = |options: &[(u32, u16)], item| options.iter().any(|&(id, _)| id == item);
         self.supply_wants(econ, book, pool, zone)
             .into_iter()
             .map(|(item, target, _)| {
-                // (A warrior's large mana stock is a wish, not a need.)
-                let target = if mana.iter().any(|&(id, _)| id == item) {
+                // (A large stock is a wish, not a need.)
+                let target = if among(&mana, item) {
                     target.min(MP_TARGET)
+                } else if among(&health, item) {
+                    target.min(HP_TARGET)
                 } else {
                     target
                 };
@@ -1439,7 +1450,12 @@ impl NatData {
     ) {
         let zone = brain.zone;
         let mut budget = u64::from(self.coins) * SUPPLY_PERCENT / 100;
-        let wants = self.supply_wants(econ, book, &Pool::of(brain), zone);
+        let mut wants = self.supply_wants(econ, book, &Pool::of(brain), zone);
+        if brain.job == 4 {
+            // A poor priest's Noah goes to mana first: it heals itself with it.
+            let mana = book.potions(true);
+            wants.sort_by_key(|&(item, _, _)| !mana.iter().any(|&(id, _)| id == item));
+        }
         for (item, target, have) in wants {
             let need = target.saturating_sub(have);
             let Some((unit, tax)) = econ.quote(catalog, zone, item) else {
@@ -4024,7 +4040,7 @@ mod tests {
             389016000
         );
         // It stocks up to 100 of them for 15 % of its Noah, never under 10; a
-        // priest 10; the upgrade reserve counts a usual kit only.
+        // priest 100 for 20 % and 50 health potions for 12 %; a mage 10.
         let mana = |coins: u32, pool: &Pool| {
             let bot = NatData {
                 coins,
@@ -4035,7 +4051,21 @@ mod tests {
         assert_eq!(mana(1_000_000, &warrior), 100);
         assert_eq!(mana(100_000, &warrior), 37);
         assert_eq!(mana(15_000, &warrior), 10);
-        assert_eq!(mana(1_000_000, &pool(4, 46, 1_260.0, 2_188.0, 0)), 10);
+        let priest = pool(4, 46, 1_260.0, 2_188.0, 0);
+        assert_eq!(mana(1_000_000, &priest), 100);
+        assert_eq!(mana(100_000, &priest), 50);
+        assert_eq!(mana(15_000, &priest), 10);
+        assert_eq!(mana(1_000_000, &pool(3, 46, 900.0, 2_188.0, 0)), 10);
+        let stocked = NatData {
+            coins: 1_000_000,
+            ..NatData::default()
+        };
+        let health = stocked.supply_wants(&econ, &book, &priest, 21)[0];
+        assert_eq!((health.1, health.2), (50, 0));
+        // The upgrade reserve counts a usual kit only: 15 and 10 of them.
+        let reserve =
+            stocked.upgrade_reserve(&econ, _lobby.combat.as_ref().unwrap(), &book, &priest, 21);
+        assert!((10_000..=13_000).contains(&reserve), "{reserve}");
         // A level 46 priest: Grace and Potion of Sagacity, never Favors/Wisdom.
         assert_eq!(
             stock(1_000_000, &pool(4, 46, 1_260.0, 2_188.0, 0)),
