@@ -885,7 +885,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     its listed number), and no potion means no drink, no arrow no shot. A
     visit buys up to 15 HP potions, 10 MP potions (warriors and
     priests and archers more, see below) and 3,000
-    arrows (archers, a volley takes three or five), spending at most 35 % of its Noah. The grade is the
+    arrows (archers, a volley takes three or five; 9,000 for one whose Noah is ten
+    times their price, `arrow_target`), spending at most 35 % of its Noah. The grade is the
     cost-effective one (`support::wanted_rung`): the cheapest per point among
     the potions that restore at least 18 % of the pool, never above the third
     grade (Water of Grace, Potion of Sagacity), a priest takes Sagacity for

@@ -79,6 +79,20 @@ fn large_stock(job: u8, archer: bool, mp: bool) -> Option<(u32, u64)> {
 
 /// (A volley takes three or five.)
 const ARROW_TARGET: u32 = 3_000;
+
+/// The arrows of an archer that can well afford them (owner rule): its Noah is
+/// at least `ARROW_WEALTH` times what they cost.
+const ARROW_STOCK: u32 = 9_000;
+const ARROW_WEALTH: u64 = 10;
+
+/// How many arrows an archer with `coins` carries at `unit` Noah apiece.
+fn arrow_target(coins: u32, unit: u64) -> u32 {
+    if u64::from(coins) >= unit * u64::from(ARROW_STOCK) * ARROW_WEALTH {
+        ARROW_STOCK
+    } else {
+        ARROW_TARGET
+    }
+}
 /// Minutes between two supply trips of one bot.
 pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// Share of the bots that stop playing and have something to sell that stand
@@ -1338,7 +1352,8 @@ impl NatData {
             wants.push((item, target, have));
         }
         if archer && econ.sells(zone, ARROW) {
-            wants.push((ARROW, ARROW_TARGET, self.arrows()));
+            let unit = econ.shop_price(zone, ARROW).unwrap_or(0);
+            wants.push((ARROW, arrow_target(self.coins, unit), self.arrows()));
         }
         // Stones only for a skill that uses them, once the scroll is carried.
         let stones = self.count_of(MAGE_STONE);
@@ -1445,6 +1460,8 @@ impl NatData {
                     target.min(MP_TARGET)
                 } else if among(&health, item) {
                     target.min(HP_TARGET)
+                } else if item == ARROW {
+                    target.min(ARROW_TARGET)
                 } else {
                     target
                 };
@@ -3756,6 +3773,14 @@ mod tests {
             count: 1,
             flag: 0,
         }
+    }
+
+    /// Owner rule: 9,000 arrows for ten times their price in Noah.
+    #[test]
+    fn a_wealthy_archer_carries_nine_thousand_arrows() {
+        assert_eq!(arrow_target(0, 5), 3_000);
+        assert_eq!(arrow_target(449_999, 5), 3_000);
+        assert_eq!(arrow_target(450_000, 5), 9_000);
     }
 
     #[test]
