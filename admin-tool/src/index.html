@@ -46,6 +46,12 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
 .slot:hover { border-color:var(--accent); } .slot.empty { color:var(--dim); border-style:dashed; }
 .slot .lbl { color:var(--dim); font-size:11px; } .slot .nm { font-weight:600; word-break:break-word; }
 .slot .meta { color:var(--dim); font-size:11px; } .sealed { color:var(--warn); }
+.slot { position:relative; } .slot.pic { padding-left:56px; }
+.slots.eq .slot.pic { background-image:none !important; padding-right:7px; }
+.slot .ico { position:absolute; left:6px; top:8px; width:45px; height:45px; object-fit:none; object-position:0 0; border-radius:4px; background:#0b0e13; }
+.g1 { color:#6fa8ff; } .g2 { color:#ffe066; } .g3 { color:#a6e05a; } .g4 { color:#ffb347; } .g5 { color:#d59bff; } .g11, .g12 { color:#ff9ed1; }
+#tip { position:fixed; z-index:30; display:none; pointer-events:none; min-width:210px; max-width:320px; padding:10px 12px; border:1px solid #6b7590; border-radius:6px; background:rgba(8,11,17,.96); box-shadow:0 6px 24px rgba(0,0,0,.6); font-size:13px; line-height:1.5; }
+#tip .hd { text-align:center; margin-bottom:6px; } #tip .hd strong { font-size:14px; } #tip .bon { color:#7ee08a; } #tip .req { color:#ffb3a0; }
 .pages { display:flex; gap:4px; margin-bottom:8px; }
 .pages button.active { background:var(--accent); color:#06121f; }
 .modal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:flex; align-items:center; justify-content:center; z-index:10; }
@@ -132,6 +138,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
 </main>
 <div id="toast"></div>
 <div id="modalRoot"></div>
+<div id="tip"></div>
 <script>
 "use strict";
 const $ = (s, r = document) => r.querySelector(s);
@@ -339,6 +346,62 @@ async function renderSkills(ed) {
 }
 function section(title, ...kids) { return el('div', { class: 'section' }, el('h3', {}, title), kids); }
 
+// ---------------------------------------------- item pictures and tooltips
+const GRADES = { 1:'Magic item', 2:'Rare item', 3:'Craft item', 4:'Unique item', 5:'Upgrade item', 11:'Reverse item', 12:'Reverse unique item' };
+const signed = (label, v) => label + ' ' + (v > 0 ? '+' : '') + v;
+function hideTip() { $('#tip').style.display = 'none'; }
+function placeTip(e) {
+  const t = $('#tip'), w = t.offsetWidth, h = t.offsetHeight;
+  t.style.left = Math.max(4, e.clientX + 16 + w > innerWidth ? e.clientX - w - 12 : e.clientX + 16) + 'px';
+  t.style.top = Math.max(4, Math.min(e.clientY + 12, innerHeight - h - 6)) + 'px';
+}
+function tipContent(item) {
+  const d = item.details, line = (text, cls) => el('div', cls ? { class: cls } : {}, text);
+  const out = [el('div', { class: 'hd' }, el('strong', { class: 'g' + d.grade }, item.name),
+    GRADES[d.grade] ? el('div', { class: 'g' + d.grade }, '(' + GRADES[d.grade] + ')') : null,
+    el('div', { class: 'dim' }, item.kind + (item.two_handed ? ' · two-handed' : '')))];
+  if (d.attack) out.push(line('Attack power: ' + d.attack), line('Attack speed: ' + d.delay.toFixed(2) + ' s'), line('Effective range: ' + d.range.toFixed(1) + ' m'));
+  if (d.defence) out.push(line('Defence: ' + d.defence));
+  if (item.max_durability > 1) out.push(line('Durability: ' + item.durability + ' / ' + item.max_durability));
+  if (d.weight) out.push(line('Weight: ' + d.weight.toFixed(1)));
+  if (item.count > 1) out.push(line('Count: ' + fmt(item.count)));
+  for (const [label, v] of d.bonuses) out.push(line(signed(label, v), 'bon'));
+  for (const [label, v] of d.needs) out.push(line('Required ' + label + ': ' + v, 'req'));
+  if (d.levels && d.levels[0] > 1) out.push(line('Required level: ' + d.levels[0], 'req'));
+  if (d.remark) out.push(line(d.remark, 'dim'));
+  if (item.sealed) out.push(line('Sealed', 'sealed'));
+  out.push(line('ID ' + item.id, 'dim'));
+  return out;
+}
+/* The picture, the grade's colour and the tooltip of an item in its slot. */
+function dressSlot(cell, item) {
+  const d = item && item.details;
+  if (!d) return cell;
+  if (d.icon) {
+    cell.classList.add('pic');
+    cell.prepend(el('img', { class: 'ico', src: '/icon/' + d.icon, alt: '', onerror: (e) => { e.target.remove(); cell.classList.remove('pic'); } }));
+  }
+  const name = $('.nm', cell);
+  if (name && !name.classList.contains('err')) name.classList.add('g' + d.grade);
+  cell.addEventListener('mouseenter', (e) => { const t = $('#tip'); t.replaceChildren(...tipContent(item)); t.style.display = 'block'; placeTip(e); });
+  cell.addEventListener('mousemove', placeTip);
+  cell.addEventListener('mouseleave', hideTip);
+  cell.addEventListener('click', hideTip);
+  return cell;
+}
+/* What everything worn adds up to. */
+function wornBonuses(rows) {
+  const sum = new Map(), add = (label, v) => { if (v) sum.set(label, (sum.get(label) || 0) + v); };
+  rows.forEach((it, i) => {
+    if (!it || !it.details) return;
+    // The left hand adds half its attack, as the server counts it.
+    add('Weapon attack', i === 8 && rows[6] ? Math.floor(it.details.attack / 2) : it.details.attack);
+    add('Defence', it.details.defence);
+    for (const [label, v] of it.details.bonuses) add(label, v);
+  });
+  return [...sum];
+}
+
 // ------------------------------------------------------------- slot grids
 function slotCell(area, index, item, label) {
   const c = el('div', { class: 'slot' + (item ? '' : ' empty'), onclick: () => slotDialog(area, index) },
@@ -350,7 +413,7 @@ function slotCell(area, index, item, label) {
   meta.push('dur ' + item.durability + (item.max_durability ? '/' + item.max_durability : ''));
   if (item.level) meta.push('+' + item.level);
   c.append(el('div', { class: 'meta' }, meta.join(' · ')));
-  return c;
+  return dressSlot(c, item);
 }
 // Faint outlines behind the equipment slots, in slot index order (see EQUIPMENT_SLOTS).
 const EQUIP_ART = [
@@ -937,9 +1000,30 @@ function readOnlyBotSlot(item,label) {
   c.append(el('div',{class:'nm'},item.name,item.sealed?' (sealed)':''),
     el('div',{class:'meta'},`ID ${item.id} · ×${item.count} · Dur ${item.durability}`+
       (item.max_durability?'/'+item.max_durability:'')+(item.level?' · +'+item.level:'')));
-  return c;
+  return dressSlot(c,item);
+}
+function pointGrid(rows) {
+  return el('div',{class:'grid',style:'grid-template-columns:repeat(auto-fill,minmax(110px,1fr))'},rows.map(([label,value,note])=>
+    el('div',{},el('div',{class:'dim'},label),el('strong',{},value),note?el('span',{class:'dim'},' '+note):null)));
+}
+function renderBotBuild(ed,d) {
+  const b = d.build;
+  if (!b) { ed.append(section('Points',el('p',{class:'dim'},'The client tables could not be loaded.'))); return; }
+  const worn = new Map(d.equip ? wornBonuses(d.equip) : []);
+  const gear = {STR:'STR bonus',HP:'HP (stamina) bonus',DEX:'DEX bonus',INT:'INT bonus',MP:'MP (magic power) bonus'};
+  const spent = b.stats.reduce((n,s)=>n+s.added,0);
+  ed.append(section(`Stat points (${spent} of ${b.stat_budget} spent)`,pointGrid(b.stats.map(s=>{
+    const more = worn.get(gear[s.label]) || 0;
+    return [s.label,s.value,`${s.base} + ${s.added}`+(more?` · gear ${more>0?'+':''}${more}`:'')];
+  }))));
+  const free = b.skills.find(s=>s.label==='Free').points;
+  ed.append(section(`Skill points (${b.skill_budget-free} of ${b.skill_budget} spent)`,pointGrid(b.skills.map(s=>[s.label,s.points])),
+    b.learned.length?el('details',{},el('summary',{class:'dim',style:'cursor:pointer;margin-top:8px'},`Learned skills (${b.learned.length})`),
+      el('table',{},el('thead',{},el('tr',{},['Tree','Needs','Skill','MP'].map(h=>el('th',{},h)))),
+        el('tbody',{},b.learned.map(k=>el('tr',{style:'cursor:default'},el('td',{},k.tree>=5?b.skills[k.tree-5].label:'Basic'),el('td',{},k.required_points),el('td',{},k.name),el('td',{},k.mana)))))):null));
 }
 function renderBotDetail() {
+  hideTip();
   const title = $('#botTitle'), tabs = $('#botTabs'), ed = $('#botEditor'), d = botDetail;
   if (!d) {
     title.textContent = botSelected ? botSelected.name : 'Select a bot to view its saved details.';
@@ -961,7 +1045,8 @@ function renderBotDetail() {
     ed.append(section('Overview',el('div',{class:'grid'},fields.map(([label,value])=>
       el('div',{},el('div',{class:'dim'},label),el('strong',{},value??'—'))))));
     if (d.kind === 'hunter') ed.append(el('p',{class:'dim'},'Seeded hunters save level, experience, appearance and location. Their equipment is generated by the server and is not stored as a persistent inventory, bank or wallet.'));
-    else ed.append(section('Saved progress',el('div',{class:'grid'},
+    else renderBotBuild(ed,d);
+    if (d.kind !== 'hunter') ed.append(section('Saved progress',el('div',{class:'grid'},
       [['Equipped',d.equip],['Inventory',d.bag],['Bank',d.inn],['Quest records',d.quests]].map(([label,rows])=>
       el('div',{},el('div',{class:'dim'},label),el('strong',{},rows?rows.filter(Boolean).length:'Unavailable'))))));
   } else if (botTab === 'quests') {
@@ -977,11 +1062,17 @@ function renderBotDetail() {
     const rows = d[botTab];
     if (!rows) { ed.append(el('p',{class:'dim'},'This save has no recorded slots for this area.')); return; }
     ed.append(el('p',{class:'dim'},`${rows.filter(Boolean).length} / ${rows.length} slots occupied`));
+    if (botTab==='equip') {
+      const sum = wornBonuses(rows);
+      if (sum.length) ed.append(section('All worn items together',pointGrid(sum.map(([label,v])=>[label,(v>0?'+':'')+v]))));
+    }
     const grid=el('div',{class:'slots '+(botTab==='equip'?'eq':'bag')});
     rows.forEach((item,i)=>{
       // The bank can be large: show occupied slots with their original indices.
       if (botTab==='inn'&&!item) return;
-      grid.append(readOnlyBotSlot(item,botTab==='equip'?d.equip_names[i]:'Slot '+(i+1)));
+      const cell=readOnlyBotSlot(item,botTab==='equip'?d.equip_names[i]:'Slot '+(i+1));
+      if (botTab==='equip'&&!item) cell.style.backgroundImage=equipArt(i);
+      grid.append(cell);
     });
     if (!grid.children.length) ed.append(el('p',{class:'dim'},'Empty bank.'));
     ed.append(grid);

@@ -2,7 +2,9 @@
 
 use crate::ops::{BAG, INN, Slot, class_label, slot_json};
 use anyhow::{Result, ensure};
-use reko_server::admin_api::{EQUIPMENT_SLOTS, ItemCatalog, QuestTitles};
+use reko_server::admin_api::{
+    EQUIPMENT_SLOTS, ItemCatalog, QuestTitles, Rules, STAT_NAMES, skill_budget, stat_budget,
+};
 use reko_server::drop_api::zone_name;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
@@ -364,10 +366,61 @@ fn quests(
     Ok(json!(quests))
 }
 
+/// Where a natural bot has put its stat and skill points, and what they opened.
+fn build(conn: &Connection, rules: Option<&Rules>, name: &str) -> Result<Value> {
+    let Some(rules) = rules else {
+        return Ok(Value::Null);
+    };
+    let (race, class, job, spec, level, seed) = conn.query_row(
+        "SELECT race,class,job,spec,level,seed FROM natural_bots WHERE name=?1 COLLATE NOCASE",
+        [name],
+        |r| {
+            Ok((
+                r.get::<_, u8>(0)?,
+                r.get::<_, u16>(1)?,
+                r.get::<_, u8>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u8>(4)?,
+                r.get::<_, i64>(5)? as u64,
+            ))
+        },
+    )?;
+    let Some(build) = rules.natural_build(race, class, job, &spec, level, seed) else {
+        return Ok(Value::Null);
+    };
+    let trees = match job {
+        1 => ["Attack", "Defence", "Berserker"],
+        2 => ["Archery", "Assassin", "Explore"],
+        3 => ["Fire", "Glacier", "Lightning"],
+        _ => ["Heal", "Buff", "Debuff"],
+    };
+    let points = &build.skills;
+    let mut skills: Vec<Value> = trees
+        .into_iter()
+        .chain(["Master"])
+        .zip(&points[5..])
+        .map(|(label, points)| json!({"label": label, "points": points}))
+        .collect();
+    skills.push(json!({"label": "Free", "points": points[0]}));
+    let stats: Vec<Value> = STAT_NAMES
+        .iter()
+        .zip(build.base.iter().zip(&build.stats))
+        .map(|(label, (base, now))| json!({"label": label, "base": base, "value": now, "added": now.saturating_sub(*base)}))
+        .collect();
+    Ok(json!({
+        "stats": stats,
+        "stat_budget": stat_budget(level),
+        "skills": skills,
+        "skill_budget": skill_budget(level),
+        "learned": rules.learned_skills(class, level, build.skills),
+    }))
+}
+
 pub(crate) fn detail(
     conn: &Connection,
     catalog: &ItemCatalog,
     titles: &QuestTitles,
+    rules: Option<&Rules>,
     kind: &str,
     name: &str,
     status: Status,
@@ -394,6 +447,7 @@ pub(crate) fn detail(
         bot["inn"] = items(&tx, catalog, name, "inn", INN)?;
         let class = bot["class"].as_u64().unwrap_or_default() as u16;
         let nation = bot["nation"].as_u64().unwrap_or_default() as u8;
+        bot["build"] = build(&tx, rules, name)?;
         bot["quests"] = quests(&tx, titles, catalog, name, class, nation)?;
     }
     tx.commit()?;
@@ -521,6 +575,7 @@ mod tests {
             &db,
             &catalog,
             &titles,
+            Rules::load(&game).ok().as_ref(),
             "natural",
             "nightshift",
             Status::Running,
@@ -528,6 +583,19 @@ mod tests {
         .unwrap();
         assert_eq!(row["name"], "NightShift");
         assert_eq!(row["equip"][6]["id"], 389014000);
+        assert!(row["equip"][6]["details"]["icon"].as_u64().unwrap() > 0);
+        // Every point of the level is somewhere: the save holds none of them.
+        let sum = |rows: &Value, key: &str| -> u64 {
+            let rows = rows.as_array().unwrap();
+            rows.iter().map(|r| r[key].as_u64().unwrap()).sum()
+        };
+        let build = &row["build"];
+        assert_eq!(build["skill_budget"], 44);
+        assert_eq!(sum(&build["skills"], "points"), 44);
+        assert_eq!(
+            sum(&build["stats"], "added"),
+            build["stat_budget"].as_u64().unwrap()
+        );
         assert_eq!(row["bag"][2]["count"], 3);
         assert_eq!(row["inn"][191]["count"], 7);
         assert_eq!(row["quests"][0]["state"], "Accepted");
@@ -542,6 +610,7 @@ mod tests {
             &db,
             &catalog,
             &titles,
+            Rules::load(&game).ok().as_ref(),
             "hunter",
             "StoneWolf",
             Status::Stopped,

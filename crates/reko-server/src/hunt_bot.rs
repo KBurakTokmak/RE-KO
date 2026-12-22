@@ -757,6 +757,21 @@ fn role_of(job: u8, spec: &str) -> Role {
 }
 
 /// Class number of a job (1 warrior, 2 rogue, 3 mage, 4 priest) at a level.
+/// The stats a natural bot has put its points into, from the race's `base`, and
+/// its skill points by branch (0: free), as the server builds it.
+pub(crate) fn natural_build(
+    base: [u8; 5],
+    job: u8,
+    spec: &str,
+    level: u8,
+    seed: u64,
+) -> ([u8; 5], [u8; 9]) {
+    (
+        builds::stats(base, job, level),
+        builds::skill_points(job, spec, level, seed),
+    )
+}
+
 fn class_for(nation: u8, job: u8, level: u8) -> u16 {
     let stage = if level >= 60 {
         [6, 8, 10, 12]

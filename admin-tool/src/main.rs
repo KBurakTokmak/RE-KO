@@ -7,6 +7,7 @@
 mod app;
 mod bots;
 mod drops;
+mod icons;
 mod ops;
 mod picker;
 
@@ -105,6 +106,21 @@ fn main() -> anyhow::Result<()> {
             tiny_http::Response::from_string(PAGE).with_header(
                 tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
             )
+        } else if let Some(icon) = path.strip_prefix("/icon/").filter(|_| method == "GET") {
+            let picture = icon
+                .parse()
+                .map_err(anyhow::Error::from)
+                .and_then(|icon| icons::picture(&game_dir, icon));
+            match picture {
+                Ok(bytes) => tiny_http::Response::from_data(bytes)
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "image/bmp").unwrap(),
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes("Cache-Control", "max-age=86400").unwrap(),
+                    ),
+                Err(_) => tiny_http::Response::from_string("not found").with_status_code(404),
+            }
         } else if path.starts_with("/api/") {
             let reply = app.handle(&method, &path, &query, &body);
             tiny_http::Response::from_string(reply.body.to_string())

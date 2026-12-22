@@ -674,6 +674,7 @@ pub(crate) fn slot_json(catalog: &ItemCatalog, item: &Option<Slot>) -> Value {
             "name": info.name, "level": info.level, "base_id": info.base_id,
             "max_durability": info.max_durability, "stackable": info.stackable,
             "stack_limit": info.stack_limit, "kind": info.kind_label, "slot_label": info.slot_label,
+            "two_handed": info.two_handed, "details": catalog.details(item.id),
         }),
         None => json!({
             "id": item.id, "count": item.count, "durability": item.durability,

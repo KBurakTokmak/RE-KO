@@ -192,6 +192,64 @@ pub struct ItemInfo {
     pub costume: bool,
 }
 
+/// What the game shows of an item beyond its name.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ItemDetails {
+    /// Number of its picture (0: none).
+    pub icon: u32,
+    /// Grade of the extension row (1 magic, 2 rare, 3 craft, 4 unique, 5
+    /// upgrade, 11 and 12 reverse).
+    pub grade: i32,
+    pub remark: String,
+    pub attack: i32,
+    /// Seconds between two hits.
+    pub delay: f32,
+    /// Metres.
+    pub range: f32,
+    pub defence: i32,
+    pub weight: f32,
+    /// Label and value of every bonus that is not zero.
+    pub bonuses: Vec<(&'static str, i32)>,
+    /// Base stats it takes to wear it.
+    pub needs: Vec<(&'static str, i32)>,
+    /// Lowest and highest level that may wear it.
+    pub levels: Option<(u8, u8)>,
+}
+
+/// Names of the five stats, as the game writes them.
+pub const STAT_NAMES: [&str; 5] = ["STR", "HP", "DEX", "INT", "MP"];
+
+/// Extension columns that add something to the wearer.
+const BONUSES: [(usize, &str); 27] = [
+    (30, "STR bonus"),
+    (31, "HP (stamina) bonus"),
+    (32, "DEX bonus"),
+    (33, "INT bonus"),
+    (34, "MP (magic power) bonus"),
+    (35, "HP"),
+    (36, "MP"),
+    (21, "Fire damage"),
+    (22, "Glacier damage"),
+    (23, "Lightning damage"),
+    (24, "Poison damage"),
+    (25, "HP recovery %"),
+    (26, "MP damage"),
+    (27, "MP recovery %"),
+    (28, "Mirror damage"),
+    (37, "Fire resistance"),
+    (38, "Glacier resistance"),
+    (39, "Lightning resistance"),
+    (40, "Magic resistance"),
+    (41, "Poison resistance"),
+    (42, "Curse resistance"),
+    (15, "Defence against daggers"),
+    (16, "Defence against swords"),
+    (17, "Defence against maces"),
+    (18, "Defence against axes"),
+    (19, "Defence against spears"),
+    (20, "Defence against arrows"),
+];
+
 /// The server's item catalog, loaded from the client's item tables.
 pub struct ItemCatalog {
     inner: combat::Catalog,
@@ -313,6 +371,40 @@ impl ItemCatalog {
             two_handed: self.inner.two_handed(id),
             equip_slots: (0..14).filter(|s| self.inner.equip_slot(id, *s)).collect(),
             costume: (105..=109).contains(&slot),
+        })
+    }
+
+    /// Picture, bonuses and requirements of an item id.
+    pub fn details(&self, id: u32) -> Option<ItemDetails> {
+        let (base, Some(ext)) = self.inner.item(id)? else {
+            return None;
+        };
+        let base = |column| combat::integer(base, column);
+        let ext = |column| combat::integer(ext, column);
+        let row = self.inner.item(id)?.0;
+        let weapon = base(15) > 0;
+        // (A unique has its own picture.)
+        let icon = if ext(6) > 0 { ext(6) } else { base(7) };
+        Some(ItemDetails {
+            icon: icon.max(0) as u32,
+            grade: ext(7),
+            remark: string(row, 3).trim().to_string(),
+            attack: if weapon { base(15) + ext(8) } else { 0 },
+            delay: if weapon { base(16) as f32 / 100.0 } else { 0.0 },
+            range: if weapon { base(17) as f32 / 10.0 } else { 0.0 },
+            defence: base(22) + ext(14),
+            weight: base(18) as f32 / 10.0,
+            bonuses: BONUSES
+                .iter()
+                .map(|&(column, label)| (label, ext(column)))
+                .filter(|&(_, value)| value != 0)
+                .collect(),
+            needs: STAT_NAMES
+                .into_iter()
+                .zip(self.inner.stat_needs(id).unwrap_or_default())
+                .filter(|&(_, need)| need > 0)
+                .collect(),
+            levels: self.inner.level_bound(id),
         })
     }
 
@@ -496,6 +588,16 @@ pub struct LearnedSkill {
     pub mana: u16,
 }
 
+/// Where a natural bot's stat and skill points are.
+#[derive(Debug, Clone, Serialize)]
+pub struct NaturalBuild {
+    /// Stats at creation and now, without gear (see [`STAT_NAMES`]).
+    pub base: [u8; 5],
+    pub stats: [u8; 5],
+    /// `[free, _, _, _, _, tree5..tree8]`.
+    pub skills: [u8; 9],
+}
+
 /// Creation stats and the skill table, for the stat/skill budgets of a character.
 pub struct Rules {
     creation: crate::characters::CreationRules,
@@ -513,6 +615,26 @@ impl Rules {
     /// Original creation stats of a race and class.
     pub fn base_stats(&self, race: u8, class: u16) -> Option<[u8; 5]> {
         self.creation.base_stats(race, class)
+    }
+
+    /// The points of a natural bot. The save does not hold them: the server
+    /// works them out from its level, build and seed, and so does this.
+    pub fn natural_build(
+        &self,
+        race: u8,
+        class: u16,
+        job: u8,
+        spec: &str,
+        level: u8,
+        seed: u64,
+    ) -> Option<NaturalBuild> {
+        let base = self.base_stats(race, class)?;
+        let (stats, skills) = crate::hunt_bot::natural_build(base, job, spec, level, seed);
+        Some(NaturalBuild {
+            base,
+            stats,
+            skills,
+        })
     }
 
     /// Class skills the server treats as learned with this level and

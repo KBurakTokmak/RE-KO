@@ -277,6 +277,7 @@ impl App {
                         &s.conn,
                         &catalog,
                         &self.quest_titles,
+                        self.rules.as_ref(),
                         &param("kind"),
                         &param("name"),
                         self.bot_status(s, running),
