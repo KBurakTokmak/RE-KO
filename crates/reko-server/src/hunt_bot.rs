@@ -716,6 +716,10 @@ struct SkillInfo {
     /// The table's damage share of a melee or arrow skill (0: not set, the
     /// seeded hunters use the configured multiplier).
     percent: u16,
+    /// Flat damage a melee skill adds past the armour.
+    extra: u16,
+    /// The table's hit roll of a melee or arrow skill (natural bots).
+    hit: Option<crate::monsters::SkillHit>,
 }
 
 /// Highest level the gear tiers are defined for.
@@ -1129,6 +1133,8 @@ impl Config {
                         info.insert(
                             id,
                             SkillInfo {
+                                extra: 0,
+                                hit: None,
                                 kind: 3,
                                 mana: spell.mana,
                                 cast_ms: spell.cast_ms,
@@ -1156,6 +1162,8 @@ impl Config {
                     info.insert(
                         id,
                         SkillInfo {
+                            extra: 0,
+                            hit: None,
                             kind: spell.types[0],
                             mana: spell.mana,
                             cast_ms: spell.cast_ms,
@@ -4670,7 +4678,7 @@ impl Brain {
         }
         let Some(target) = live.filter(|target| !stalled && self.near_anchor(target)) else {
             self.supplies.pursuit = None;
-            if self.volley_archer() && self.cast.as_ref().is_some_and(|c| !c.flown) {
+            if self.natural() && self.cast.as_ref().is_some_and(|c| !c.flown) {
                 self.drop_drawn(acts.out);
             }
             // The monster is gone (dead, despawned): a spell or arrow in the
@@ -4724,8 +4732,15 @@ impl Brain {
         self.face(tx, tz, acts.out);
         if self.cast.is_some() {
             self.advance_cast(target, now, acts);
-            // An archer draws again as soon as its arrows are gone.
-            if self.cast.is_none() && self.volley_archer() && now >= self.next_swing {
+            // An archer draws, and a mage casts, again as soon as the last one
+            // is gone, but for a drink.
+            if self.cast.is_none()
+                && self.natural()
+                && self.role != Role::Melee
+                && now >= self.next_swing
+                && !self.thirsty()
+                && !self.cast_power(now, acts)
+            {
                 self.attack(config, target, now, distance, acts);
             }
         } else if now >= self.next_swing
@@ -4795,14 +4810,14 @@ impl Brain {
         // configured pace.
         let [lo, hi] = if self.natural() {
             let delay = self.stats.delay_ms.clamp(500, 3_000);
-            [delay, delay + 300]
+            [delay, delay + 50]
         } else {
             s.swing_ms
         };
         // An archer's basic shot is the Archery skill itself.
         // A natural warrior uses its skills whenever it can (`warrior_skill`).
         let warrior = self.natural() && self.job == 1;
-        let chance = if self.role == Role::Archer || warrior {
+        let chance = if self.role == Role::Archer || self.natural() {
             100
         } else {
             s.skill_chance_job
@@ -4811,28 +4826,29 @@ impl Brain {
                 .unwrap_or(s.skill_chance_percent)
         };
         let pick = if now >= self.next_skill && self.rng.range(1, 100) <= u64::from(chance) {
-            let mut ready: Vec<usize> = (0..self.skills.len())
+            let ready: Vec<usize> = (0..self.skills.len())
                 .filter(|&i| {
                     self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
                 })
                 .collect();
             let archer = self.natural() && self.role == Role::Archer;
-            if self.natural() && !warrior && !archer && ready.len() > 1 {
-                ready.retain(|&i| Some(self.skills[i].id) != self.last_attack_skill);
-            }
             // Half its attacks are its good skill, half a cheap one.
-            let strong = !(warrior || archer) || self.rng.range(1, 100) <= 50;
-            if warrior && let Some(choice) = builds::warrior_skill(&self.skills, &ready, strong) {
+            let strong = self.rng.range(1, 100) <= 50;
+            let might = self.might(target);
+            if warrior
+                && let Some(choice) = builds::warrior_skill(&self.skills, &ready, strong, &might)
+            {
                 choice
             } else if archer {
                 builds::archer_skill(&self.skills, &ready, distance, strong)
-            } else if self.natural() && !ready.is_empty() && self.rng.range(1, 100) <= 70 {
-                // A player reaches for its strongest ready skill.
-                let power = |i: usize| {
-                    let info = &self.skills[i].info;
-                    u32::from(info.percent).max(info.magic.map_or(0, |m| u32::from(m.first)))
-                };
-                ready.iter().copied().max_by_key(|&i| power(i))
+            } else if self.natural() {
+                builds::best_skill(
+                    &self.skills,
+                    &ready,
+                    &might,
+                    self.role == Role::Melee,
+                    self.job == 4 && !strong,
+                )
             } else {
                 self.rng.pick(&ready).copied()
             }
@@ -4877,7 +4893,7 @@ impl Brain {
                 self.next_swing = now + 500;
                 return;
             }
-            self.next_swing = now + self.rng.range(lo, hi);
+            self.next_swing = self.attack_due(now) + self.rng.range(lo, hi);
             // (A natural bot's miss is the world's hit roll, not a second one.)
             if !self.natural() && self.rng.range(1, 100) <= u64::from(s.miss_percent) {
                 acts.out.push(Out {
@@ -4909,12 +4925,15 @@ impl Brain {
         let amount = ((base as f32 * factor) as u64).clamp(1, u64::from(u32::MAX)) as u32;
         self.skills[index].ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
         self.next_skill = now + s.skill_cooldown_ms;
-        self.next_swing = if self.natural() && skill.info.kind == 2 {
+        let due = self.attack_due(now);
+        self.next_swing = if self.natural() && skill.info.kind == 3 {
+            due + skill.info.cast_ms + builds::CAST_GAP_MS
+        } else if self.natural() && skill.info.kind == 2 {
             // Arrow skills follow each other at their cast time, as a player's
             // do; the bow's own delay is for the basic shot.
             now + skill.info.cast_ms.saturating_sub(builds::ARCHER_GRACE_MS)
         } else {
-            now + self.rng.range(lo, hi)
+            due + self.rng.range(lo, hi)
         };
         if skill.info.kind == 1 {
             // A melee skill is its effect alone.
@@ -4928,7 +4947,7 @@ impl Brain {
                 bot: self.id,
                 target: target.id,
                 amount,
-                power: self.strike_power((factor * 100.0) as u64),
+                power: self.skill_power((factor * 100.0) as u64, &skill.info, now),
                 reach,
                 from: self.pos(),
             });
@@ -4959,12 +4978,7 @@ impl Brain {
             // The side arrows take the numbers after the first one's.
             self.serial = self.serial.wrapping_add(u16::from(skill.info.arrows) - 2);
         }
-        let mut power = self.spell_power((factor * 100.0) as u64, skill.info.magic, now);
-        if skill.info.kind == 2
-            && let Some(power) = power.as_mut()
-        {
-            power.arrows = skill.info.arrows.max(1);
-        }
+        let power = self.skill_power((factor * 100.0) as u64, &skill.info, now);
         self.cast = Some(Cast {
             skill: index,
             mob: target.id,
@@ -4987,6 +5001,9 @@ impl Brain {
         // (A point-blank shot lands as it is loosed.)
         let grace = if self.nat.is_some() && skill.info.kind == 2 {
             builds::ARCHER_GRACE_MS
+        } else if self.nat.is_some() {
+            // (The tick may come a little early.)
+            100
         } else {
             0
         };
@@ -5011,7 +5028,7 @@ impl Brain {
         {
             cast.flown = true;
             acts.out.push(stage(2));
-            if grace > 0 && !near {
+            if skill.info.kind == 2 && grace > 0 && !near {
                 return;
             }
         }
@@ -5058,7 +5075,18 @@ impl Brain {
         }
     }
 
-    /// Drops the shot an archer drew at a monster that is gone; what it had
+    /// When the present attack was due. Attacks fall on ticks; counting the
+    /// next one from here keeps the weapon's pace on average instead of losing
+    /// the rest of a tick each time. (Seeded hunters count from now.)
+    fn attack_due(&self, now: u64) -> u64 {
+        if self.natural() {
+            self.next_swing.clamp(now.saturating_sub(500), now)
+        } else {
+            now
+        }
+    }
+
+    /// Drops the shot (or spell) a natural bot drew at a monster that is gone; what it had
     /// paid comes back, nothing was loosed.
     fn drop_drawn(&mut self, out: &mut Vec<Out>) {
         let Some(cast) = self.cast.take() else {
@@ -5073,7 +5101,9 @@ impl Brain {
             packet: skill_end_packet(skill.id, self.id, cast.mob, -100, cast.serial),
         });
         self.supplies.mana = (self.supplies.mana + info.mana).min(self.supplies.max_mana);
-        if let Some(nat) = self.nat.as_mut() {
+        if info.kind == 2
+            && let Some(nat) = self.nat.as_mut()
+        {
             nat.return_arrows(info.arrows.into());
         }
     }
@@ -5347,6 +5377,9 @@ impl Brain {
         else {
             return false;
         };
+        if self.natural() && self.cast.as_ref().is_some_and(|c| !c.flown) {
+            self.drop_drawn(acts.out);
+        }
         if let Some(cast) = self.cast.take() {
             acts.out.push(Out {
                 actor: self.id,

@@ -895,7 +895,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     to 100 mana potions for at most 15 % of its Noah a visit; running out of them alone
     sends it to no town. A priest, whose empty bag would take its party to town, stocks up
     to 100 mana (20 %) and 50 health potions (12 %), mana first. None of them wants fewer
-    than the usual kit (an archer stocks mana like a warrior, of its usual grade), and the upgrade reserve counts only that kit (`large_stock`). Typical pools (HP warrior about 1,000 at level 30-40 and
+    than the usual kit (rogues stock mana like a warrior and mages like a priest, of their usual grade), and the upgrade reserve counts only that kit (`large_stock`). Typical pools (HP warrior about 1,000 at level 30-40 and
     1,300 at 45; mage MP 1,600-2,200) give Life below ~500 HP, Love to ~1,000,
     Grace above; MP Spirit/Intelligence/Sagacity by pool. A grade whose small
     kit (a third of the target) does not fit the supply share is skipped for a
@@ -1276,12 +1276,19 @@ It shares the movement, combat, party and support code of the seeded hunters
     priest heals and Malice. A natural bot carries only what its level (base tree) or
     tree points open, with the table's mana, cast time and recast time and, for
     melee and arrow skills, the table's damage percent (arrows only with a bow, blade
-    skills only without); it uses its strongest ready skill 70 % of the time.
+    skills only without), its flat damage and its own hit roll (some never fail).
+    Mages, assassins and priests attack with the ready skill of the most damage for
+    its time (`builds::best_skill`), a plain swing when none is better; every other
+    attack of a priest costs a third of that skill's mana at most. A mage casts the
+    next spell 200 ms after the last. The weapon's delay is counted from when the
+    last attack was due (`Brain::attack_due`): counted from the tick it fell on, a
+    1.1 s weapon struck every 1.5 s and a 1.5 s one every 2 s. A bot that casts or
+    shoots without a break leaves a gap to drink below 35 % (`Brain::thirsty`).
     A warrior does not mix skills (owner rule, `builds::warrior_skill`): half its
     attacks are its good skill, half the hardest hitting fast skill at a third of that
-    mana or less (a plain swing if it has none). The good skill is the last it opened, always that one when its recast is a second or less, else
-    with the last such fast one between its recasts, and with a cheaper fast one or a
-    plain swing when its mana does not reach.
+    mana or less (a plain swing if it has none). The good skill is the hardest hitting one with a recast of a second or less;
+    when the last skill it opened has a longer recast, that one goes first whenever it is ready.
+    Without the mana it takes a cheaper fast one or a plain swing.
   - Priests heal below a per-priest 70-80 % (a little different each decision), with the
     smallest opened heal that brings the member to about 95 % (else the best one) and
     buff with the buffs their buff-tree points opened (also the tier 5 favours). Priests of a
@@ -1583,7 +1590,7 @@ attacks, skill effects and death `0x11` go through `broadcast_visual`, never
   launch, -100 before). A projectile skill (arrows, and spells whose client
   skill row has a flying effect) ends its hit with `31 04` (-101, serial),
   and a multi-arrow skill shows one effect per arrow. A skill hit, a kill
-  included, sends no `0x08`. Warriors, rogues and priests use a skill 60 % of the time, mages
+  included, sends no `0x08`. Seeded warriors, rogues and priests use a skill 60 % of the time, mages
   always, each skill after its own recast.
 - Health bars: a monster hunters hit sends no `0x22` damage delta to anyone;
   only a player who targets it gets bar updates (delta 0). Damage hunters take

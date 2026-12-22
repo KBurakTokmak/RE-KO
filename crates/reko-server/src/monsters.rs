@@ -1454,6 +1454,8 @@ pub(crate) struct MobView {
     pub hp: u32,
     pub max_hp: u32,
     pub level: u8,
+    /// Its armour, for the choice of a skill.
+    pub defence: u32,
     pub prototype: u16,
     /// Model radius in metres (0 when unknown).
     pub radius: f32,
@@ -1488,6 +1490,10 @@ pub(crate) struct Power {
     /// Arrows of an arrow skill, each rolled on its own as a player's (0: a
     /// melee hit or a spell).
     pub arrows: u8,
+    /// Flat damage a skill adds past the armour.
+    pub extra: u16,
+    /// The table's own hit roll of a skill (`None`: a plain swing).
+    pub hit: Option<SkillHit>,
     /// A spell: its damage by the player magic formula (the spell's table
     /// damage scaled by the caster's charisma and the monster's resistance),
     /// not attack against defence.
@@ -1773,6 +1779,7 @@ impl World {
                     hp: m.hp,
                     max_hp: m.max_hp,
                     level: m.level,
+                    defence: m.defence(),
                     prototype,
                     radius: self
                         .radii
@@ -3481,6 +3488,9 @@ impl World {
             .as_ref()
             .and_then(|d| self.evade.lock().unwrap().get(&d.prototype).copied());
         let lands = |mut roll: u64| {
+            if let Some(hit) = power.hit {
+                return crate::pvp::skill_lands(hit, Some(power.accuracy), evade, &mut roll);
+            }
             evade
                 .is_none_or(|e| crate::pvp::hit_rate_tier(power.accuracy / e.max(0.001), &mut roll))
         };
@@ -3499,7 +3509,23 @@ impl World {
                 })
                 .sum();
         }
-        if !lands(seed) {
+        let landed = lands(seed);
+        if power.hit.is_some() {
+            // A melee skill, as a player's: a miss loses the physical part.
+            let hit = if landed {
+                base * u32::from(power.percent) / 100
+            } else {
+                0
+            };
+            let roll = (seed % (u64::from(hit) + 1)) as f32;
+            let physical = if landed {
+                (hit as f32 + 0.3 * roll + 0.99) as u32
+            } else {
+                0
+            };
+            return physical + u32::from(power.extra) + elemental;
+        }
+        if !landed {
             return 0;
         }
         let hit = base * u32::from(power.percent) / 100;

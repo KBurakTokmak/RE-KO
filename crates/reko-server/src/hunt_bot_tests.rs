@@ -2038,6 +2038,7 @@ fn a_party_member_hit_by_another_monster_stays_with_the_focus() {
     a.z = POST.z;
     let b = MobView {
         id: 13_001,
+        defence: 100,
         x: a.x + 30,
         ..a.clone()
     };
@@ -3495,6 +3496,8 @@ fn natural_bots_earn_experience_by_the_player_rules_from_kills() {
             accuracy: f32::INFINITY,
             percent: 100,
             arrows: 0,
+            extra: 0,
+            hit: None,
             magic: None,
         }),
         ..strike(0)
@@ -4176,6 +4179,8 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
                 accuracy: f32::INFINITY,
                 percent: 1,
                 arrows,
+                extra: 0,
+                hit: None,
                 magic: None,
             }),
             from: Position {
@@ -4190,6 +4195,33 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
     assert_eq!(hit([0; 4]), 1);
     let burning = hit([0, 0, 0, 20]);
     assert!((10..=20).contains(&burning), "{burning}");
+    // A melee skill that misses keeps its flat damage, one that never fails
+    // lands without the accuracy for it.
+    let skill = |rate| {
+        let strike = BotStrike {
+            bot: ids[0],
+            power: Some(crate::monsters::Power {
+                attack: 0,
+                elemental: [0; 4],
+                accuracy: 0.0,
+                percent: 100,
+                arrows: 0,
+                extra: 3,
+                hit: Some(crate::monsters::SkillHit {
+                    rate,
+                    relative: false,
+                }),
+                magic: None,
+            }),
+            from: Position {
+                x: POST.x + 150,
+                ..POST
+            },
+            ..strike(0)
+        };
+        env.world.bot_strikes(&[strike], now)[0].damage
+    };
+    assert_eq!((skill(0), skill(100)), (3, 3));
     // Every arrow of a volley carries them.
     assert_eq!(shoot([0, 0, 0, 20], 3), burning * 3);
     let kill = env.world.bot_strikes(
@@ -4201,6 +4233,8 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
                 accuracy: f32::INFINITY,
                 percent: 100,
                 arrows: 0,
+                extra: 0,
+                hit: None,
                 magic: None,
             }),
             from: Position {
@@ -4444,6 +4478,8 @@ fn a_natural_spell_is_rolled_by_the_player_magic_formula_not_attack_against_defe
             accuracy: f32::INFINITY,
             percent: 100,
             arrows: 0,
+            extra: 0,
+            hit: None,
             magic: Some(crate::monsters::MagicDamage {
                 element: 1,
                 first,
@@ -5372,6 +5408,7 @@ fn shipped_view(config: &mut Config) -> Vec<crate::monsters::MobView> {
             .insert(prototype, u32::from(level) * u32::from(level) * 10);
         view.push(crate::monsters::MobView {
             id: index as u16,
+            defence: 100,
             zone: n("zone") as u8,
             x: ((n("x0") + n("x1")) / 2) as u16,
             z: ((n("z0") + n("z1")) / 2) as u16,
@@ -7347,6 +7384,8 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
             accuracy: f32::INFINITY,
             percent: 100,
             arrows: 0,
+            extra: 0,
+            hit: None,
             magic: None,
         }),
         ..strike(0)
@@ -7370,6 +7409,8 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
                 accuracy: f32::INFINITY,
                 percent: 100,
                 arrows: 0,
+                extra: 0,
+                hit: None,
                 magic: None,
             }),
             ..strike(0)

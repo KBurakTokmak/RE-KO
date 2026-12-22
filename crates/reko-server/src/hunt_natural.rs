@@ -1416,6 +1416,41 @@ impl Brain {
         self.strike_power_spell(percent, None)
     }
 
+    /// The power of an attack skill, with the table's own hit roll and flat
+    /// damage; the arrows of a volley are rolled one by one.
+    pub(super) fn skill_power(
+        &self,
+        percent: u64,
+        info: &SkillInfo,
+        now: u64,
+    ) -> Option<crate::monsters::Power> {
+        let mut power = self.spell_power(percent, info.magic, now)?;
+        power.extra = info.extra;
+        power.hit = info.hit;
+        if info.kind == 2 {
+            power.arrows = info.arrows.max(1);
+        }
+        Some(power)
+    }
+
+    /// What its hits come to on `target` (see `builds::Might`).
+    pub(super) fn might(&self, target: &MobView) -> builds::Might {
+        builds::Might {
+            base: f32::from(self.stats.attack) * 200.0 / (target.defence + 240) as f32
+                * self.power_percent() as f32
+                / 100.0,
+            charisma: self.charisma.saturating_add(self.stats.bonus_stats[4]),
+            swing_ms: self.stats.delay_ms.clamp(500, 3_000),
+        }
+    }
+
+    /// Whether it would drink now if it were not drawing or casting: a bot
+    /// that shoots without a break leaves room for it.
+    pub(super) fn thirsty(&self) -> bool {
+        u32::from(self.hp) * 100 < u32::from(self.max_hp) * 35
+            || u32::from(self.supplies.mana) * 100 < u32::from(self.supplies.max_mana) * 35
+    }
+
     /// The same for a spell cast: with the spell's table damage its hit is
     /// rolled by the player magic formula with the bot's charisma.
     pub(super) fn strike_power_spell(
@@ -1430,6 +1465,8 @@ impl Brain {
             accuracy: self.stats.hit_rate,
             percent: (percent * self.power_percent() / 100).clamp(1, 1000) as u16,
             arrows: 0,
+            extra: 0,
+            hit: None,
             magic: spell.map(|m| crate::monsters::MagicDamage {
                 charisma: self.charisma.saturating_add(self.stats.bonus_stats[4]),
                 ..m
@@ -4365,6 +4402,8 @@ mod tests {
     #[test]
     fn natural_attack_skills_leave_out_damage_over_time_only_spells() {
         let info = |kind, heal, first| SkillInfo {
+            extra: 0,
+            hit: None,
             mana: 10,
             kind,
             cast_ms: 0,

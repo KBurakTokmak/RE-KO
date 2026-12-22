@@ -65,12 +65,12 @@ const MP_TARGET: u32 = 10;
 /// The large potion stock of a job (owner rules): the most it carries and the
 /// share (percent) of its Noah it may cost a visit; never fewer than the usual
 /// target are wanted. A warrior lives on its skills, and a priest that runs dry
-/// takes its party to town; an archer shoots volley after volley. `None`: the
+/// takes its party to town; a rogue and a mage attack with skills alone. `None`: the
 /// usual target alone.
-fn large_stock(job: u8, archer: bool, mp: bool) -> Option<(u32, u64)> {
+fn large_stock(job: u8, mp: bool) -> Option<(u32, u64)> {
     match (job, mp) {
-        (2, true) if archer => Some((100, 15)),
-        (1, true) => Some((100, 15)),
+        (1 | 2, true) => Some((100, 15)),
+        (3, true) => Some((100, 20)),
         (4, true) => Some((100, 20)),
         (4, false) => Some((50, 12)),
         _ => None,
@@ -1341,7 +1341,7 @@ impl NatData {
             };
             let item = options[pick].0;
             let have: u32 = options.iter().map(|(i, _)| self.count_of(*i)).sum();
-            let target = if let Some((most, percent)) = large_stock(pool.job, archer, mp) {
+            let target = if let Some((most, percent)) = large_stock(pool.job, mp) {
                 let share = u64::from(self.coins) * percent / 100;
                 let paid = u32::try_from(share / price(item).max(1)).unwrap_or(u32::MAX);
                 // (What it carries is paid already.)
@@ -4080,7 +4080,8 @@ mod tests {
             389016000
         );
         // It stocks up to 100 of them for 15 % of its Noah, never under 10; a
-        // priest 100 for 20 % and 50 health potions for 12 %; a mage 10.
+        // priest 100 for 20 % and 50 health potions for 12 %; a mage
+        // 100 for 20 %.
         let mana = |coins: u32, pool: &Pool| {
             let bot = NatData {
                 coins,
@@ -4095,7 +4096,7 @@ mod tests {
         assert_eq!(mana(1_000_000, &priest), 100);
         assert_eq!(mana(100_000, &priest), 50);
         assert_eq!(mana(15_000, &priest), 10);
-        assert_eq!(mana(1_000_000, &pool(3, 46, 900.0, 2_188.0, 0)), 10);
+        assert_eq!(mana(1_000_000, &pool(3, 46, 900.0, 2_188.0, 0)), 100);
         let stocked = NatData {
             coins: 1_000_000,
             ..NatData::default()

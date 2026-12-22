@@ -543,6 +543,8 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             (
                 RealKind::Heal,
                 SkillInfo {
+                    extra: 0,
+                    hit: None,
                     kind: 3,
                     mana: spell.mana,
                     cast_ms: spell.cast_ms,
@@ -569,6 +571,8 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             (
                 RealKind::Malice,
                 SkillInfo {
+                    extra: 0,
+                    hit: None,
                     kind: 4,
                     mana: spell.mana,
                     cast_ms: spell.cast_ms,
@@ -594,6 +598,8 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             (
                 RealKind::Power,
                 SkillInfo {
+                    extra: 0,
+                    hit: None,
                     kind: 4,
                     mana: spell.mana,
                     cast_ms: spell.cast_ms,
@@ -645,6 +651,19 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             (
                 RealKind::Attack,
                 SkillInfo {
+                    extra: if kind == 1 {
+                        spells.type1_add_damage.get(&spell.id).copied().unwrap_or(0)
+                    } else {
+                        0
+                    },
+                    hit: (kind != 3).then(|| crate::monsters::SkillHit {
+                        rate: integer(row, 2).clamp(0, 32767) as u16,
+                        // (A few skills never fail, or by their own rate.)
+                        relative: match kind {
+                            1 => integer(row, 1) == 0,
+                            _ => !matches!(integer(row, 1), 1 | 2),
+                        },
+                    }),
                     kind,
                     mana: spell.mana,
                     cast_ms: spell.cast_ms,
@@ -702,13 +721,80 @@ pub(super) fn kit(
     )
 }
 
+/// What a natural bot's hits come to on its present target, to compare its
+/// skills (averages; the world rolls the real damage).
+pub(super) struct Might {
+    /// Its plain hit past the armour.
+    pub base: f32,
+    pub charisma: u16,
+    /// Time between two swings of its weapon.
+    pub swing_ms: u64,
+}
+
+impl Might {
+    pub(super) fn damage(&self, info: &SkillInfo) -> f32 {
+        match info.magic {
+            Some(m) if m.raw_first => f32::from(m.first),
+            Some(m) => {
+                f32::from(m.first) * f32::from(self.charisma) / 186.0 * 0.92
+                    + f32::from(self.charisma.saturating_sub(86))
+            }
+            None => self.base * f32::from(info.percent) / 100.0 + f32::from(info.extra),
+        }
+    }
+
+    /// Damage per second while the skill is off recast.
+    fn rate(&self, info: &SkillInfo) -> f32 {
+        let time = if info.kind == 1 {
+            self.swing_ms
+        } else {
+            info.cast_ms + CAST_GAP_MS
+        };
+        self.damage(info) * 1000.0 / time.max(1) as f32
+    }
+}
+
+/// Time between the end of one spell and the start of the next.
+pub(super) const CAST_GAP_MS: u64 = 200;
+
+/// The attack skill of a mage, an assassin or a priest: the one with the most
+/// damage for its time among the `ready` ones, `None` when a plain swing does as
+/// well. With `spare` (a priest's every other attack: its mana is for heals)
+/// only those at a third of the best one's mana or less count.
+pub(super) fn best_skill(
+    skills: &[Skill],
+    ready: &[usize],
+    might: &Might,
+    swings: bool,
+    spare: bool,
+) -> Option<usize> {
+    let rate = |i: usize| might.rate(&skills[i].info);
+    let plain = if swings {
+        might.base * 1000.0 / might.swing_ms.max(1) as f32
+    } else {
+        0.0
+    };
+    let best = |most: u16| {
+        ready
+            .iter()
+            .copied()
+            .filter(|&i| skills[i].info.mana <= most && rate(i) > plain)
+            .max_by(|&a, &b| rate(a).total_cmp(&rate(b)))
+    };
+    let first = best(u16::MAX)?;
+    if spare {
+        best(skills[first].info.mana / 3)
+    } else {
+        Some(first)
+    }
+}
+
 /// The longest recast of a skill a player strikes with again and again.
 const FAST_RECAST_MS: u64 = 1_000;
 
 /// The attack skill a warrior strikes with now (owner rule). Its `strong` half
-/// of the attacks: the last skill it opened, over and over when its recast is
-/// next to nothing; while that one recasts (or costs more mana than is left) the
-/// last fast one it can use. The other half saves mana: the hardest hitting
+/// of the attacks: the last skill it opened when that one has a recast, else (and
+/// between its recasts) the hardest hitting of the fast ones, over and over. The other half saves mana: the hardest hitting
 /// skill at a third of the strong one's mana or less, a fast one if it has one,
 /// else a plain swing. `ready` are the skills off recast and affordable. The
 /// outer `None` means it has no fast skill yet, so any of its few will do.
@@ -716,12 +802,14 @@ pub(super) fn warrior_skill(
     skills: &[Skill],
     ready: &[usize],
     strong: bool,
+    might: &Might,
 ) -> Option<Option<usize>> {
     // (Within a class the ids follow the points a skill opens at, the class's
     // own basic skills first.)
     let order = |i: usize| skills[i].id % 1000;
     let fast = |i: usize| skills[i].info.cooldown_ms <= FAST_RECAST_MS;
     let mana = |i: usize| skills[i].info.mana;
+    let harm = |i: usize| might.damage(&skills[i].info) as u32;
     let last = (0..skills.len()).max_by_key(|&i| order(i))?;
     let last_fast = (0..skills.len())
         .filter(|&i| fast(i))
@@ -730,12 +818,12 @@ pub(super) fn warrior_skill(
     Some(if strong {
         ready
             .filter(|&i| i == last || fast(i))
-            .max_by_key(|&i| order(i))
+            .max_by_key(|&i| (!fast(i), harm(i), std::cmp::Reverse(mana(i))))
     } else {
         let cheap = mana(last).max(mana(last_fast)) / 3;
         ready
             .filter(|&i| mana(i) <= cheap)
-            .max_by_key(|&i| (fast(i), skills[i].info.percent, std::cmp::Reverse(mana(i))))
+            .max_by_key(|&i| (fast(i), harm(i), std::cmp::Reverse(mana(i))))
     })
 }
 
@@ -907,6 +995,8 @@ impl Squad {
     pub(crate) fn malice_for_test(&mut self, id: u16, now: u64) -> (bool, bool, u16, usize) {
         let b = &mut self.brains[Self::slot(id)];
         let info = SkillInfo {
+            extra: 0,
+            hit: None,
             kind: 4,
             mana: 40,
             cast_ms: 1500,
@@ -977,6 +1067,7 @@ impl Squad {
         b.nat = Some(nat);
         let mob = MobView {
             id: 5,
+            defence: 100,
             zone: b.zone,
             x: b.x as u16 + 100,
             z: b.z as u16,
@@ -1028,6 +1119,35 @@ impl Squad {
             landed[1..].windows(2).all(|w| w[1].0 - w[0].0 == 3),
             "a volley every 1.5 s: {landed:?}"
         );
+        // Low on mana it leaves a gap for a drink instead of drawing on.
+        let mut attack = |b: &mut Brain, tick: u64| {
+            let mut acts = Acts {
+                out: &mut out,
+                strikes: &mut strikes,
+                curses: &mut Vec::new(),
+                skill_hits: &mut HashSet::new(),
+                heals: &mut Vec::new(),
+                buffs: &mut Vec::new(),
+                reserved: &mut Default::default(),
+                counters: &mut Default::default(),
+            };
+            let at = start + tick * 500;
+            b.fight(
+                config,
+                &[&mob],
+                &mut HashMap::new(),
+                mob.id,
+                at,
+                0.0,
+                &mut acts,
+            );
+        };
+        b.supplies.mana = 5_000;
+        assert!((61..=63).any(|tick| {
+            attack(b, tick);
+            b.cast.is_none()
+        }));
+        attack(b, 64);
         // A drawn shot whose monster is gone gives back what it cost.
         let left = |b: &Brain| (b.supplies.mana, b.nat.as_ref().unwrap().bag[0].count);
         assert!(b.cast.as_ref().is_some_and(|c| !c.flown), "drawn");
@@ -1415,6 +1535,8 @@ mod tests {
         Skill {
             id: 1,
             info: SkillInfo {
+                extra: 0,
+                hit: None,
                 kind: 3,
                 mana,
                 cast_ms: 1500,
@@ -2421,35 +2543,45 @@ mod tests {
     /// else that one and the best fast one between its recasts.
     #[test]
     fn a_warrior_strikes_with_its_last_skill_and_the_best_fast_one_between() {
-        let Some((_, spells)) = catalogs() else {
+        let Some((_, mut spells)) = catalogs() else {
             return;
         };
+        // (Its flat damage comes from the save.)
+        spells.type1_add_damage.insert(105_560, 150);
         let real = real_skills(&spells);
         let skills = |tree: u8, level: u8| {
             let mut points = [0u8; 9];
             points[5] = tree;
             kit_of(&real[&105], level, &points, false, 1).attacks
         };
+        let might = Might {
+            base: 100.0,
+            charisma: 0,
+            swing_ms: 1_100,
+        };
         let pick = |skills: &[Skill], able: &dyn Fn(&Skill) -> bool| {
             let ready: Vec<usize> = (0..skills.len()).filter(|&i| able(&skills[i])).collect();
-            let id =
-                |strong| warrior_skill(skills, &ready, strong).map(|p| p.map(|i| skills[i].id));
+            let id = |strong| {
+                warrior_skill(skills, &ready, strong, &might).map(|p| p.map(|i| skills[i].id))
+            };
             (id(true), id(false))
         };
         let hoodwink = Some(Some(105505));
-        // Cleave (45 points) is fast: always it, a lesser fast one without the mana.
+        // Cleave (45 points) is fast: always it, the next hardest one without the mana.
         let cleave = skills(45, 55);
         assert_eq!(pick(&cleave, &|_| true), (Some(Some(105545)), hoodwink));
         assert_eq!(
             pick(&cleave, &|s| s.info.mana <= 120),
-            (Some(Some(105535)), hoodwink)
+            (Some(Some(105525)), hoodwink)
         );
-        // Multiple shock (40 points) recasts for 3 seconds: Prick goes between.
+        // Thrust (55 points) hits less for more mana: Cleave stays.
+        assert_eq!(pick(&skills(55, 58), &|_| true).0, Some(Some(105545)));
+        // Multiple shock (40 points) recasts for 3 seconds: Carving goes between.
         let shock = skills(40, 50);
         assert_eq!(pick(&shock, &|_| true), (Some(Some(105540)), hoodwink));
         assert_eq!(
             pick(&shock, &|s| s.id != 105540),
-            (Some(Some(105535)), hoodwink)
+            (Some(Some(105525)), hoodwink)
         );
         // Sword dancing (300 mana) alternates with Carving (90, double damage).
         assert_eq!(
@@ -2461,7 +2593,65 @@ mod tests {
         assert_eq!(pick(&shock, &|s| s.id == 105530).0, Some(None));
         // Without a fast skill yet, any will do.
         assert_eq!(pick(&skills(0, 10), &|_| true), (None, None));
-        assert_eq!(warrior_skill(&[], &[], true), None);
+        assert_eq!(warrior_skill(&[], &[], true, &might), None);
+    }
+
+    /// The other classes take the most damage for their time.
+    #[test]
+    fn a_bot_attacks_with_the_skill_that_does_the_most_damage_for_its_time() {
+        let Some((_, mut spells)) = catalogs() else {
+            return;
+        };
+        spells.type1_add_damage.insert(107_640, 300);
+        let real = real_skills(&spells);
+        let skills = |class: u16, job: u8, tree: usize, points: u8| {
+            let mut all = [0u8; 9];
+            all[tree] = points;
+            kit_of(&real[&class], 60, &all, false, job).attacks
+        };
+        let might = Might {
+            base: 200.0,
+            charisma: 100,
+            swing_ms: 1_100,
+        };
+        let pick = |skills: &[Skill], swings: bool, spare: bool, able: &dyn Fn(&Skill) -> bool| {
+            let ready: Vec<usize> = (0..skills.len()).filter(|&i| able(&skills[i])).collect();
+            best_skill(skills, &ready, &might, swings, spare).map(|i| skills[i].id)
+        };
+        // An assassin: Spike, then Thrust, then Cut (200 + 300) before Pierce.
+        let rogue = skills(107, 2, 6, 55);
+        assert_eq!(pick(&rogue, true, false, &|_| true), Some(107_655));
+        assert_eq!(
+            pick(&rogue, true, false, &|s| s.id < 107_655),
+            Some(107_635)
+        );
+        assert_eq!(
+            pick(&rogue, true, false, &|s| s.id < 107_655 && s.id != 107_635),
+            Some(107_640)
+        );
+        // A skill no better than a swing is left alone, and none is no attack.
+        assert_eq!(
+            pick(&rogue, true, false, &|s| s.info.percent == 100
+                && s.info.extra == 0),
+            None
+        );
+        assert_eq!(pick(&rogue, true, false, &|_| false), None);
+        // A mage: its strong fast spell again and again, never the beginner's
+        // while it has that.
+        let mage = skills(109, 3, 5, 56);
+        assert_eq!(pick(&mage, false, false, &|_| true), Some(109_556));
+        // A priest's every other attack costs a third of its best at most.
+        let priest = skills(111, 4, 6, 51);
+        let (best, spare) = (
+            pick(&priest, true, false, &|_| true).unwrap(),
+            pick(&priest, true, true, &|_| true),
+        );
+        let mana = |id: u32| priest.iter().find(|s| s.id == id).unwrap().info.mana;
+        assert_eq!(best, 111_650);
+        assert!(
+            spare.is_some_and(|id| mana(id) * 3 <= mana(best)),
+            "{spare:?}"
+        );
     }
 
     #[test]
