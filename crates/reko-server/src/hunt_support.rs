@@ -157,7 +157,14 @@ impl Reservations {
         if let Some(h) = &caster.heal
             && caster.heal_valid(h, group, reach)
         {
-            self.reserve_heal(h.target, caster.heals[h.skill].info.heal);
+            let heal = caster.heal_skill(h).info.heal;
+            if h.group {
+                for id in caster.in_heal_reach(group, reach) {
+                    self.reserve_heal(id, heal);
+                }
+            } else {
+                self.reserve_heal(h.target, heal);
+            }
         }
     }
 }

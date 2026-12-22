@@ -2968,6 +2968,44 @@ impl Brain {
         true
     }
 
+    /// A natural mage with Instantly Magic casts it right after its hardest
+    /// spell went on recast: that spell follows a second time at once (`attack`).
+    /// It needs the mana for both. Returns whether it cast.
+    pub(super) fn cast_instant(&mut self, target: &MobView, now: u64, acts: &mut Acts) -> bool {
+        let Some(skill) = self.instant.filter(|_| self.job == 3) else {
+            return false;
+        };
+        if now < self.instant_at || now < self.instant_until {
+            return false;
+        }
+        let might = self.might(target);
+        let hardest = builds::instant_spell(&self.skills, u16::MAX, &might)
+            .map(|i| self.skills[i])
+            .filter(|s| s.info.cooldown_ms >= 10_000 && s.ready_at > now + 2_000);
+        let Some(hardest) = hardest.filter(|s| {
+            u32::from(s.info.mana) + u32::from(skill.info.mana) <= u32::from(self.supplies.mana)
+        }) else {
+            return false;
+        };
+        // (Not on a monster that is as good as dead.)
+        if (target.hp as f32) < might.damage(&hardest.info) / 4.0 {
+            return false;
+        }
+        self.supplies.mana -= skill.info.mana;
+        self.instant_at = now + skill.info.cooldown_ms;
+        self.instant_until = now + skill.info.cooldown_ms;
+        self.next_swing = now + skill.info.cast_ms.max(500);
+        self.serial = self.serial.wrapping_add(1).max(1);
+        for stage in [1u8, 3] {
+            acts.out.push(Out {
+                actor: self.id,
+                target: Some(self.id),
+                packet: skill_packet(stage, skill.id, self.id, self.id, 4, self.serial),
+            });
+        }
+        true
+    }
+
     /// A natural priest in a party that has opened Malice casts it on its
     /// target from time to time, by the table's mana, cast time and recast
     /// time. Returns whether it cast.
@@ -3022,11 +3060,13 @@ impl Brain {
     pub(super) fn refit_kit(&mut self, config: &Config, class: u16, fighting: &str) {
         let archer = self.job == 2 && fighting == "archer";
         let mut kit = builds::kit(config, class, self.level, &self.points, archer, self.job);
-        for skill in kit.attacks.iter_mut().chain(kit.heals.iter_mut()) {
+        let heals = kit.heals.iter_mut().chain(kit.group_heals.iter_mut());
+        for skill in kit.attacks.iter_mut().chain(heals) {
             if let Some(old) = self
                 .skills
                 .iter()
                 .chain(&self.heals)
+                .chain(&self.group_heals)
                 .find(|old| old.id == skill.id)
             {
                 skill.ready_at = old.ready_at;
@@ -3036,6 +3076,8 @@ impl Brain {
         self.heals = kit.heals;
         self.malice = kit.malice;
         self.power = kit.power;
+        self.instant = kit.instant;
+        self.group_heals = kit.group_heals;
     }
 }
 

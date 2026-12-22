@@ -1248,7 +1248,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     so the lower armour tiers open on the way.
   - Skill points: 2 per level from 10 (the player rule), spent main tree first (a tree
     takes at most its level in points, as the player rule), then the second tree;
-    from 61 the master tree takes points first up to `level - 60`. The master passives
+    from 61 the master tree takes its points first. The master passives
     count as for a player: 10 % less damage from 5 points on, 15 % from 10. Master skills that
     need no scroll item (for example the priest's Helis) join the kit when opened; the
     scroll-fed ones are not cast, except the mage's Absolute power (owner decision: only
@@ -1267,10 +1267,15 @@ It shares the movement, combat, party and support code of the seeded hunters
     points alone, with no quest, unless they are scroll-fed (players in the party get
     Superioris and the like; fellow bots still get the older buff list). Trees: warrior attack/defence; rogue 70 %
     assassin or 30 % archery, with explore second; mage 80 % fire / 15 % lightning /
-    5 % glacier, glacier or lightning second (master 2 is open at 62; mages fill all
-    20 master points); priest buff main, heal second, and only Malice (3 points) of
-    the debuff tree at a seed-chosen level in 30-40. Other classes cap the master
-    tree at a seed-chosen 5, 10, 15 or 20. Migration `059-natural-builds` re-rolls the
+    5 % glacier, glacier or lightning second; priest
+    buff main, heal second, and only Malice (3 points) of the debuff tree at a
+    seed-chosen level in 30-40. At level 80 (142 points, owner rule, `builds::goals`):
+    warrior attack 80, defence 55 and master 7, or defence 52 and master 10; assassin
+    80, explore 52, master 10; archer 80, explore 48, master 14; mage 80, second
+    element 47, master 15; priest buff 78, heal 60, Malice 3, master 1.
+    Instantly Magic (15 master points): a mage casts it when its hardest spell has just
+    gone on recast, and that spell again at once (`cast_instant`). A priest heals the
+    whole party (heal 57 and 60) when three members or more need it. Migration `059-natural-builds` re-rolls the
     spec of existing natural rogues and mages to these odds (stable from the seed);
     new bots roll them (`roll_spec`).
   - Skills: `Config.real` holds, per class, the skill table's plain attacks, single-target

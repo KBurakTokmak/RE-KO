@@ -1558,6 +1558,8 @@ impl Brain {
             s.heal_below_percent
         };
         let mut best: Option<(Ally, u32)> = None;
+        // Members in need, and the most any of them misses.
+        let mut hurt = (0usize, 0u32);
         let own = [me];
         let members: &[Ally] = info.map_or(&own[..], |i| &i.members[..]);
         for m in members {
@@ -1569,6 +1571,10 @@ impl Brain {
             if percent >= below || reach > s.heal_range_m {
                 continue;
             }
+            hurt.0 += 1;
+            hurt.1 = hurt
+                .1
+                .max(u32::from(m.max_hp).saturating_sub(reserved.projected(m)));
             if best.is_none_or(|(_, p)| percent < p) {
                 best = Some((*m, percent));
             }
@@ -1578,6 +1584,33 @@ impl Brain {
         };
         // The heal that restores what is missing without wasting the best one.
         let missing = u32::from(target.max_hp).saturating_sub(reserved.projected(&target));
+        // Several in need: the whole party at once.
+        if self.natural() && self.party.is_some() && hurt.0 >= builds::GROUP_HEAL_MEMBERS {
+            let ready = |h: &Skill| h.ready_at <= now && h.info.mana <= self.supplies.mana;
+            let group = (0..self.group_heals.len())
+                .filter(|&i| ready(&self.group_heals[i]))
+                .min_by_key(|&i| {
+                    let heal = self.group_heals[i].info.heal;
+                    (heal < hurt.1, heal)
+                });
+            if let Some(index) = group {
+                self.serial = self.serial.wrapping_add(1).max(1);
+                let skill = self.group_heals[index].info;
+                self.supplies.mana -= skill.mana;
+                for id in self.in_heal_reach(info, s.heal_range_m) {
+                    reserved.reserve_heal(id, skill.heal);
+                }
+                self.heal = Some(HealCast {
+                    party: self.party,
+                    group: true,
+                    skill: index,
+                    target: self.id,
+                    done_at: now + skill.cast_ms,
+                    serial: self.serial,
+                });
+                return true;
+            }
+        }
         if self.natural() {
             let Some(index) = builds::choose_heal(
                 &self.heals,
@@ -1609,6 +1642,31 @@ impl Brain {
         self.begin_heal(index, target.id, now, reserved)
     }
 
+    pub(super) fn heal_skill(&self, cast: &HealCast) -> Skill {
+        if cast.group {
+            self.group_heals[cast.skill]
+        } else {
+            self.heals[cast.skill]
+        }
+    }
+
+    /// The living party members (and itself) a heal reaches.
+    pub(super) fn in_heal_reach(&self, info: Option<&PartyInfo>, reach: f32) -> Vec<u16> {
+        let mut ids = vec![self.id];
+        ids.extend(
+            info.into_iter()
+                .flat_map(|i| &i.members)
+                .filter(|m| {
+                    m.id != self.id
+                        && m.alive
+                        && m.zone == self.zone
+                        && (m.x - self.x).hypot(m.z - self.z) <= metres(reach)
+                })
+                .map(|m| m.id),
+        );
+        ids
+    }
+
     fn begin_heal(
         &mut self,
         index: usize,
@@ -1621,6 +1679,7 @@ impl Brain {
         reserved.reserve_heal(target, self.heals[index].info.heal);
         self.heal = Some(HealCast {
             party: self.party,
+            group: false,
             skill: index,
             target,
             done_at: now + self.heals[index].info.cast_ms,

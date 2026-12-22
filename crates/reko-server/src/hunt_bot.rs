@@ -1784,6 +1784,8 @@ enum Done {
 /// A heal being cast on a party member (or the priest itself).
 struct HealCast {
     party: Option<u32>,
+    /// `skill` counts in `Brain::group_heals`: the whole party is healed.
+    group: bool,
     skill: usize,
     target: u16,
     done_at: u64,
@@ -1912,6 +1914,13 @@ struct Brain {
     /// Time a leader has waited for stragglers (ms).
     waited: u64,
     heals: Vec<Skill>,
+    /// A priest's opened heals of its whole party.
+    group_heals: Vec<Skill>,
+    /// A mage's opened Instantly Magic, when it is off recast, and until when
+    /// its next spell is free of cast and recast time.
+    instant: Option<Skill>,
+    instant_at: u64,
+    instant_until: u64,
     heal: Option<HealCast>,
     next_heal: u64,
     /// The gate the bot walks to before it warps (`gates.rs`).
@@ -2147,6 +2156,10 @@ impl Brain {
             follow_at: None,
             waited: 0,
             heals: Vec::new(),
+            group_heals: Vec::new(),
+            instant: None,
+            instant_at: 0,
+            instant_until: 0,
             heal: None,
             next_heal: 0,
             gate_hop: None,
@@ -3128,6 +3141,8 @@ fn realize(
     let (mut skills, mut heals) = carry_skills(config, job, &fighting, level, nation, rng);
     let mut malice = None;
     let mut power = None;
+    let mut instant = None;
+    let mut group_heals = Vec::new();
     if ident.nat.is_some() {
         let kit = builds::kit(
             config,
@@ -3141,6 +3156,8 @@ fn realize(
         heals = kit.heals;
         malice = kit.malice;
         power = kit.power;
+        instant = kit.instant;
+        group_heals = kit.group_heals;
     }
     let [lo, hi] = s.area_minutes;
     let brain = Brain {
@@ -3209,6 +3226,10 @@ fn realize(
         follow_at: None,
         waited: 0,
         heals,
+        group_heals,
+        instant,
+        instant_at: 0,
+        instant_until: 0,
         heal: None,
         next_heal: 0,
         gate_hop: None,
@@ -4277,6 +4298,7 @@ impl Brain {
         self.hp = self.max_hp;
         // Death ends the bot's own buffs.
         self.power_until = 0;
+        self.instant_until = 0;
         self.dirty = true;
         self.respawned = true;
         self.next_swing = now;
@@ -4407,7 +4429,7 @@ impl Brain {
                 return false;
             }
             if let Some(cast) = &self.heal {
-                let skill = self.heals[cast.skill];
+                let skill = self.heal_skill(cast);
                 acts.out.push(Out {
                     actor: self.id,
                     target: Some(cast.target),
@@ -4432,7 +4454,7 @@ impl Brain {
         let Some(cast) = self.heal.take() else {
             return false;
         };
-        let skill = self.heals[cast.skill];
+        let skill = self.heal_skill(&cast);
         self.packet_due = true;
         if !alive || (cast.target == self.id && self.hp == 0) {
             self.supplies.refund(skill.info.mana);
@@ -4444,14 +4466,26 @@ impl Brain {
             self.next_heal = now + 1_000;
             return false;
         }
-        acts.out.push(Out {
-            actor: self.id,
-            target: Some(cast.target),
-            packet: skill_packet(3, skill.id, self.id, cast.target, 3, cast.serial),
-        });
+        let healed = if cast.group {
+            self.in_heal_reach(info, config.settings.heal_range_m)
+        } else {
+            vec![cast.target]
+        };
+        for target in healed {
+            acts.out.push(Out {
+                actor: self.id,
+                target: Some(target),
+                packet: skill_packet(3, skill.id, self.id, target, 3, cast.serial),
+            });
+            acts.heals.push((target, skill.info.heal));
+        }
         self.supplies.progress = now;
-        acts.heals.push((cast.target, skill.info.heal));
-        self.heals[cast.skill].ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
+        let ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
+        if cast.group {
+            self.group_heals[cast.skill].ready_at = ready_at;
+        } else {
+            self.heals[cast.skill].ready_at = ready_at;
+        }
         self.next_heal = now + 1_500;
         true
     }
@@ -4763,12 +4797,14 @@ impl Brain {
                 && now >= self.next_swing
                 && !self.thirsty()
                 && !self.cast_power(now, acts)
+                && !self.cast_instant(target, now, acts)
             {
                 self.attack(config, target, now, distance, acts);
             }
         } else if now >= self.next_swing
             && !self.cast_malice(target.id, now, distance, acts)
             && !self.cast_power(now, acts)
+            && !self.cast_instant(target, now, acts)
         {
             self.attack(config, target, now, distance, acts);
         }
@@ -4848,7 +4884,13 @@ impl Brain {
                 .copied()
                 .unwrap_or(s.skill_chance_percent)
         };
-        let pick = if now >= self.next_skill && self.rng.range(1, 100) <= u64::from(chance) {
+        // Under Instantly Magic: its hardest spell, at once and off no recast.
+        let instant = (now < self.instant_until)
+            .then(|| builds::instant_spell(&self.skills, self.supplies.mana, &self.might(target)))
+            .flatten();
+        let pick = if instant.is_some() {
+            instant
+        } else if now >= self.next_skill && self.rng.range(1, 100) <= u64::from(chance) {
             let ready: Vec<usize> = (0..self.skills.len())
                 .filter(|&i| {
                     self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
@@ -4937,7 +4979,11 @@ impl Brain {
             });
             return;
         };
-        let skill = self.skills[index];
+        let mut skill = self.skills[index];
+        if instant.is_some() {
+            self.instant_until = 0;
+            skill.info.cast_ms = 0;
+        }
         self.last_attack_skill = Some(skill.id);
         self.supplies.mana -= skill.info.mana;
         let [m0, m1] = s.skill_multiplier;

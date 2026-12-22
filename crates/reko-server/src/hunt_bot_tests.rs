@@ -3342,6 +3342,19 @@ fn hunters_choose_the_smallest_sufficient_heal_and_share_large_deficits() {
     env.spawn().check_shared_heals(&env.config);
 }
 
+#[test]
+fn master_mages_double_a_spell_and_master_priests_heal_the_party() {
+    let Some(env) = natural_env(6, 0) else {
+        return;
+    };
+    let mut target = env.world.hunt_view(&[21]).into_iter().next().unwrap();
+    (target.hp, target.max_hp) = (50_000, 50_000);
+    env.spawn()
+        .check_instant_magic(&env.config, &target, 1_000_000);
+    let env = natural_env(6, 0).unwrap();
+    env.spawn().check_group_heals(&env.config);
+}
+
 // ---- Natural bots --------------------------------------------------------
 
 /// An area that only natural bots use, around the fixture monster, and
@@ -5843,7 +5856,15 @@ fn net_worth_decides_between_an_npc_and_trading() {
         nat.bag.iter().all(|i| i.id != item.id) && nat.inn.iter().all(|i| i.id != item.id),
         "an item worth 1 % of the net worth or less goes to an NPC"
     );
-    assert!(u64::from(nat.coins) > value * 100, "and pays");
+    // (Potions and arrows it bought on the same visit count as money: an archer
+    // fills up to 9000 arrows.)
+    let supplies: u64 = nat
+        .bag
+        .iter()
+        .filter(|i| matches!(i.id / 1_000_000, 389 | 391))
+        .map(|i| env.config.shop_price(i.id).unwrap_or(0) * u64::from(i.count))
+        .sum();
+    assert!(u64::from(nat.coins) + supplies > value * 100, "and pays");
     // ... a poor one keeps it for trading, in the inn (it is no use to it).
     {
         let nat = squad.nat_mut(id);

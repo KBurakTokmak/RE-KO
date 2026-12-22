@@ -241,14 +241,36 @@ pub(super) fn trees(job: u8, spec: &str) -> (usize, usize) {
     }
 }
 
-/// The highest master points a bot of a job puts into the master tree: a
-/// mage always keeps spending there (its second master skill is open at 62),
-/// the others stop at a random 5, 10, 15 or 20.
-pub(super) fn master_cap(job: u8, seed: u64) -> u8 {
-    if job == 3 {
-        20
-    } else {
-        5 * (1 + (hash(seed, 3) % 4) as u8)
+/// Where a build's skill points end up (owner rule; 142 points at level 80).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Goals {
+    pub main: u8,
+    pub second: u8,
+    /// Master points taken before the second tree goes on.
+    pub master: u8,
+    /// What is left goes into the master tree, else into the second one.
+    pub rest_master: bool,
+}
+
+pub(super) fn goals(job: u8, spec: &str, seed: u64) -> Goals {
+    let of = |main, second, master, rest_master| Goals {
+        main,
+        second,
+        master,
+        rest_master,
+    };
+    match (job, spec) {
+        // Defence 55 with 7 master points, or 52 with 10 (never more).
+        (1, _) if hash(seed, 3).is_multiple_of(2) => of(80, 55, 7, false),
+        (1, _) => of(80, 52, 10, false),
+        // Explore 48 opens Cure disease; master 14.
+        (2, "archer") => of(80, 48, 10, true),
+        // Explore 52.
+        (2, _) => of(80, 52, 10, false),
+        // Instantly Magic at 15; second element 47.
+        (3, _) => of(80, 47, 15, false),
+        // Buff 78, heal 60, Malice 3: one point is left for the master tree.
+        _ => of(78, 60, 0, true),
     }
 }
 
@@ -261,27 +283,31 @@ fn malice_level(seed: u64) -> u8 {
 /// (index = branch, 0 = points still free; unspendable points stay free).
 /// Replays the levels from 10: 2 points each, main tree first (a tree takes at
 /// most its level in points, as the player rule), then the second tree; from
-/// 61 on the master tree takes points first.
+/// 61 on the master tree takes its points (`Goals::master`) first.
 pub(super) fn skill_points(job: u8, spec: &str, level: u8, seed: u64) -> [u8; 9] {
     let (main, second) = trees(job, spec);
-    let cap = master_cap(job, seed);
+    let goals = goals(job, spec, seed);
     let malice_at = (job == 4).then(|| malice_level(seed));
     let mut points = [0u8; 9];
     for l in 10..=level {
         for _ in 0..2 {
-            let room = |branch: usize, points: &[u8; 9]| u32::from(points[branch]) < u32::from(l);
-            let pick = if l >= 61 && points[8] < cap && u32::from(points[8]) < u32::from(l - 60) {
+            let room = |branch: usize, goal: u8| points[branch] < l.min(goal);
+            let master = |goal: u8| l > 60 && points[8] < (l - 60).min(goal);
+            let pick = if master(goals.master) {
                 8
             } else if malice_at.is_some_and(|at| l >= at) && points[7] < 3 {
                 // Malice (3 points) and nothing else of the debuff tree.
                 7
-            } else if room(main, &points) {
+            } else if room(main, goals.main) {
                 main
-            } else if room(second, &points) {
+            } else if room(second, goals.second) {
+                second
+            } else if goals.rest_master && master(20) {
+                8
+            } else if !goals.rest_master && room(second, 80) {
                 second
             } else {
-                points[0] += 1;
-                continue;
+                0
             };
             points[pick] += 1;
         }
@@ -474,6 +500,11 @@ pub(super) enum RealKind {
     /// damage. Only a natural mage uses it, and only with the Master 2 scroll
     /// in its bag (an ownership requirement) and a Stone of Mage per cast.
     Power,
+    /// The mage's Instantly Magic (15 master points): the next spell has no cast
+    /// time and no recast.
+    Instant,
+    /// A priest's heal of its whole party.
+    GroupHeal,
 }
 
 /// One skill of the skill table a natural bot may use once it has opened it.
@@ -527,8 +558,8 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
         };
         let first = |table: u8| spells.effects.get(&(table, spell.id));
         let mut curse = None;
-        let (kind, info) = if job == 4 && spell.moral == 2 && spell.types == [3, 0] {
-            // A friendly, instant, single-target HP heal.
+        let (kind, info) = if job == 4 && matches!(spell.moral, 2 | 6) && spell.types == [3, 0] {
+            // A friendly, instant HP heal of one target or of the party.
             let Some(row) = first(3) else { continue };
             let amount = integer(row, 3);
             if integer(row, 2) != 1
@@ -536,12 +567,16 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
                 || integer(row, 4) != 0
                 || integer(row, 5) >= 2
                 || spell.use_item != 0
-                || spell.cooldown_ms > 6000
+                || spell.cooldown_ms > 7000
             {
                 continue;
             }
             (
-                RealKind::Heal,
+                if spell.moral == 6 {
+                    RealKind::GroupHeal
+                } else {
+                    RealKind::Heal
+                },
                 SkillInfo {
                     extra: 0,
                     hit: None,
@@ -570,6 +605,27 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             ));
             (
                 RealKind::Malice,
+                SkillInfo {
+                    extra: 0,
+                    hit: None,
+                    kind: 4,
+                    mana: spell.mana,
+                    cast_ms: spell.cast_ms,
+                    cooldown_ms: spell.cooldown_ms,
+                    flies: false,
+                    arrows: 1,
+                    heal: 0,
+                    magic: None,
+                    percent: 0,
+                },
+            )
+        } else if job == 3 && spell.id % 1000 == 820 && spell.moral == 1 && spell.types == [4, 0] {
+            // Category 23, no item.
+            if first(4).is_none_or(|row| integer(row, 1) != 23) || spell.use_item != 0 {
+                continue;
+            }
+            (
+                RealKind::Instant,
                 SkillInfo {
                     extra: 0,
                     hit: None,
@@ -702,6 +758,10 @@ pub(super) struct Kit {
     /// A mage's opened Absolute power and its buff (category, damage percent,
     /// seconds).
     pub power: Option<(Skill, (u8, u16, u64))>,
+    /// A mage's opened Instantly Magic.
+    pub instant: Option<Skill>,
+    /// A priest's opened heals of its whole party.
+    pub group_heals: Vec<Skill>,
 }
 
 pub(super) fn kit(
@@ -788,6 +848,21 @@ pub(super) fn best_skill(
         Some(first)
     }
 }
+
+/// The spell a mage casts under Instantly Magic: the hardest hitting one it has
+/// mana for, on recast or not.
+pub(super) fn instant_spell(skills: &[Skill], mana: u16, might: &Might) -> Option<usize> {
+    (0..skills.len())
+        .filter(|&i| skills[i].info.kind == 3 && skills[i].info.mana <= mana)
+        .max_by(|&a, &b| {
+            might
+                .damage(&skills[a].info)
+                .total_cmp(&might.damage(&skills[b].info))
+        })
+}
+
+/// The members in need from which a priest heals the whole party at once.
+pub(super) const GROUP_HEAL_MEMBERS: usize = 3;
 
 /// The longest recast of a skill a player strikes with again and again.
 const FAST_RECAST_MS: u64 = 1_000;
@@ -879,6 +954,8 @@ fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> 
         heals: Vec::new(),
         malice: None,
         power: None,
+        instant: None,
+        group_heals: Vec::new(),
     };
     for real in list {
         if !real.opened(level, points) {
@@ -891,6 +968,8 @@ fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> 
         };
         match real.kind {
             RealKind::Heal => kit.heals.push(skill),
+            RealKind::GroupHeal => kit.group_heals.push(skill),
+            RealKind::Instant => kit.instant = Some(skill),
             RealKind::Malice => {
                 kit.malice = real.curse.map(|c| (skill, c));
             }
@@ -1251,6 +1330,109 @@ impl Squad {
         assert_eq!(b.nat.as_ref().unwrap().count_of(economy::MAGE_STONE), 3);
     }
 
+    /// A level 75 mage casts Instantly Magic once its hardest spell is on
+    /// recast, and that spell again at once.
+    pub(crate) fn check_instant_magic(&mut self, config: &Config, target: &MobView, now: u64) {
+        let b = &mut self.brains[0];
+        b.job = 3;
+        b.level = 75;
+        b.role = Role::Caster;
+        b.nat = Some(Box::default());
+        b.points = skill_points(3, "fire", 75, 1);
+        b.refit_kit(config, class_for(b.nation, 3, 75), "fire");
+        b.supplies.max_mana = 5000;
+        b.supplies.mana = 5000;
+        b.charisma = 180;
+        let (mut out, mut strikes) = (Vec::new(), Vec::new());
+        let mut acts = Acts {
+            out: &mut out,
+            strikes: &mut strikes,
+            curses: &mut Vec::new(),
+            skill_hits: &mut HashSet::new(),
+            heals: &mut Vec::new(),
+            buffs: &mut Vec::new(),
+            reserved: &mut Default::default(),
+            counters: &mut Default::default(),
+        };
+        assert!(!b.cast_instant(target, now, &mut acts), "nothing on recast");
+        let hardest = b.skills.iter().position(|s| s.id % 1000 == 570).unwrap();
+        b.skills[hardest].ready_at = now + 20_000;
+        b.supplies.mana = b.skills[hardest].info.mana;
+        assert!(!b.cast_instant(target, now, &mut acts), "mana for both");
+        b.supplies.mana = 5000;
+        let weak = MobView {
+            hp: 10,
+            ..target.clone()
+        };
+        assert!(!b.cast_instant(&weak, now, &mut acts), "nearly dead");
+        assert!(b.cast_instant(target, now, &mut acts));
+        assert_eq!(b.supplies.mana, 4900);
+        let later = b.next_swing;
+        assert!(!b.cast_instant(target, later, &mut acts), "once");
+        b.attack(config, target, later, 5.0, &mut acts);
+        let cast = b.cast.as_ref().unwrap();
+        assert_eq!(cast.skill, hardest, "in spite of its recast");
+        assert!(cast.impact_at < later + 1_000, "no cast time");
+        b.cast = None;
+        b.attack(config, target, later + 1_000, 5.0, &mut acts);
+        assert_ne!(b.cast.as_ref().unwrap().skill, hardest, "only one spell");
+        assert!(
+            !b.cast_instant(target, now + 170_000, &mut acts),
+            "its recast"
+        );
+    }
+
+    /// A level 80 priest heals its whole party when three need it, and one
+    /// member with a heal of its own.
+    pub(crate) fn check_group_heals(&mut self, config: &Config) {
+        let ids: Vec<u16> = (0..4).map(|n| HUNTER_FIRST + n).collect();
+        let at = self.brains[0].pos();
+        self.wait_together(&ids, at);
+        for b in &mut self.brains[..4] {
+            b.max_hp = 2000;
+            b.hp = 900;
+        }
+        let group = self.party_views().into_values().next().unwrap();
+        let b = &mut self.brains[0];
+        b.job = 4;
+        b.level = 80;
+        b.nat = Some(Box::default());
+        b.points = skill_points(4, "wrath", 80, 1);
+        b.refit_kit(config, class_for(b.nation, 4, 80), "wrath");
+        b.supplies.max_mana = 6000;
+        b.supplies.mana = 6000;
+        let (mut heals, mut reserved) = (Vec::new(), Default::default());
+        let mut acts = Acts {
+            out: &mut Vec::new(),
+            strikes: &mut Vec::new(),
+            curses: &mut Vec::new(),
+            skill_hits: &mut HashSet::new(),
+            heals: &mut heals,
+            buffs: &mut Vec::new(),
+            reserved: &mut reserved,
+            counters: &mut Default::default(),
+        };
+        assert!(b.heal_step(config, Some(&group), 10_000, &mut acts));
+        let cast = b.heal.as_ref().unwrap();
+        assert!(cast.group);
+        let (done, cost) = (cast.done_at, b.heal_skill(cast).info.mana);
+        assert_eq!(b.supplies.mana, 6000 - cost);
+        assert_eq!(acts.reserved.projected(&group.members[3]), 900 + 10_000);
+        assert!(b.heal_step(config, Some(&group), done, &mut acts));
+        let mut healed: Vec<u16> = acts.heals.iter().map(|h| h.0).collect();
+        healed.sort_unstable();
+        assert_eq!(healed, ids);
+        // Two in need: single heals.
+        let mut two = group.clone();
+        for m in &mut two.members[..2] {
+            m.hp = m.max_hp;
+        }
+        b.hp = b.max_hp;
+        *acts.reserved = Default::default();
+        assert!(b.heal_step(config, Some(&two), done + 60_000, &mut acts));
+        assert!(!b.heal.as_ref().unwrap().group);
+    }
+
     /// Natural priests heal below their own 70-80 %, with the smallest
     /// opened heal that gets the member to ~95 % (else the best), by the
     /// table's mana and recast.
@@ -1368,13 +1550,19 @@ mod tests {
                 skill_points(job, "", level, seed)[8],
             )
         };
-        for (job, seed) in (1..=4u8).flat_map(|j| (0..20u64).map(move |s| (j, s))) {
+        for (job, seed) in (1..=3u8).flat_map(|j| (0..20u64).map(move |s| (j, s))) {
             assert_eq!(received(job, 60, seed), 100);
             assert_eq!(received(job, 64, seed), 100);
             assert_eq!(received(job, 65, seed), 90, "Absoluteness");
-            let most = if master_cap(job, seed) >= 10 { 85 } else { 90 };
+            let most = if skill_points(job, "", 80, seed)[8] >= 10 {
+                85
+            } else {
+                90
+            };
             assert_eq!(received(job, 80, seed), most, "Matchless");
         }
+        // A priest's points go to its buffs and heals.
+        assert_eq!(received(4, 80, 1), 100);
     }
 
     #[test]
@@ -1501,14 +1689,22 @@ mod tests {
                     before = p;
                 }
                 let late = skill_points(job, spec, 80, seed);
-                assert!(late[main] > 60 && late[second] >= 35, "{job} {spec}");
-                assert!(late[8] >= 5 && late[8] <= 20);
+                let end = (late[main], late[second], late[8]);
+                match (job, spec) {
+                    (1, _) => assert!(matches!(end, (80, 55, 7) | (80, 52, 10)), "{end:?}"),
+                    (2, "archer") => assert_eq!(end, (80, 48, 14)),
+                    (2, _) => assert_eq!(end, (80, 52, 10)),
+                    (3, _) => assert_eq!(end, (80, 47, 15)),
+                    _ => assert_eq!((end, late[7]), ((78, 60, 1), 3)),
+                }
                 if job == 3 {
                     assert!(skill_points(job, spec, 62, seed)[8] >= 2, "master 2 at 62");
-                    assert_eq!(late[8], 20);
+                    assert_eq!(skill_points(job, spec, 75, seed)[8], 15);
                 }
             }
         }
+        let both = (0..40).map(|s| skill_points(1, "", 80, s)[6]);
+        assert_eq!(both.collect::<HashSet<_>>(), HashSet::from([52, 55]));
     }
 
     #[test]
@@ -2851,5 +3047,53 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn instantly_magic_and_the_party_heals_open_with_the_builds_points() {
+        let Some((_, spells)) = catalogs() else {
+            return;
+        };
+        let real = real_skills(&spells);
+        let kit = |job, spec, level, class: u16| {
+            kit_of(
+                &real[&class],
+                level,
+                &skill_points(job, spec, level, 1),
+                false,
+                job,
+            )
+        };
+        assert!(kit(3, "fire", 74, 110).instant.is_none());
+        let mage = kit(3, "fire", 75, 210);
+        let instant = mage.instant.unwrap();
+        assert_eq!((instant.id, instant.info.mana), (210820, 100));
+        assert_eq!(instant.info.cooldown_ms, 180_000);
+        let might = Might {
+            base: 100.0,
+            charisma: 180,
+            swing_ms: 1500,
+        };
+        let best = instant_spell(&mage.attacks, 4000, &might).unwrap();
+        assert_eq!(mage.attacks[best].id, 210570, "incineration again");
+        let poor = instant_spell(&mage.attacks, 100, &might).unwrap();
+        assert!(mage.attacks[poor].info.mana <= 100);
+        let ids = |level| {
+            let mut ids: Vec<u32> = kit(4, "wrath", level, 112)
+                .group_heals
+                .iter()
+                .map(|h| h.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert!(ids(60).is_empty());
+        assert_eq!(ids(80), [112557, 112560]);
+        assert!(
+            kit(4, "wrath", 80, 112)
+                .heals
+                .iter()
+                .all(|h| !matches!(h.id, 112557 | 112560))
+        );
     }
 }
