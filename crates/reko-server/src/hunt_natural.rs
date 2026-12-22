@@ -3060,6 +3060,15 @@ impl Brain {
     pub(super) fn refit_kit(&mut self, config: &Config, class: u16, fighting: &str) {
         let archer = self.job == 2 && fighting == "archer";
         let mut kit = builds::kit(config, class, self.level, &self.points, archer, self.job);
+        for spell in &mut kit.area {
+            if let Some(old) = self
+                .area_spells
+                .iter()
+                .find(|o| o.skill.id == spell.skill.id)
+            {
+                spell.skill.ready_at = old.skill.ready_at;
+            }
+        }
         let heals = kit.heals.iter_mut().chain(kit.group_heals.iter_mut());
         for skill in kit.attacks.iter_mut().chain(heals) {
             if let Some(old) = self
@@ -3078,6 +3087,7 @@ impl Brain {
         self.power = kit.power;
         self.instant = kit.instant;
         self.group_heals = kit.group_heals;
+        self.area_spells = kit.area;
     }
 }
 

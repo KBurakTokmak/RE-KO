@@ -77,6 +77,8 @@ mod humans;
 mod life;
 #[path = "hunt_load.rs"]
 mod load;
+#[path = "hunt_mages.rs"]
+mod mages;
 #[path = "hunt_natural.rs"]
 mod natural;
 #[path = "hunt_quests.rs"]
@@ -1793,7 +1795,7 @@ struct HealCast {
 }
 
 /// A skill a hunter carries and when it can be used again.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Skill {
     id: u32,
     info: SkillInfo,
@@ -1916,6 +1918,12 @@ struct Brain {
     heals: Vec<Skill>,
     /// A priest's opened heals of its whole party.
     group_heals: Vec<Skill>,
+    /// A mage's area spells and the one it is casting (`hunt_mages.rs`).
+    area_spells: Vec<mages::AreaSpell>,
+    area_cast: Option<mages::AreaCast>,
+    /// It is stepping back from monsters; when it plans a step again.
+    steps_back: bool,
+    step_plan_at: u64,
     /// A mage's opened Instantly Magic, when it is off recast, and until when
     /// its next spell is free of cast and recast time.
     instant: Option<Skill>,
@@ -2157,6 +2165,10 @@ impl Brain {
             waited: 0,
             heals: Vec::new(),
             group_heals: Vec::new(),
+            area_spells: Vec::new(),
+            area_cast: None,
+            steps_back: false,
+            step_plan_at: 0,
             instant: None,
             instant_at: 0,
             instant_until: 0,
@@ -2295,6 +2307,7 @@ pub(crate) struct Squad {
     boss_areas: Vec<(usize, u64)>,
     /// The daily boss hunts.
     raids: raids::Raids,
+    mages: mages::MageParties,
     /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
     pick: std::sync::atomic::AtomicU64,
     /// Parties that moved to another zone and gather again on arrival.
@@ -3143,6 +3156,7 @@ fn realize(
     let mut power = None;
     let mut instant = None;
     let mut group_heals = Vec::new();
+    let mut area_spells = Vec::new();
     if ident.nat.is_some() {
         let kit = builds::kit(
             config,
@@ -3158,6 +3172,7 @@ fn realize(
         power = kit.power;
         instant = kit.instant;
         group_heals = kit.group_heals;
+        area_spells = kit.area;
     }
     let [lo, hi] = s.area_minutes;
     let brain = Brain {
@@ -3227,6 +3242,10 @@ fn realize(
         waited: 0,
         heals,
         group_heals,
+        area_spells,
+        area_cast: None,
+        steps_back: false,
+        step_plan_at: 0,
         instant,
         instant_at: 0,
         instant_until: 0,
@@ -3410,6 +3429,7 @@ pub(crate) fn spawn(
         next_boss_scan: 0,
         boss_areas: Vec::new(),
         raids: raids::Raids::default(),
+        mages: mages::MageParties::default(),
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         regroups: Vec::new(),
         nat_exp: 100,
@@ -4252,6 +4272,7 @@ impl Brain {
         self.dirty = true;
         self.moving = false;
         self.cast = None;
+        self.area_cast = None;
         self.heal = None;
         self.chase_at = None;
         self.follow_at = None;
@@ -4597,6 +4618,12 @@ impl Brain {
                 self.flush_motion(s, was_moving, now, acts.out);
                 return;
             }
+        }
+        if let Some(order) = info.and_then(|i| i.mages.as_deref())
+            && self.mage_step(config, order, view, now, step, acts)
+        {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
         }
         match self.state {
             State::Idle { until } => {
@@ -4970,6 +4997,8 @@ impl Brain {
             }
             acts.strikes.push(BotStrike {
                 raid: self.raid.is_some(),
+                area: false,
+                slow: None,
                 bot: self.id,
                 target: target.id,
                 amount: base.clamp(1, u64::from(u32::MAX)) as u32,
@@ -5015,6 +5044,8 @@ impl Brain {
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
                 raid: self.raid.is_some(),
+                area: false,
+                slow: None,
                 bot: self.id,
                 target: target.id,
                 amount,
@@ -5131,6 +5162,8 @@ impl Brain {
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
                 raid: self.raid.is_some(),
+                area: false,
+                slow: None,
                 bot: self.id,
                 target: target.id,
                 amount: cast.amount,
@@ -5324,6 +5357,11 @@ impl Brain {
             }
             self.pause_for(now, 1_000);
             self.hold_until = now + 1_000;
+            return;
+        }
+        if info.is_some_and(|i| i.mages.is_some()) {
+            // A mage party fights from afar or not at all (`mage_step`).
+            self.route_path(config, now);
             return;
         }
         let avoided = self
@@ -5747,6 +5785,12 @@ pub(crate) fn step(
                 info.focus = Some(boss);
             }
         }
+        for (id, order) in squad.mage_orders(config, &view, now) {
+            if let Some(info) = views.get_mut(&id) {
+                info.focus = None;
+                info.mages = Some(order);
+            }
+        }
         squad.focus_prev = views
             .iter()
             .filter_map(|(&id, i)| i.focus.map(|f| (id, f)))
@@ -5775,6 +5819,12 @@ pub(crate) fn step(
             }
             let total: u64 = hits.iter().map(|h| u64::from(h.amount)).sum();
             if total > 0 {
+                if brain
+                    .party
+                    .is_some_and(|p| views.get(&p).is_some_and(|i| i.mages.is_some()))
+                {
+                    squad.counters.mage_blows += 1;
+                }
                 brain.hurt((total * percent / 100).max(1) as u32);
                 brain.hurt_by = hits.iter().rev().find(|hit| hit.amount > 0).map(|h| h.npc);
                 let at_spot = config.areas.get(brain.area).is_some_and(|a| {
@@ -5905,6 +5955,21 @@ pub(crate) fn step(
             // Malice is paid (mana, recast) when cast; the world applies the curse.
             let _ = world.curse(mob, at, 15.0, curse, &format!("#{bot}"), || Ok(()));
         }
+        // (The slow of an ice area spell comes before what lands with it.)
+        strikes.sort_by_key(|s| s.slow.is_none());
+        let area: HashSet<u16> = strikes.iter().filter(|s| s.area).map(|s| s.bot).collect();
+        if !area.is_empty() {
+            let iced: HashSet<u16> = strikes
+                .iter()
+                .filter(|s| s.slow.is_some())
+                .map(|s| s.target)
+                .chain(view.iter().filter(|m| m.slowed_until > now).map(|m| m.id))
+                .collect();
+            squad.counters.area_unslowed += strikes
+                .iter()
+                .filter(|s| s.area && !iced.contains(&s.target))
+                .count();
+        }
         if !strikes.is_empty() {
             for outcome in world.bot_strikes(&strikes, now) {
                 let Some(brain) = squad
@@ -5913,6 +5978,22 @@ pub(crate) fn step(
                 else {
                     continue;
                 };
+                if area.contains(&outcome.bot) {
+                    // An area spell: its caster goes on whatever it hit.
+                    if outcome.refused {
+                        continue;
+                    }
+                    brain.hunt_empty_since = None;
+                    brain.supplies.progress = now;
+                    bars.push((outcome.target, outcome.health.0, outcome.health.1));
+                    squad.counters.area_kills += usize::from(outcome.dead);
+                    if outcome.dead
+                        && let Some(mob) = view.iter().find(|m| m.id == outcome.target)
+                    {
+                        kills.push((outcome.bot, mob.clone()));
+                    }
+                    continue;
+                }
                 // (An archer may have drawn its next shot already.)
                 if outcome.refused || outcome.dead {
                     brain.drop_drawn(&mut out);
@@ -6182,6 +6263,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         squad.run_reset(config, lobby, now);
         squad.refresh_profiles(world, config, now);
         squad.avoid_bosses(world, config, now);
+        squad.gather_mages(config, now);
         let clock = chrono::Local::now().naive_local();
         squad.raid_tick(
             world,

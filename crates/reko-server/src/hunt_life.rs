@@ -212,6 +212,8 @@ pub(super) struct PartyInfo {
     pub human_target: Option<u16>,
     /// The monster the whole party attacks (`set_focus`).
     pub focus: Option<u16>,
+    /// A mage party's plan of this tick.
+    pub mages: Option<std::sync::Arc<mages::Order>>,
 }
 
 impl PartyInfo {
@@ -295,6 +297,14 @@ pub(crate) struct Deps<'a> {
 /// Counters of what happened (reports and tests).
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Counters {
+    /// Area spells of mage parties and the monsters they struck.
+    pub area_casts: usize,
+    pub area_hits: usize,
+    /// Of them on a monster no ice spell had slowed; monsters killed; blows its
+    /// members took.
+    pub area_unslowed: usize,
+    pub area_kills: usize,
+    pub mage_blows: usize,
     pub logins: usize,
     pub logouts: usize,
     pub transfers: usize,
@@ -722,6 +732,7 @@ impl Brain {
             self.anvil_backoff = economy::ANVIL_BACKOFF_CHECKS;
         }
         self.cast = None;
+        self.area_cast = None;
         self.heal = None;
         self.path.clear();
         // A walk to a travel gate belongs to the old plan: the next arrival
@@ -2455,6 +2466,7 @@ impl Squad {
                 || b.room_until != 0
                 || b.party.is_some_and(|p| self.parties[&p].leader != b.id)
                 || self.held_party(b.party)
+                || self.mage_party(b.party)
                 || b.raid.is_some()
                 // (`yield_claimed` moves the groups of a claimed spot.)
                 || self.claims.claimed(b.area)
@@ -3129,6 +3141,7 @@ impl Squad {
                 }
                 let l = &self.brains[Self::slot(p.leader)];
                 !self.held_party(Some(**id))
+                    && !self.mage_party(Some(**id))
                     && !self.claims.claimed(l.area)
                     && p.members.len() < natural::BIG_PARTY[0]
                     && self.humans_in(**id) == 0
@@ -3161,7 +3174,10 @@ impl Squad {
         let mut open: Vec<(u32, usize, usize)> = Vec::new();
         let mut gears: HashMap<u32, (Vec<u16>, bool)> = HashMap::new();
         for (&id, party) in &self.parties {
-            if self.held_party(Some(id)) || !party.members.contains(&party.leader) {
+            if self.held_party(Some(id))
+                || self.mage_party(Some(id))
+                || !party.members.contains(&party.leader)
+            {
                 continue;
             }
             let leader = Self::slot(party.leader);
@@ -3682,6 +3698,7 @@ impl Squad {
                         human_fighter: self.humans.fighters.contains(&id),
                         human_target: self.humans.targets.get(&id).copied(),
                         focus: None,
+                        mages: None,
                         members: party
                             .members
                             .iter()

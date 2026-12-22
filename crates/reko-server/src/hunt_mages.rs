@@ -1,0 +1,1122 @@
+//! Mage parties of the natural bots (owner rule). Now and then five or six
+//! mages and one or two priests meet for the Uruks and Harpies of the
+//! homelands. They stand off from the pack, open together from afar with an ice
+//! area spell among the first ones, and then strike with area spells only,
+//! stepping back before a monster is in reach: a slowed monster is slower than
+//! they are. One of them renews the slow before it runs out; whoever has no
+//! great area spell ready casts the quick one of its element.
+
+use super::*;
+use crate::monsters::MobView;
+
+/// Uruk Hai, Uruk Blade, Uruk Tron, and the Harpies and Raven Harpies of both
+/// homelands.
+const PROTOS: [u16; 7] = [1692, 1693, 1694, 2251, 2201, 2252, 2202];
+/// Mages of a party made for this, and the fewest it goes on with.
+const MAGES: [usize; 2] = [5, 6];
+const MAGES_LEAST: usize = 4;
+/// Parties are looked for this often (ms), and a bot is called again after.
+const GATHER_EVERY_MS: u64 = 3 * 60_000;
+const CALL_CD_MS: u64 = 3 * 60 * 60_000;
+/// How long such a party stays together (ms).
+const TOGETHER_MS: [u64; 2] = [35 * 60_000, 60 * 60_000];
+/// Metres round its spot in which the party plans together.
+const FIELD_M: f32 = 75.0;
+/// Metres to the pack's middle they open from, and to its nearest monster.
+const OPEN_M: f32 = 23.5;
+const CLEAR_M: f32 = 16.0;
+/// Reach of the area spells (metres) and what is kept for the monsters' walk.
+const RANGE_M: f32 = 24.5;
+/// Spots this near to theirs are hunted in turn (metres between the middles).
+const ROUND_M: f32 = 60.0;
+/// A pack: monsters this near to one of them (metres).
+const PACK_M: f32 = 15.0;
+/// The slow is renewed this long before it ends (ms).
+const RENEW_MS: u64 = 3_500;
+/// They open without those still on their way after this (ms); with fewer than
+/// three mages only after the longer one.
+const LATE_MS: u64 = 12_000;
+const FEW_MS: u64 = 60_000;
+/// Metres kept free when a cast begins, beyond what a monster walks during it,
+/// and metres more they step back to.
+const SAFE_M: f32 = 2.0;
+const BACK_M: f32 = 6.0;
+const CAST_S: f32 = 1.6;
+/// What a monster may walk during a cast (metres): a slow is only counted on
+/// this far inside its edge, and nothing unslowed may be this near to a strike.
+const STRAY_M: f32 = 2.5;
+/// The slow must last until a spell begun now has landed (ms).
+const LAND_MS: u64 = 2_200;
+
+/// An area spell: its radius (metres) and its slow (percent of the speed left,
+/// milliseconds).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AreaSpell {
+    pub skill: Skill,
+    pub radius: f32,
+    pub slow: Option<(u16, u64)>,
+}
+
+/// An area spell being cast at a place (metres).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AreaCast {
+    spell: AreaSpell,
+    at: (f32, f32),
+    lands: u64,
+}
+
+/// A monster of the pack as the party sees it (metres, metres per second).
+#[derive(Clone, Copy, Debug)]
+struct Foe {
+    id: u16,
+    at: (f32, f32),
+    /// Where it will be when a cast begun now lands.
+    soon: (f32, f32),
+    awake: bool,
+    slowed_until: u64,
+    /// Slowed when a spell begun now lands: only then is it struck.
+    iced: bool,
+    speed: f32,
+    reach: f32,
+}
+
+/// What the party does this tick.
+#[derive(Debug, Default)]
+pub(super) struct Order {
+    area: usize,
+    /// Middle of the spot.
+    site: (f32, f32),
+    foes: Vec<Foe>,
+    /// Other living monsters near the spot: nobody backs into them.
+    others: Vec<(f32, f32)>,
+    /// The attack is on.
+    go: bool,
+    stand: (f32, f32),
+    /// The middle of its mages.
+    crowd: (f32, f32),
+    /// Who casts an ice area spell now: the spell and the place.
+    slow: SlowPlan,
+}
+
+/// A place and a radius (metres).
+type Circle = ((f32, f32), f32);
+
+/// By caster: the spell and the place.
+type SlowPlan = HashMap<u16, (usize, (f32, f32))>;
+
+struct MageParty {
+    area: usize,
+    until: u64,
+    /// Since when a pack waits for the party to open.
+    waiting: Option<u64>,
+    /// The side they stand on (radians).
+    side: Option<f32>,
+}
+
+/// The mage parties there are, and who was in one lately (names).
+#[derive(Default)]
+pub(super) struct MageParties {
+    list: HashMap<u32, MageParty>,
+    called: HashMap<String, u64>,
+    next: u64,
+}
+
+fn apart(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn middle(points: impl Iterator<Item = (f32, f32)>) -> Option<(f32, f32)> {
+    let (mut n, mut sum) = (0.0f32, (0.0, 0.0));
+    for p in points {
+        n += 1.0;
+        sum = (sum.0 + p.0, sum.1 + p.1);
+    }
+    (n > 0.0).then(|| (sum.0 / n, sum.1 / n))
+}
+
+/// The unit vector from `a` to `b`.
+fn towards(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let d = apart(a, b).max(0.01);
+    ((b.0 - a.0) / d, (b.1 - a.1) / d)
+}
+
+/// The place within `RANGE_M` of `from` where a spell of `radius` metres
+/// reaches the most of the points, `margin` metres inside its edge: at one of them, between two, or in the middle
+/// of all, and none of the `spared` ones. Returns it with their number.
+fn best_place(
+    points: &[(f32, f32)],
+    spared: &[(f32, f32)],
+    radius: f32,
+    margin: f32,
+    from: (f32, f32),
+) -> Option<((f32, f32), usize)> {
+    let mut places: Vec<(f32, f32)> = points.to_vec();
+    places.extend(middle(points.iter().copied()));
+    for (i, a) in points.iter().enumerate() {
+        for b in &points[i + 1..] {
+            places.push(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
+        }
+    }
+    let hits = |c: (f32, f32)| {
+        points
+            .iter()
+            .filter(|&&p| apart(p, c) <= radius - margin)
+            .count()
+    };
+    let spread = |c: (f32, f32)| points.iter().map(|&p| apart(p, c)).sum::<f32>();
+    places
+        .into_iter()
+        // (The ground target goes out in whole metres.)
+        .map(|c| (c.0.round(), c.1.round()))
+        .filter(|&c| apart(c, from) <= RANGE_M)
+        .filter(|&c| spared.iter().all(|&s| apart(s, c) > radius + STRAY_M))
+        .map(|c| (c, hits(c)))
+        .filter(|&(_, n)| n > 0)
+        .max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| spread(b.0).total_cmp(&spread(a.0)))
+        })
+}
+
+/// The packets of an area spell: no target, the place in whole metres.
+fn area_packet(stage: u8, skill: u32, caster: u16, at: (f32, f32)) -> Vec<u8> {
+    let mut p = skill_packet(stage, skill, caster, u16::MAX, 3, 0);
+    p[10..12].copy_from_slice(&(at.0 as i16).to_le_bytes());
+    p[14..16].copy_from_slice(&(at.1 as i16).to_le_bytes());
+    p
+}
+
+impl Brain {
+    fn slows(&self) -> bool {
+        self.area_spells.iter().any(|s| s.slow.is_some())
+    }
+
+    /// May begin an area spell now.
+    fn casts_free(&self, now: u64) -> bool {
+        self.job == 3
+            && self.area_cast.is_none()
+            && self.cast.is_none()
+            && now >= self.next_swing
+            && self.hp > 0
+    }
+
+    fn area_ready(&self, spell: &AreaSpell, now: u64) -> bool {
+        spell.skill.ready_at <= now && spell.skill.info.mana <= self.supplies.mana
+    }
+
+    /// One tick in a mage party. `false`: the bot is not at the spot, it walks
+    /// there like any other.
+    pub(super) fn mage_step(
+        &mut self,
+        config: &Config,
+        order: &Order,
+        view: &[&MobView],
+        now: u64,
+        step: f32,
+        acts: &mut Acts,
+    ) -> bool {
+        if self.plan != Plan::Hunt
+            || self.anchor.is_some()
+            || self.area != order.area
+            || self.trip_member
+            || apart(self.at(), order.site) > FIELD_M
+        {
+            self.area_cast = None;
+            return false;
+        }
+        if let Some(cast) = self.area_cast {
+            self.path.clear();
+            // (The tick may come a little early.)
+            if now + 100 >= cast.lands {
+                self.area_cast = None;
+                if now < cast.lands + 2_000 {
+                    self.land(&cast, view, now, acts);
+                }
+            }
+            return true;
+        }
+        let me = self.at();
+        let awake = || order.foes.iter().filter(|f| f.awake);
+        let nearest = order
+            .foes
+            .iter()
+            .filter(|f| f.awake || !order.go)
+            .min_by(|a, b| apart(a.at, me).total_cmp(&apart(b.at, me)));
+        self.state = match nearest.filter(|_| order.go) {
+            Some(f) => State::Fight { mob: f.id },
+            None => State::Idle { until: now },
+        };
+        self.regen_for(
+            &config.settings,
+            config.settings.tick_ms as f32 / 1000.0,
+            0.2,
+        );
+        if order.go && self.casts_free(now) {
+            // The slow comes before everything else, its caster's safety too.
+            if let Some(&(index, at)) = order.slow.get(&self.id)
+                && let Some(spell) = self.area_spells.get(index).copied()
+                && self.area_ready(&spell, now)
+            {
+                self.begin_area(index, spell, at, now, acts);
+                return true;
+            }
+        }
+        // Monsters it can outrun are not let into reach. (Before one that is
+        // not slowed running is no use: it casts on, the slow is coming.)
+        let run = f32::from(self.speed(&config.settings)) / 10.0;
+        let more = if self.job == 4 { 4.0 } else { 0.0 };
+        let back = if self.steps_back { BACK_M } else { 0.0 };
+        self.steps_back = awake()
+            .filter(|f| f.speed < run * 0.9)
+            .any(|f| apart(f.at, me) - f.reach < f.speed * CAST_S + SAFE_M + more + back);
+        if self.steps_back {
+            self.step_back(config, order, me, now);
+            self.walk(config, step);
+            return true;
+        }
+        if self.job == 4 {
+            // Behind the mages.
+            let from = middle(order.foes.iter().map(|f| f.at)).unwrap_or(order.site);
+            let away = towards(from, order.crowd);
+            let goal = (order.crowd.0 + away.0 * 4.0, order.crowd.1 + away.1 * 4.0);
+            if apart(me, goal) > 5.0 {
+                self.step_to(config, me, goal, now);
+                self.walk(config, step);
+            } else {
+                self.path.clear();
+            }
+            return true;
+        }
+        if !order.go {
+            // To its place in the line; round the pack, not through it.
+            let goal = self.place_in_line(order);
+            if apart(me, goal) > 1.5 {
+                let goal = round_the_pack(order, me, goal);
+                self.step_to(config, me, goal, now);
+                self.walk(config, step);
+            } else {
+                self.path.clear();
+                self.face(order.site.0 * 10.0, order.site.1 * 10.0, acts.out);
+            }
+            return true;
+        }
+        if !self.casts_free(now) {
+            return true;
+        }
+        if self.cast_power(now, acts) {
+            return true;
+        }
+        if let Some((index, at)) = self.best_area(order, view, now) {
+            let spell = self.area_spells[index];
+            self.begin_area(index, spell, at, now, acts);
+            return true;
+        }
+        if let Some(f) = nearest
+            && apart(f.at, me) > OPEN_M
+        {
+            // Too far after its steps back: to the edge of its reach again.
+            let back = towards(f.at, me);
+            let goal = (f.at.0 + back.0 * 21.0, f.at.1 + back.1 * 21.0);
+            self.step_to(config, me, goal, now);
+            self.walk(config, step);
+        }
+        true
+    }
+
+    /// The ready area spell that does the most damage, and where.
+    fn best_area(&self, order: &Order, view: &[&MobView], now: u64) -> Option<(usize, (f32, f32))> {
+        let points: Vec<(f32, f32)> = order
+            .foes
+            .iter()
+            .filter(|f| f.iced)
+            .map(|f| f.soon)
+            .collect();
+        // Never on a monster that is not slowed (owner rule).
+        let free: Vec<(f32, f32)> = order
+            .foes
+            .iter()
+            .filter(|f| !f.iced)
+            .flat_map(|f| [f.at, f.soon])
+            .chain(order.others.iter().copied())
+            .collect();
+        let sample = order
+            .foes
+            .first()
+            .and_then(|f| view.iter().find(|m| m.id == f.id))?;
+        let might = self.might(sample);
+        self.area_spells
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.area_ready(s, now))
+            .filter_map(|(i, s)| {
+                let (at, hits) = best_place(&points, &free, s.radius, 1.0, self.at())?;
+                Some((i, at, might.damage(&s.skill.info) * hits as f32))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(i, at, _)| (i, at))
+    }
+
+    fn begin_area(
+        &mut self,
+        index: usize,
+        spell: AreaSpell,
+        at: (f32, f32),
+        now: u64,
+        acts: &mut Acts,
+    ) {
+        let info = spell.skill.info;
+        self.path.clear();
+        self.face(at.0 * 10.0, at.1 * 10.0, acts.out);
+        self.supplies.mana -= info.mana;
+        self.area_spells[index].skill.ready_at = now + info.cooldown_ms.max(info.cast_ms);
+        self.next_swing = self.attack_due(now) + info.cast_ms + builds::CAST_GAP_MS;
+        self.last_attack_skill = Some(spell.skill.id);
+        self.area_cast = Some(AreaCast {
+            spell,
+            at,
+            lands: now + info.cast_ms,
+        });
+        acts.out.push(Out {
+            actor: self.id,
+            target: None,
+            packet: area_packet(1, spell.skill.id, self.id, at),
+        });
+    }
+
+    /// The spell lands: every monster within its radius is struck, and slowed by
+    /// an ice spell.
+    fn land(&mut self, cast: &AreaCast, view: &[&MobView], now: u64, acts: &mut Acts) {
+        let info = cast.spell.skill.info;
+        for stage in [2u8, 3] {
+            if stage == 3 || info.flies {
+                acts.out.push(Out {
+                    actor: self.id,
+                    target: None,
+                    packet: area_packet(stage, cast.spell.skill.id, self.id, cast.at),
+                });
+            }
+        }
+        acts.skill_hits.insert(self.id);
+        let from = Position {
+            zone: self.zone,
+            x: (cast.at.0 * 10.0).clamp(0.0, 65_000.0) as u16,
+            z: (cast.at.1 * 10.0).clamp(0.0, 65_000.0) as u16,
+            y: self.y,
+        };
+        let power = self.skill_power(100, &info, now);
+        let mut hits = 0;
+        for mob in view.iter().filter(|m| {
+            m.hp > 0
+                && m.zone == self.zone
+                && apart((f32::from(m.x) / 10.0, f32::from(m.z) / 10.0), cast.at)
+                    <= cast.spell.radius
+        }) {
+            hits += 1;
+            acts.strikes.push(BotStrike {
+                raid: false,
+                area: true,
+                slow: cast.spell.slow,
+                bot: self.id,
+                target: mob.id,
+                amount: 1,
+                power,
+                reach: cast.spell.radius,
+                from,
+            });
+        }
+        acts.counters.area_casts += 1;
+        acts.counters.area_hits += hits;
+    }
+
+    /// Its place in the line at the standing point.
+    fn place_in_line(&self, order: &Order) -> (f32, f32) {
+        let out = towards(order.site, order.stand);
+        let n = f32::from(self.id % 7) - 3.0;
+        (
+            order.stand.0 - out.1 * n * 1.3 + out.0 * f32::from(self.id % 2),
+            order.stand.1 + out.0 * n * 1.3 + out.1 * f32::from(self.id % 2),
+        )
+    }
+
+    fn step_to(&mut self, config: &Config, me: (f32, f32), goal: (f32, f32), now: u64) {
+        if !self.path.is_empty() && now < self.step_plan_at {
+            return;
+        }
+        self.step_plan_at = now + 1_000;
+        if let Found::Path(leg) = config.find_path(self.zone, me, goal, 2_500) {
+            self.walk_tag = search::CHASE;
+            self.set_path(&leg);
+            self.packet_due = true;
+        }
+    }
+
+    /// A few metres away from the monsters after it: where none is near, not
+    /// into others, and not far from the spot.
+    fn step_back(&mut self, config: &Config, order: &Order, me: (f32, f32), now: u64) {
+        if !self.path.is_empty() && now < self.step_plan_at {
+            return;
+        }
+        let awake: Vec<&Foe> = order.foes.iter().filter(|f| f.awake).collect();
+        let Some(from) = awake
+            .iter()
+            .min_by(|a, b| apart(a.at, me).total_cmp(&apart(b.at, me)))
+            .map(|f| f.at)
+        else {
+            return;
+        };
+        let away = (me.1 - from.1).atan2(me.0 - from.0);
+        let sleepers = order
+            .foes
+            .iter()
+            .filter(|f| !f.awake)
+            .map(|f| f.at)
+            .chain(order.others.iter().copied());
+        let sleepers: Vec<(f32, f32)> = sleepers.collect();
+        let mut goals: Vec<(f32, (f32, f32))> =
+            [0.0f32, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.1, -2.1]
+                .into_iter()
+                .map(|turn| {
+                    let angle = away + turn;
+                    (me.0 + angle.cos() * 8.0, me.1 + angle.sin() * 8.0)
+                })
+                .filter(|&g| {
+                    config.terrain.walkable(self.zone, g.0, g.1)
+                        && config.terrain.connected(self.zone, me, g)
+                })
+                .map(|g| {
+                    let clear = awake
+                        .iter()
+                        .map(|f| apart(f.at, g) - f.reach)
+                        .fold(f32::MAX, f32::min);
+                    let woken: f32 = sleepers
+                        .iter()
+                        .map(|&s| (CLEAR_M - apart(s, g)).max(0.0))
+                        .fold(0.0, f32::max);
+                    let far = (apart(g, order.site) - 60.0).max(0.0);
+                    (clear - 1.5 * woken - far, g)
+                })
+                .collect();
+        goals.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.step_plan_at = now + 1_000;
+        for (_, goal) in goals.into_iter().take(2) {
+            if let Found::Path(leg) = config.find_path(self.zone, me, goal, 1_200) {
+                self.walk_tag = search::CHASE;
+                self.set_path(&leg);
+                self.packet_due = true;
+                return;
+            }
+        }
+    }
+}
+
+/// The next point of a way to `goal` that keeps off the pack.
+fn round_the_pack(order: &Order, me: (f32, f32), goal: (f32, f32)) -> (f32, f32) {
+    let Some(mid) = middle(order.foes.iter().map(|f| f.at)) else {
+        return goal;
+    };
+    let angle = |p: (f32, f32)| (p.1 - mid.1).atan2(p.0 - mid.0);
+    let mut turn = angle(goal) - angle(me);
+    while turn > std::f32::consts::PI {
+        turn -= std::f32::consts::TAU;
+    }
+    while turn < -std::f32::consts::PI {
+        turn += std::f32::consts::TAU;
+    }
+    if turn.abs() < 0.9 || apart(me, mid) < 12.0 {
+        return goal;
+    }
+    let next = angle(me) + 0.8 * turn.signum();
+    let ring = OPEN_M + 6.0;
+    (mid.0 + next.cos() * ring, mid.1 + next.sin() * ring)
+}
+
+impl Squad {
+    /// Whether a party is a mage party: it keeps its members and its spot.
+    pub(super) fn mage_party(&self, party: Option<u32>) -> bool {
+        party.is_some_and(|p| self.mages.list.contains_key(&p))
+    }
+
+    /// Whether the party may fight as one: natural bots only, mages and
+    /// priests, enough mages, and an ice area spell among them.
+    fn all_mages(&self, party: &life::Party, least: usize) -> bool {
+        let of = |job: u8| {
+            party
+                .members
+                .iter()
+                .filter(|&&m| self.brains[Self::slot(m)].job == job)
+                .count()
+        };
+        let natural = |m: &u16| {
+            let b = &self.brains[Self::slot(*m)];
+            b.natural() && b.raid.is_none()
+        };
+        of(3) >= least
+            && of(4) >= 1
+            && of(3) + of(4) == party.members.len()
+            && party.members.iter().all(natural)
+            && party
+                .members
+                .iter()
+                .any(|&m| self.brains[Self::slot(m)].slows())
+    }
+
+    /// Drops the mage parties that are over, and now and then makes a new one:
+    /// at most one per spot. A party that happens to be all mages and priests at
+    /// such a spot fights the same way.
+    pub(super) fn gather_mages(&mut self, config: &Config, now: u64) {
+        let ended: Vec<u32> = self
+            .mages
+            .list
+            .iter()
+            .filter(|(id, p)| {
+                now >= p.until
+                    || self.claims.claimed(p.area)
+                    || self.held_party(Some(**id))
+                    || self
+                        .parties
+                        .get(id)
+                        .is_none_or(|party| !self.all_mages(party, MAGES_LEAST))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ended {
+            self.mages.list.remove(&id);
+            if let Some(party) = self.parties.get(&id) {
+                for m in party.members.clone() {
+                    let b = &mut self.brains[Self::slot(m)];
+                    b.area_cast = None;
+                    b.steps_back = false;
+                    b.area_until = now;
+                }
+            }
+        }
+        if now < self.mages.next {
+            return;
+        }
+        self.mages.next = now + GATHER_EVERY_MS;
+        self.mages.called.retain(|_, until| *until > now);
+        let fits = |i: usize| {
+            let a = &config.areas[i];
+            a.natural
+                && !a.quest
+                && !a.removed
+                && matches!(a.zone, 1 | 2)
+                && a.protos.iter().any(|p| PROTOS.contains(p))
+        };
+        let there: Vec<(u32, usize)> = self
+            .parties
+            .iter()
+            .filter(|(id, p)| {
+                !self.mages.list.contains_key(id)
+                    && !self.held_party(Some(**id))
+                    && self.all_mages(p, MAGES_LEAST)
+            })
+            .map(|(&id, p)| (id, self.brains[Self::slot(p.leader)].area))
+            .filter(|&(_, area)| fits(area) && !self.claims.claimed(area))
+            .collect();
+        for (id, area) in there {
+            self.lead_mages(config, id, area, now);
+        }
+        for area in (0..config.areas.len()).filter(|&i| fits(i)) {
+            if !self.mages.list.values().any(|p| p.area == area)
+                && !self.claims.claimed(area)
+                && !self.boss_areas.iter().any(|&(a, _)| a == area)
+            {
+                self.make_mage_party(config, area, now);
+            }
+        }
+    }
+
+    fn lead_mages(&mut self, config: &Config, id: u32, area: usize, now: u64) {
+        let until = now + self.rng.range(TOGETHER_MS[0], TOGETHER_MS[1]);
+        let party = self.parties.get_mut(&id).expect("the party");
+        party.until = party.until.max(until);
+        let slots: Vec<usize> = party.members.iter().map(|&m| Self::slot(m)).collect();
+        self.settle(&slots, &config.areas[area].protos, area);
+        for m in slots {
+            let b = &mut self.brains[m];
+            b.area = area;
+            b.area_until = until;
+            b.fallback_area = false;
+            b.quest_stay = false;
+            b.hunt_empty_since = None;
+            b.row_dirty = true;
+            let name = b.name.clone();
+            self.mages.called.insert(name, now + CALL_CD_MS);
+        }
+        self.mages.list.insert(
+            id,
+            MageParty {
+                area,
+                until,
+                waiting: None,
+                side: None,
+            },
+        );
+    }
+
+    fn make_mage_party(&mut self, config: &Config, at: usize, now: u64) {
+        let area = &config.areas[at];
+        let spread = config.settings.party_level_spread;
+        for nation in [1u8, 2] {
+            if !area.open(nation, true)
+                || (config.terrain.has_zone(area.zone)
+                    && config.route_to_area(at, nation).is_empty())
+            {
+                continue;
+            }
+            let free: Vec<usize> = (0..self.brains.len())
+                .filter(|&i| {
+                    let b = &self.brains[i];
+                    matches!(b.job, 3 | 4)
+                        && b.nation == nation
+                        && b.zone == area.zone
+                        && (area.level[0]..=area.level[1]).contains(&b.level)
+                        && (b.job == 4 || b.slows())
+                        && !b.banned_from(config, &area.name)
+                        && !b.unsupplied(config)
+                        && !self.mages.called.contains_key(&b.name)
+                        && !self.mage_party(b.party)
+                        && self.may_be_called(i, now)
+                })
+                .collect();
+            let (mut mages, mut priests): (Vec<usize>, Vec<usize>) =
+                free.into_iter().partition(|&i| self.brains[i].job == 3);
+            // The mage with the most mages near its level, then the nearest.
+            let near =
+                |a: usize, b: usize| self.brains[a].level.abs_diff(self.brains[b].level) <= spread;
+            let Some(&first) = mages.iter().max_by_key(|&&i| {
+                let mates = mages.iter().filter(|&&o| near(i, o)).count();
+                (mates, self.brains[i].level, self.brains[i].id)
+            }) else {
+                continue;
+            };
+            let level = self.brains[first].level;
+            let order = |i: &usize| (self.brains[*i].level.abs_diff(level), self.brains[*i].id);
+            mages.retain(|&i| near(first, i));
+            priests.retain(|&i| near(first, i));
+            mages.sort_by_key(order);
+            priests.sort_by_key(order);
+            mages.truncate(MAGES[1]);
+            priests.truncate(natural::BIG_PARTY[1] - MAGES[1]);
+            if mages.len() < MAGES[0]
+                || priests.is_empty()
+                || mages.len() + priests.len() < area.min_party
+            {
+                continue;
+            }
+            mages.extend(priests);
+            for &m in &mages {
+                self.leave_party(m, now, true);
+                self.brains[m].party_cd = 0;
+                self.brains[m].interrupt(now);
+            }
+            self.make_party(config, &mages, now);
+            let id = self.brains[first].party.expect("a party");
+            self.lead_mages(config, id, at, now);
+            tracing::info!(
+                spot = area.name,
+                members = mages.len(),
+                level,
+                "natural bots gathered for a mage party"
+            );
+            return;
+        }
+    }
+
+    /// The orders of this tick, by party.
+    pub(super) fn mage_orders(
+        &mut self,
+        config: &Config,
+        view: &[MobView],
+        now: u64,
+    ) -> Vec<(u32, std::sync::Arc<Order>)> {
+        let mut list = std::mem::take(&mut self.mages.list);
+        let mut orders = Vec::new();
+        for (&id, state) in &mut list {
+            if let Some(party) = self.parties.get(&id) {
+                let order = self.mage_order(config, party, state, view, now);
+                orders.push((id, std::sync::Arc::new(order)));
+            }
+        }
+        self.mages.list = list;
+        orders
+    }
+
+    fn mage_order(
+        &self,
+        config: &Config,
+        party: &life::Party,
+        state: &mut MageParty,
+        view: &[MobView],
+        now: u64,
+    ) -> Order {
+        let area = &config.areas[state.area];
+        let site = (area.x, area.z);
+        let mut order = Order {
+            area: state.area,
+            site,
+            crowd: site,
+            stand: site,
+            ..Order::default()
+        };
+        let here: Vec<&Brain> = party
+            .members
+            .iter()
+            .map(|&m| &self.brains[Self::slot(m)])
+            .filter(|b| {
+                b.plan == Plan::Hunt
+                    && !b.trip_member
+                    && b.hp > 0
+                    && b.area == state.area
+                    && !matches!(b.state, State::Dead { .. } | State::Away)
+                    && b.zone == area.zone
+                    && apart(b.at(), site) <= FIELD_M
+            })
+            .collect();
+        let mages: Vec<&&Brain> = here.iter().filter(|b| b.job == 3).collect();
+        let Some(crowd) =
+            middle(mages.iter().map(|b| b.at())).or_else(|| middle(here.iter().map(|b| b.at())))
+        else {
+            state.waiting = None;
+            state.side = None;
+            return order;
+        };
+        order.crowd = crowd;
+        let live: Vec<Foe> = view
+            .iter()
+            .filter(|m| m.zone == area.zone && m.hp > 0)
+            .map(|m| (m, (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)))
+            .filter(|&(_, at)| apart(at, site) <= FIELD_M + 30.0)
+            .map(|(m, at)| {
+                let after = m
+                    .chasing
+                    .and_then(|t| here.iter().find(|b| b.id == t).copied());
+                let soon = after.map_or(at, |b| {
+                    let left = (apart(at, b.at()) - m.reach).max(0.0);
+                    let go = (m.speed * CAST_S * 0.8).min(left);
+                    let way = towards(at, b.at());
+                    (at.0 + way.0 * go, at.1 + way.1 * go)
+                });
+                Foe {
+                    id: m.id,
+                    at,
+                    soon,
+                    awake: after.is_some(),
+                    slowed_until: m.slowed_until,
+                    iced: m.slowed_until > now + LAND_MS,
+                    speed: m.speed,
+                    reach: m.reach,
+                }
+            })
+            .collect();
+        // Its own spot, and those near it of the same monsters where nobody else
+        // hunts: they go round them while the first pack is dead.
+        let spots: Vec<&Area> = config
+            .areas
+            .iter()
+            .enumerate()
+            .filter(|&(i, a)| {
+                i == state.area
+                    || (a.zone == area.zone
+                        && a.natural
+                        && !a.removed
+                        && !a.quest
+                        && a.protos.iter().any(|p| area.protos.contains(p))
+                        && apart((a.x, a.z), site) <= ROUND_M
+                        && !self.claims.claimed(i)
+                        && !self.brains.iter().any(|b| {
+                            b.area == i
+                                && b.zone == a.zone
+                                && b.plan == Plan::Hunt
+                                && !matches!(b.state, State::Away)
+                        }))
+            })
+            .map(|(_, a)| a)
+            .collect();
+        let own = |f: &Foe| {
+            view.iter()
+                .any(|m| m.id == f.id && area.protos.contains(&m.prototype))
+                && spots
+                    .iter()
+                    .any(|a| apart(f.at, (a.x, a.z)) <= a.radius + SPOT_MARGIN_M)
+        };
+        let fighting = live.iter().any(|f| f.awake);
+        let seed = live
+            .iter()
+            .filter(|f| own(f))
+            .max_by(|a, b| {
+                let mates = |f: &Foe| {
+                    let near = live
+                        .iter()
+                        .filter(|o| own(o) && apart(o.at, f.at) <= PACK_M);
+                    near.count().min(4)
+                };
+                mates(a)
+                    .cmp(&mates(b))
+                    .then_with(|| apart(b.at, crowd).total_cmp(&apart(a.at, crowd)))
+            })
+            .copied();
+        let in_pack = |f: &Foe| {
+            if fighting {
+                // (And those the spells on them would reach.)
+                f.awake || live.iter().any(|o| o.awake && apart(o.at, f.at) <= 12.0)
+            } else {
+                own(f) && seed.is_some_and(|s| apart(f.at, s.at) <= PACK_M)
+            }
+        };
+        (order.foes, _) = live.iter().partition::<Vec<Foe>, _>(|f| in_pack(f));
+        order.others = live.iter().filter(|f| !in_pack(f)).map(|f| f.at).collect();
+        let mid = middle(order.foes.iter().map(|f| f.at)).unwrap_or(site);
+        if fighting {
+            order.go = true;
+            state.waiting = None;
+            state.side = None;
+        } else {
+            order.stand = self.standing_point(config, area.zone, mid, crowd, state, &live);
+            let healthy = |b: &Brain| {
+                u32::from(b.supplies.mana) * 100 >= u32::from(b.supplies.max_mana) * 35
+                    && u32::from(b.hp) * 100 >= u32::from(b.max_hp) * 60
+            };
+            let ready = mages
+                .iter()
+                .filter(|b| b.casts_free(now) && healthy(b) && apart(b.at(), mid) <= RANGE_M)
+                .count();
+            if ready == 0 || order.foes.is_empty() {
+                state.waiting = None;
+            } else {
+                let waited = now - *state.waiting.get_or_insert(now);
+                let healer = here
+                    .iter()
+                    .any(|b| b.job == 4 && apart(b.at(), crowd) <= 25.0);
+                order.go = (ready == mages.len() && ready >= 3 && healer)
+                    || (waited >= LATE_MS && ready >= 3 && healer)
+                    || (waited >= FEW_MS && ready >= 2);
+            }
+        }
+        if order.go {
+            let (slow, sure) = plan_slows(&order.foes, &mages, now);
+            for f in &mut order.foes {
+                f.iced |= sure
+                    .iter()
+                    .any(|&(at, radius)| apart(at, f.soon) <= radius - STRAY_M);
+            }
+            order.slow = slow;
+            if !fighting {
+                if order.slow.is_empty() {
+                    // Never without ice.
+                    order.go = false;
+                } else {
+                    state.waiting = None;
+                }
+            }
+        }
+        order
+    }
+
+    /// Where they stand to open: at their reach from the pack's middle, off
+    /// every monster, on the side they come from. The side is kept.
+    fn standing_point(
+        &self,
+        config: &Config,
+        zone: u8,
+        mid: (f32, f32),
+        crowd: (f32, f32),
+        state: &mut MageParty,
+        live: &[Foe],
+    ) -> (f32, f32) {
+        let point = |side: f32| (mid.0 + side.cos() * OPEN_M, mid.1 + side.sin() * OPEN_M);
+        let clear = |p: (f32, f32)| live.iter().map(|f| apart(f.at, p)).fold(CLEAR_M, f32::min);
+        let good = |p: (f32, f32)| {
+            config.terrain.walkable(zone, p.0, p.1) && config.terrain.connected(zone, crowd, p)
+        };
+        if let Some(side) = state.side
+            && good(point(side))
+            && clear(point(side)) >= CLEAR_M - 3.0
+        {
+            return point(side);
+        }
+        let side = (0..24)
+            .map(|n| n as f32 * std::f32::consts::TAU / 24.0)
+            .filter(|&s| good(point(s)))
+            .max_by(|&a, &b| {
+                let worth = |s: f32| 3.0 * clear(point(s)) - 0.5 * apart(point(s), crowd);
+                worth(a).total_cmp(&worth(b))
+            });
+        state.side = side;
+        side.map_or(crowd, point)
+    }
+}
+
+/// Who casts an ice area spell now, so that every monster of the pack is slowed
+/// and stays so: the spells that reach the most of those not slowed first. Also
+/// where slows land, those already on their way included.
+fn plan_slows(foes: &[Foe], mages: &[&&Brain], now: u64) -> (SlowPlan, Vec<Circle>) {
+    let mut coming: Vec<Circle> = mages
+        .iter()
+        .filter_map(|b| b.area_cast.as_ref())
+        .filter(|c| c.spell.slow.is_some())
+        .map(|c| (c.at, c.spell.radius))
+        .collect();
+    let mut open: Vec<(f32, f32)> = foes
+        .iter()
+        .filter(|f| f.slowed_until < now + RENEW_MS)
+        .map(|f| f.soon)
+        .filter(|&p| !coming.iter().any(|&(at, r)| apart(at, p) <= r - STRAY_M))
+        .collect();
+    let mut plan = SlowPlan::new();
+    while !open.is_empty() {
+        let best = mages
+            .iter()
+            .filter(|b| b.casts_free(now) && !plan.contains_key(&b.id))
+            .flat_map(|b| {
+                let open = &open;
+                b.area_spells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.slow.is_some() && b.area_ready(s, now))
+                    .filter_map(move |(i, s)| {
+                        let (at, hits) = best_place(open, &[], s.radius, STRAY_M, b.at())?;
+                        Some((b.id, i, at, hits, s.radius))
+                    })
+            })
+            .max_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then_with(|| a.4.total_cmp(&b.4))
+                    .then_with(|| b.0.cmp(&a.0))
+            });
+        let Some((id, spell, at, _, radius)) = best else {
+            break;
+        };
+        plan.insert(id, (spell, at));
+        coming.push((at, radius));
+        open.retain(|&p| apart(p, at) > radius - STRAY_M);
+    }
+    (plan, coming)
+}
+
+#[cfg(test)]
+impl Squad {
+    /// Looks for mage parties at the next tick (simulation).
+    pub(crate) fn gather_mages_soon_for_test(&mut self) {
+        self.mages.next = 0;
+    }
+
+    /// One line per mage party: its spot, its members and the pack.
+    pub(crate) fn mage_report_for_test(
+        &mut self,
+        world: &World,
+        config: &Config,
+        now: u64,
+    ) -> Vec<String> {
+        let view = world.hunt_view(&[1, 2]);
+        let orders = self.mage_orders(config, &view, now);
+        let mut lines: Vec<String> = orders
+            .iter()
+            .map(|(id, o)| {
+                let members: Vec<String> = self.parties[id]
+                    .members
+                    .iter()
+                    .map(|&m| {
+                        let b = &self.brains[Self::slot(m)];
+                        let d = o
+                            .foes
+                            .iter()
+                            .map(|f| apart(f.at, b.at()) - f.reach)
+                            .fold(999.0, f32::min);
+                        format!(
+                            "{}{}:{:.0}m hp{} mp{}{}{}",
+                            if b.job == 3 { "M" } else { "P" },
+                            b.level,
+                            d,
+                            u32::from(b.hp) * 100 / u32::from(b.max_hp.max(1)),
+                            u32::from(b.supplies.mana) * 100
+                                / u32::from(b.supplies.max_mana.max(1)),
+                            if b.steps_back { " back" } else { "" },
+                            if b.area_cast.is_some() { " cast" } else { "" },
+                        )
+                    })
+                    .collect();
+                let slow = o.foes.iter().filter(|f| f.slowed_until > now).count();
+                let awake = o.foes.iter().filter(|f| f.awake).count();
+                format!(
+                    "{} go={} foes {} awake {awake} slowed {slow} | {}",
+                    config.areas[o.area].name,
+                    o.go,
+                    o.foes.len(),
+                    members.join(" | ")
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "area casts {} hits {} on unslowed {} kills {} blows taken {}",
+            self.counters.area_casts,
+            self.counters.area_hits,
+            self.counters.area_unslowed,
+            self.counters.area_kills,
+            self.counters.mage_blows
+        ));
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_area_spell_is_put_where_it_reaches_the_most_and_spares_the_unslowed() {
+        let pack = [
+            (100.0, 100.0),
+            (104.0, 100.0),
+            (102.0, 103.0),
+            (125.0, 100.0),
+        ];
+        let from = (102.0, 80.0);
+        let (at, hits) = best_place(&pack, &[], 8.0, 1.0, from).unwrap();
+        assert_eq!(hits, 3);
+        assert!(apart(at, (102.0, 101.0)) <= 3.0, "{at:?}");
+        assert!(
+            best_place(&pack, &[], 8.0, 1.0, (102.0, 40.0)).is_none(),
+            "reach"
+        );
+        // A monster that is not slowed keeps the spell off its place.
+        let spared = [(101.0, 108.0)];
+        let place = best_place(&pack, &spared, 8.0, 1.0, from);
+        assert!(place.is_none_or(|(at, _)| apart(at, spared[0]) > 8.0));
+    }
+
+    #[test]
+    fn the_ground_target_goes_out_in_whole_metres_without_a_target() {
+        let p = area_packet(1, 110645, 9000, (1695.0, 684.0));
+        assert_eq!(p[..2], [0x31, 1]);
+        assert_eq!(p[8..10], [0xFF, 0xFF]);
+        assert_eq!(i16::from_le_bytes([p[10], p[11]]), 1695);
+        assert_eq!(i16::from_le_bytes([p[14], p[15]]), 684);
+    }
+
+    #[test]
+    fn stragglers_go_round_the_pack() {
+        let order = Order {
+            foes: vec![Foe {
+                id: 1,
+                at: (0.0, 0.0),
+                soon: (0.0, 0.0),
+                awake: false,
+                slowed_until: 0,
+                iced: false,
+                speed: 6.0,
+                reach: 3.5,
+            }],
+            ..Order::default()
+        };
+        let goal = (23.0, 0.0);
+        assert_eq!(round_the_pack(&order, (30.0, 5.0), goal), goal);
+        let mut me = (-30.0, 1.0);
+        for _ in 0..6 {
+            me = round_the_pack(&order, me, goal);
+            assert!(apart(me, (0.0, 0.0)) >= 22.0, "{me:?}");
+        }
+        assert_eq!(me, goal);
+    }
+}

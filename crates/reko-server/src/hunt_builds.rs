@@ -293,7 +293,10 @@ pub(super) fn skill_points(job: u8, spec: &str, level: u8, seed: u64) -> [u8; 9]
         for _ in 0..2 {
             let room = |branch: usize, goal: u8| points[branch] < l.min(goal);
             let master = |goal: u8| l > 60 && points[8] < (l - 60).min(goal);
-            let pick = if master(goals.master) {
+            let pick = if job == 3 && l > 60 && points[second] < 45 && room(second, 45) {
+                // Its second element's 45 area spell by 62 (owner rule).
+                second
+            } else if master(goals.master) {
                 8
             } else if malice_at.is_some_and(|at| l >= at) && points[7] < 3 {
                 // Malice (3 points) and nothing else of the debuff tree.
@@ -505,6 +508,8 @@ pub(super) enum RealKind {
     Instant,
     /// A priest's heal of its whole party.
     GroupHeal,
+    /// A mage's area spell (only mage parties cast them, `hunt_mages.rs`).
+    Area,
 }
 
 /// One skill of the skill table a natural bot may use once it has opened it.
@@ -519,6 +524,8 @@ pub(super) struct Real {
     /// The curse of Malice (category, percent of armour left, seconds), or for
     /// Absolute power the buff (category, damage percent, seconds).
     pub curse: Option<(u8, u16, u64)>,
+    /// Radius of an area spell (metres); the slow of an ice one is in `curse`.
+    pub radius: f32,
 }
 
 impl Real {
@@ -616,6 +623,45 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
                     arrows: 1,
                     heal: 0,
                     magic: None,
+                    percent: 0,
+                },
+            )
+        } else if job == 3
+            && spell.moral == 10
+            && (5..=7).contains(&branch)
+            && matches!(spell.types, [3, 0 | 4])
+            && spell.use_item == 0
+        {
+            let Some(row) = first(3).filter(|r| integer(r, 1) > 0 && integer(r, 3) < 0) else {
+                continue;
+            };
+            // Category 6: the share of its speed a monster keeps, for how long.
+            curse = first(4)
+                .filter(|_| spell.types[1] == 4)
+                .filter(|r| integer(r, 1) == 6 && (1..100).contains(&integer(r, 5)))
+                .map(|r| (6, integer(r, 5) as u16, integer(r, 3).max(0) as u64));
+            (
+                RealKind::Area,
+                SkillInfo {
+                    extra: 0,
+                    hit: None,
+                    kind: 3,
+                    mana: spell.mana,
+                    cast_ms: spell.cast_ms,
+                    cooldown_ms: spell.cooldown_ms,
+                    flies: spell.flying_effect != 0,
+                    arrows: 1,
+                    heal: 0,
+                    magic: Some(crate::monsters::MagicDamage {
+                        element: integer(row, 6).clamp(0, 6) as u8,
+                        first: integer(row, 3).unsigned_abs().min(32767) as u16,
+                        over_time: 0,
+                        duration: 0,
+                        charisma: 0,
+                        bonus: 0,
+                        raw_over_time: false,
+                        raw_first: integer(row, 2) == 2,
+                    }),
                     percent: 0,
                 },
             )
@@ -741,6 +787,11 @@ pub(super) fn real_skills(spells: &skills::Catalog) -> HashMap<u16, Vec<Real>> {
             kind,
             info,
             curse,
+            radius: if kind == RealKind::Area {
+                first(3).map_or(0.0, |r| integer(r, 1).max(0) as f32)
+            } else {
+                0.0
+            },
         });
     }
     for list in out.values_mut() {
@@ -762,6 +813,7 @@ pub(super) struct Kit {
     pub instant: Option<Skill>,
     /// A priest's opened heals of its whole party.
     pub group_heals: Vec<Skill>,
+    pub area: Vec<mages::AreaSpell>,
 }
 
 pub(super) fn kit(
@@ -956,6 +1008,7 @@ fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> 
         power: None,
         instant: None,
         group_heals: Vec::new(),
+        area: Vec::new(),
     };
     for real in list {
         if !real.opened(level, points) {
@@ -970,6 +1023,11 @@ fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> 
             RealKind::Heal => kit.heals.push(skill),
             RealKind::GroupHeal => kit.group_heals.push(skill),
             RealKind::Instant => kit.instant = Some(skill),
+            RealKind::Area => kit.area.push(mages::AreaSpell {
+                skill,
+                radius: real.radius,
+                slow: real.curse.map(|(_, percent, s)| (percent, s * 1000)),
+            }),
             RealKind::Malice => {
                 kit.malice = real.curse.map(|c| (skill, c));
             }
@@ -1156,6 +1214,10 @@ impl Squad {
             prototype: 1,
             radius: 0.5,
             respawn_seconds: 30,
+            chasing: None,
+            slowed_until: 0,
+            speed: 6.0,
+            reach: 3.5,
         };
         b.engage(&config.settings, mob.id, start);
         assert!((8.0..=11.0).contains(&b.stand), "opens at {}", b.stand);
@@ -1698,7 +1760,9 @@ mod tests {
                     _ => assert_eq!((end, late[7]), ((78, 60, 1), 3)),
                 }
                 if job == 3 {
-                    assert!(skill_points(job, spec, 62, seed)[8] >= 2, "master 2 at 62");
+                    let p = skill_points(job, spec, 62, seed);
+                    assert_eq!((p[main], p[second]), (60, 45), "both areas at 62");
+                    assert!(skill_points(job, spec, 63, seed)[8] >= 2, "master 2 at 63");
                     assert_eq!(skill_points(job, spec, 75, seed)[8], 15);
                 }
             }
@@ -3030,7 +3094,7 @@ mod tests {
         let kit = kit_of(&real[&106], 80, &points, false, 1);
         assert!(kit.attacks.iter().any(|s| s.id == 106580));
         // The mage's second master skill is opened by 2 master points at 62.
-        let opened = skill_points(3, "fire", 62, 9)[8];
+        let opened = skill_points(3, "fire", 63, 9)[8];
         assert!(opened >= 2 && spells.spells[&110802].required_points <= u16::from(opened));
         // Only the mage keeps a scroll-fed Master 2 skill (Absolute power, a
         // 30 s buff of 130 %); no other class carries one.
@@ -3094,6 +3158,37 @@ mod tests {
                 .heals
                 .iter()
                 .all(|h| !matches!(h.id, 112557 | 112560))
+        );
+    }
+
+    #[test]
+    fn a_mages_area_spells_are_the_tables_and_the_ice_ones_slow() {
+        let Some((_, spells)) = catalogs() else {
+            return;
+        };
+        let real = real_skills(&spells);
+        let at = |level| {
+            let points = skill_points(3, "fire", level, 1);
+            let class = if level < 60 { 109 } else { 110 };
+            let mut v: Vec<_> = kit_of(&real[&class], level, &points, false, 3)
+                .area
+                .iter()
+                .map(|a| (a.skill.id % 1000, a.radius as u32, a.slow))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let fire = [(533, 8, None), (545, 15, None), (560, 15, None)];
+        let ice = [(633, 8, Some((40, 15_000))), (645, 15, Some((34, 18_000)))];
+        assert_eq!(at(62), [&fire[..], &ice[..]].concat(), "all by 62");
+        assert_eq!(at(55), [&fire[..2], &ice[..1]].concat());
+        // They are no part of the ordinary attacks.
+        let points = skill_points(3, "fire", 62, 1);
+        let kit = kit_of(&real[&110], 62, &points, false, 3);
+        assert!(
+            kit.attacks
+                .iter()
+                .all(|a| !matches!(a.id % 1000, 533 | 545 | 560 | 633 | 645))
         );
     }
 }

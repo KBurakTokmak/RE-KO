@@ -19,6 +19,8 @@ const RULES: &str = include_str!("../../../data/hunt-bots.json");
 fn strike(amount: u32) -> BotStrike {
     BotStrike {
         raid: false,
+        area: false,
+        slow: None,
         power: None,
         bot: BOT,
         target: MONSTER,
@@ -281,6 +283,36 @@ fn passive_monster_fights_back_after_a_bot_hits_it() {
     let from = world.inner.lock().unwrap().mobs[&MONSTER].position;
     assert!(!world.bot_strikes(&[BotStrike { from, ..strike(1) }], now)[0].refused);
     assert!(!queued_strikes(&world, &mut now, 80).is_empty());
+}
+
+#[test]
+fn an_ice_area_spell_of_a_bot_slows_the_monster_it_hits_for_its_time() {
+    let Some((world, _db)) = fixture() else {
+        return;
+    };
+    let mut now = skills::now_ms();
+    place(&world, MONSTER, 150, 5000);
+    let from = world.inner.lock().unwrap().mobs[&MONSTER].position;
+    let seen = |world: &World| {
+        let view = world.hunt_view(&[from.zone]);
+        view.into_iter().find(|m| m.id == MONSTER).unwrap()
+    };
+    let free = seen(&world);
+    assert_eq!((free.slowed_until, free.chasing), (0, None));
+    let ice = BotStrike {
+        from,
+        area: true,
+        slow: Some((40, 15_000)),
+        ..strike(1)
+    };
+    assert!(!world.bot_strikes(std::slice::from_ref(&ice), now)[0].refused);
+    let slowed = seen(&world);
+    assert_eq!(slowed.slowed_until, now + 15_000);
+    assert!((slowed.speed - free.speed * 0.4).abs() < 0.01);
+    now += 15_250;
+    world.tick(now);
+    let after = seen(&world);
+    assert_eq!((after.slowed_until, after.speed), (0, free.speed));
 }
 
 #[test]
@@ -5452,6 +5484,10 @@ fn shipped_view(config: &mut Config) -> Vec<crate::monsters::MobView> {
             prototype,
             radius: 0.0,
             respawn_seconds: (n("respawn_ms") / 1000) as u64,
+            chasing: None,
+            slowed_until: 0,
+            speed: 6.0,
+            reach: 3.5,
         });
     }
     view
@@ -12737,6 +12773,7 @@ fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
 /// `SIM_HOURS` simulated hours and reports quest and gear statistics per level
 /// band: the loop of the server (economy, quests, profiles, step, stalls,
 /// saves) without clans and player favours. `SIM_NATURAL` is the head count.
+/// `SIM_MAGES=1` prints the mage parties every quarter of a minute.
 /// `SIM_RAID=1` starts the day's boss hunts after three minutes and prints them.
 /// Natural bots are always simulated in detail, players or not (`SIM_PLAYERS=1`
 /// only adds three players in the towns, which matters for seeded hunters).
@@ -13013,6 +13050,17 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 world.tick(now);
             }
             hunt_bot::tick_once(&lobby, &mut squad, now);
+            if std::env::var("SIM_MAGES").is_ok() {
+                if tick % 60 == 0 {
+                    squad.gather_mages_soon_for_test();
+                }
+                if tick % 30 == 0 {
+                    println!("MAGE {:.2} min [{:?}]", tick as f64 / 120.0, wall.elapsed());
+                    for line in squad.mage_report_for_test(world, config, now) {
+                        println!("MAGE   {line}");
+                    }
+                }
+            }
             if std::env::var("SIM_RAID").is_ok() && tick >= 360 && tick % 20 == 0 {
                 squad.raid_tick_for_test(world, config, &lobby.db, now, 1);
                 if tick % 120 == 0 {

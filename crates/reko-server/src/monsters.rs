@@ -1461,6 +1461,12 @@ pub(crate) struct MobView {
     pub radius: f32,
     /// Seconds until it comes back after a kill.
     pub respawn_seconds: u64,
+    /// Whom it is after.
+    pub chasing: Option<u16>,
+    pub slowed_until: u64,
+    /// Its present running speed (metres per second) and how far it hits (metres).
+    pub speed: f32,
+    pub reach: f32,
 }
 
 /// One spawn of the hunt view's kind (`World::hunt_spawns`).
@@ -1505,6 +1511,10 @@ pub(crate) struct Power {
 pub(crate) struct BotStrike {
     /// The bot is on a boss hunt: its target may be a rare boss.
     pub raid: bool,
+    /// One of the monsters an area spell reached.
+    pub area: bool,
+    /// The slow of an ice area spell: percent of the speed left, milliseconds.
+    pub slow: Option<(u16, u64)>,
     pub bot: u16,
     pub target: u16,
     /// Fixed damage of a seeded hunter (ignored when `power` is set).
@@ -1793,6 +1803,14 @@ impl World {
                         .get(&m.resource)
                         .map_or(0.0, |r| r * scale),
                     respawn_seconds: m.respawn_delay() / 1000,
+                    chasing: ai.chases(m.id),
+                    slowed_until: if m.speed_percent < 100 {
+                        m.slow_until
+                    } else {
+                        0
+                    },
+                    speed: ai.run_speed(prototype) * f32::from(m.speed_percent) / 100.0,
+                    reach: ai.hit_reach(prototype, scale),
                 }
             })
             .collect()
@@ -1924,6 +1942,10 @@ impl World {
                 if dead {
                     events.extend(self.finish_death(mob, now, natural_boss));
                 } else {
+                    if let Some((percent, ms)) = strike.slow {
+                        mob.speed_percent = percent;
+                        mob.slow_until = now + ms;
+                    }
                     provoked.push((strike.target, strike.bot));
                 }
                 outcomes.push(BotOutcome {

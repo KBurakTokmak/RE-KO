@@ -1184,6 +1184,23 @@ impl Brain {
                     && self.rules.get(&s.prototype).is_some_and(|r| r.damage > 0)
             })
     }
+    /// Whom the monster is after.
+    pub(crate) fn chases(&self, id: u16) -> Option<u16> {
+        self.agents
+            .get(&id)
+            .filter(|a| a.alive && !a.returning)
+            .and_then(|a| a.target)
+    }
+    /// Its running speed (metres per second).
+    pub(crate) fn run_speed(&self, prototype: u16) -> f32 {
+        self.rules.get(&prototype).map_or(0.0, |r| r.run)
+    }
+    /// How far it hits (metres) at a size of `scale` (1: 100 %).
+    pub(crate) fn hit_reach(&self, prototype: u16, scale: f32) -> f32 {
+        self.rules
+            .get(&prototype)
+            .map_or(0.0, |r| 1.0f32.min(r.range) + r.bulk * scale)
+    }
     /// Whether a bot sent against this rare boss may fight it: `huntable`
     /// without the rare-boss exemption, and of any monster kind (Attila's is 3).
     pub fn boss_target(&self, mob: &Mob) -> bool {

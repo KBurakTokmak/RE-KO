@@ -1258,12 +1258,18 @@ impl Squad {
     /// party: hunting, alive, not fighting, on no trip, and alone or in a
     /// party of natural bots only.
     fn may_gather(&self, slot: usize, now: u64) -> bool {
+        matches!(self.brains[slot].state, State::Idle { .. } | State::Walk)
+            && self.may_be_called(slot, now)
+    }
+
+    /// The same, whether it fights at the moment or not.
+    pub(super) fn may_be_called(&self, slot: usize, now: u64) -> bool {
         let b = &self.brains[slot];
         b.natural()
             && b.nat.is_some()
             && b.plan == Plan::Hunt
             && b.hp > 0
-            && matches!(b.state, State::Idle { .. } | State::Walk)
+            && !matches!(b.state, State::Dead { .. } | State::Away)
             && !b.trip_member
             && b.room_until == 0
             && b.gather_cd <= now
@@ -1273,6 +1279,7 @@ impl Squad {
             && !self.regrouping(slot)
             && b.party.is_none_or(|p| {
                 !self.held_party(Some(p))
+                    && !self.mage_party(Some(p))
                     && self.humans_in(p) == 0
                     && self.parties.get(&p).is_some_and(|party| {
                         party
