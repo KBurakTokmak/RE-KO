@@ -3128,7 +3128,13 @@ impl Squad {
         zones.sort_unstable();
         zones.dedup();
         let view = world.spawn_view(&zones);
-        self.profiles = Self::profile_areas(config, &view);
+        let mut profiles = Self::profile_areas(config, &view);
+        // Monsters that all wandered off for a moment do not empty a spot: its
+        // quests would be given up and its parties never called.
+        for (area, kinds) in std::mem::take(&mut self.profiles) {
+            profiles.entry(area).or_insert(kinds);
+        }
+        self.profiles = profiles;
     }
 
     /// What every area (seeded ones too: a natural bot may hunt in them) holds
@@ -3811,6 +3817,13 @@ impl Squad {
         let nat = b.nat.as_mut().expect("a natural bot");
         nat.played_ms = nat.budget_ms;
         b.row_dirty = true;
+    }
+
+    /// Puts the bot in its own day at `now` (each bot's day starts at an hour
+    /// of its own, which a test that jumps ahead may cross).
+    pub(crate) fn natural_same_day_for_test(&mut self, id: u16, now: u64) {
+        let nat = self.brains[Self::slot(id)].nat.as_mut().unwrap();
+        nat.day = nat.today(now);
     }
 
     /// Lets natural bots wear what they carry now (as the tick does).

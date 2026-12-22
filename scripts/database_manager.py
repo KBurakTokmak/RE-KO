@@ -1337,6 +1337,22 @@ def burning_skeleton_spots(db, template):
                (BURNING_SKELETON_NEW_SPOT, rows[BURNING_SKELETON_NEW_SPOT]))
 
 
+# 074: Lard Orcs spawn in two fields side by side; the 30 m spots held about half of
+# them. The spots now cover both (rule offset: old radius). Owner-edited radii stay.
+LARD_ORC_SPOTS = {HUNT_UNCOVERED_FIRST + 6: 30, HUNT_UNCOVERED_FIRST + 7: 30}
+
+
+def lard_orc_spots(db, template):
+    rows = dict(hunt_bot_rows())
+    for rule_id, old in LARD_ORC_SPOTS.items():
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        if row and json.loads(row[0]).get("radius") == old:
+            data = {**json.loads(row[0]), "radius": json.loads(rows[rule_id])["radius"]}
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                       (json.dumps(data, ensure_ascii=False, separators=(",", ":")), rule_id))
+
+
 # Owner rule (071): the Kekuri Ring stays the only unique an ordinary monster drops:
 # 1 in 3000 from a basic Kecoon (3/10000, the nearest the 1/10000 table allows),
 # 1 in 2500 from a Kecoon captain, and the rest in between. Rows still at the
@@ -1637,7 +1653,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('070-quest-spots', quest_spots),
               ('071-kecoon-ring-owner-rates', kecoon_ring_owner_rates),
               ('072-burning-skeleton-group', burning_skeleton_group),
-              ('073-burning-skeleton-spots', burning_skeleton_spots))
+              ('073-burning-skeleton-spots', burning_skeleton_spots),
+              ('074-lard-orc-spots', lard_orc_spots))
 
 
 def migrate_content(db, template=None):

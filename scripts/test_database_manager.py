@@ -1213,6 +1213,20 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(rows[manager.BURNING_SKELETON_NEW_SPOT]["protos"], [3651])
         self.assertEqual(len(rows), 3)
 
+    def test_lard_orc_spots_widen_once_and_keep_edits(self):
+        first, second = manager.LARD_ORC_SPOTS
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='HUNT_BOT'")
+            for rule_id, radius in ((first, 30), (second, 41)):
+                db.execute("INSERT INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+                           (rule_id, json.dumps({"kind": "area", "radius": radius})))
+            for _ in range(2):
+                manager.lard_orc_spots(db, None)
+            rows = {r[0]: json.loads(r[1]) for r in db.execute(
+                "SELECT rule_id,data FROM world_reference_rules WHERE table_name='HUNT_BOT'")}
+        self.assertEqual(rows[first]["radius"], 58)
+        self.assertEqual(rows[second]["radius"], 41, "an owner edit stays")
+
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
         names = [r for r, _ in self.shipped]
         self.assertEqual(names[names.index("053-merchant-bot-spots"):],
@@ -1224,7 +1238,7 @@ class DatabaseTests(unittest.TestCase):
                           "065-natural-classes", "066-party-spots", "067-death-knight-spots",
                           "068-keilan-hp", "069-merchant-adverts-varied",
                           "070-quest-spots", "071-kecoon-ring-owner-rates", "072-burning-skeleton-group",
-                          "073-burning-skeleton-spots"])
+                          "073-burning-skeleton-spots", "074-lard-orc-spots"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")

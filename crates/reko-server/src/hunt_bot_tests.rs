@@ -5193,10 +5193,15 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
         nat.equip[slot] = item_of(old, 1);
     });
     let catalog = env.lobby.combat.as_ref().unwrap();
-    // Three quests carried and one that pays an upgrade on offer: one that
-    // pays none and was not begun makes room, the lowest level first.
+    // Eight quests carried and one that pays an upgrade on offer: one that
+    // pays none and was not begun makes room, the lowest level first. (Five of
+    // them are unknown to the book and stay.)
     let mut left = |carried: &[(u16, u8)], wanted| {
-        squad.make_room_for_test(&env.config, catalog, &character, id, carried, wanted)
+        let mut all = carried.to_vec();
+        all.extend((1..=5).map(|n| (60_000 + n, 1)));
+        let mut kept = squad.make_room_for_test(&env.config, catalog, &character, id, &all, wanted);
+        kept.retain(|&flag| flag < 60_000);
+        kept
     };
     assert_eq!(left(&[(9751, 0), (9753, 0), (9752, 0)], 1), [9751, 9753]);
     assert_eq!(left(&[(9751, 0), (9753, 0), (9752, 1)], 1), [9751, 9752]);
@@ -11842,6 +11847,7 @@ fn a_spent_bot_with_goods_stands_as_a_merchant_until_its_next_day() {
         if with_goods.contains(&id) {
             nat.bag[0] = item;
         }
+        squad.natural_same_day_for_test(id, now);
         squad.natural_spend_budget(id);
         squad.natural_logout_for_test(&env.config, id, now);
     }

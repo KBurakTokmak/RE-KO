@@ -398,7 +398,8 @@ impl GearPref {
     /// 35 HP, 36 MP). The weights follow how the server turns stats into power
     /// (see `combat.rs`) and the owner's choice of armour bonuses: a warrior's
     /// STR and a rogue's DEX feed the attack (3 defence points per stat point),
-    /// STA 2 for a warrior and 1.5 for a rogue; a mage takes STA (2) first,
+    /// STA 2 for both (owner: two points less of the main stat for four more of
+    /// health is a gain); a mage takes STA (2) first,
     /// then CHA (1.5) and INT (1); a priest STA (2.5) and INT (1.5); a flat HP
     /// point 0.1 (0.2 for a priest), a flat MP point 0.2 for a mage and 0.1
     /// for a priest. Stats the job does not use count nothing.
@@ -413,7 +414,7 @@ impl GearPref {
         // priest HP and INT (it is a defender, not a striker).
         match self.job {
             1 => 30 * column(30) + 20 * sta + hp,
-            2 => 30 * column(32) + 15 * sta + hp,
+            2 => 30 * column(32) + 20 * sta + hp,
             3 => 20 * sta + 15 * column(34) + 10 * column(33) + hp + 2 * column(36),
             4 => 25 * sta + 15 * column(33) + 2 * hp + column(36),
             _ => 0,
@@ -736,6 +737,44 @@ pub(super) fn warrior_skill(
             .filter(|&i| mana(i) <= cheap)
             .max_by_key(|&i| (fast(i), skills[i].info.percent, std::cmp::Reverse(mana(i))))
     })
+}
+
+/// Metres within which an archer shoots its volleys, and where it stands to.
+pub(super) const VOLLEY_RANGE_M: f32 = 6.0;
+pub(super) const VOLLEY_STAND_M: f32 = 3.0;
+
+/// Whether the archer has opened a volley (three or five arrows at once).
+pub(super) fn has_volley(skills: &[Skill]) -> bool {
+    skills.iter().any(|s| s.info.arrows > 1)
+}
+
+/// The arrow skill an archer shoots now (owner rule): its strongest single
+/// arrow at a distant monster, a volley at one close by. Half of the volleys
+/// are the strongest it has, half the cheapest, so its mana lasts. Without the
+/// one kind ready it takes the other.
+pub(super) fn archer_skill(
+    skills: &[Skill],
+    ready: &[usize],
+    distance: f32,
+    strong: bool,
+) -> Option<usize> {
+    let info = |i: usize| &skills[i].info;
+    let single = ready
+        .iter()
+        .copied()
+        .filter(|&i| info(i).arrows <= 1)
+        .max_by_key(|&i| (info(i).percent, std::cmp::Reverse(info(i).mana)));
+    let volleys = ready.iter().copied().filter(|&i| info(i).arrows > 1);
+    let volley = if strong {
+        volleys.max_by_key(|&i| info(i).percent)
+    } else {
+        volleys.min_by_key(|&i| info(i).mana)
+    };
+    if distance <= VOLLEY_RANGE_M {
+        volley.or(single)
+    } else {
+        single.or(volley)
+    }
 }
 
 fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> Kit {
@@ -2227,6 +2266,57 @@ mod tests {
             GearPref::for_bot(0, 1).weapon_score(&combat, element),
             GearPref::for_bot(0, 1).weapon_score(&combat, plain)
         );
+    }
+
+    /// Owner rule: a strong single arrow from afar, volleys close by.
+    #[test]
+    fn an_archer_shoots_one_strong_arrow_from_afar_and_volleys_close_by() {
+        let Some((_, spells)) = catalogs() else {
+            return;
+        };
+        let real = real_skills(&spells);
+        let skills = |tree: u8, level: u8| {
+            let mut points = [0u8; 9];
+            points[5] = tree;
+            kit_of(&real[&107], level, &points, true, 2).attacks
+        };
+        let pick = |skills: &[Skill], mana: u16, distance: f32, strong: bool| {
+            let ready: Vec<usize> = (0..skills.len())
+                .filter(|&i| skills[i].info.mana <= mana)
+                .collect();
+            archer_skill(skills, &ready, distance, strong).map(|i| skills[i].id)
+        };
+        let kit = skills(45, 50);
+        assert!(has_volley(&kit) && !has_volley(&skills(10, 20)));
+        assert_eq!(pick(&kit, 9_999, 15.0, true), Some(107540), "arc shot");
+        assert_eq!(pick(&kit, 9_999, 3.0, true), Some(107515), "three arrows");
+        let late = skills(55, 60);
+        assert_eq!(pick(&late, 9_999, 3.0, true), Some(107555), "five arrows");
+        assert_eq!(pick(&late, 9_999, 3.0, false), Some(107515), "saves mana");
+        // Short of mana, or before its first volley: a single arrow.
+        assert!(pick(&kit, 20, 3.0, true).is_some_and(|id| id != 107515));
+        assert!(pick(&skills(10, 20), 9_999, 3.0, true).is_some());
+        assert_eq!(archer_skill(&[], &[], 3.0, true), None);
+    }
+
+    /// Owner rule: main stat and health together beat a little more main stat.
+    #[test]
+    fn an_accessory_is_judged_by_its_main_stat_and_its_health_together() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        for (job, quest, plain) in [
+            (1u8, 910_162_272u32, 330_150_006u32), // STR 5, STA 4 over STR 6
+            (1, 910_154_112, 310_150_006),         // STR 4, STA 3 over STR 6
+            (2, 910_155_113, 310_110_025),         // DEX 4, STA 3 over DEX 5
+            (3, 910_161_271, 330_150_014),         // STA 5, CHA 4 over STA 4
+        ] {
+            let pref = GearPref::for_bot(job, 1);
+            assert!(
+                pref.item_score(&combat, quest) > pref.item_score(&combat, plain),
+                "job {job}: {quest} over {plain}"
+            );
+        }
     }
 
     /// Owner rule: no mix of skills; the last one opened when it is a fast one,

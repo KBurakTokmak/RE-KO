@@ -65,9 +65,11 @@ const MP_TARGET: u32 = 10;
 /// The large potion stock of a job (owner rules): the most it carries and the
 /// share (percent) of its Noah it may cost a visit; never fewer than the usual
 /// target are wanted. A warrior lives on its skills, and a priest that runs dry
-/// takes its party to town. `None`: the usual target alone.
-fn large_stock(job: u8, mp: bool) -> Option<(u32, u64)> {
+/// takes its party to town; an archer shoots volley after volley. `None`: the
+/// usual target alone.
+fn large_stock(job: u8, archer: bool, mp: bool) -> Option<(u32, u64)> {
     match (job, mp) {
+        (2, true) if archer => Some((100, 15)),
         (1, true) => Some((100, 15)),
         (4, true) => Some((100, 20)),
         (4, false) => Some((50, 12)),
@@ -75,7 +77,8 @@ fn large_stock(job: u8, mp: bool) -> Option<(u32, u64)> {
     }
 }
 
-const ARROW_TARGET: u32 = 300;
+/// (A volley takes three or five.)
+const ARROW_TARGET: u32 = 1_500;
 /// Minutes between two supply trips of one bot.
 pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// Share of the bots that stop playing and have something to sell that stand
@@ -1312,7 +1315,7 @@ impl NatData {
             };
             let item = options[pick].0;
             let have: u32 = options.iter().map(|(i, _)| self.count_of(*i)).sum();
-            let target = if let Some((most, percent)) = large_stock(pool.job, mp) {
+            let target = if let Some((most, percent)) = large_stock(pool.job, archer, mp) {
                 let share = u64::from(self.coins) * percent / 100;
                 let paid = u32::try_from(share / price(item).max(1)).unwrap_or(u32::MAX);
                 // (What it carries is paid already.)

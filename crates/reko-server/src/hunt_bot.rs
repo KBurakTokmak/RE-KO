@@ -4794,13 +4794,16 @@ impl Brain {
                     self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
                 })
                 .collect();
-            if self.natural() && !warrior && ready.len() > 1 {
+            let archer = self.natural() && self.role == Role::Archer;
+            if self.natural() && !warrior && !archer && ready.len() > 1 {
                 ready.retain(|&i| Some(self.skills[i].id) != self.last_attack_skill);
             }
             // Half its attacks are its good skill, half a cheap one.
-            let strong = !warrior || self.rng.range(1, 100) <= 50;
+            let strong = !(warrior || archer) || self.rng.range(1, 100) <= 50;
             if warrior && let Some(choice) = builds::warrior_skill(&self.skills, &ready, strong) {
                 choice
+            } else if archer {
+                builds::archer_skill(&self.skills, &ready, distance, strong)
             } else if self.natural() && !ready.is_empty() && self.rng.range(1, 100) <= 70 {
                 // A player reaches for its strongest ready skill.
                 let power = |i: usize| {
@@ -4814,6 +4817,10 @@ impl Brain {
         } else {
             None
         };
+        // After its first shot from afar an archer steps up for its volleys.
+        if self.natural() && self.role == Role::Archer && builds::has_volley(&self.skills) {
+            self.stand = builds::VOLLEY_STAND_M + target.radius.min(3.0);
+        }
         // An archer shoots real arrows: none left, no shot.
         if self.role == Role::Archer && self.nat.is_some() && config.economy().is_some() {
             let need = match pick {

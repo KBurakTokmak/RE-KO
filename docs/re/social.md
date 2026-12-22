@@ -884,8 +884,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     drink uses one (`Brain::drink`), an archer's shot uses its arrows (a skill
     its listed number), and no potion means no drink, no arrow no shot. A
     visit buys up to 15 HP potions, 10 MP potions (warriors and
-    priests more, see below) and 300
-    arrows (archers), spending at most 35 % of its Noah. The grade is the
+    priests and archers more, see below) and 1,500
+    arrows (archers, a volley takes three or five), spending at most 35 % of its Noah. The grade is the
     cost-effective one (`support::wanted_rung`): the cheapest per point among
     the potions that restore at least 18 % of the pool, never above the third
     grade (Water of Grace, Potion of Sagacity), a priest takes Sagacity for
@@ -894,7 +894,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     to 100 mana potions for at most 15 % of its Noah a visit; running out of them alone
     sends it to no town. A priest, whose empty bag would take its party to town, stocks up
     to 100 mana (20 %) and 50 health potions (12 %), mana first. None of them wants fewer
-    than the usual kit, and the upgrade reserve counts only that kit (`large_stock`). Typical pools (HP warrior about 1,000 at level 30-40 and
+    than the usual kit (an archer stocks mana like a warrior, of its usual grade), and the upgrade reserve counts only that kit (`large_stock`). Typical pools (HP warrior about 1,000 at level 30-40 and
     1,300 at 45; mage MP 1,600-2,200) give Life below ~500 HP, Love to ~1,000,
     Grace above; MP Spirit/Intelligence/Sagacity by pool. A grade whose small
     kit (a third of the target) does not fit the supply share is skipped for a
@@ -1113,11 +1113,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     `NatData::gear_quest`; Moradon's pay randomized gear and do not count) is
     (as it is, or armour with a bonus scroll it can pay)
     taken before any other, in place of a quest the bot carries but never began
-    when its three are full (`NatData::make_room`), and kept at any level difference (owner rule; still given up when no spot it can hunt holds its monsters), noted at each visit
+    when its slots are full (`NatData::make_room`), and kept at any level difference (owner rule; still given up when no spot it can hunt holds its monsters), noted at each visit
     (`note_gear_quests`; until the first visit after a start every quest
     paying gear counts); finished ones in this
     town are handed in, then new eligible ones are taken, at most three at
-    once, best first (a quest is only taken when some spot of its zones holds a
+    once (eight with gear quests, which include the rings, earrings, pendants and
+    belts only quests pay, items 910100000 up), best first (a quest is only taken when some spot of its zones holds a
     monster it wants that is safe for the bot, `Brain::huntable`, which also
     counts the party-only spots whose band holds its level, so a bot takes and
     keeps their quests while it is alone and looks for companions; in a party, and
@@ -1321,7 +1322,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     accessories are compared by one score (`GearPref::item_score`, tenths of a defence
     point): 10 per point of defence and attack, plus the job's stat bonuses from the item
     extension (`stat_score`): main stat 3 defence points per stat point (STR warrior, DEX
-    rogue, INT mage), STA and CHA 1.5, flat HP 0.1 (mage MP 0.2, priest MP 0.1), stats the
+    rogue), STA 2 for a warrior and a rogue (owner: main stat and health are
+    judged together, two points less of the one for four more of the other is a gain), flat HP 0.1 (mage MP 0.2, priest MP 0.1), stats the
     job does not use nothing. An armour piece must beat the worn score by more than 5 %
     (hysteresis); an accessory by any amount. So a Royal Knight Pauldron (94 defence, DEX 7,
     HP 30) beats a plain Rogue Chitin +5 (110 defence) for a rogue by 7 %, while a gap of
@@ -1374,6 +1376,10 @@ It shares the movement, combat, party and support code of the seeded hunters
   and stalls offer it bows too. Before, only `take_bow` looked at bows, so
   quests paying a dagger or a crossbow were judged as no gear and given up
   once outgrown, and an archer could stay on its starter knife.
+- Archer attack (`builds::archer_skill`, owner rule): the strongest single arrow
+  at a monster more than 6 m away; after that first shot an archer with a volley
+  skill steps up to 3 m and shoots volleys, half of them the strongest it has
+  (Arrow shower), half the cheapest (Multiple shot), so its mana lasts.
 - Quest choices (exchange kind 12): the class's own kind of reward wins
   first (`NatData::fits_class`: an archer's bow, an assassin's non-bow
   weapon, a priest's shield, a warrior's or mage's weapon), then its value
@@ -1382,7 +1388,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   Lard Orc, Scolar, Kongau and Burning Skeleton, by nation) for the armour
   and weapon quests whose monsters no spot of the quest's nation held, so
   those quests were never taken (Lard Orc and Burning Skeleton need a
-  party of four).
+  party of four). Migration 074 widens the Lard Orc spots from 30 to 58 m: the
+  Orcs spawn in two fields and about half stood outside. A spot whose monsters
+  all stand outside for a moment keeps its last profile (`refresh_profiles`).
 - Party summons: a party mage standing at the spot summons a member still
   walking there more than 100 m away (`Squad::party_summons`, once a
   minute per member), with the real summon spell and mana. Rogues cast

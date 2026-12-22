@@ -37,6 +37,9 @@ const MOBS_PER_GATHER: u32 = 4;
 const MIN_HEADROOM: u8 = 2;
 /// Quests a bot holds at once.
 pub(super) const MAX_ACTIVE: usize = 3;
+/// The same with quests that pay a gear upgrade (owner: those are never left
+/// out for want of a slot).
+const MAX_ACTIVE_GEAR: usize = 8;
 /// Minutes between two town visits made only to look for quests.
 pub(super) const QUEST_CHECK_MINUTES: u64 = 15;
 /// A quest's experience reward counts for this share of its Noah value
@@ -53,10 +56,14 @@ const KILL_OBJECTIVE: u32 = 900_005_000;
 /// Marker pseudo-items (skill unlocks, job changes, player kills ...).
 const MARKERS: std::ops::RangeInclusive<u32> = 900_004_000..=900_011_000;
 
+/// The accessories only quests pay (rings, earrings, pendants, belts); their
+/// numbers lie above the pseudo-items.
+const QUEST_ACCESSORIES: std::ops::Range<u32> = 910_100_000..911_000_000;
+
 /// Whether an exchange id is a real item (not Noah, experience, points or a
 /// marker).
 fn is_item(id: u32) -> bool {
-    id != 0 && id < 900_000_000
+    id != 0 && (id < 900_000_000 || QUEST_ACCESSORIES.contains(&id))
 }
 
 /// Quests taken, handed in and given up since the process began (the long
@@ -679,7 +686,7 @@ impl NatData {
             })
             .collect();
         idle.sort_unstable();
-        let room = MAX_ACTIVE.saturating_sub(self.active_quests());
+        let room = MAX_ACTIVE_GEAR.saturating_sub(self.active_quests());
         for (_, flag) in idle.into_iter().take(wanted.saturating_sub(room)) {
             self.abandon_quest(flag);
         }
@@ -1225,10 +1232,12 @@ impl Brain {
         } else {
             self.zone
         };
+        let active = nat.active_quests();
         now >= self.quest_check
-            && nat.active_quests() < MAX_ACTIVE
+            && active < MAX_ACTIVE_GEAR
             && book.defs.iter().any(|d| {
                 d.zone == town
+                    && (active < MAX_ACTIVE || d.pays_gear())
                     && d.fits(self.job, self.nation)
                     && (d.level < self.level
                         || (d.level == self.level && u64::from(d.exp) <= self.xp))
@@ -1497,12 +1506,15 @@ pub(super) fn visit(
         nat,
         brain.quest_huntable(),
     );
+    // (`offers` has the gear quests first.)
     let gear = offers
         .iter()
         .filter(|d| nat.gear_quest(econ, catalog, character, who.level, d))
         .count();
     nat.make_room(econ, book, catalog, character, &who, gear);
-    let room = MAX_ACTIVE.saturating_sub(nat.active_quests());
+    let active = nat.active_quests();
+    let gear = gear.min(MAX_ACTIVE_GEAR.saturating_sub(active));
+    let room = gear.max(MAX_ACTIVE.saturating_sub(active));
     if room > 0 {
         let picks: Vec<(u16, u16, u32)> = offers
             .into_iter()
@@ -1848,6 +1860,9 @@ mod spot_tests {
         assert!((spot.x - 610.0).abs() < 11.0 && (spot.z - 600.0).abs() < 1.0);
         assert_eq!((spot.zone, spot.nation, spot.level[0]), (1, 1, 49));
         assert!(spot.quest && spot.natural && spot.min_party == 4);
+        // One that pays a quest accessory does too.
+        book.defs = vec![def(700, 910_162_272)];
+        assert_eq!(quest_areas(&book, &db, &[covering]).len(), 1);
         // A quest that pays no item makes no spot.
         book.defs = vec![def(700, 900_000_000)];
         assert!(quest_areas(&book, &db, &[]).is_empty());
