@@ -881,12 +881,16 @@ It shares the movement, combat, party and support code of the seeded hunters
   - Supplies: potions (items 389xxx) and arrows (391xxx) are real bag items. A
     drink uses one (`Brain::drink`), an archer's shot uses its arrows (a skill
     its listed number), and no potion means no drink, no arrow no shot. A
-    visit buys up to 15 HP potions, 10 MP potions (not warriors) and 300
+    visit buys up to 15 HP potions, 10 MP potions (a warrior up to 100,
+    see below) and 300
     arrows (archers), spending at most 35 % of its Noah. The grade is the
     cost-effective one (`support::wanted_rung`): the cheapest per point among
     the potions that restore at least 18 % of the pool, never above the third
     grade (Water of Grace, Potion of Sagacity), a priest takes Sagacity for
-    mana from level 35. Typical pools (HP warrior about 1,000 at level 30-40 and
+    mana from level 35. A warrior takes Sagacity too once its pool has room for one
+    when it drinks (about 740 MP, else the usual grade, never a dearer one) and stocks up
+    to 100 mana potions for at most 15 % of its Noah a visit, but at least the usual 10
+    (`WARRIOR_MP_TARGET`); running out of them alone sends it to no town. Typical pools (HP warrior about 1,000 at level 30-40 and
     1,300 at 45; mage MP 1,600-2,200) give Life below ~500 HP, Love to ~1,000,
     Grace above; MP Spirit/Intelligence/Sagacity by pool. A grade whose small
     kit (a third of the target) does not fit the supply share is skipped for a
@@ -1267,6 +1271,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     tree points open, with the table's mana, cast time and recast time and, for
     melee and arrow skills, the table's damage percent (arrows only with a bow, blade
     skills only without); it uses its strongest ready skill 70 % of the time.
+    A warrior does not mix skills (owner rule, `builds::warrior_skill`): half its
+    attacks are its good skill, half the hardest hitting fast skill at a third of that
+    mana or less (a plain swing if it has none). The good skill is the last it opened, always that one when its recast is a second or less, else
+    with the last such fast one between its recasts, and with a cheaper fast one or a
+    plain swing when its mana does not reach.
   - Priests heal below a per-priest 70-80 % (a little different each decision), with the
     smallest opened heal that brings the member to about 95 % (else the best one) and
     buff with the buffs their buff-tree points opened (also the tier 5 favours). Priests of a

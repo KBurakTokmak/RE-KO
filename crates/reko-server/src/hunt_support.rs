@@ -222,6 +222,8 @@ const BASE_RUNG_CAP: usize = 2;
 /// Priests use Potion of Sagacity from this level (their spells are mana hungry).
 pub(super) const PRIEST_MP_FROM: u8 = 35;
 pub(super) const PRIEST_MP_ITEM: u32 = 389018000;
+/// The share of its mana a bot lacks when it drinks (it drinks below 35 %).
+const WARRIOR_MP_ROOM: f64 = 0.65;
 /// Back-to-back drinks that count as pressure, grades a bot may step up, and
 /// how long without pressure before it steps down one grade.
 const PRESSURE_CHAIN: u8 = 4;
@@ -274,7 +276,9 @@ impl PotionTier {
 /// base: the cheapest per point restored among the potions that restore at
 /// least `POTION_FLOOR_PERCENT` of the pool (the dearer a grade, the dearer
 /// each point, so that is the smallest big enough one). A priest takes
-/// Potion of Sagacity for mana from `PRIEST_MP_FROM`. `price` is the shop
+/// Potion of Sagacity for mana from `PRIEST_MP_FROM`, a warrior as soon as
+/// its pool has room for one when it drinks (owner rule), and a warrior never
+/// a dearer one. `price` is the shop
 /// price (0 when unknown).
 pub(super) fn wanted_rung(
     options: &[(u32, u16)],
@@ -291,7 +295,11 @@ pub(super) fn wanted_rung(
     let sagacity = options
         .iter()
         .position(|(item, _)| *item == PRIEST_MP_ITEM)
-        .filter(|_| mp && job == 4 && level >= PRIEST_MP_FROM);
+        .filter(|&i| {
+            mp && ((job == 4 && level >= PRIEST_MP_FROM)
+                || (job == 1 && f64::from(options[i].1) <= pool * WARRIOR_MP_ROOM))
+        });
+    let up = if mp && job == 1 { 0 } else { up };
     let base = sagacity.unwrap_or_else(|| {
         let floor = pool * POTION_FLOOR_PERCENT / 100.0;
         let per_point = |i: usize| price(options[i].0) as f64 / f64::from(options[i].1.max(1));
@@ -973,7 +981,7 @@ impl Squad {
                 "POTIONS job {job} level {band}+: {} bots, avg HP {hp:.0} -> {}, avg MP {mp:.0} -> {}",
                 pools.len(),
                 grade(false, hp, band + 5),
-                if job == 1 { 0 } else { grade(true, mp, band + 5) }
+                grade(true, mp, band + 5)
             ));
         }
         lines

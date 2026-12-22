@@ -4778,7 +4778,9 @@ impl Brain {
             s.swing_ms
         };
         // An archer's basic shot is the Archery skill itself.
-        let chance = if self.role == Role::Archer {
+        // A natural warrior uses its skills whenever it can (`warrior_skill`).
+        let warrior = self.natural() && self.job == 1;
+        let chance = if self.role == Role::Archer || warrior {
             100
         } else {
             s.skill_chance_job
@@ -4792,10 +4794,14 @@ impl Brain {
                     self.skills[i].ready_at <= now && self.skills[i].info.mana <= self.supplies.mana
                 })
                 .collect();
-            if self.natural() && ready.len() > 1 {
+            if self.natural() && !warrior && ready.len() > 1 {
                 ready.retain(|&i| Some(self.skills[i].id) != self.last_attack_skill);
             }
-            if self.natural() && !ready.is_empty() && self.rng.range(1, 100) <= 70 {
+            // Half its attacks are its good skill, half a cheap one.
+            let strong = !warrior || self.rng.range(1, 100) <= 50;
+            if warrior && let Some(choice) = builds::warrior_skill(&self.skills, &ready, strong) {
+                choice
+            } else if self.natural() && !ready.is_empty() && self.rng.range(1, 100) <= 70 {
                 // A player reaches for its strongest ready skill.
                 let power = |i: usize| {
                     let info = &self.skills[i].info;

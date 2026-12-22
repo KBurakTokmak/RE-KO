@@ -701,6 +701,43 @@ pub(super) fn kit(
     )
 }
 
+/// The longest recast of a skill a player strikes with again and again.
+const FAST_RECAST_MS: u64 = 1_000;
+
+/// The attack skill a warrior strikes with now (owner rule). Its `strong` half
+/// of the attacks: the last skill it opened, over and over when its recast is
+/// next to nothing; while that one recasts (or costs more mana than is left) the
+/// last fast one it can use. The other half saves mana: the hardest hitting
+/// skill at a third of the strong one's mana or less, a fast one if it has one,
+/// else a plain swing. `ready` are the skills off recast and affordable. The
+/// outer `None` means it has no fast skill yet, so any of its few will do.
+pub(super) fn warrior_skill(
+    skills: &[Skill],
+    ready: &[usize],
+    strong: bool,
+) -> Option<Option<usize>> {
+    // (Within a class the ids follow the points a skill opens at, the class's
+    // own basic skills first.)
+    let order = |i: usize| skills[i].id % 1000;
+    let fast = |i: usize| skills[i].info.cooldown_ms <= FAST_RECAST_MS;
+    let mana = |i: usize| skills[i].info.mana;
+    let last = (0..skills.len()).max_by_key(|&i| order(i))?;
+    let last_fast = (0..skills.len())
+        .filter(|&i| fast(i))
+        .max_by_key(|&i| order(i))?;
+    let ready = ready.iter().copied();
+    Some(if strong {
+        ready
+            .filter(|&i| i == last || fast(i))
+            .max_by_key(|&i| order(i))
+    } else {
+        let cheap = mana(last).max(mana(last_fast)) / 3;
+        ready
+            .filter(|&i| mana(i) <= cheap)
+            .max_by_key(|&i| (fast(i), skills[i].info.percent, std::cmp::Reverse(mana(i))))
+    })
+}
+
 fn kit_of(list: &[Real], level: u8, points: &[u8; 9], archer: bool, job: u8) -> Kit {
     let mut kit = Kit {
         attacks: Vec::new(),
@@ -2190,6 +2227,53 @@ mod tests {
             GearPref::for_bot(0, 1).weapon_score(&combat, element),
             GearPref::for_bot(0, 1).weapon_score(&combat, plain)
         );
+    }
+
+    /// Owner rule: no mix of skills; the last one opened when it is a fast one,
+    /// else that one and the best fast one between its recasts.
+    #[test]
+    fn a_warrior_strikes_with_its_last_skill_and_the_best_fast_one_between() {
+        let Some((_, spells)) = catalogs() else {
+            return;
+        };
+        let real = real_skills(&spells);
+        let skills = |tree: u8, level: u8| {
+            let mut points = [0u8; 9];
+            points[5] = tree;
+            kit_of(&real[&105], level, &points, false, 1).attacks
+        };
+        let pick = |skills: &[Skill], able: &dyn Fn(&Skill) -> bool| {
+            let ready: Vec<usize> = (0..skills.len()).filter(|&i| able(&skills[i])).collect();
+            let id =
+                |strong| warrior_skill(skills, &ready, strong).map(|p| p.map(|i| skills[i].id));
+            (id(true), id(false))
+        };
+        let hoodwink = Some(Some(105505));
+        // Cleave (45 points) is fast: always it, a lesser fast one without the mana.
+        let cleave = skills(45, 55);
+        assert_eq!(pick(&cleave, &|_| true), (Some(Some(105545)), hoodwink));
+        assert_eq!(
+            pick(&cleave, &|s| s.info.mana <= 120),
+            (Some(Some(105535)), hoodwink)
+        );
+        // Multiple shock (40 points) recasts for 3 seconds: Prick goes between.
+        let shock = skills(40, 50);
+        assert_eq!(pick(&shock, &|_| true), (Some(Some(105540)), hoodwink));
+        assert_eq!(
+            pick(&shock, &|s| s.id != 105540),
+            (Some(Some(105535)), hoodwink)
+        );
+        // Sword dancing (300 mana) alternates with Carving (90, double damage).
+        assert_eq!(
+            pick(&skills(60, 60), &|_| true),
+            (Some(Some(105560)), Some(Some(105525)))
+        );
+        // Out of mana it swings; nothing slow is used instead.
+        assert_eq!(pick(&shock, &|_| false), (Some(None), Some(None)));
+        assert_eq!(pick(&shock, &|s| s.id == 105530).0, Some(None));
+        // Without a fast skill yet, any will do.
+        assert_eq!(pick(&skills(0, 10), &|_| true), (None, None));
+        assert_eq!(warrior_skill(&[], &[], true), None);
     }
 
     #[test]
