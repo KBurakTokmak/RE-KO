@@ -931,6 +931,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     nothing is sold in the field; a zone change keeps its health and mana; the check also runs every 15 minutes, not only at a refit). A piece an upgrade replaced is
     stored in the inn when worth 5,000 or more (16 slots stay free) instead of
     being sold.
+    The scroll a unique needs for +1 (`Book::unlocks`) is taken out of the inn or
+    bought from a stall, and never sold while the unique waits for it. A unique with
+    plus levels is priced at least like the +0 one (`Market::link_uniques`).
     Upgrades follow the player's anvil rules and have no bot-only limit on
     rate or plus level: the shared rule functions of `upgrading` (class and
     accessory/rebirth/reverse checks, recipe selection by the anvil object, the

@@ -1377,6 +1377,31 @@ def burning_skeleton_group(db, template):
                    [(chance, table) for table, chance in BURNING_SKELETON_GROUP_CHANCE.items()])
 
 
+# Owner rule (075): the Scorpion Side polearm (155550255) is the only unique weapon in
+# play without upgrade rows, and class 0 keeps it off the anvil. It gets class 3 and
+# the rows of the other uniques: an Elemental Scroll makes it +1, the usual scrolls
+# follow. Rates are those of the other uniques. Existing rows stay.
+SCORPION_SIDE, SCORPION_FIRST_RULE = 155550255, 104772
+SCORPION_UPGRADES = (
+    [(50255, scroll, 10000, 6) for scroll in (379020000, 379025000)]
+    + [(50261 + i, 379021000, rate, 1)
+       for i, rate in enumerate((10000, 10000, 8000, 7000, 5000, 2500, 500, 100, 100))]
+    + [(50261 + i, 379016000, rate, 1) for i, rate in enumerate((10000, 5000, 2500, 1225))])
+
+
+def scorpion_side_upgrades(db, template):
+    db.execute("UPDATE world_upgrade_item_types SET item_class=3 WHERE item_id=? AND item_class=0",
+               (SCORPION_SIDE,))
+    for index, (origin, scroll, rate, delta) in enumerate(SCORPION_UPGRADES, SCORPION_FIRST_RULE):
+        plus = 0 if delta == 6 else origin - 50260
+        row = {"nIndex": index, "nNPCNum": 5001, "strName": "Unique Weapon Upgrade (Scorpion Scythe)",
+               "strNote": f"(+{plus} -> +{plus + 1})", "nOriginType": 8, "nOriginItem": origin,
+               "nReqItem1": scroll, **{f"nReqItem{i}": 0 for i in range(2, 9)},
+               "nReqNoah": 250000, "bRateType": 3, "nGenRate": rate, "nGiveItem": delta}
+        db.execute("INSERT OR IGNORE INTO world_reference_rules VALUES('ITEM_UPGRADE',?,?)",
+                   (index, json.dumps({k: str(v) for k, v in row.items()})))
+
+
 # Owner: the Keilan of prototype 256 carries 13,420 HP where the original has
 # 1,610 (the other Keilan row, 206, is right). Only an untouched value changes.
 KEILAN_PROTOTYPE, KEILAN_WRONG_HP, KEILAN_HP = 256, 13420, 1610
@@ -1654,7 +1679,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('071-kecoon-ring-owner-rates', kecoon_ring_owner_rates),
               ('072-burning-skeleton-group', burning_skeleton_group),
               ('073-burning-skeleton-spots', burning_skeleton_spots),
-              ('074-lard-orc-spots', lard_orc_spots))
+              ('074-lard-orc-spots', lard_orc_spots),
+              ('075-scorpion-side-upgrades', scorpion_side_upgrades))
 
 
 def migrate_content(db, template=None):

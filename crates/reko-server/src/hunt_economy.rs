@@ -400,11 +400,14 @@ impl Economy {
                 });
             }
         }
-        let market = Market::load(db, catalog).unwrap_or_else(|error| {
+        let mut market = Market::load(db, catalog).unwrap_or_else(|error| {
             tracing::warn!(%error, "merchant market not loaded");
             None
         });
         let upgrades = upgrading::Book::load(db).unwrap_or_default();
+        if let (Some(market), Some(anvils)) = (market.as_mut(), anvils.get(&21)) {
+            market.link_uniques(|id| Some(upgrades.unlocks(catalog, id, anvils).first()?.upgraded));
+        }
         let alterations = alterations(catalog, market.as_ref(), &upgrades, anvils.get(&21));
         Self {
             market,
@@ -1758,7 +1761,9 @@ impl NatData {
                 let safe = upgrading::success_chance(plan.rate, false) >= 1.0;
                 let score = self.upgrade_score(catalog, plan.upgraded);
                 ((safe || (floor.is_some() && !prize))
-                    && score > self.upgrade_score(catalog, item.id)
+                    // (The +1 of a unique is no stronger, but opens the plus levels.)
+                    && (score > self.upgrade_score(catalog, item.id)
+                        || upgrading::is_unlock(catalog, item.id, &plan))
                     && (floor.is_none_or(|f| score > f)
                         || high_plus_pays(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
@@ -1777,6 +1782,8 @@ impl NatData {
                 (
                     s.plan.rate,
                     self.upgrade_score(catalog, s.plan.upgraded),
+                    // Its own scroll before one it would have to buy.
+                    matches!(s.source, Source::Carried),
                     std::cmp::Reverse(s.plan.scroll),
                 )
             })
@@ -1865,6 +1872,75 @@ impl NatData {
             *need.entry(step.plan.scroll).or_default() += u32::try_from(tries).unwrap_or(0);
         }
         need
+    }
+
+    /// The scrolls that make a +0 unique +1 for the pieces it wears, and for
+    /// spare ones that then beat the weakest piece worn in their slots.
+    fn unlock_plans(&self, econ: &Economy, catalog: &Catalog, zone: u8) -> Vec<upgrading::Plan> {
+        let Some(anvils) = econ.anvils.get(&zone) else {
+            return Vec::new();
+        };
+        let worn = self
+            .equip
+            .iter()
+            .filter(|i| !i.sealed())
+            .map(|i| (i.id, true));
+        let spare = self
+            .bag
+            .iter()
+            .chain(self.inn.iter())
+            .filter(|i| i.count == 1 && !i.sealed() && self.spares.contains(&i.id))
+            .map(|i| (i.id, false));
+        worn.chain(spare)
+            .flat_map(|(id, worn)| {
+                let floor = if worn {
+                    None
+                } else {
+                    (0..14)
+                        .filter(|&s| catalog.equip_slot(id, s))
+                        .map(|s| match self.held_at(catalog, s) {
+                            0 => i32::MIN,
+                            held => self.upgrade_score(catalog, held),
+                        })
+                        .min()
+                };
+                econ.upgrades
+                    .unlocks(catalog, id, anvils)
+                    .into_iter()
+                    .filter(move |p| {
+                        floor.is_none_or(|f| self.upgrade_score(catalog, p.upgraded) > f)
+                    })
+            })
+            .collect()
+    }
+
+    /// Takes a scroll its unique needs out of the inn when it can pay the anvil.
+    fn fetch_unlock_scroll(&mut self, econ: &Economy, catalog: &Catalog, zone: u8, reserve: u64) {
+        let budget = self.upgrade_budget(reserve);
+        for plan in self.unlock_plans(econ, catalog, zone) {
+            if u64::from(plan.coins) > budget {
+                continue;
+            }
+            if self.carries_scroll(plan.scroll) {
+                return;
+            }
+            let at = self
+                .inn
+                .iter()
+                .position(|i| i.id == plan.scroll && i.count > 0 && !i.sealed());
+            if at.is_some_and(|slot| self.retrieve(catalog, slot)) {
+                return;
+            }
+        }
+    }
+
+    /// Whether it wears a unique that waits for its scroll and can pay the
+    /// anvil: worth a look at the stalls, as no shop sells that scroll.
+    fn unlock_wanted(&self, econ: &Economy, catalog: &Catalog, zone: u8, reserve: u64) -> bool {
+        let budget = self.upgrade_budget(reserve);
+        self.unlock_plans(econ, catalog, zone)
+            .iter()
+            .any(|p| u64::from(p.coins) < budget)
     }
 
     /// Every place an upgrade may work on: the worn slots, then the bag.
@@ -2107,10 +2183,18 @@ impl NatData {
     ) -> Option<StallRec> {
         let market = econ.market()?;
         let worth = self.net_worth(Some(econ), catalog);
+        // The scroll its own unique waits for is not for sale.
+        let own: Vec<u32> = self
+            .unlock_plans(econ, catalog, 21)
+            .iter()
+            .map(|p| p.scroll)
+            .collect();
         let mut inn: Vec<usize> = (0..self.inn.len())
             .filter(|&s| {
                 let item = &self.inn[s];
-                item.id != 0 && !self.keeps_backup(econ, catalog, character, level, item)
+                item.id != 0
+                    && !own.contains(&item.id)
+                    && !self.keeps_backup(econ, catalog, character, level, item)
             })
             .collect();
         inn.sort_by_key(|&s| std::cmp::Reverse(stack_value(Some(econ), catalog, &self.inn[s])));
@@ -2130,6 +2214,7 @@ impl NatData {
             }
             if item.id == 0
                 || item.sealed()
+                || own.contains(&item.id)
                 || is_supply(item.id)
                 || npc_direct(catalog, item.id)
                 || econ.plain_shop_gear(catalog, item.id)
@@ -2243,6 +2328,11 @@ pub(super) fn town_visit(
         };
         nat.upgrade_scrolls(econ, catalog, &at)
     };
+    if let Some(econ) = econ {
+        let reserve =
+            nat.upgrade_reserve(econ, catalog, &config.support, &Pool::of(brain), brain.zone);
+        nat.fetch_unlock_scroll(econ, catalog, brain.zone, reserve);
+    }
     let planned = scrolls(&nat, brain);
     nat.dispose_with(econ, catalog, character, level, &planned);
     nat.tidy_supplies(catalog, &config.support);
@@ -2270,7 +2360,8 @@ pub(super) fn town_visit(
                     brain.zone,
                 ),
             };
-            brain.anvil_due = nat.upgrade_wanted(econ, catalog, &at);
+            brain.anvil_due = nat.upgrade_wanted(econ, catalog, &at)
+                || nat.unlock_wanted(econ, catalog, brain.zone, at.reserve);
             if !brain.anvil_due {
                 brain.anvil_backoff = ANVIL_BACKOFF_CHECKS;
             }
@@ -3773,6 +3864,139 @@ mod tests {
             count: 1,
             flag: 0,
         }
+    }
+
+    /// The shipped upgrade table and merchant prices with a real anvil in Moradon.
+    fn shipped() -> Option<(crate::lobby::Lobby, Economy)> {
+        let (lobby, _) = crate::world_service_tests::setup()?;
+        let text = std::fs::read_to_string("../../data/world-template.json").unwrap();
+        let template: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let economy = {
+            let mut db = lobby.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            for table in ["world_upgrade_item_types", "world_reference_rules"] {
+                for row in template["payload"]["tables"][table]["rows"]
+                    .as_array()
+                    .unwrap()
+                {
+                    if table == "world_reference_rules"
+                        && !matches!(row[0].as_str(), Some("ITEM_UPGRADE" | "MERCHANT_BOT"))
+                    {
+                        continue;
+                    }
+                    let cell = |i: usize| match &row[i] {
+                        serde_json::Value::String(s) => s.clone().into(),
+                        v => rusqlite::types::Value::Integer(v.as_i64().unwrap()),
+                    };
+                    tx.execute(
+                        &format!("INSERT OR REPLACE INTO {table} VALUES(?1,?2,?3)"),
+                        rusqlite::params![cell(0), cell(1), cell(2)],
+                    )
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            let mut economy = Economy::build(&db, lobby.combat.as_ref()?, None);
+            economy.anvils = HashMap::from([(21, vec![5001])]);
+            // (No shop sells these scrolls.)
+            economy.shops.clear();
+            economy.shops.insert(21, HashMap::new());
+            let Economy {
+                market, upgrades, ..
+            } = &mut economy;
+            market.as_mut().unwrap().link_uniques(|id| {
+                let plans = upgrades.unlocks(lobby.combat.as_ref().unwrap(), id, &[5001]);
+                Some(plans.first()?.upgraded)
+            });
+            economy
+        };
+        Some((lobby, economy))
+    }
+
+    /// Owner rule: every unique weapon and shield becomes +1 with an Elemental
+    /// Scroll and then takes the usual scrolls; it stays worth its price.
+    #[test]
+    fn every_unique_of_the_market_is_made_plus_one_with_an_elemental_scroll() {
+        let Some((lobby, economy)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let uniques = [
+            120510255, 180110251, 180110252, 180110253, 190610256, 120550256, 125350258, 130450256,
+            130650255, 135750258, 135750259, 155550255, 160450255, 160450256, 190250251, 190250252,
+            190250253, 190250255, 170210255, 170250256,
+        ];
+        for id in uniques {
+            let plans = economy.upgrades.unlocks(catalog, id, &[5001]);
+            let scrolls: Vec<u32> = plans.iter().map(|p| p.scroll).collect();
+            assert_eq!(scrolls, [379020000, 379025000], "{id}");
+            let first = plans[0].upgraded;
+            assert!(power_of(catalog, first) >= power_of(catalog, id), "{id}");
+            assert!(power_of(catalog, first + 1) > power_of(catalog, id), "{id}");
+            assert!(economy.upgrades.unlocks(catalog, first, &[5001]).is_empty());
+            let next = economy.upgrades.options(catalog, first, &[5001]);
+            assert!(
+                next.iter()
+                    .any(|p| p.scroll == 379021000 && p.upgraded == first + 1)
+            );
+            // (The merchants' price of a unique varies by a few percent.)
+            let price = economy.unit_value(catalog, id);
+            assert!(
+                economy.unit_value(catalog, first + 2) >= price * 7 / 10,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_takes_the_scroll_for_its_unique_from_the_inn_and_never_sells_it() {
+        let Some((lobby, economy)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let blessed = Item {
+            id: 379025000,
+            durability: 1,
+            count: 1,
+            flag: 0,
+        };
+        let mut bot = NatData {
+            coins: 2_000_000,
+            ..Default::default()
+        };
+        bot.bag = [Item::default(); 28];
+        bot.inn = vec![blessed];
+        bot.equip[6] = ring(155550255);
+        assert!(bot.unlock_wanted(&economy, catalog, 21, RESERVE));
+        assert!(
+            !bot.unlock_wanted(&economy, catalog, 1, RESERVE),
+            "no anvil there"
+        );
+        bot.fetch_unlock_scroll(&economy, catalog, 21, RESERVE);
+        assert!(bot.carries_scroll(379025000));
+        let at = at("Unique", 21);
+        assert!(bot.upgrade_wanted(&economy, catalog, &at));
+        assert!(
+            bot.upgrade_scrolls(&economy, catalog, &at)
+                .contains_key(&379025000)
+        );
+        assert!(bot.upgrade_gear(&economy, catalog, &at, &mut Rng::new(1), None));
+        assert_eq!(bot.equip[6].id, 155550261);
+        assert_eq!((bot.coins, bot.count_of(379025000)), (1_750_000, 0));
+        assert!(
+            !bot.unlock_wanted(&economy, catalog, 21, RESERVE),
+            "done once"
+        );
+        // Too poor for the anvil: the scroll stays in the inn.
+        let mut poor = NatData {
+            coins: 300_000,
+            ..Default::default()
+        };
+        poor.bag = [Item::default(); 28];
+        poor.inn = vec![blessed];
+        poor.equip[6] = ring(155550255);
+        poor.fetch_unlock_scroll(&economy, catalog, 21, RESERVE);
+        assert!(!poor.carries_scroll(379025000));
     }
 
     /// Owner rule: 9,000 arrows for ten times their price in Noah.

@@ -596,9 +596,21 @@ pub(crate) struct Market {
     high_plus: Vec<Gear>,
     /// Unique items (monster drops) with fixed price bands.
     uniques: Vec<Product>,
+    /// The +1 of each unique of the pool and the +0 it is made from: a unique
+    /// with plus levels is worth at least the +0 one.
+    unlocked: HashMap<u32, u32>,
 }
 
 impl Market {
+    /// Reads from the upgrade table which +1 each unique of the pool becomes.
+    pub(crate) fn link_uniques(&mut self, first_plus: impl Fn(u32) -> Option<u32>) {
+        self.unlocked = self
+            .uniques
+            .iter()
+            .filter_map(|p| Some((first_plus(p.id)?, p.id)))
+            .collect();
+    }
+
     /// `None` when the save carries no merchant bot rows.
     pub(crate) fn load(db: &Connection, catalog: &Catalog) -> anyhow::Result<Option<Self>> {
         let Some(config) = Config::load(db)? else {
@@ -709,6 +721,7 @@ impl Market {
             uniques: pool("uniques", 0),
             equipment,
             high_plus,
+            unlocked: HashMap::new(),
             config,
         }
     }
@@ -885,10 +898,17 @@ impl Market {
             return Some(price);
         }
         let (_, ext) = catalog.item(id)?;
+        let plus = crate::upgrading::plus_level(catalog, id);
+        if plus > 0
+            && let Some(&origin) = self.unlocked.get(&(id + 1 - plus))
+        {
+            let own = product(catalog, id, 1, 1, None, 1).map(|p| self.ordinary(&p, rng).price);
+            return self.price_item(catalog, origin, rng).max(own);
+        }
         if !matches!(id / 100_000_000, 1 | 2) || !matches!(combat::integer(ext?, 7), 1 | 2 | 5) {
             return None;
         }
-        let plain = id / 1000 * 1000 + crate::upgrading::plus_level(catalog, id);
+        let plain = id / 1000 * 1000 + plus;
         if plain == id || !matches!(catalog.item(plain), Some((_, Some(_)))) {
             return None;
         }

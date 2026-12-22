@@ -1227,6 +1227,28 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(rows[first]["radius"], 58)
         self.assertEqual(rows[second]["radius"], 41, "an owner edit stays")
 
+    def test_scorpion_side_gets_the_upgrades_of_the_other_uniques_once(self):
+        first = manager.SCORPION_FIRST_RULE
+        with manager.connect(self.save) as db:
+            db.execute("DELETE FROM world_reference_rules WHERE table_name='ITEM_UPGRADE' AND rule_id>=? AND rule_id<?",
+                       (first, first + len(manager.SCORPION_UPGRADES)))
+            db.execute("DROP TABLE world_upgrade_item_types")
+            db.execute("CREATE TABLE world_upgrade_item_types(item_id INTEGER PRIMARY KEY,item_class,item_ext)")
+            db.execute("INSERT INTO world_upgrade_item_types VALUES(?,0,8)", (manager.SCORPION_SIDE,))
+            db.execute("INSERT INTO world_reference_rules VALUES('ITEM_UPGRADE',?,'{}')", (first + 1,))
+            for _ in range(2):
+                manager.scorpion_side_upgrades(db, None)
+            rows = [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM world_reference_rules WHERE table_name='ITEM_UPGRADE' AND rule_id>=? ORDER BY rule_id LIMIT ?",
+                (first, len(manager.SCORPION_UPGRADES)))]
+            kind = db.execute("SELECT item_class FROM world_upgrade_item_types WHERE item_id=?",
+                              (manager.SCORPION_SIDE,)).fetchone()[0]
+        self.assertEqual(kind, 3)
+        self.assertEqual((rows[0]["nGiveItem"], rows[0]["nGenRate"], rows[0]["strNote"]), ("6", "10000", "(+0 -> +1)"))
+        self.assertEqual(rows[1], {}, "an existing row stays")
+        self.assertEqual((rows[10]["nOriginItem"], rows[10]["nGenRate"], rows[10]["strNote"]),
+                         ("50269", "100", "(+9 -> +10)"))
+
     def test_hunt_bots_are_registered_last_insert_once_and_keep_edits(self):
         names = [r for r, _ in self.shipped]
         self.assertEqual(names[names.index("053-merchant-bot-spots"):],
@@ -1238,7 +1260,8 @@ class DatabaseTests(unittest.TestCase):
                           "065-natural-classes", "066-party-spots", "067-death-knight-spots",
                           "068-keilan-hp", "069-merchant-adverts-varied",
                           "070-quest-spots", "071-kecoon-ring-owner-rates", "072-burning-skeleton-group",
-                          "073-burning-skeleton-spots", "074-lard-orc-spots"])
+                          "073-burning-skeleton-spots", "074-lard-orc-spots",
+                          "075-scorpion-side-upgrades"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")

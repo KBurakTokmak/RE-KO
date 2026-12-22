@@ -22,6 +22,15 @@ with `python scripts/Export-UpgradeRates.py`. Its output
 `docs/re/upgrade-rates.csv` is ignored by Git. A recipe appearing in the report
 does not mean every special upgrade mode is implemented.
 
+## Unique weapons and shields
+
+A +0 unique takes no upgrade scroll. An Elemental Scroll (379020000) or its blessed
+form (379025000) makes it +1, always and for 250,000 Noah; that step adds no
+strength. The usual scrolls follow at the rates above, 250,000 Noah each. The
+Scorpion Side (155550255) had no rows and class 0 in the source; migration 075 gives
+it those of the other uniques (owner rule). The Centaur Bow and two copies of the
+Gigantic Axe (130450259, 135750256) have none either; nothing drops them.
+
 ## Reverse conversion
 
 The anvil accepts original Reverse Scroll379256000 with eligible normal items.

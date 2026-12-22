@@ -283,6 +283,22 @@ impl Book {
             .collect()
     }
 
+    /// The sure upgrades that make a +0 unique weapon or armour +1 (an
+    /// Elemental Scroll); only then the usual upgrade scrolls work on it.
+    pub(crate) fn unlocks(
+        &self,
+        catalog: &combat::Catalog,
+        origin: u32,
+        anvils: &[u16],
+    ) -> Vec<Plan> {
+        if !plain_unique(catalog, origin) {
+            return Vec::new();
+        }
+        let mut plans = self.options(catalog, origin, anvils);
+        plans.retain(|p| is_unlock(catalog, origin, p));
+        plans
+    }
+
     /// The upgrade of an item with this one scroll, by the rules of the
     /// player's anvil request (class, recipe, reverse and rebirth checks).
     pub(crate) fn plan(
@@ -341,6 +357,20 @@ impl Book {
 /// The lowest plus level whose attempts are announced to everybody and that a
 /// bot only tries with an item it can afford to lose.
 pub(crate) const HIGH_PLUS: u32 = 8;
+
+/// A +0 unique weapon or armour.
+fn plain_unique(catalog: &combat::Catalog, id: u32) -> bool {
+    matches!(id / 100_000_000, 1 | 2)
+        && plus_level(catalog, id) == 0
+        && matches!(catalog.item(id), Some((_, Some(ext))) if combat::integer(ext, 7) == 4)
+}
+
+/// Whether a plan is the step that makes a +0 unique +1 (`Book::unlocks`).
+pub(crate) fn is_unlock(catalog: &combat::Catalog, origin: u32, plan: &Plan) -> bool {
+    plain_unique(catalog, origin)
+        && plus_level(catalog, plan.upgraded) == 1
+        && success_chance(plan.rate, false) >= 1.0
+}
 
 /// The plus level of a normal (not rebirth) item, 0 when it has none.
 pub(crate) fn plus_level(catalog: &combat::Catalog, id: u32) -> u32 {
