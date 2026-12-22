@@ -3,12 +3,14 @@
 use crate::ops::{BAG, INN, Slot, class_label, slot_json};
 use anyhow::{Result, ensure};
 use reko_server::admin_api::{
-    EQUIPMENT_SLOTS, ItemCatalog, QuestTitles, Rules, STAT_NAMES, skill_budget, stat_budget,
+    EQUIPMENT_SLOTS, ItemCatalog, QuestTitles, Rules, STAT_NAMES, search_key, skill_budget,
+    stat_budget,
 };
 use reko_server::drop_api::zone_name;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value as Sql};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -45,6 +47,41 @@ pub(crate) struct Filters {
     sort: String,
     desc: bool,
     page: usize,
+    /// Search over the items of all natural bots: name or number, grades of
+    /// the extension rows, `equip`, `bag` or `inn`, and the lowest upgrade.
+    item: String,
+    grades: Vec<i32>,
+    place: String,
+    plus_min: Option<u32>,
+}
+
+const PAGE_SIZE: usize = 100;
+
+/// The bots a filter lets through (arguments: [`Filters::values`]).
+const PREDICATE: &str = " WHERE instr(lower(name),lower(?1))>0 AND (?2='' OR kind=?2)
+        AND (?3 IS NULL OR nation=?3) AND level>=?4 AND level<=?5
+        AND (?6 IS NULL OR (online<>0 AND ?7) = ?6)
+        AND (?8 IS NULL OR job=?8) AND (?9 IS NULL OR zone=?9)";
+
+impl Filters {
+    fn values(&self, status: Status) -> Vec<Sql> {
+        let number = |v: Option<u8>| v.map_or(Sql::Null, |v| Sql::Integer(v.into()));
+        vec![
+            Sql::Text(self.name.trim().to_owned()),
+            Sql::Text(self.kind.clone()),
+            number(self.nation),
+            Sql::Integer(self.level_min.unwrap_or(1).into()),
+            Sql::Integer(self.level_max.unwrap_or(80).into()),
+            match self.status.as_str() {
+                "online" => Sql::Integer(1),
+                "offline" => Sql::Integer(0),
+                _ => Sql::Null,
+            },
+            Sql::Integer(status.trust_saved_online().into()),
+            number(self.job),
+            number(self.zone),
+        ]
+    }
 }
 
 fn has(conn: &Connection, name: &str) -> Result<bool> {
@@ -147,38 +184,18 @@ pub(crate) fn search(conn: &Connection, filters: &Filters, status: Status) -> Re
             "status_source": status.source()}),
         );
     };
-    let online = match filters.status.as_str() {
-        "online" => Some(1),
-        "offline" => Some(0),
-        _ => None,
-    };
-    let predicate = " WHERE instr(lower(name),lower(?1))>0 AND (?2='' OR kind=?2)
-        AND (?3 IS NULL OR nation=?3) AND level>=?4 AND level<=?5
-        AND (?6 IS NULL OR (online<>0 AND ?7) = ?6)
-        AND (?8 IS NULL OR job=?8) AND (?9 IS NULL OR zone=?9)";
     let order = match filters.sort.as_str() {
         "name" => "name COLLATE NOCASE",
         "coins" => "coins",
         "online" => "(online<>0 AND ?7)",
         _ => "level",
     };
-    let args = params![
-        filters.name.trim(),
-        filters.kind,
-        filters.nation,
-        filters.level_min.unwrap_or(1),
-        filters.level_max.unwrap_or(80),
-        online,
-        status.trust_saved_online(),
-        filters.job,
-        filters.zone
-    ];
+    let args = filters.values(status);
     let total: usize = tx.query_row(
-        &format!("SELECT count(*) FROM ({roster}){predicate}"),
-        args,
+        &format!("SELECT count(*) FROM ({roster}){PREDICATE}"),
+        params_from_iter(&args),
         |r| r.get(0),
     )?;
-    const PAGE_SIZE: usize = 100;
     let pages = total.div_ceil(PAGE_SIZE).max(1);
     let page = filters.page.clamp(1, pages);
     let direction = if filters.desc || filters.sort.is_empty() {
@@ -187,29 +204,136 @@ pub(crate) fn search(conn: &Connection, filters: &Filters, status: Status) -> Re
         "ASC"
     };
     let sql = format!(
-        "SELECT * FROM ({roster}){predicate} ORDER BY {order} {direction},name COLLATE NOCASE,kind LIMIT {PAGE_SIZE} OFFSET {}",
+        "SELECT * FROM ({roster}){PREDICATE} ORDER BY {order} {direction},name COLLATE NOCASE,kind LIMIT {PAGE_SIZE} OFFSET {}",
         (page - 1) * PAGE_SIZE
     );
     let bots = {
         let mut stmt = tx.prepare(&sql)?;
-        stmt.query_map(args, |row| bot_json(row, status))?
+        stmt.query_map(params_from_iter(&args), |row| bot_json(row, status))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    // Every zone with a bot in it, whatever the filters say.
-    let zones = {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT DISTINCT zone FROM ({roster}) ORDER BY zone"
-        ))?;
-        stmt.query_map([], |row| {
-            let zone: u8 = row.get(0)?;
-            Ok(json!({"id": zone, "name": zone_name(zone)}))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let zones = zones(&tx, &roster)?;
     tx.commit()?;
     Ok(
         json!({"bots": bots, "zones": zones, "total": total, "pages": pages, "page": page, "counts": summary,
         "status_source": status.source()}),
+    )
+}
+
+/// Every zone with a bot in it, whatever the filters say.
+fn zones(conn: &Connection, roster: &str) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT zone FROM ({roster}) ORDER BY zone"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        let zone: u8 = row.get(0)?;
+        Ok(json!({"id": zone, "name": zone_name(zone)}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every item that fits the search in the gear, bags and banks of the bots the
+/// other filters let through, the best upgrades first.
+pub(crate) fn find_items(
+    conn: &Connection,
+    catalog: &ItemCatalog,
+    filters: &Filters,
+    status: Status,
+) -> Result<Value> {
+    let tx = conn.unchecked_transaction()?;
+    let summary = counts(&tx, status)?;
+    let mut sources = Vec::new();
+    if has(&tx, "natural_bot_items")? {
+        sources.push("SELECT name AS owner,place,slot,item_id,count,durability,flag FROM natural_bot_items WHERE item_id<>0");
+    }
+    if has(&tx, "natural_bot_inn")? {
+        sources.push("SELECT name AS owner,'inn' AS place,slot,item_id,count,durability,flag FROM natural_bot_inn WHERE item_id<>0");
+    }
+    let (Some(roster), false) = (roster_sql(&tx)?, sources.is_empty()) else {
+        return Ok(
+            json!({"found": [], "zones": [], "total": 0, "pages": 1, "page": 1, "pieces": 0,
+            "counts": summary, "status_source": status.source()}),
+        );
+    };
+    let sources = sources.join(" UNION ALL ");
+    // Which of the items there are fit; the names are in the client's tables.
+    let key = search_key(&filters.item);
+    let number = filters.item.trim();
+    let mut fits: HashMap<u32, (String, u32)> = HashMap::new();
+    let mut stmt = tx.prepare(&format!("SELECT DISTINCT item_id FROM ({sources})"))?;
+    for id in stmt.query_map([], |r| r.get::<_, u32>(0))? {
+        let id = id?;
+        let Some((name, plus)) = catalog.display_name(id) else {
+            continue;
+        };
+        let plus = plus.unwrap_or(0);
+        let named = search_key(&name).contains(&key) || id.to_string() == number;
+        let graded = filters.grades.is_empty()
+            || catalog
+                .details(id)
+                .is_some_and(|d| filters.grades.contains(&d.grade));
+        if named && graded && plus >= filters.plus_min.unwrap_or(0) {
+            fits.insert(id, (name, plus));
+        }
+    }
+    drop(stmt);
+    let mut stmt = tx.prepare(&format!(
+        "SELECT b.*,i.place,i.slot,i.item_id,i.count,i.durability,i.flag FROM ({sources}) i
+         JOIN (SELECT * FROM ({roster}){PREDICATE} AND kind='natural') b
+           ON b.name=i.owner COLLATE NOCASE
+         WHERE ?10='' OR i.place=?10"
+    ))?;
+    let mut args = filters.values(status);
+    args.push(Sql::Text(filters.place.clone()));
+    let mut rows = stmt.query(params_from_iter(&args))?;
+    let mut found = Vec::new();
+    let mut pieces = 0u64;
+    while let Some(row) = rows.next()? {
+        let id: u32 = row.get("item_id")?;
+        let Some((name, plus)) = fits.get(&id) else {
+            continue;
+        };
+        let item = Slot {
+            id,
+            count: row.get("count")?,
+            durability: row.get("durability")?,
+            flag: row.get("flag")?,
+        };
+        pieces += u64::from(item.count);
+        let owner: String = row.get("name")?;
+        let level: u8 = row.get("level")?;
+        found.push((
+            (
+                std::cmp::Reverse(*plus),
+                name,
+                std::cmp::Reverse(level),
+                owner,
+            ),
+            item,
+            row.get::<_, String>("place")?,
+            row.get::<_, u32>("slot")?,
+            bot_json(row, status)?,
+        ));
+    }
+    drop(rows);
+    drop(stmt);
+    found.sort_by(|a, b| (&a.0, &a.2, a.3).cmp(&(&b.0, &b.2, b.3)));
+    let total = found.len();
+    let pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = filters.page.clamp(1, pages);
+    let shown: Vec<Value> = found
+        .into_iter()
+        .skip((page - 1) * PAGE_SIZE)
+        .take(PAGE_SIZE)
+        .map(|(_, item, place, slot, bot)| {
+            json!({"bot": bot, "place": place, "slot": slot, "item": slot_json(catalog, &Some(item))})
+        })
+        .collect();
+    let zones = zones(&tx, &roster)?;
+    tx.commit()?;
+    Ok(
+        json!({"found": shown, "zones": zones, "total": total, "pages": pages, "page": page,
+        "pieces": pieces, "counts": summary, "status_source": status.source()}),
     )
 }
 
@@ -541,6 +665,53 @@ mod tests {
             moradon["zones"],
             json!([{"id": 1, "name": "Luferson (Karus)"}, {"id": 21, "name": "Moradon"}])
         );
+    }
+
+    #[test]
+    fn an_item_is_found_on_every_bot_worn_carried_or_banked() {
+        let db = fixture();
+        let Ok(catalog) = ItemCatalog::load(&reko_common::game_dir()) else {
+            return;
+        };
+        // Any unique of the item tables.
+        let unique = catalog
+            .loot_item_ids()
+            .into_iter()
+            .filter(|&id| catalog.details(id).is_some_and(|d| d.grade == 4))
+            .min()
+            .unwrap();
+        db.execute(
+            "INSERT INTO natural_bot_inn VALUES('MoonVeil',3,?1,1,1,0)",
+            [unique],
+        )
+        .unwrap();
+        let find = |filters: Filters| find_items(&db, &catalog, &filters, Status::Running).unwrap();
+        let potions = find(Filters {
+            item: "water of FAVORS".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            (&potions["total"], &potions["pieces"]),
+            (&json!(3), &json!(11))
+        );
+        let banked = find(Filters {
+            item: "389014000".into(),
+            place: "inn".into(),
+            ..Default::default()
+        });
+        assert_eq!(banked["total"], 1);
+        assert_eq!(banked["found"][0]["slot"], 191);
+        assert_eq!(banked["found"][0]["bot"]["name"], "NightShift");
+        let uniques = |job| {
+            find(Filters {
+                grades: vec![4, 12],
+                job,
+                ..Default::default()
+            })
+        };
+        assert_eq!(uniques(None)["total"], 1);
+        assert_eq!(uniques(None)["found"][0]["bot"]["name"], "MoonVeil");
+        assert_eq!(uniques(Some(2))["total"], 0, "the bot filters hold too");
     }
 
     #[test]

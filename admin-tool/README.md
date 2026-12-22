@@ -50,7 +50,9 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   the save does not hold them, the server's own rule works them out from level,
   build and seed. Items show the client's pictures, and their attack, defence,
   bonuses and requirements on hover (characters' items too); the equipment tab adds
-  up what is worn, without set bonuses.
+  up what is worn, without set bonuses. "Find item" lists an item (by name, ID, grade
+  or upgrade) in the equipment, bags and banks of all natural bots the other filters
+  let through; a click opens the bot at that slot.
   Item names and quest titles come from the client tables. Active quest entries
   include saved kill counters and current bag counts for exchange requirements.
   Refresh manually or every 15 seconds. Online state reflects the last server

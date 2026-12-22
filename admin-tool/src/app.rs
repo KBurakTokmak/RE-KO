@@ -270,6 +270,18 @@ impl App {
                     crate::bots::search(&s.conn, &filters, self.bot_status(s, running))
                 })?
             }
+            ("POST", "/api/bots/items") => {
+                let filters: crate::bots::Filters = parse(json_body()?)?;
+                let catalog = catalog.lock().unwrap();
+                self.with_save(|s| {
+                    crate::bots::find_items(
+                        &s.conn,
+                        &catalog,
+                        &filters,
+                        self.bot_status(s, running),
+                    )
+                })?
+            }
             ("GET", "/api/bots/detail") => {
                 let catalog = catalog.lock().unwrap();
                 self.with_save(|s| {

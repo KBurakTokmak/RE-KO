@@ -105,6 +105,14 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
         <button id="botSearch" class="primary">Search</button>
         <button id="botRefresh">Refresh</button>
       </div>
+      <div class="span">
+        <input id="botItem" placeholder="Find an item on all bots: name or ID" style="flex:1;min-width:120px">
+        <button id="botItemGo" class="primary">Find item</button>
+        <button id="botItemClear">Clear</button>
+      </div>
+      <label>Item grade<select id="botGrade"><option value="">Any</option><option value="4,12">Unique</option><option value="3">Craft</option><option value="2">Rare</option><option value="1">Magic</option><option value="5">Upgrade</option><option value="11,12">Reverse</option></select></label>
+      <label>Kept in<select id="botPlace"><option value="">Anywhere</option><option value="equip">Equipment</option><option value="bag">Inventory</option><option value="inn">Bank</option></select></label>
+      <label>Min upgrade<input id="botPlus" type="number" min="0" max="30" placeholder="0"></label>
       <label>Population<select id="botKind"><option value="">All saved bots</option><option value="natural" selected>Natural</option><option value="hunter">Seeded hunter</option></select></label>
       <label>Status<select id="botStatus"><option value="">Any</option><option value="online">Online</option><option value="offline">Offline</option></select></label>
       <label>Nation<select id="botNation"><option value="">Any</option><option value="1">Karus</option><option value="2">El Morad</option></select></label>
@@ -355,6 +363,7 @@ function placeTip(e) {
   t.style.left = Math.max(4, e.clientX + 16 + w > innerWidth ? e.clientX - w - 12 : e.clientX + 16) + 'px';
   t.style.top = Math.max(4, Math.min(e.clientY + 12, innerHeight - h - 6)) + 'px';
 }
+function showTip(item, e) { const t = $('#tip'); t.replaceChildren(...tipContent(item)); t.style.display = 'block'; placeTip(e); }
 function tipContent(item) {
   const d = item.details, line = (text, cls) => el('div', cls ? { class: cls } : {}, text);
   const out = [el('div', { class: 'hd' }, el('strong', { class: 'g' + d.grade }, item.name),
@@ -383,7 +392,7 @@ function dressSlot(cell, item) {
   }
   const name = $('.nm', cell);
   if (name && !name.classList.contains('err')) name.classList.add('g' + d.grade);
-  cell.addEventListener('mouseenter', (e) => { const t = $('#tip'); t.replaceChildren(...tipContent(item)); t.style.display = 'block'; placeTip(e); });
+  cell.addEventListener('mouseenter', (e) => showTip(item, e));
   cell.addEventListener('mousemove', placeTip);
   cell.addEventListener('mouseleave', hideTip);
   cell.addEventListener('click', hideTip);
@@ -914,6 +923,24 @@ function resetBots() {
   $('#botRows').replaceChildren(); $('#botCount').textContent = ''; $('#botSummary').textContent = '';
   renderBotDetail();
 }
+// An item search lists items in place of bots, for the bots the other filters let through.
+const itemSearch = () => !!($('#botItem').value.trim() || $('#botGrade').value || $('#botPlace').value || $('#botPlus').value);
+const PLACES = { equip: 'Equipment', bag: 'Inventory', inn: 'Bank' };
+let botSpot = null; // The slot a click in the item list leads to.
+function renderFound(rows, source) {
+  $('#botHead').replaceChildren(...['Item','Count','Kept in','Bot','Lv','Class','Zone','Status'].map(h => el('th', { style: 'cursor:default' }, h)));
+  $('#botRows').replaceChildren(...rows.map(({ bot: b, item, place, slot }) => {
+    const d = item.details || {}, name = el('td', {},
+      d.icon ? el('img', { src: '/icon/' + d.icon, alt: '', style: 'width:45px;height:45px;object-fit:none;object-position:0 0;zoom:.6;vertical-align:middle;margin-right:10px', onerror: e => e.target.remove() }) : null,
+      el('strong', { class: 'g' + d.grade }, item.name));
+    if (item.details) {
+      name.addEventListener('mouseenter', e => showTip(item, e)); name.addEventListener('mousemove', placeTip); name.addEventListener('mouseleave', hideTip);
+    }
+    return el('tr', { onclick: () => { hideTip(); botSpot = { place, slot }; openBot('natural', b.name, true, place); } },
+      name, el('td', {}, fmt(item.count)), el('td', {}, PLACES[place]), el('td', {}, b.name), el('td', {}, b.level),
+      el('td', {}, b.class_label.split(',')[0]), el('td', {}, b.zone_name), el('td', {}, botBadge(b, source)));
+  }));
+}
 function renderBotHead() {
   $('#botHead').replaceChildren(...[['name','Name'],[null,'Type'],['level','Lv'],[null,'Class'],['coins','Noah'],[null,'Zone'],['online','Status']].map(([key,label]) =>
     el('th', key ? { onclick: () => {
@@ -939,7 +966,10 @@ async function botSearch() {
     sort: botSort.key, desc: botSort.desc, page: botPage
   };
   try {
-    const r = await api('POST','/api/bots/search', filters);
+    const items = itemSearch();
+    if (items) Object.assign(filters, { item: $('#botItem').value, grades: $('#botGrade').value.split(',').filter(Boolean).map(Number),
+      place: $('#botPlace').value, plus_min: num($('#botPlus').value) });
+    const r = await api('POST', items ? '/api/bots/items' : '/api/bots/search', filters);
     if (request !== botListRequest) return;
     botPage = r.page; botPages = r.pages; botZones(r.zones);
     const counts = r.counts;
@@ -952,6 +982,8 @@ async function botSearch() {
       r.status_source === 'running' ? 'Online and details reflect the last server save. Merchant rosters are runtime-only.'
       : r.status_source === 'snapshot' ? 'Viewing a saved snapshot. Status shows the recorded online flag.'
       : 'Server stopped. Merchant rosters are runtime-only.'));
+    hideTip();
+    if (items) renderFound(r.found, r.status_source); else {
     renderBotHead();
     $('#botRows').replaceChildren(...r.bots.map(b => el('tr', {
       class: botSelected && botSelected.name === b.name && botSelected.kind === b.kind ? 'sel' : '',
@@ -959,7 +991,8 @@ async function botSearch() {
     }, el('td',{},b.name), el('td',{},botKindName(b.kind)), el('td',{},b.level),
       el('td',{},b.class_label.split(',')[0]), el('td',{},b.coins === null ? '—' : fmt(b.coins)),
       el('td',{},b.zone_name), el('td',{},botBadge(b,r.status_source)))));
-    $('#botCount').textContent = `${fmt(r.total)} bots · Page ${r.page} of ${r.pages}`;
+    }
+    $('#botCount').textContent = (items ? `${fmt(r.total)} slots, ${fmt(r.pieces)} pieces` : `${fmt(r.total)} bots`) + ` · Page ${r.page} of ${r.pages}`;
     $('#botPrev').disabled = botPage <= 1; $('#botNext').disabled = botPage >= botPages;
     if (botSelected) await openBot(botSelected.kind,botSelected.name,false);
   } catch (e) {
@@ -972,13 +1005,13 @@ async function botSearch() {
     if (request === botListRequest) botLoading = false;
   }
 }
-async function openBot(kind,name,select) {
+async function openBot(kind,name,select,tab) {
   const request = ++botDetailRequest;
   botSelected = {kind,name};
   if (select) {
-    botDetail = null; botTab = 'overview';
+    botDetail = null; botTab = tab || 'overview'; if (!tab) botSpot = null;
     renderBotDetail();
-    for (const row of $('#botRows').children) {
+    if (!itemSearch()) for (const row of $('#botRows').children) {
       row.classList.toggle('sel', row.cells[0]?.textContent === name && row.cells[1]?.textContent === botKindName(kind));
     }
   }
@@ -986,6 +1019,8 @@ async function openBot(kind,name,select) {
     const d = await api('GET','/api/bots/detail?kind='+encodeURIComponent(kind)+'&name='+encodeURIComponent(name));
     if (request !== botDetailRequest) return;
     botDetail = d; renderBotDetail();
+    const spot = select && botSpot && botSpot.place === botTab && $('#botEditor [data-slot="' + botSpot.slot + '"]');
+    if (spot) { spot.style.borderColor = 'var(--accent)'; spot.style.boxShadow = '0 0 0 2px var(--accent)'; spot.scrollIntoView({ block: 'center' }); }
   } catch(e) {
     if (request !== botDetailRequest) return;
     botDetail = null;
@@ -1071,6 +1106,7 @@ function renderBotDetail() {
       // The bank can be large: show occupied slots with their original indices.
       if (botTab==='inn'&&!item) return;
       const cell=readOnlyBotSlot(item,botTab==='equip'?d.equip_names[i]:'Slot '+(i+1));
+      cell.dataset.slot = i;
       if (botTab==='equip'&&!item) cell.style.backgroundImage=equipArt(i);
       grid.append(cell);
     });
@@ -1080,8 +1116,11 @@ function renderBotDetail() {
 }
 $('#botSearch').onclick = () => {botPage=1;botSearch();};
 $('#botRefresh').onclick = () => botSearch();
+$('#botItemGo').onclick = () => {botPage=1;botSearch();};
+$('#botItem').onkeydown = e => {if(e.key==='Enter'){botPage=1;botSearch();}};
+$('#botItemClear').onclick = () => {for(const id of ['botItem','botGrade','botPlace','botPlus']) $('#'+id).value='';botPage=1;botSearch();};
 $('#botQ').onkeydown = e => {if(e.key==='Enter'){botPage=1;botSearch();}};
-for(const id of ['botKind','botStatus','botNation','botJob','botZone','botMin','botMax']){
+for(const id of ['botGrade','botPlace','botPlus','botKind','botStatus','botNation','botJob','botZone','botMin','botMax']){
   $('#'+id).onchange=()=>{botPage=1;botSearch();};
 }
 $('#botPrev').onclick=()=>{if(botPage>1){botPage--;botSearch();}};
