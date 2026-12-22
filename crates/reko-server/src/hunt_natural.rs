@@ -1429,6 +1429,7 @@ impl Brain {
             elemental: self.stats.elemental,
             accuracy: self.stats.hit_rate,
             percent: (percent * self.power_percent() / 100).clamp(1, 1000) as u16,
+            arrows: 0,
             magic: spell.map(|m| crate::monsters::MagicDamage {
                 charisma: self.charisma.saturating_add(self.stats.bonus_stats[4]),
                 ..m

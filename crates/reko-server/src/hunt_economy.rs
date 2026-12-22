@@ -78,7 +78,7 @@ fn large_stock(job: u8, archer: bool, mp: bool) -> Option<(u32, u64)> {
 }
 
 /// (A volley takes three or five.)
-const ARROW_TARGET: u32 = 1_500;
+const ARROW_TARGET: u32 = 3_000;
 /// Minutes between two supply trips of one bot.
 pub(super) const RESTOCK_MINUTES: u64 = 20;
 /// Share of the bots that stop playing and have something to sell that stand
@@ -757,6 +757,18 @@ impl NatData {
     /// Takes `n` arrows (any arrow item), all or nothing.
     pub(super) fn take_arrows(&mut self, n: u16) -> bool {
         self.take_where(n, |i| i.id / 1_000_000 == ARROW_FAMILY)
+    }
+
+    /// Puts back `n` arrows of a shot that was never loosed.
+    pub(super) fn return_arrows(&mut self, n: u16) {
+        if let Some(item) = self
+            .bag
+            .iter_mut()
+            .find(|i| i.id / 1_000_000 == ARROW_FAMILY)
+        {
+            item.count = item.count.saturating_add(n).min(9_999);
+            self.items_dirty = true;
+        }
     }
 
     fn take_where(&mut self, n: u16, wanted: impl Fn(&Item) -> bool) -> bool {

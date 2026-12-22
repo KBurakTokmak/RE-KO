@@ -884,7 +884,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     drink uses one (`Brain::drink`), an archer's shot uses its arrows (a skill
     its listed number), and no potion means no drink, no arrow no shot. A
     visit buys up to 15 HP potions, 10 MP potions (warriors and
-    priests and archers more, see below) and 1,500
+    priests and archers more, see below) and 3,000
     arrows (archers, a volley takes three or five), spending at most 35 % of its Noah. The grade is the
     cost-effective one (`support::wanted_rung`): the cheapest per point among
     the potions that restore at least 18 % of the pool, never above the third
@@ -1379,7 +1379,14 @@ It shares the movement, combat, party and support code of the seeded hunters
 - Archer attack (`builds::archer_skill`, owner rule): the strongest single arrow
   at a monster more than 6 m away; after that first shot an archer with a volley
   skill steps up to 3 m and shoots volleys, half of them the strongest it has
-  (Arrow shower), half the cheapest (Multiple shot), so its mana lasts.
+  (Arrow shower), half the cheapest (Multiple shot), so its mana lasts. It opens
+  from 8 to 11 m and runs in while the first arrow still flies. Arrow skills have
+  no recast, so they follow each other at their cast time (1.3 to 1.5 s, not the
+  bow's delay, which is the basic shot's); the next is drawn in the tick the last
+  one lands, and given back (mana, arrows) when that one killed.
+  Every arrow rolls its own hit, spread and elemental damage like a player's
+  (`Power::arrows`); before, one roll decided a whole volley and the elemental
+  damage counted once.
 - Quest choices (exchange kind 12): the class's own kind of reward wins
   first (`NatData::fits_class`: an archer's bow, an assassin's non-bow
   weapon, a priest's shield, a warrior's or mage's weapon), then its value

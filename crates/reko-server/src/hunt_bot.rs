@@ -3532,10 +3532,16 @@ impl Brain {
     }
 
     /// Turns to a monster: a side and distance of its own, then the swings.
+    /// Whether it is a natural archer with a skill of three or five arrows.
+    fn volley_archer(&self) -> bool {
+        self.natural() && self.role == Role::Archer && builds::has_volley(&self.skills)
+    }
+
     fn engage(&mut self, s: &Settings, mob: u16, now: u64) {
         self.angle = self.rng.range(0, 6283) as f32 / 1000.0;
         self.stand = match self.role {
             Role::Melee => 0.0,
+            Role::Archer if self.volley_archer() => self.pick_range(builds::OPENING_RANGE_M),
             Role::Archer => self.pick_range(s.archer_reach_m),
             Role::Caster => self.pick_range(s.caster_reach_m),
         };
@@ -4664,6 +4670,9 @@ impl Brain {
         }
         let Some(target) = live.filter(|target| !stalled && self.near_anchor(target)) else {
             self.supplies.pursuit = None;
+            if self.volley_archer() && self.cast.as_ref().is_some_and(|c| !c.flown) {
+                self.drop_drawn(acts.out);
+            }
             // The monster is gone (dead, despawned): a spell or arrow in the
             // air is cancelled.
             if let Some(cast) = self.cast.take() {
@@ -4689,6 +4698,15 @@ impl Brain {
             Role::Melee => s.melee_reach_m + target.radius.min(3.0),
             _ => self.stand,
         };
+        // An archer runs on while its arrow is in the air.
+        let loosed = self.volley_archer() && self.cast.as_ref().is_some_and(|c| c.flown);
+        if loosed && distance > want + 0.6 {
+            self.advance_cast(target, now, acts);
+            if self.approach(config, target, want, now) {
+                self.walk(config, step);
+            }
+            return;
+        }
         if self.cast.is_none() && distance > want + 0.6 {
             if !self.approach(config, target, want, now) {
                 if self.party.is_none() {
@@ -4706,6 +4724,10 @@ impl Brain {
         self.face(tx, tz, acts.out);
         if self.cast.is_some() {
             self.advance_cast(target, now, acts);
+            // An archer draws again as soon as its arrows are gone.
+            if self.cast.is_none() && self.volley_archer() && now >= self.next_swing {
+                self.attack(config, target, now, distance, acts);
+            }
         } else if now >= self.next_swing
             && !self.cast_malice(target.id, now, distance, acts)
             && !self.cast_power(now, acts)
@@ -4818,7 +4840,7 @@ impl Brain {
             None
         };
         // After its first shot from afar an archer steps up for its volleys.
-        if self.natural() && self.role == Role::Archer && builds::has_volley(&self.skills) {
+        if self.volley_archer() {
             self.stand = builds::VOLLEY_STAND_M + target.radius.min(3.0);
         }
         // An archer shoots real arrows: none left, no shot.
@@ -4887,7 +4909,13 @@ impl Brain {
         let amount = ((base as f32 * factor) as u64).clamp(1, u64::from(u32::MAX)) as u32;
         self.skills[index].ready_at = now + skill.info.cooldown_ms.max(skill.info.cast_ms);
         self.next_skill = now + s.skill_cooldown_ms;
-        self.next_swing = now + self.rng.range(lo, hi);
+        self.next_swing = if self.natural() && skill.info.kind == 2 {
+            // Arrow skills follow each other at their cast time, as a player's
+            // do; the bow's own delay is for the basic shot.
+            now + skill.info.cast_ms.saturating_sub(builds::ARCHER_GRACE_MS)
+        } else {
+            now + self.rng.range(lo, hi)
+        };
         if skill.info.kind == 1 {
             // A melee skill is its effect alone.
             acts.out.push(Out {
@@ -4926,6 +4954,17 @@ impl Brain {
         } else {
             0
         };
+        let serial = self.serial;
+        if skill.info.arrows > 1 {
+            // The side arrows take the numbers after the first one's.
+            self.serial = self.serial.wrapping_add(u16::from(skill.info.arrows) - 2);
+        }
+        let mut power = self.spell_power((factor * 100.0) as u64, skill.info.magic, now);
+        if skill.info.kind == 2
+            && let Some(power) = power.as_mut()
+        {
+            power.arrows = skill.info.arrows.max(1);
+        }
         self.cast = Some(Cast {
             skill: index,
             mob: target.id,
@@ -4933,9 +4972,9 @@ impl Brain {
             flown: false,
             impact_at: now + skill.info.cast_ms + flight,
             amount,
-            power: self.spell_power((factor * 100.0) as u64, skill.info.magic, now),
+            power,
             reach,
-            serial: self.serial,
+            serial,
         });
     }
 
@@ -4945,6 +4984,15 @@ impl Brain {
             return;
         };
         let skill = self.skills[cast.skill];
+        // (A point-blank shot lands as it is loosed.)
+        let grace = if self.nat.is_some() && skill.info.kind == 2 {
+            builds::ARCHER_GRACE_MS
+        } else {
+            0
+        };
+        let near = cast
+            .fly_at
+            .is_some_and(|at| cast.impact_at.saturating_sub(at) <= 150);
         let stage = |stage: u8| Out {
             actor: self.id,
             target: Some(cast.mob),
@@ -4959,25 +5007,38 @@ impl Brain {
         };
         if !cast.flown
             && let Some(at) = cast.fly_at
-            && now >= at
+            && now + grace >= at
         {
             cast.flown = true;
             acts.out.push(stage(2));
+            if grace > 0 && !near {
+                return;
+            }
         }
-        if now >= cast.impact_at {
+        if now + grace >= cast.impact_at {
             if cast.fly_at.is_some() && !cast.flown {
                 acts.out.push(stage(2));
             }
-            // A volley shows one effect per arrow; the damage lands once.
+            // A volley shows one effect per arrow; the world rolls each and
+            // applies them together.
             for _ in 0..skill.info.arrows.max(1) {
                 acts.out.push(stage(3));
             }
             if cast.fly_at.is_some() {
-                acts.out.push(Out {
-                    actor: self.id,
-                    target: Some(cast.mob),
-                    packet: skill_end_packet(skill.id, self.id, cast.mob, -101, cast.serial),
-                });
+                // Every arrow ends on its own number (the first two share one).
+                for n in 0..u16::from(skill.info.arrows.max(2)) - 1 {
+                    acts.out.push(Out {
+                        actor: self.id,
+                        target: Some(cast.mob),
+                        packet: skill_end_packet(
+                            skill.id,
+                            self.id,
+                            cast.mob,
+                            -101,
+                            cast.serial.wrapping_add(n),
+                        ),
+                    });
+                }
             }
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
@@ -4994,6 +5055,26 @@ impl Brain {
                 },
             });
             self.cast = None;
+        }
+    }
+
+    /// Drops the shot an archer drew at a monster that is gone; what it had
+    /// paid comes back, nothing was loosed.
+    fn drop_drawn(&mut self, out: &mut Vec<Out>) {
+        let Some(cast) = self.cast.take() else {
+            return;
+        };
+        let skill = &mut self.skills[cast.skill];
+        skill.ready_at = 0;
+        let info = skill.info;
+        out.push(Out {
+            actor: self.id,
+            target: Some(cast.mob),
+            packet: skill_end_packet(skill.id, self.id, cast.mob, -100, cast.serial),
+        });
+        self.supplies.mana = (self.supplies.mana + info.mana).min(self.supplies.max_mana);
+        if let Some(nat) = self.nat.as_mut() {
+            nat.return_arrows(info.arrows.into());
         }
     }
 
@@ -5732,7 +5813,10 @@ pub(crate) fn step(
                 else {
                     continue;
                 };
-                brain.cast = None;
+                // (An archer may have drawn its next shot already.)
+                if outcome.refused || outcome.dead {
+                    brain.drop_drawn(&mut out);
+                }
                 if outcome.refused {
                     if let State::Fight { mob } = brain.state {
                         release(&mut claims, mob);

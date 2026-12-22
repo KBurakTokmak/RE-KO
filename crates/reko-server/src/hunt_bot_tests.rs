@@ -3494,6 +3494,7 @@ fn natural_bots_earn_experience_by_the_player_rules_from_kills() {
             attack,
             accuracy: f32::INFINITY,
             percent: 100,
+            arrows: 0,
             magic: None,
         }),
         ..strike(0)
@@ -4166,7 +4167,7 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
     run(&env, &mut squad, &mut now, 60);
     place(&env.world, MONSTER, 150, 60);
     // The elements of its weapon join each hit, as they do for a player.
-    let hit = |elemental| {
+    let shoot = |elemental, arrows| {
         let strike = BotStrike {
             bot: ids[0],
             power: Some(crate::monsters::Power {
@@ -4174,6 +4175,7 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
                 elemental,
                 accuracy: f32::INFINITY,
                 percent: 1,
+                arrows,
                 magic: None,
             }),
             from: Position {
@@ -4184,9 +4186,12 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
         };
         env.world.bot_strikes(&[strike], now)[0].damage
     };
+    let hit = |elemental| shoot(elemental, 0);
     assert_eq!(hit([0; 4]), 1);
     let burning = hit([0, 0, 0, 20]);
     assert!((10..=20).contains(&burning), "{burning}");
+    // Every arrow of a volley carries them.
+    assert_eq!(shoot([0, 0, 0, 20], 3), burning * 3);
     let kill = env.world.bot_strikes(
         &[BotStrike {
             bot: ids[0],
@@ -4195,6 +4200,7 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
                 elemental: [0; 4],
                 accuracy: f32::INFINITY,
                 percent: 100,
+                arrows: 0,
                 magic: None,
             }),
             from: Position {
@@ -4437,6 +4443,7 @@ fn a_natural_spell_is_rolled_by_the_player_magic_formula_not_attack_against_defe
             attack,
             accuracy: f32::INFINITY,
             percent: 100,
+            arrows: 0,
             magic: Some(crate::monsters::MagicDamage {
                 element: 1,
                 first,
@@ -7339,6 +7346,7 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
             elemental: [0; 4],
             accuracy: f32::INFINITY,
             percent: 100,
+            arrows: 0,
             magic: None,
         }),
         ..strike(0)
@@ -7361,6 +7369,7 @@ fn kills_count_for_quests_from_watched_and_unwatched_hunting() {
                 elemental: [0; 4],
                 accuracy: f32::INFINITY,
                 percent: 100,
+                arrows: 0,
                 magic: None,
             }),
             ..strike(0)
@@ -10282,6 +10291,19 @@ fn a_natural_priest_casts_malice_in_a_party_with_the_tables_mana_and_recast() {
     assert!(first, "cast");
     assert!(!again, "recast not over");
     assert_eq!((paid, curses), (40, 1));
+}
+
+/// Owner rule: a strong arrow from afar, a run in, then volleys one after
+/// another at their cast time.
+#[test]
+fn an_archer_runs_in_after_its_first_arrow_and_shoots_volleys_without_a_break() {
+    let Some(env) = natural_env(0, 1) else { return };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.check_archer_for_test(&env.config, id, now);
 }
 
 #[test]

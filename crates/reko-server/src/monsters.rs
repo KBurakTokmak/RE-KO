@@ -1482,8 +1482,12 @@ pub(crate) struct Power {
     /// hit less the monster's resistance, as to a player's.
     pub elemental: [u16; 4],
     pub accuracy: f32,
-    /// Percent of the basic hit (skills hit harder).
+    /// Percent of the basic hit (skills hit harder); of a volley, all its
+    /// arrows together.
     pub percent: u16,
+    /// Arrows of an arrow skill, each rolled on its own as a player's (0: a
+    /// melee hit or a spell).
+    pub arrows: u8,
     /// A spell: its damage by the player magic formula (the spell's table
     /// damage scaled by the caster's charisma and the monster's resistance),
     /// not attack against defence.
@@ -3472,17 +3476,32 @@ impl World {
             };
             return (u32::from(amount) + extra).max(1);
         }
-        if let Some(evade) = mob
+        let evade = mob
             .definition
             .as_ref()
-            .and_then(|d| self.evade.lock().unwrap().get(&d.prototype).copied())
-        {
-            let mut roll = seed;
-            if !crate::pvp::hit_rate_tier(power.accuracy / evade.max(0.001), &mut roll) {
-                return 0;
-            }
-        }
+            .and_then(|d| self.evade.lock().unwrap().get(&d.prototype).copied());
+        let lands = |mut roll: u64| {
+            evade
+                .is_none_or(|e| crate::pvp::hit_rate_tier(power.accuracy / e.max(0.001), &mut roll))
+        };
         let base = u32::from(power.attack) * 200 / (mob.defence() + 240);
+        if power.arrows > 0 {
+            // A miss loses the physical part of that arrow only.
+            let one = base * u32::from(power.percent) / 100 / u32::from(power.arrows);
+            return (1..=u64::from(power.arrows))
+                .map(|n| {
+                    let mut seed = seed.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    seed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    seed ^= seed >> 31;
+                    let hit = if lands(seed) { one } else { 0 };
+                    let roll = ((seed >> 20) % (u64::from(hit) + 1)) as f32;
+                    (0.6 * hit as f32 + roll + 0.99) as u32 + elemental
+                })
+                .sum();
+        }
+        if !lands(seed) {
+            return 0;
+        }
         let hit = base * u32::from(power.percent) / 100;
         let roll = (seed % (u64::from(hit) + 1)) as f32;
         ((0.85 * hit as f32 + 0.3 * roll) as u32 + elemental).max(1)

@@ -743,6 +743,14 @@ pub(super) fn warrior_skill(
 pub(super) const VOLLEY_RANGE_M: f32 = 6.0;
 pub(super) const VOLLEY_STAND_M: f32 = 3.0;
 
+/// Metres from which an archer with a volley opens on a new monster: a short
+/// run is left to its volleys.
+pub(super) const OPENING_RANGE_M: [f32; 2] = [8.0, 11.0];
+
+/// How far ahead of its time an archer's stage may fall due (half a tick), so
+/// a shot is not held up to the tick after.
+pub(super) const ARCHER_GRACE_MS: u64 = 250;
+
 /// Whether the archer has opened a volley (three or five arrows at once).
 pub(super) fn has_volley(skills: &[Skill]) -> bool {
     skills.iter().any(|s| s.info.arrows > 1)
@@ -941,6 +949,96 @@ impl Squad {
         let again = (0..200).any(|_| b.cast_malice(5, now + 1000, 3.0, &mut acts));
         let paid = 100 - b.supplies.mana;
         (first, again, paid, acts.curses.len())
+    }
+
+    /// An archer of level 60 fights a monster 10 m away for 30 seconds.
+    pub(crate) fn check_archer_for_test(&mut self, config: &Config, id: u16, start: u64) {
+        let b = &mut self.brains[Self::slot(id)];
+        b.job = 2;
+        b.level = 60;
+        b.points = [0; 9];
+        b.points[5] = 55;
+        b.skills = kit(config, class_for(b.nation, 2, 60), 60, &b.points, true, 2).attacks;
+        b.role = Role::Archer;
+        b.party = None;
+        b.anchor = None;
+        b.malice = None;
+        b.power = None;
+        b.supplies.max_mana = 20_000;
+        b.supplies.mana = 20_000;
+        assert!(b.volley_archer());
+        let mut nat = Box::<NatData>::default();
+        nat.bag[0] = crate::starter::Item {
+            id: 391_010_000,
+            durability: 1,
+            count: 1_000,
+            flag: 0,
+        };
+        b.nat = Some(nat);
+        let mob = MobView {
+            id: 5,
+            zone: b.zone,
+            x: b.x as u16 + 100,
+            z: b.z as u16,
+            hp: 1_000_000,
+            max_hp: 1_000_000,
+            level: 60,
+            prototype: 1,
+            radius: 0.5,
+            respawn_seconds: 30,
+        };
+        b.engage(&config.settings, mob.id, start);
+        assert!((8.0..=11.0).contains(&b.stand), "opens at {}", b.stand);
+        b.stand = 11.0;
+        let (mut out, mut strikes) = (Vec::new(), Vec::new());
+        let mut landed = Vec::new();
+        for tick in 1..=60u64 {
+            config
+                .search_budget
+                .store(100_000, std::sync::atomic::Ordering::Relaxed);
+            let mut acts = Acts {
+                out: &mut out,
+                strikes: &mut strikes,
+                curses: &mut Vec::new(),
+                skill_hits: &mut HashSet::new(),
+                heals: &mut Vec::new(),
+                buffs: &mut Vec::new(),
+                reserved: &mut Default::default(),
+                counters: &mut Default::default(),
+            };
+            let step = f32::from(b.speed(&config.settings)) * 0.5;
+            b.supplies.pursuit = Some((mob.id, start + tick * 500));
+            b.fight(
+                config,
+                &[&mob],
+                &mut HashMap::new(),
+                mob.id,
+                start + tick * 500,
+                step,
+                &mut acts,
+            );
+            for strike in strikes.drain(..) {
+                landed.push((tick, strike.power.unwrap().arrows));
+            }
+        }
+        assert_eq!(landed[0].1, 1, "one strong arrow first: {landed:?}");
+        assert!(landed[1].0 - landed[0].0 <= 9, "a short run: {landed:?}");
+        assert!(landed[1..].iter().all(|&(_, n)| n >= 3), "{landed:?}");
+        assert!(
+            landed[1..].windows(2).all(|w| w[1].0 - w[0].0 == 3),
+            "a volley every 1.5 s: {landed:?}"
+        );
+        // A drawn shot whose monster is gone gives back what it cost.
+        let left = |b: &Brain| (b.supplies.mana, b.nat.as_ref().unwrap().bag[0].count);
+        assert!(b.cast.as_ref().is_some_and(|c| !c.flown), "drawn");
+        let info = b.skills[b.cast.as_ref().unwrap().skill].info;
+        let before = left(b);
+        b.drop_drawn(&mut out);
+        assert!(b.cast.is_none());
+        assert_eq!(
+            left(b),
+            (before.0 + info.mana, before.1 + u16::from(info.arrows))
+        );
     }
 
     /// A natural mage with Absolute power opened: no scroll or no stone, no
