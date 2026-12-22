@@ -439,6 +439,7 @@ impl Squad {
                 && !b.stall_trip
                 && b.nat.is_some()
                 && !self.held_party(b.party)
+                && !self.mage_party(b.party)
                 && b.raid.is_none()
             {
                 candidates[band_of(b.level)].push(slot);

@@ -239,6 +239,15 @@ impl Brain {
         self.area_spells.iter().any(|s| s.slow.is_some())
     }
 
+    /// Whether its session and the day's play time last that much longer (ms).
+    fn stays_for(&self, ms: u64, now: u64) -> bool {
+        self.session_end >= now + ms
+            && self
+                .nat
+                .as_ref()
+                .is_some_and(|n| n.played_ms + ms <= n.budget_ms)
+    }
+
     /// May begin an area spell now.
     fn casts_free(&self, now: u64) -> bool {
         self.job == 3
@@ -755,6 +764,7 @@ impl Squad {
                     && !b.unsupplied(config)
                     && !self.mages.called.contains_key(&b.name)
                     && !self.mage_party(b.party)
+                    && b.stays_for(TOGETHER_MS[0], now)
                     && self.may_be_called(i, now)
             })
             .collect();
@@ -1200,6 +1210,21 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_bot_with_time_left_is_called() {
+        let mut b = Brain::vacant(1);
+        let now = 1_000_000;
+        b.session_end = now + 60_000;
+        let mut nat = Box::<NatData>::default();
+        nat.budget_ms = 100_000;
+        nat.played_ms = 0;
+        b.nat = Some(nat);
+        assert!(b.stays_for(60_000, now));
+        assert!(!b.stays_for(60_001, now), "the session ends");
+        b.nat.as_mut().unwrap().played_ms = 50_000;
+        assert!(!b.stays_for(60_000, now), "the day's time ends");
+    }
 
     #[test]
     fn an_area_spell_is_put_where_it_reaches_the_most_and_spares_the_unslowed() {

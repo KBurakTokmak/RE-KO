@@ -1282,8 +1282,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     Uruk Tron, Harpy or Raven Harpy spot of the homelands, for 35 to 60 minutes. A
     nation has one such party at a time, the next one is made two to four hours after
     the last (the first 10 to 40 minutes after the server start), and a bot is called
-    again after three hours at the earliest. An ordinary party of mages and priests at
-    such a spot fights the same way. They stand 23.5 m from the pack's middle and open
+    again after three hours at the earliest. Only bots with 35 minutes
+    of play left are called, and the balance of the online levels sends none of them
+    on a break. An ordinary party of mages and priests at such a spot fights the same way. They stand 23.5 m from the pack's middle and open
     together; one of them (more for a wide pack) opens with an ice area spell
     (33: 40 % speed, 15 s; 45: 34 %, 18 s), and it is renewed 3.5 s before it ends.
     Only area spells are cast, the one with the most damage over all it reaches
