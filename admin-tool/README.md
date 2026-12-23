@@ -72,6 +72,14 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   numbers, the item ID and what an NPC pays. Reverse items are listed only when that grade is chosen. Items of the same name and prices (one per
   race, say) share a row. Merchant bots use the same rule for most of their stock.
 
+- **Item search** (header button): finds every item of a name (or an item ID) and, for the
+  one you pick, the monsters that drop it: level, zones with spawn counts, whether it is a
+  boss, the versions (plus levels) it drops and the chance per kill. Items are grouped by
+  name, type and grade; those some monster drops come first. Chances come from the
+  [drop tool](../drop-tool/README.md)'s model of the open save. Monsters that stand nowhere
+  now are listed last and not counted. Chests, quests and NPC exchanges are not searched.
+  Click a monster to open its loot.
+
 - **Monster drops** (header button): search monsters by name or id, see coins, drop table and which
   other monsters share it, and edit the base coins (with the resulting 70-100% range, capped at 32,000)
   and the five loot slots. Slots 0-1 are a generated item (grade code) or an item group; slots 2-4 hold one

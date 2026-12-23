@@ -5,12 +5,12 @@
 //! `reko-drops [--db PATH] [--port N] [--no-open]`.
 
 mod app;
-mod data;
 mod export;
 mod pdf;
 #[cfg(test)]
 mod real_tests;
 
+use reko_drops::data;
 use std::path::{Path, PathBuf};
 
 const PAGE: &str = include_str!("index.html");

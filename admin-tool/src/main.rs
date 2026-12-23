@@ -7,6 +7,7 @@
 mod app;
 mod bots;
 mod drops;
+mod finder;
 mod icons;
 mod ops;
 mod picker;

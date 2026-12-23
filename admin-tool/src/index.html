@@ -83,7 +83,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <button id="dbBrowse" title="Choose a .db file with the system file dialog">Browse…</button>
   <button class="primary" id="dbLoad">Load</button>
   <span id="dbInfo" class="dim"></span>
-  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button></span>
+  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button> <button id="modeFind">Item search</button></span>
 </header>
 <div id="banner" class="banner" style="display:none"></div>
 <main id="charMain">
@@ -146,6 +146,22 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
     <div class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)">Lowest to highest price bots ask on their stalls for one unit, in Noah. Worked out by this tool's version of the server rules. Hover a price for the exact numbers; click a column to sort. A dash means bots never list it.</div>
     <div class="tablewrap"><table><thead><tr id="prHead"></tr></thead><tbody id="prRows"></tbody></table></div>
     <div class="row" style="padding:4px 12px"><button id="prPrev">Previous</button><span id="prCount" class="dim"></span><button id="prNext">Next</button></div>
+  </section>
+</main>
+<main id="findMain" style="display:none">
+  <section style="width:42%;min-width:420px;display:flex;flex-direction:column;border-right:1px solid var(--line);min-height:0">
+    <div class="filters">
+      <div class="span"><input id="fiQ" placeholder="Item name or ID" style="flex:1"><button id="fiGo" class="primary">Search</button><button id="fiClear">Clear</button></div>
+      <label>Grade<select id="fiGrade"><option value="">Any</option><option value="4">Unique</option><option value="0,5">Normal / upgrade</option><option value="3">Craft</option><option value="2">Rare</option><option value="1">Magic</option><option value="11,12">Reverse</option></select></label>
+      <label>Type<select id="fiKind"><option value="">Any</option></select></label>
+      <label>Show<select id="fiDropped"><option value="">All items</option><option value="1">Only items monsters drop</option></select></label>
+    </div>
+    <div class="tablewrap"><table><thead><tr><th style="cursor:default">Item</th><th style="cursor:default">Type</th><th style="cursor:default">Monsters</th></tr></thead><tbody id="fiRows"></tbody></table></div>
+    <div class="row" style="padding:4px 12px"><button id="fiPrev">Previous</button><span id="fiCount" class="dim"></span><button id="fiNext">Next</button></div>
+  </section>
+  <section style="flex:1;display:flex;flex-direction:column;min-width:0;min-height:0">
+    <div id="fiTitle" class="row" style="padding:10px 12px;border-bottom:1px solid var(--line)"><span class="dim">Search an item and pick it to see which monsters drop it.</span></div>
+    <div class="tablewrap"><table><thead><tr id="fiHead"></tr></thead><tbody id="fiMonsters"></tbody></table></div>
   </section>
 </main>
 <main id="dropsMain" style="display:none">
@@ -219,6 +235,7 @@ async function loadDb() {
   renderTabs(); await refreshState(); await buildFilters(); await search();
   if (mode === 'bots') await botSearch();
   if (mode === 'prices') await priceSearch();
+  findReset(); if (mode === 'find') await findSearch();
 }
 $('#dbLoad').onclick = loadDb;
 $('#dbBrowse').onclick = async () => {
@@ -694,16 +711,20 @@ function setMode(m) {
   $('#botsMain').style.display = m === 'bots' ? '' : 'none';
   $('#pricesMain').style.display = m === 'prices' ? '' : 'none';
   $('#modePrices').classList.toggle('primary', m === 'prices');
+  $('#findMain').style.display = m === 'find' ? '' : 'none';
+  $('#modeFind').classList.toggle('primary', m === 'find');
   $('#modeChars').classList.toggle('primary', m === 'chars');
   $('#modeDrops').classList.toggle('primary', m === 'drops');
   $('#modeBots').classList.toggle('primary', m === 'bots');
   if (m === 'drops' && !$('#dropRes').children.length) dropSearch();
   if (m === 'bots') botSearch();
   if (m === 'prices') priceSearch();
+  if (m === 'find') { findSearch(); $('#fiQ').focus(); }
 }
 $('#modeChars').onclick = () => setMode('chars'); $('#modeDrops').onclick = () => setMode('drops');
 $('#modeBots').onclick = () => setMode('bots');
 $('#modePrices').onclick = () => setMode('prices');
+$('#modeFind').onclick = () => setMode('find');
 $('#dropQ').onkeydown = (e) => { if (e.key === 'Enter') dropSearch(); };
 $('#dropGo').onclick = () => dropSearch();
 async function dropSearch() {
@@ -1196,6 +1217,65 @@ $('#prClear').onclick = () => { for (const id of ['prQ', 'prGrade', 'prKind', 'p
 for (const id of ['prGrade', 'prKind', 'prClass', 'prMin', 'prMax', 'prAll']) $('#' + id).onchange = priceStart;
 $('#prPrev').onclick = () => { if (pricePage > 1) { pricePage--; priceSearch(); } };
 $('#prNext').onclick = () => { if (pricePage < pricePages) { pricePage++; priceSearch(); } };
+
+// ------------------------------------------- item search: who drops an item
+let findPage = 1, findPages = 1, findRequest = 0, findPick = null, findPickRequest = 0;
+function findReset() {
+  findRequest++; findPickRequest++; findPage = 1; findPick = null;
+  for (const id of ['fiRows', 'fiHead', 'fiMonsters']) $('#' + id).replaceChildren();
+  $('#fiCount').textContent = '';
+  $('#fiTitle').replaceChildren(el('span', { class: 'dim' }, 'Search an item and pick it to see which monsters drop it.'));
+}
+async function findSearch() {
+  const request = ++findRequest;
+  $('#fiCount').textContent = 'Loading… (the first time takes a few seconds)';
+  const r = await act(() => api('POST', '/api/finder', { name: $('#fiQ').value, kind: $('#fiKind').value,
+    grades: $('#fiGrade').value.split(',').filter(Boolean).map(Number), dropped: !!$('#fiDropped').value, page: findPage }));
+  if (request !== findRequest) return;
+  if (!r) { $('#fiRows').replaceChildren(); $('#fiCount').textContent = ''; return; }
+  findPage = r.page; findPages = r.pages;
+  const box = $('#fiKind');
+  if (box.options.length === 1) box.append(...r.kinds.map(k => el('option', { value: k }, k)));
+  $('#fiRows').replaceChildren(...r.rows.map(x => {
+    const d = (x.item && x.item.details) || {}, name = el('td', {},
+      d.icon ? el('img', { src: '/icon/' + d.icon, alt: '', style: 'width:45px;height:45px;object-fit:none;object-position:0 0;zoom:.6;vertical-align:middle;margin-right:10px', onerror: e => e.target.remove() }) : null,
+      el('strong', { class: 'g' + x.grade }, x.name), GRADES[x.grade] ? el('span', { class: 'dim' }, ' ' + GRADES[x.grade]) : null);
+    if (x.item && x.item.details) {
+      name.addEventListener('mouseenter', e => showTip(x.item, e)); name.addEventListener('mousemove', placeTip); name.addEventListener('mouseleave', hideTip);
+    }
+    const row = el('tr', { class: findPick === x.index ? 'sel' : '', onclick: () => {
+      hideTip(); for (const tr of $('#fiRows').children) tr.classList.toggle('sel', tr === row);
+      findPick = x.index; findMonsters('');
+    } }, name, el('td', {}, x.kind),
+      el('td', { class: x.monsters ? '' : 'dim' }, x.monsters ? fmt(x.monsters) : x.absent_only ? 'not in the world' : '—'));
+    return row;
+  }));
+  $('#fiCount').textContent = r.total ? `${fmt(r.total)} items · Page ${r.page} of ${r.pages}` : 'No item found.';
+  $('#fiPrev').disabled = findPage <= 1; $('#fiNext').disabled = findPage >= findPages;
+}
+async function findMonsters(plus) {
+  const request = ++findPickRequest;
+  const r = await act(() => api('GET', '/api/finder/monsters?index=' + findPick + '&plus=' + plus));
+  if (request !== findPickRequest || !r) return;
+  const pick = el('select', { onchange: e => findMonsters(e.target.value) }, el('option', { value: '' }, 'Any version'),
+    r.levels.map(n => el('option', { value: n, selected: String(n) === String(plus) }, '+' + n)));
+  $('#fiTitle').replaceChildren(el('strong', { class: 'g' + r.grade }, r.name), el('span', { class: 'dim' }, r.kind),
+    ...(r.levels.length > 1 ? [pick] : []),
+    el('span', { class: 'dim' }, r.rows.length ? 'Chance per kill. Click a monster to open its loot.' : 'No monster drops this item.'));
+  $('#fiHead').replaceChildren(...(r.rows.length ? ['Monster', 'Lv', 'Where', 'Versions', 'Chance', ''] : []).map(h => el('th', { style: 'cursor:default' }, h)));
+  $('#fiMonsters').replaceChildren(...r.rows.map(m => el('tr', { class: Object.keys(m.zones).length ? '' : 'dim', onclick: () => { setMode('drops'); openMonster(m.prototype); } },
+    el('td', {}, el('strong', {}, m.name), m.boss ? el('span', { class: 'g4' }, ' Boss') : null, m.nation ? el('span', { class: 'dim' }, m.nation === 1 ? ' (Karus killers only)' : ' (El Morad killers only)') : null),
+    el('td', {}, m.level ?? ''),
+    el('td', { style: 'white-space:normal' }, Object.entries(m.zones).map(([zone, count]) => m.boss ? zone : `${zone} ×${count}`).join(', ') || 'not in the world now'),
+    el('td', {}, m.versions.map(v => '+' + v).join(' ')), el('td', {}, m.percent), el('td', { class: 'dim' }, m.one_in))));
+}
+const findStart = () => { findPage = 1; findSearch(); };
+$('#fiGo').onclick = findStart;
+$('#fiQ').onkeydown = e => { if (e.key === 'Enter') findStart(); };
+$('#fiClear').onclick = () => { for (const id of ['fiQ', 'fiGrade', 'fiKind', 'fiDropped']) $('#' + id).value = ''; findStart(); };
+for (const id of ['fiGrade', 'fiKind', 'fiDropped']) $('#' + id).onchange = findStart;
+$('#fiPrev').onclick = () => { if (findPage > 1) { findPage--; findSearch(); } };
+$('#fiNext').onclick = () => { if (findPage < findPages) { findPage++; findSearch(); } };
 
 // -------------------------------------------------------------------- init
 (async () => {

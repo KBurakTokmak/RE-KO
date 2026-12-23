@@ -9,6 +9,7 @@ description = "Local web admin and database editor for RE-KO saves"
 [dependencies]
 reko-common.workspace = true
 reko-server.workspace = true
+reko-drops = { path = "../drop-tool" }
 anyhow.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }
 serde = { version = "1", features = ["derive"] }

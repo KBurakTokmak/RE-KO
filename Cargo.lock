@@ -678,6 +678,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "reko-common",
+ "reko-drops",
  "reko-server",
  "rusqlite",
  "serde",

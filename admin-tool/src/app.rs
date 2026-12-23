@@ -1,6 +1,7 @@
 //! Request routing of the admin tool: JSON API over the operations in `ops`.
 
 use crate::drops::{self, Items, MonsterSave};
+use crate::finder::Finder;
 use crate::ops::{self, Filters, Save, SlotRequest, StatsRequest};
 use anyhow::{Result, anyhow, bail};
 use reko_server::admin_api::{
@@ -26,6 +27,8 @@ pub struct App {
     rules: Option<Rules>,
     /// The price list of the open save, worked out at its first use.
     prices: Mutex<Option<Vec<PriceRow>>>,
+    /// The item search of the open save, built at its first use.
+    finder: Mutex<Option<Finder>>,
     /// Port probed to learn whether a server is running (tests use another).
     probe_port: u16,
     /// Last probe result; each probe is a real game connection, so reuse it briefly.
@@ -123,6 +126,7 @@ impl App {
             save: Mutex::new(None),
             rules: Rules::load(game_dir).ok(),
             prices: Mutex::new(None),
+            finder: Mutex::new(None),
             probe_port: DEFAULT_GAME_PORT,
             probed: Mutex::new(None),
         })
@@ -176,6 +180,7 @@ impl App {
         let info = json!({"path": save.path.display().to_string(), "characters": characters});
         *self.save.lock().unwrap() = Some(save);
         *self.prices.lock().unwrap() = None;
+        *self.finder.lock().unwrap() = None;
         Ok(info)
     }
 
@@ -429,6 +434,7 @@ impl App {
                 };
                 let mut v =
                     self.with_save(|s| s.write(|c| drops::save_monster(c, &items, &req)))?;
+                *self.finder.lock().unwrap() = None;
                 v["ok"] = json!(true);
                 v["restart_required"] = json!(true);
                 v["server_running"] = json!(running);
@@ -505,6 +511,25 @@ impl App {
                         })?);
                 }
                 crate::prices::search(prices.as_deref().unwrap_or_default(), &filters)
+            }
+            ("POST", "/api/finder") => {
+                let filters: crate::finder::Filters = parse(json_body()?)?;
+                let mut finder = self.finder.lock().unwrap();
+                let catalog = catalog.lock().unwrap();
+                if finder.is_none() {
+                    *finder = Some(self.with_save(|s| Finder::load(&s.conn, &catalog, loot_ids))?);
+                }
+                finder
+                    .as_ref()
+                    .map_or(Value::Null, |f| f.search(&catalog, &filters))
+            }
+            ("GET", "/api/finder/monsters") => {
+                let index: usize = param("index").parse().map_err(|_| anyhow!("Bad item"))?;
+                let finder = self.finder.lock().unwrap();
+                finder
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Search the item again"))?
+                    .droppers(index, param("plus").parse().ok())?
             }
             ("GET", "/api/items/meta") => {
                 let bases = self.bases.lock().unwrap();
