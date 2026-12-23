@@ -5448,6 +5448,29 @@ mod tests {
     }
 
     #[test]
+    fn low_class_gear_costs_gently_more_with_each_plus() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // Rogue Shirt, Spear, Stiletto, Mage Staff; no market list has them.
+        for base in [241001000, 150210000, 110610000, 180610000] {
+            let price = |plus: u32| econ.unit_value(catalog, base + plus);
+            assert_eq!(econ.pool_value(base + 5), 0);
+            for plus in 4..=10 {
+                assert!(price(plus) > price(plus - 1), "{base} +{plus}");
+            }
+            let times = |plus| price(plus) as f64 / price(3) as f64;
+            assert!((3.0..5.0).contains(&times(7)), "{base}: {}", times(7));
+            assert!((6.0..10.0).contains(&times(8)), "{base}: {}", times(8));
+        }
+        // An elemental Stiletto costs what the plain one of its plus does.
+        let (fire, plain) = (110610048, 110610008);
+        let ratio = econ.unit_value(catalog, fire) as f64 / econ.unit_value(catalog, plain) as f64;
+        assert!((0.8..1.25).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
     fn a_bot_upgrades_gear_it_cannot_wear_to_sell_it_when_the_odds_pay() {
         let Some((lobby, mut econ)) = shipped() else {
             return;

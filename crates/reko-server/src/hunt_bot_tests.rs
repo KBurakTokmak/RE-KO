@@ -5850,7 +5850,7 @@ fn pricey_item(env: &Env) -> crate::starter::Item {
             let Some(value) = env.config.economy_value(catalog, id) else {
                 continue;
             };
-            if (100_000..=3_000_000).contains(&value)
+            if (150_000..=3_000_000).contains(&value)
                 && catalog.item(id).is_some_and(|(_, ext)| ext.is_some())
                 && catalog.level_bound(id).is_none_or(|(low, _)| low > 30)
                 && crate::trade::tradable(catalog, id).is_ok()

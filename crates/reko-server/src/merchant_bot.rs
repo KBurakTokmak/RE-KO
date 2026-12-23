@@ -594,6 +594,10 @@ const UNIQUE_STEP: f64 = 2_650_000.0;
 /// are paid too. The odds beyond would end above all the Noah there is, so
 /// +8 to +10 cost this many times the level before.
 const UNIQUE_ODDS: [f64; 3] = [0.7, 0.5, 0.25];
+/// Gear the market does not list (all low class, some middle class) has one NPC
+/// price from +3 up. From +4 to +10 it costs this many times that (owner rule: dearer
+/// with the upgrade risk, but gently, as low class prices are low).
+const UNLISTED_PLUS: [f64; 7] = [1.25, 1.6, 2.25, 4.0, 8.0, 16.0, 32.0];
 const UNIQUE_HIGH: [f64; 3] = [2.5, 1.8, 1.5];
 /// No price above this (a character holds 2.1 billion).
 const UNIQUE_MAX: f64 = 2_000_000_000.0;
@@ -759,6 +763,19 @@ fn rounded(raw: f64) -> u32 {
         _ => 1_000_000.0,
     };
     ((raw.min(UNIQUE_MAX) / step).floor() * step) as u32
+}
+
+/// The `UNLISTED_PLUS` factor of upgraded low, middle or high class gear.
+fn unlisted_plus(catalog: &Catalog, id: u32) -> Option<f64> {
+    let (row, Some(ext)) = catalog.item(id)? else {
+        return None;
+    };
+    let plus = crate::upgrading::plus_level(catalog, id) as usize;
+    (matches!(id / 100_000_000, 1 | 2)
+        && combat::integer(ext, 7) == 5
+        && (1..=3).contains(&combat::integer(row, 36)))
+    .then(|| UNLISTED_PLUS.get(plus.checked_sub(4)?).copied())
+    .flatten()
 }
 
 impl Market {
@@ -1182,7 +1199,15 @@ impl Market {
                 &own
             }
         };
-        Some(self.ordinary(product, rng).price)
+        let price = self.ordinary(product, rng).price;
+        Some(match unlisted_plus(catalog, id) {
+            Some(factor) => {
+                let price = f64::from(price) * factor;
+                let step = if price < 20_000.0 { 100 } else { 1_000 };
+                (price / f64::from(step)).ceil() as u32 * step
+            }
+            None => price,
+        })
     }
 
     /// The market price of a weapon or armour variant with a stat bonus or an

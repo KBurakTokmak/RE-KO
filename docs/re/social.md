@@ -999,6 +999,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     too, is never for the NPC but for a stall, whatever its price. A bot with less than
     500,000 Noah (`POOR_NOAH`) also keeps its three dearest low class pieces of 20,000 or
     more for its stall (`NatData::sells_cheap`), so low level players still find some.
+    Gear no market list has (all low class, some middle class) has one NPC price from +3
+    up; on a stall +4 to +10 cost 1.25, 1.6, 2.25, 4, 8, 16 and 32 times that
+    (`UNLISTED_PLUS`): dearer with the risk, but gently (owner rule).
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,
