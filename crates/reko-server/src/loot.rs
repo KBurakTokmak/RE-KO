@@ -856,6 +856,11 @@ fn pickup(
     response.extend(total.to_le_bytes());
     response.extend(coins.to_le_bytes());
     tracing::info!(%peer,bundle=id,item,count,coins,"loot pickup committed");
+    drop(db);
+    drop(inner);
+    if item != GOLD {
+        crate::unique_notice::announce(lobby, &session.character.name, item);
+    }
     Ok((response, changed))
 }
 fn pickup_routed(

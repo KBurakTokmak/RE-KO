@@ -165,6 +165,9 @@ pub(crate) struct NatData {
     /// Actual attempts (origin, target, succeeded) for anvil effects and
     /// announcements; never stored in the save.
     pub anvil_results: Vec<(u32, u32, bool)>,
+    /// Uniques out of chests and fragments not announced yet; never stored in
+    /// the save.
+    pub new_uniques: Vec<u32>,
     /// The active quests whose reward is a gear upgrade for it (`gear_quest`),
     /// as noted at login and at each town visit. Until then (`gear_known`)
     /// keeping a quest counts every quest that pays gear, while the spot
@@ -1683,6 +1686,11 @@ pub(super) fn fit(
                     &anvils,
                     backing_off,
                 )
+            })
+            // Chests or fragments to open in Moradon.
+            .or_else(|| {
+                let town = prizes::PRIZE_TOWN;
+                ((here == town || allowed.contains(&town)) && nat.prizes_wait()).then_some(town)
             });
     }
     session.equipment = nat.equip;
@@ -2073,7 +2081,17 @@ impl Squad {
             let Some(nat) = b.nat.as_mut() else {
                 continue;
             };
+            let held: Vec<(u32, usize)> = mine
+                .iter()
+                .filter(|&&(id, _)| id != GOLD && crate::unique_notice::is_unique(deps.catalog, id))
+                .map(|&(id, _)| (id, nat.bag.iter().filter(|i| i.id == id).count()))
+                .collect();
             let (bagged, _full) = nat.receive(deps.catalog, weight, &mine, deps.coin_percent);
+            for (id, before) in held {
+                if nat.bag.iter().filter(|i| i.id == id).count() > before {
+                    nat.new_uniques.push(id);
+                }
+            }
             b.row_dirty = true;
             b.refit |= bagged;
         }

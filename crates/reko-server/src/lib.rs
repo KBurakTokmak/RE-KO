@@ -121,6 +121,7 @@ mod town;
 mod trade;
 mod transformation;
 mod travel;
+mod unique_notice;
 mod upgrading;
 mod utility;
 mod visuals;

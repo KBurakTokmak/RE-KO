@@ -136,12 +136,15 @@ impl Def {
 
     /// Whether it is a gear quest (owner rule): a castle town's quest (the
     /// Moradon ones pay randomized gear) that pays or offers a choice of items
-    /// (not a random roll). Whether the item is an upgrade for the bot is
+    /// (not a random roll), or a treasure chest. Whether an item is an upgrade for the bot is
     /// `NatData::gear_quest`.
     fn pays_gear(&self) -> bool {
         self.zone != 21
             && matches!(self.kind, 0 | 10 | 11 | 12)
-            && self.rewards.iter().any(|&(id, _)| is_item(id))
+            && self
+                .rewards
+                .iter()
+                .any(|&(id, _)| is_item(id) || prizes::is_chest(id))
     }
 
     /// The monsters that matter for it: kill targets and item droppers.
@@ -173,7 +176,7 @@ impl Book {
             .iter()
             .filter(|d| d.pays_gear())
             .flat_map(|d| d.rewards.iter().map(|&(id, _)| id))
-            .filter(|&id| is_item(id))
+            .filter(|&id| is_item(id) && !prizes::is_chest(id))
     }
 }
 
@@ -900,7 +903,8 @@ impl NatData {
     ) -> bool {
         d.pays_gear()
             && d.rewards.iter().any(|&(id, _)| {
-                is_item(id) && self.reward_upgrades(econ, catalog, character, level, id)
+                prizes::is_chest(id)
+                    || (is_item(id) && self.reward_upgrades(econ, catalog, character, level, id))
             })
     }
 
@@ -954,6 +958,7 @@ impl NatData {
                 COINS => u64::from(count),
                 EXPERIENCE => u64::from(count) / XP_WEIGHT,
                 _ if POINTS.contains(&id) => 0,
+                _ if prizes::is_chest(id) => econ.map_or(1_000, |e| e.pool_value(id).max(1_000)),
                 _ if self.reward_upgrades(econ, catalog, character, level, id) => {
                     econ.map_or(1_000, |e| e.unit_value(catalog, id).max(1_000))
                 }

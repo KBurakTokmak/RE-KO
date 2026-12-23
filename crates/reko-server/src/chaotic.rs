@@ -14,7 +14,7 @@ fn number(row: &serde_json::Value, key: &str) -> anyhow::Result<u32> {
         .or_else(|| row[key].as_u64().and_then(|v| v.try_into().ok()))
         .ok_or_else(|| anyhow::anyhow!("Missing fragment exchange field {key}"))
 }
-fn pool(
+pub(crate) fn pool(
     db: &rusqlite::Connection,
     catalog: &combat::Catalog,
     fragment: u32,
@@ -234,6 +234,12 @@ pub(crate) async fn handle(
     match result {
         Ok(result) => {
             // Known 1453 order: each stack change is followed by a weight update.
+            crate::unique_notice::announce_gained(
+                lobby,
+                &s.character.name,
+                &result.paid,
+                &result.bag,
+            );
             s.inventory = result.paid;
             crate::send_response(sock, peer, &None, &result.payment, "FRAGMENT_PAYMENT").await;
             weight(sock, peer, lobby, s).await;

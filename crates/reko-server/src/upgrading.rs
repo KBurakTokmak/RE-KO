@@ -408,6 +408,19 @@ pub(crate) fn upgrade_notice(
     {
         return None;
     }
+    let item = item_name(catalog, target, name)?;
+    let result = if succeeded { "succeeded" } else { "failed" };
+    let suffix = if rebirth { " (Rebirth)" } else { "" };
+    Some(format!(
+        "{name} has {result} to upgrade {item} (+{level}){suffix}."
+    ))
+}
+
+/// The name a notice gives an item of `owner`, without its plus level.
+pub(crate) fn item_name(catalog: &combat::Catalog, id: u32, owner: &str) -> Option<String> {
+    let (base, Some(ext)) = catalog.item(id)? else {
+        return None;
+    };
     // Generic extension headers describe elemental/stat variants. Unique
     // items instead carry their complete name in the extension itself.
     let reko_assets::CellValue::String(base_name) = base.get(2)? else {
@@ -423,20 +436,13 @@ pub(crate) fn upgrade_notice(
     } else {
         base_name
     };
-    let item = item.trim().replace("<selfname>", name);
-    if item.is_empty() {
-        return None;
-    }
-    let result = if succeeded { "succeeded" } else { "failed" };
-    let suffix = if rebirth { " (Rebirth)" } else { "" };
-    Some(format!(
-        "{name} has {result} to upgrade {item} (+{level}){suffix}."
-    ))
+    let item = item.trim().replace("<selfname>", owner);
+    (!item.is_empty()).then_some(item)
 }
 
 /// Successful upgrades stay in the yellow notice channel. The native
 /// 1453 shout channel renders failed upgrades in orange-red (0xFFF86605).
-pub(super) fn upgrade_notice_packet(message: &str, succeeded: bool) -> Vec<u8> {
+pub(crate) fn upgrade_notice_packet(message: &str, succeeded: bool) -> Vec<u8> {
     let channel = if succeeded { 7 } else { 5 };
     let bytes: Vec<u8> = message.chars().take(240).map(|c| c as u8).collect();
     crate::chat::packet(channel, 0, u16::MAX, "", &bytes)

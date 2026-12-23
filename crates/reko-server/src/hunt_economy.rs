@@ -58,6 +58,8 @@ const HIGH_PLUS_PERCENT: u64 = 50;
 /// for: one bot in this many for each item, at odds of at least `DARE_CHANCE`.
 const DARE_ONE_IN: u64 = 5;
 const DARE_CHANCE: f64 = 0.3;
+/// Bagfuls of chests and fragments a bot opens on one visit, at most.
+const PRIZE_ROUNDS: usize = 10;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
@@ -160,6 +162,8 @@ pub(crate) struct Economy {
     alterations: HashMap<u32, Vec<(u32, u32)>>,
     /// Weapons and armour the gear quests pay that no anvil can upgrade.
     quest_gear: std::sync::OnceLock<HashSet<u32>>,
+    /// What the treasure chests and fragments give.
+    pub(super) prizes: prizes::Prizes,
     /// Per town zone: the anvil objects a player could use there.
     anvils: HashMap<u8, Vec<u16>>,
     /// Where those anvil objects stand (decimetres), as the player's range
@@ -414,6 +418,7 @@ impl Economy {
             upgrades,
             alterations,
             quest_gear: std::sync::OnceLock::new(),
+            prizes: prizes::Prizes::load(db, catalog),
             anvils,
             anvil_spots,
             anvil_npcs,
@@ -867,6 +872,7 @@ impl NatData {
         let value = stack_value(econ, catalog, item);
         econ.is_some_and(|e| e.market.is_some() && !e.plain_shop_gear(catalog, item.id))
             && !npc_direct(catalog, item.id)
+            && !prizes::is_prize(item.id)
             && value >= TRADE_MIN_VALUE
             && value.saturating_mul(100) >= net_worth.saturating_mul(TRADE_NET_WORTH_PERCENT)
             && crate::trade::tradable(catalog, item.id).is_ok()
@@ -886,7 +892,11 @@ impl NatData {
         level: u8,
         id: u32,
     ) -> bool {
-        if id == 0 || is_supply(id) || !matches!(catalog.item(id), Some((_, Some(_)))) {
+        if id == 0
+            || is_supply(id)
+            || prizes::is_prize(id)
+            || !matches!(catalog.item(id), Some((_, Some(_))))
+        {
             return false;
         }
         // Countable as the bag stacks it (`receive`), or non-tradable with a stack limit.
@@ -957,7 +967,7 @@ impl NatData {
     /// bag and inn counted together. Supplies, sealed and non-stackable
     /// items have no excess.
     fn stack_excess(&self, catalog: &Catalog, id: u32, scrolls: &HashMap<u32, u32>) -> u32 {
-        if id == 0 || is_supply(id) || stack_limit(catalog, id) <= 1 {
+        if id == 0 || is_supply(id) || prizes::is_prize(id) || stack_limit(catalog, id) <= 1 {
             return 0;
         }
         let held = self.held_units(id);
@@ -1046,6 +1056,7 @@ impl NatData {
             item.id != 0
                 && !item.sealed()
                 && item.id / 1_000_000 == POTION_FAMILY
+                && !prizes::is_prize(item.id)
                 && !used.contains(&item.id)
                 && !keep.iter().any(|&(id, _)| id == item.id)
         };
@@ -1085,6 +1096,11 @@ impl NatData {
         let worth = self.net_worth(econ, catalog);
         for index in 0..self.bag.len() {
             let item = self.bag[index];
+            if prizes::is_prize(item.id) && !item.sealed() {
+                // Opened in Moradon; until then it waits in the inn.
+                self.store(catalog, index);
+                continue;
+            }
             if item.id == 0 || item.sealed() || is_supply(item.id) {
                 continue;
             }
@@ -2194,6 +2210,7 @@ impl NatData {
                 let item = &self.inn[s];
                 item.id != 0
                     && !own.contains(&item.id)
+                    && !prizes::is_prize(item.id)
                     && !self.keeps_backup(econ, catalog, character, level, item)
             })
             .collect();
@@ -2215,6 +2232,7 @@ impl NatData {
             if item.id == 0
                 || item.sealed()
                 || own.contains(&item.id)
+                || prizes::is_prize(item.id)
                 || is_supply(item.id)
                 || npc_direct(catalog, item.id)
                 || econ.plain_shop_gear(catalog, item.id)
@@ -2337,6 +2355,18 @@ pub(super) fn town_visit(
     nat.dispose_with(econ, catalog, character, level, &planned);
     nat.tidy_supplies(catalog, &config.support);
     if let Some(econ) = econ {
+        // Chests and fragments: a bagful at a time, what comes out is worn,
+        // kept or sold before the next.
+        if brain.zone == prizes::PRIZE_TOWN {
+            for _ in 0..PRIZE_ROUNDS {
+                if nat.open_prizes(&econ.prizes, catalog, &brain.name, &mut brain.rng) == 0 {
+                    break;
+                }
+                nat.equip_better(catalog, character, level, archer);
+                let planned = scrolls(&nat, brain);
+                nat.dispose_with(Some(econ), catalog, character, level, &planned);
+            }
+        }
         nat.shop_supplies(econ, catalog, &config.support, brain);
         if nat.shop_gear(econ, catalog, character, level, brain.zone, archer) {
             let planned = scrolls(&nat, brain);
@@ -2618,6 +2648,9 @@ impl Squad {
     /// Noah and items in one transaction, memory after the commit). Takes the
     /// database lock and then the hub lock, so only when a bot is due.
     pub(super) fn upgrade_at_anvils(&mut self, config: &Config, lobby: &Lobby, now: u64) {
+        if let Some(catalog) = lobby.combat.as_ref() {
+            self.announce_prizes(catalog);
+        }
         let (Some(catalog), Some(econ)) = (lobby.combat.as_ref(), config.economy()) else {
             return;
         };

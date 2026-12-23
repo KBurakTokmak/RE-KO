@@ -81,6 +81,8 @@ mod load;
 mod mages;
 #[path = "hunt_natural.rs"]
 mod natural;
+#[path = "hunt_prizes.rs"]
+mod prizes;
 #[path = "hunt_quests.rs"]
 mod quests;
 #[path = "hunt_raids.rs"]
@@ -2311,7 +2313,8 @@ pub(crate) struct Squad {
     purge: Vec<u16>,
     /// A natural bot's row should be written at once (logout, level).
     urgent: bool,
-    /// Upgrade chat notices waiting for the bot's items and Noah to be saved.
+    /// Chat notices (upgrades, uniques) waiting for the bot's items and Noah to
+    /// be saved.
     upgrade_notices: Vec<(String, Vec<u8>)>,
     /// Lowercase names in use (present, benched or taken by characters).
     names: HashSet<String>,

@@ -990,6 +990,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     failure name the bot, the target item's English name and intended plus
     level, with the `(Rebirth)` suffix for rebirth items. Other normal upgrades
     do not produce global notices.
+    A unique item a player or a bot gets from a monster, a treasure chest or a
+    fragment is announced the same way (`unique_notice.rs`, owner rule; a bot's
+    after its items are saved): `<name> has obtained the unique item <item>!`.
+    Trades, stalls, quest rewards and the inn announce nothing.
     A bot already in town between hunts (within the town
     shop radius of the route start) is accepted as due too. A flag dropped
     because the bot is ineligible, or a walk cut short, sets the back-off. A bot of the
@@ -1084,6 +1088,17 @@ It shares the movement, combat, party and support code of the seeded hunters
     natural tables lack migration 056; apply it with the server stopped.
   - Admin tool: bots are not accounts; the admin tool does not edit these
     tables (they are readable), so `ops.rs` is unchanged.
+- Treasure chests and fragments (`hunt_prizes.rs`, owner rule): a bot never sells,
+  bins, trades or lists the Red, Green and Blue Treasure Chests and the seven
+  fragments. They wait in its inn and are opened on a town visit in Moradon,
+  where `[Operator] Moira` and the Chaotic Generator stand, with the player's
+  draws (`chests::CHESTS` rows, `chaotic::pool`); like the shops, the NPC is not
+  walked to. Two bag slots stay free; after each bagful the bot wears what is
+  better and keeps or sells the rest, up to ten bagfuls a visit. A chest or ten
+  fragments are a reason for a trip to Moradon (`NatData::prizes_wait`). A castle
+  quest that pays a chest (874 and 875, 30 Grell) counts as a gear quest, so
+  parties gather for it. Fragments drop only in Bifrost, which bots do not enter
+  yet. Log line: `natural bot opened a chest or fragment`.
 - Quests (`hunt_quests.rs`, table `natural_bot_quests`, migration
   `057-natural-quests`; natural bots only). A natural bot takes the quests a
   player of its class, nation and level would, from the same tables the NPC

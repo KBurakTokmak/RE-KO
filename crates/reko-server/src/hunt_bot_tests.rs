@@ -5275,6 +5275,61 @@ fn a_solo_bot_without_the_quest_does_not_join_a_party_of_quest_bots() {
     assert_eq!(squad.party_members_for_test(ids[2]).len(), 3);
 }
 
+/// Owner rule: chests are opened in Moradon, on any bot's town visit there.
+#[test]
+fn a_bot_opens_its_chests_on_a_visit_to_moradon_and_nowhere_else() {
+    const CHEST: u32 = 379_155_000;
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    {
+        let db = env.lobby.db.lock().unwrap();
+        for id in 430..450 {
+            let mut row = serde_json::json!({"nOriginItemNum1": CHEST.to_string(), "nOriginItemCount1": "1", "bRandomFlag": "101"});
+            for i in 1..=5 {
+                row[format!("nExchangeItemNum{i}")] = "330310014".into();
+                row[format!("nExchangeItemCount{i}")] = "2000".into();
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO world_reference_rules VALUES('ITEM_EXCHANGE',?1,?2)",
+                rusqlite::params![id, row.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_edit(id, |nat| {
+        nat.bag[5] = item_of(CHEST, 1);
+        nat.inn = vec![item_of(CHEST, 1)];
+    });
+    // The homeland's town: they are kept, not sold.
+    let nation = squad.natural_idents(&env.config)[0].nation;
+    squad.natural_set_progress(id, 30, 0);
+    squad.set_place_for_test(id, nation, 30);
+    squad.stand_in_town(id, 330.0, 405.0, now);
+    run(&env, &mut squad, &mut now, 4);
+    assert_eq!(have_all(&squad, id, CHEST), 2);
+    visit_town(&env, &mut squad, &mut now, id, 30);
+    assert_eq!(have_all(&squad, id, CHEST), 0);
+    // Everybody reads what came out, once the bot's items are saved.
+    env.queue();
+    squad.anvil_step_for_test(&env.config, &env.lobby, now);
+    hunt_bot::save(&env.lobby, &env.config, &mut squad, true);
+    let text = format!(
+        "{} has obtained the unique item Kekuri Ring!",
+        squad.name_of_for_test(id)
+    );
+    let packet = crate::operator_chat::notice(text.as_bytes());
+    assert_eq!(env.queue().iter().filter(|p| **p == packet).count(), 2);
+    hunt_bot::save(&env.lobby, &env.config, &mut squad, true);
+    assert!(!env.queue().contains(&packet));
+}
+
 #[test]
 fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_is() {
     let Some(mut env) = natural_env(0, 4) else {
@@ -5295,6 +5350,7 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
             TestQuest::kills(9751, 10, proto, 2, &[(better, 1)]),
             TestQuest::kills(9752, 10, proto, 2, &[(QUEST_COINS, 50_000)]),
             TestQuest::kills(9753, 12, proto, 2, &[(QUEST_COINS, 50_000)]),
+            TestQuest::kills(9754, 10, proto, 2, &[(379_155_000, 1)]),
         ],
     );
     squad.natural_edit(id, |nat| {
@@ -5333,6 +5389,7 @@ fn a_castle_quest_paying_a_gear_upgrade_is_taken_and_kept_however_far_below_it_i
         "Moradon's random gear"
     );
     assert_eq!(check(&squad, 9752, true), (false, false), "only Noah");
+    assert_eq!(check(&squad, 9754, true), (true, true), "a treasure chest");
     // A gear quest whose monsters no spot it can hunt holds is given up,
     // even once started.
     let none: &[u16] = &[u16::MAX];

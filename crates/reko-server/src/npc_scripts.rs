@@ -2022,6 +2022,14 @@ pub(crate) async fn handle(
         Ok(result) => {
             let item_update = inventory::reward_packet(&s.inventory, &result.bag);
             tracing::info!(%peer,helper=result.context.helper,npc=result.context.npc,"NPC script committed");
+            if result.context.npc == crate::chests::MOIRA {
+                crate::unique_notice::announce_gained(
+                    lobby,
+                    &s.character.name,
+                    &s.inventory,
+                    &result.bag,
+                );
+            }
             let old = s.coins;
             let old_rewards = s.rewards;
             let old_level = s.progress.level;
