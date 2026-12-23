@@ -83,7 +83,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <button id="dbBrowse" title="Choose a .db file with the system file dialog">Browse…</button>
   <button class="primary" id="dbLoad">Load</button>
   <span id="dbInfo" class="dim"></span>
-  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button></span>
+  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button></span>
 </header>
 <div id="banner" class="banner" style="display:none"></div>
 <main id="charMain">
@@ -130,6 +130,22 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
     <div id="botTitle" style="padding:10px 12px;border-bottom:1px solid var(--line)"><span class="dim">Select a bot to view its saved details.</span></div>
     <div id="botTabs" class="tabs"></div>
     <div id="botEditor" style="flex:1;overflow:auto;padding:12px"></div>
+  </section>
+</main>
+<main id="pricesMain" style="display:none">
+  <section style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0">
+    <div class="filters">
+      <div class="span"><input id="prQ" placeholder="Item name or ID" style="flex:1"><button id="prGo" class="primary">Search</button><button id="prClear">Clear</button></div>
+      <label>Grade<select id="prGrade"><option value="">Any but reverse</option><option value="4">Unique</option><option value="0,5">Normal / upgrade</option><option value="3">Craft</option><option value="2">Rare</option><option value="1">Magic</option><option value="12">Reverse unique</option><option value="11">Reverse</option></select></label>
+      <label>Type<select id="prKind"><option value="">Any</option></select></label>
+      <label>Class<select id="prClass"><option value="">Any</option><option value="1">Warrior</option><option value="2">Rogue</option><option value="3">Mage</option><option value="4">Priest</option></select></label>
+      <label>Min level<input id="prMin" type="number" min="1" max="80" placeholder="1"></label>
+      <label>Max level<input id="prMax" type="number" min="1" max="80" placeholder="80"></label>
+      <label>Show<select id="prAll"><option value="">Items bots may sell</option><option value="1">All items</option></select></label>
+    </div>
+    <div class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)">Lowest to highest price bots ask on their stalls for one unit, in Noah. Worked out by this tool's version of the server rules. Hover a price for the exact numbers; click a column to sort. A dash means bots never list it.</div>
+    <div class="tablewrap"><table><thead><tr id="prHead"></tr></thead><tbody id="prRows"></tbody></table></div>
+    <div class="row" style="padding:4px 12px"><button id="prPrev">Previous</button><span id="prCount" class="dim"></span><button id="prNext">Next</button></div>
   </section>
 </main>
 <main id="dropsMain" style="display:none">
@@ -202,6 +218,7 @@ async function loadDb() {
   resetDrops(); resetBots(); current = null; detail = null; $('#editor').replaceChildren(el('p', { class: 'dim' }, 'Pick a character from the list.'));
   renderTabs(); await refreshState(); await buildFilters(); await search();
   if (mode === 'bots') await botSearch();
+  if (mode === 'prices') await priceSearch();
 }
 $('#dbLoad').onclick = loadDb;
 $('#dbBrowse').onclick = async () => {
@@ -675,14 +692,18 @@ function setMode(m) {
   $('#charMain').style.display = m === 'chars' ? '' : 'none';
   $('#dropsMain').style.display = m === 'drops' ? '' : 'none';
   $('#botsMain').style.display = m === 'bots' ? '' : 'none';
+  $('#pricesMain').style.display = m === 'prices' ? '' : 'none';
+  $('#modePrices').classList.toggle('primary', m === 'prices');
   $('#modeChars').classList.toggle('primary', m === 'chars');
   $('#modeDrops').classList.toggle('primary', m === 'drops');
   $('#modeBots').classList.toggle('primary', m === 'bots');
   if (m === 'drops' && !$('#dropRes').children.length) dropSearch();
   if (m === 'bots') botSearch();
+  if (m === 'prices') priceSearch();
 }
 $('#modeChars').onclick = () => setMode('chars'); $('#modeDrops').onclick = () => setMode('drops');
 $('#modeBots').onclick = () => setMode('bots');
+$('#modePrices').onclick = () => setMode('prices');
 $('#dropQ').onkeydown = (e) => { if (e.key === 'Enter') dropSearch(); };
 $('#dropGo').onclick = () => dropSearch();
 async function dropSearch() {
@@ -1126,6 +1147,55 @@ for(const id of ['botGrade','botPlace','botPlus','botKind','botStatus','botNatio
 $('#botPrev').onclick=()=>{if(botPage>1){botPage--;botSearch();}};
 $('#botNext').onclick=()=>{if(botPage<botPages){botPage++;botSearch();}};
 setInterval(()=>{if(mode==='bots'&&$('#botAuto').value==='on'&&!botLoading)botSearch();},15000);
+
+// -------------------------------------------------------------- price list
+let priceSort = { key: 'name', desc: false }, pricePage = 1, pricePages = 1, priceRequest = 0;
+function shortNoah(n) {
+  const cut = (v) => String(Number(v.toPrecision(v >= 100 ? 4 : 3)));
+  return n >= 1e9 ? cut(n / 1e9) + 'B' : n >= 1e6 ? cut(n / 1e6) + 'M' : n >= 1e3 ? cut(n / 1e3) + 'K' : String(n);
+}
+function shortRange([low, high]) {
+  const a = shortNoah(low), b = shortNoah(high);
+  if (a === b) return a;
+  return (a.slice(-1) === b.slice(-1) && /[A-Z]$/.test(a) ? a.slice(0, -1) : a) + ' – ' + b;
+}
+async function priceSearch() {
+  const request = ++priceRequest;
+  $('#prCount').textContent = 'Loading… (the first time takes a few seconds)';
+  const r = await act(() => api('POST', '/api/prices', {
+    name: $('#prQ').value, grades: $('#prGrade').value.split(',').filter(Boolean).map(Number), kind: num($('#prKind').value),
+    class_family: num($('#prClass').value), level_min: num($('#prMin').value), level_max: num($('#prMax').value),
+    all: !!$('#prAll').value, sort: priceSort.key, desc: priceSort.desc, page: pricePage }));
+  if (request !== priceRequest) return;
+  if (!r) { $('#prRows').replaceChildren(); $('#prCount').textContent = ''; return; }
+  pricePage = r.page; pricePages = r.pages;
+  const box = $('#prKind');
+  if (box.options.length === 1) box.append(...r.kinds.map(k => el('option', { value: k.code }, k.label)));
+  const levels = [...Array((r.plus_max ?? 0) + 1).keys()];
+  $('#prHead').replaceChildren(...[['name', 'Item'], ['kind', 'Type'], ['level', 'Lv'], ...levels.map(n => [String(n), '+' + n])].map(([key, label]) =>
+    el('th', { onclick: () => {
+      priceSort = { key, desc: priceSort.key === key ? !priceSort.desc : !['name', 'kind'].includes(key) };
+      pricePage = 1; priceSearch();
+    } }, label + (key === priceSort.key ? (priceSort.desc ? ' ↓' : ' ↑') : ''))));
+  $('#prRows').replaceChildren(...r.rows.map(row => el('tr', { style: 'cursor:default' },
+    el('td', {}, el('strong', { class: 'g' + row.grade }, row.name), row.versions > 1 ? el('span', { class: 'dim' }, ' ×' + row.versions) : null),
+    el('td', {}, row.kind_label), el('td', {}, row.level || ''),
+    levels.map(n => {
+      const c = row.cells.find(c => c.plus === n);
+      if (!c) return el('td', {});
+      const note = (c.market ? `Bots ask ${fmt(c.market[0])} – ${fmt(c.market[1])}` : 'Bots never list it') + `\nAn NPC pays ${fmt(c.npc)}\nID ${c.id}`;
+      return el('td', { title: note, class: c.market ? '' : 'dim' }, c.market ? shortRange(c.market) : '—');
+    }))));
+  $('#prCount').textContent = r.total ? `${fmt(r.total)} items · Page ${r.page} of ${r.pages}` : 'No item found.';
+  $('#prPrev').disabled = pricePage <= 1; $('#prNext').disabled = pricePage >= pricePages;
+}
+const priceStart = () => { pricePage = 1; priceSearch(); };
+$('#prGo').onclick = priceStart;
+$('#prQ').onkeydown = e => { if (e.key === 'Enter') priceStart(); };
+$('#prClear').onclick = () => { for (const id of ['prQ', 'prGrade', 'prKind', 'prClass', 'prMin', 'prMax', 'prAll']) $('#' + id).value = ''; priceStart(); };
+for (const id of ['prGrade', 'prKind', 'prClass', 'prMin', 'prMax', 'prAll']) $('#' + id).onchange = priceStart;
+$('#prPrev').onclick = () => { if (pricePage > 1) { pricePage--; priceSearch(); } };
+$('#prNext').onclick = () => { if (pricePage < pricePages) { pricePage++; priceSearch(); } };
 
 // -------------------------------------------------------------------- init
 (async () => {

@@ -64,6 +64,7 @@ mod claims;
 mod clanning;
 #[path = "hunt_economy.rs"]
 mod economy;
+pub(crate) use economy::PriceList;
 /// Upgrade attempts of natural bots since the process started (simulations).
 #[cfg(test)]
 pub(crate) fn upgrade_attempts() -> u64 {

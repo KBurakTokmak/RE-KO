@@ -605,22 +605,83 @@ fn stall_unique(catalog: &Catalog, id: u32) -> bool {
     crate::unique_notice::is_unique(catalog, id) && crate::trade::tradable(catalog, id).is_ok()
 }
 
+/// What a bot asks on its stall for one unit of an item; `None` when the market
+/// has no price for it.
+fn asking_price(market: &Market, catalog: &Catalog, item: &Item, rng: &mut Rng) -> Option<u32> {
+    let price = market.price_item(catalog, item.id, rng);
+    if !stall_unique(catalog, item.id) {
+        return price;
+    }
+    // (Always listed, never under the smallest price worth a stall.)
+    let least = TRADE_MIN_VALUE.max(npc_payout(catalog, item).saturating_mul(2));
+    let least = u32::try_from(least).unwrap_or(u32::MAX).min(MAX_COINS);
+    Some(price.unwrap_or(0).max(least))
+}
+
+/// The bots' prices for the admin tool.
+pub(crate) struct PriceList(Market);
+
+impl PriceList {
+    /// `None` when the save has no merchant bot rules.
+    pub(crate) fn load(db: &Connection, catalog: &Catalog) -> anyhow::Result<Option<Self>> {
+        let Some(mut market) = Market::load(db, catalog)? else {
+            return Ok(None);
+        };
+        let upgrades = upgrading::Book::load(db).unwrap_or_default();
+        market.link_uniques(|id| Some(upgrades.unlocks(catalog, id, &[5001]).first()?.upgraded));
+        Ok(Some(Self(market)))
+    }
+
+    /// The lowest and highest price a bot asks for one unit; `None` for what
+    /// bots never list on a stall.
+    pub(crate) fn range(&self, catalog: &Catalog, id: u32) -> Option<[u32; 2]> {
+        if crate::trade::tradable(catalog, id).is_err()
+            || npc_direct(catalog, id)
+            || prizes::is_prize(id)
+            || is_supply(id)
+        {
+            return None;
+        }
+        let item = one(id);
+        let mut range: Option<[u32; 2]> = None;
+        // (The spread of a price is random; the same rolls for every item.)
+        for seed in 0..PRICE_ROLLS {
+            let price = asking_price(&self.0, catalog, &item, &mut Rng::new(seed))?;
+            let [low, high] = range.unwrap_or([price; 2]);
+            range = Some([low.min(price), high.max(price)]);
+            // (Most gear has one fixed price.)
+            if seed == 7 && range == Some([price; 2]) {
+                break;
+            }
+        }
+        range.filter(|r| u64::from(r[1]) > npc_payout(catalog, &item))
+    }
+
+    /// What an NPC pays for one unit.
+    pub(crate) fn npc(catalog: &Catalog, id: u32) -> u64 {
+        npc_payout(catalog, &one(id))
+    }
+}
+
+/// How many times `PriceList` rolls a price to find its range.
+const PRICE_ROLLS: u64 = 64;
+
+fn one(id: u32) -> Item {
+    Item {
+        id,
+        durability: 1,
+        count: 1,
+        flag: 0,
+    }
+}
+
 fn npc_direct(catalog: &Catalog, id: u32) -> bool {
     if stall_unique(catalog, id) {
         return false;
     }
     super::builds::dead_end_armour(catalog, id)
         || white_gear(catalog, id)
-        || NPC_DIRECT.contains(&id)
-            && npc_payout(
-                catalog,
-                &Item {
-                    id,
-                    durability: 1,
-                    count: 1,
-                    flag: 0,
-                },
-            ) > NPC_DIRECT_MIN
+        || NPC_DIRECT.contains(&id) && npc_payout(catalog, &one(id)) > NPC_DIRECT_MIN
 }
 
 /// See `Economy::alterations`.
@@ -2325,16 +2386,9 @@ impl NatData {
             }
             let unique = stall_unique(catalog, item.id);
             let payout = npc_payout(catalog, item);
-            let mut price = match market.price_item(catalog, item.id, rng) {
-                Some(price) => price,
-                None if unique => 0,
-                None => continue,
+            let Some(price) = asking_price(market, catalog, item, rng) else {
+                continue;
             };
-            if unique {
-                // (Always listed, never under the smallest price worth a stall.)
-                let least = TRADE_MIN_VALUE.max(payout.saturating_mul(2));
-                price = price.max(u32::try_from(least).unwrap_or(u32::MAX).min(MAX_COINS));
-            }
             let total = u64::from(price) * u64::from(item.count);
             if !unique && (total <= payout || total < TRADE_MIN_VALUE.min(worth)) {
                 continue;

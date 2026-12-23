@@ -4,7 +4,7 @@ use crate::drops::{self, Items, MonsterSave};
 use crate::ops::{self, Filters, Save, SlotRequest, StatsRequest};
 use anyhow::{Result, anyhow, bail};
 use reko_server::admin_api::{
-    BaseInfo, DEFAULT_GAME_PORT, ItemCatalog, Rules, level_thresholds, search_key,
+    BaseInfo, DEFAULT_GAME_PORT, ItemCatalog, PriceRow, Rules, level_thresholds, search_key,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ pub struct App {
     bases: Mutex<Vec<BaseInfo>>,
     save: Mutex<Option<Save>>,
     rules: Option<Rules>,
+    /// The price list of the open save, worked out at its first use.
+    prices: Mutex<Option<Vec<PriceRow>>>,
     /// Port probed to learn whether a server is running (tests use another).
     probe_port: u16,
     /// Last probe result; each probe is a real game connection, so reuse it briefly.
@@ -55,7 +57,7 @@ struct ItemFilters {
     limit: Option<usize>,
 }
 
-fn class_family_of(item_class: i32) -> Option<i32> {
+pub(crate) fn class_family_of(item_class: i32) -> Option<i32> {
     match item_class {
         1..=4 => Some(item_class),
         5 | 6 => Some(1),
@@ -120,6 +122,7 @@ impl App {
             bases: Mutex::new(bases),
             save: Mutex::new(None),
             rules: Rules::load(game_dir).ok(),
+            prices: Mutex::new(None),
             probe_port: DEFAULT_GAME_PORT,
             probed: Mutex::new(None),
         })
@@ -172,6 +175,7 @@ impl App {
                 .query_row("SELECT count(*) FROM lobby_characters", [], |r| r.get(0))?;
         let info = json!({"path": save.path.display().to_string(), "characters": characters});
         *self.save.lock().unwrap() = Some(save);
+        *self.prices.lock().unwrap() = None;
         Ok(info)
     }
 
@@ -489,6 +493,18 @@ impl App {
                 let hits: Vec<&BaseInfo> =
                     bases.iter().filter(|b| matches_filters(b, &f)).collect();
                 json!({"total": hits.len(), "items": hits.into_iter().take(limit).collect::<Vec<_>>()})
+            }
+            ("POST", "/api/prices") => {
+                let filters: crate::prices::Filters = parse(json_body()?)?;
+                let mut prices = self.prices.lock().unwrap();
+                if prices.is_none() {
+                    let catalog = catalog.lock().unwrap();
+                    *prices =
+                        Some(self.with_save(|s| {
+                            reko_server::admin_api::price_list(&s.conn, &catalog)
+                        })?);
+                }
+                crate::prices::search(prices.as_deref().unwrap_or_default(), &filters)
             }
             ("GET", "/api/items/meta") => {
                 let bases = self.bases.lock().unwrap();

@@ -65,6 +65,13 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   wallet. Merchant bots have only a configured count; their individual stalls
   are runtime-only. Older saves without bot tables display an empty roster.
 
+- **Prices** (header button): the lowest and highest price natural bots ask on their
+  stalls for every item, one column per plus level, with name, ID, grade, type, class
+  and level filters and sorting by any column. The server's own price rule works them
+  out from the open save; the spread comes from 64 rolls. Hover a price for the exact
+  numbers, the item ID and what an NPC pays. Reverse items are listed only when that grade is chosen. Items of the same name and prices (one per
+  race, say) share a row. Merchant bots use the same rule for most of their stock.
+
 - **Monster drops** (header button): search monsters by name or id, see coins, drop table and which
   other monsters share it, and edit the base coins (with the resulting 70-100% range, capped at 32,000)
   and the five loot slots. Slots 0-1 are a generated item (grade code) or an item group; slots 2-4 hold one

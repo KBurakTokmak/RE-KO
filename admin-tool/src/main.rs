@@ -10,6 +10,7 @@ mod drops;
 mod icons;
 mod ops;
 mod picker;
+mod prices;
 
 use std::{
     io::Read,

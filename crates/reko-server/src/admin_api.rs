@@ -548,6 +548,111 @@ impl ItemCatalog {
     }
 }
 
+/// The price of one plus level of an item, in Noah for one unit.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriceCell {
+    pub id: u32,
+    pub plus: u32,
+    /// Lowest and highest price bots ask; `None` when they never list it.
+    pub market: Option<[u32; 2]>,
+    /// What an NPC pays.
+    pub npc: u64,
+}
+
+/// An item with the prices of all its plus levels.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriceRow {
+    pub name: String,
+    pub kind: i32,
+    pub kind_label: &'static str,
+    pub grade: i32,
+    pub class: i32,
+    pub level: i32,
+    /// How many items share this name and these prices (one per race, say).
+    pub versions: usize,
+    pub cells: Vec<PriceCell>,
+}
+
+/// What natural bots ask on their stalls for every item, by the server's own
+/// rule. Empty when the save has no merchant bot rules.
+pub fn price_list(
+    db: &rusqlite::Connection,
+    catalog: &ItemCatalog,
+) -> anyhow::Result<Vec<PriceRow>> {
+    let inner = &catalog.inner;
+    let Some(prices) = crate::hunt_bot::PriceList::load(db, inner)? else {
+        return Ok(Vec::new());
+    };
+    let grade = |id| match inner.item(id) {
+        Some((_, Some(ext))) => combat::integer(ext, 7),
+        _ => 0,
+    };
+    let mut bases: Vec<u32> = inner.base_ids().filter(|&id| id < 900_000_000).collect();
+    bases.sort_unstable();
+    let mut rows: Vec<PriceRow> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for base_id in bases {
+        let Some((base, _)) = inner.item(base_id) else {
+            continue;
+        };
+        // (Reverse items count their levels anew, so they get their own row.)
+        let mut families: BTreeMap<(String, bool), BTreeMap<u32, u32>> = BTreeMap::new();
+        for variant in catalog.variants(base_id) {
+            let family = family_name(&variant.name);
+            if family.is_empty() {
+                continue;
+            }
+            families
+                .entry((family.to_string(), grade(variant.id) >= 11))
+                .or_default()
+                .entry(variant.level.unwrap_or(0))
+                .or_insert(variant.id);
+        }
+        for ((name, _), levels) in families {
+            let cells: Vec<PriceCell> = levels
+                .iter()
+                .map(|(&plus, &id)| PriceCell {
+                    id,
+                    plus,
+                    market: prices.range(inner, id),
+                    npc: crate::hunt_bot::PriceList::npc(inner, id),
+                })
+                .collect();
+            let Some(first) = cells.first() else {
+                continue;
+            };
+            let row = PriceRow {
+                kind: combat::integer(base, 10),
+                kind_label: kind_label(combat::integer(base, 10)),
+                grade: grade(first.id),
+                class: combat::integer(base, 14),
+                level: inner
+                    .level_bound(first.id)
+                    .map_or(combat::integer(base, 26), |(low, _)| i32::from(low)),
+                versions: 1,
+                name,
+                cells,
+            };
+            let key = format!(
+                "{}|{}|{:?}",
+                row.name,
+                row.kind,
+                row.cells
+                    .iter()
+                    .map(|c| (c.plus, c.market, c.npc))
+                    .collect::<Vec<_>>()
+            );
+            if let Some(&at) = seen.get(&key) {
+                rows[at].versions += 1;
+            } else {
+                seen.insert(key, rows.len());
+                rows.push(row);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// An item name without its trailing `(+n)` upgrade suffix.
 pub fn family_name(name: &str) -> &str {
     match name.rfind("(+") {
