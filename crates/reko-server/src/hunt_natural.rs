@@ -1115,7 +1115,8 @@ impl NatData {
     }
 
     /// Whether a warrior that holds a two-hander has no better one-handed
-    /// weapon than this one: it is kept until a second one makes the pair.
+    /// weapon than this one: it is kept until a second one makes the pair
+    /// (one of several equal ones, not all of them).
     pub(super) fn keeps_partner(
         &self,
         catalog: &Catalog,
@@ -1140,7 +1141,9 @@ impl NatData {
                 .iter()
                 .chain(&self.inn)
                 .filter_map(|i| score(i.id))
-                .all(|other| other <= own)
+                .filter(|&other| other >= own)
+                .count()
+                <= 1
         })
     }
 

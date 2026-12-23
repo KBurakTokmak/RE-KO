@@ -289,12 +289,13 @@ impl Economy {
     /// Gear only an NPC gets (owner rule, so that inns and stalls keep room for
     /// better pieces): what the market pays less than `CHEAP_GEAR` for, and
     /// magic, rare and craft items without a `wanted_bonus` (one with it stays
-    /// even if cheap). Uniques never.
+    /// even if cheap). Uniques and `high_plus` gear never.
     fn npc_gear(&self, catalog: &Catalog, id: u32) -> bool {
         if self.market.is_none()
             || !(100_000_000..400_000_000).contains(&id)
             || stack_limit(catalog, id) > 1
             || stall_unique(catalog, id)
+            || high_plus(catalog, id)
         {
             return false;
         }
@@ -624,6 +625,19 @@ const CHEAP_GEAR: u64 = 150_000;
 /// Copies of each kind of gear it could upgrade past the worn piece that a bot
 /// keeps although they are that cheap.
 const CHEAP_SPARES: usize = 2;
+/// Owner rule: a bot with less Noah than this still sells low class gear to
+/// players, its `POOR_PIECES` dearest pieces; a richer one does not bother.
+const POOR_NOAH: u32 = 500_000;
+const POOR_PIECES: usize = 3;
+
+/// Gear a player upgraded to +7 or higher, of any class: never for an NPC
+/// (owner rule), but for the armour nobody can use (`npc_direct`).
+fn high_plus(catalog: &Catalog, id: u32) -> bool {
+    matches!(id / 100_000_000, 1 | 2)
+        && matches!(catalog.item(id), Some((_, Some(ext))) if integer(ext, 7) == 5)
+        && upgrading::plus_level(catalog, id) >= 7
+        && !npc_direct(catalog, id)
+}
 
 /// Whether a magic, rare or craft item (extension kinds 1 to 3: no anvil gives
 /// them a plus) has a bonus somebody wants (owner rule): defence against a
@@ -1005,7 +1019,11 @@ impl NatData {
         item: &Item,
         net_worth: u64,
     ) -> bool {
-        if stall_unique(catalog, item.id) {
+        if stall_unique(catalog, item.id)
+            || econ.is_some_and(|e| e.market.is_some())
+                && high_plus(catalog, item.id)
+                && crate::trade::tradable(catalog, item.id).is_ok()
+        {
             return true;
         }
         let value = stack_value(econ, catalog, item);
@@ -1254,6 +1272,7 @@ impl NatData {
                 || self.worth_trading(econ, catalog, &item, worth)
                 || (self.worth_storing(econ, catalog, &item, worth)
                     && self.keeps_spare(catalog, character, level, &item))
+                || econ.is_some_and(|e| self.sells_cheap(e, catalog, &item))
                 || self.worth_keeping(econ, catalog, &item)
             {
                 if self.store(catalog, index) {
@@ -1308,8 +1327,9 @@ impl NatData {
             if item.id == 0
                 || item.sealed()
                 || !(npc_direct(catalog, item.id)
-                    || econ.is_some_and(|e| e.npc_gear(catalog, item.id))
-                        && !self.keeps_spare(catalog, character, level, &item))
+                    || econ.is_some_and(|e| {
+                        e.npc_gear(catalog, item.id) && !self.sells_cheap(e, catalog, &item)
+                    }) && !self.keeps_spare(catalog, character, level, &item))
                 || (self.needed_soon(catalog, character, level, &item)
                     && !super::builds::dead_end_armour(catalog, item.id))
                 || econ.is_some_and(|e| self.keeps_backup(e, catalog, character, level, &item))
@@ -1354,6 +1374,32 @@ impl NatData {
                     && rank(other.id) > rank(item.id)
                     && kind(other.id) == kind(item.id)
                     && catalog.eligible(other.id, character, level).is_ok()
+            })
+    }
+
+    /// Whether a poor bot keeps a cheap low class weapon or armour with a plus
+    /// for its stall: one of its `POOR_PIECES` dearest.
+    fn sells_cheap(&self, econ: &Economy, catalog: &Catalog, item: &Item) -> bool {
+        let worth = |id: u32| {
+            let low = matches!(id / 100_000_000, 1 | 2)
+                && matches!(catalog.item(id), Some((row, Some(ext)))
+                    if integer(row, 36) == 1 && integer(ext, 7) == 5)
+                && econ.npc_gear(catalog, id)
+                && !npc_direct(catalog, id);
+            low.then(|| econ.unit_value(catalog, id))
+                .filter(|&v| v >= TRADE_MIN_VALUE && v > npc_payout(catalog, &one(id)))
+                .map(|v| (v, id))
+        };
+        self.coins < POOR_NOAH
+            && worth(item.id).is_some_and(|own| {
+                self.bag
+                    .iter()
+                    .chain(self.inn.iter())
+                    .filter(|i| i.id != 0 && !i.sealed())
+                    .filter_map(|i| worth(i.id))
+                    .filter(|&other| other >= own)
+                    .count()
+                    <= POOR_PIECES
             })
     }
 
@@ -2491,7 +2537,7 @@ impl NatData {
                 || prizes::is_prize(item.id) && !self.sells_prize(item.id)
                 || is_supply(item.id)
                 || npc_direct(catalog, item.id)
-                || econ.npc_gear(catalog, item.id)
+                || econ.npc_gear(catalog, item.id) && !self.sells_cheap(econ, catalog, item)
                 || econ.plain_shop_gear(catalog, item.id)
                 || crate::trade::tradable(catalog, item.id).is_err()
                 || self.needed_soon(catalog, character, level, item)
@@ -2516,7 +2562,10 @@ impl NatData {
                 continue;
             };
             let total = u64::from(price) * u64::from(item.count);
-            if !unique && (total <= payout || total < TRADE_MIN_VALUE.min(worth)) {
+            if !unique
+                && (total <= payout
+                    || total < TRADE_MIN_VALUE.min(worth) && !high_plus(catalog, item.id))
+            {
                 continue;
             }
             lines.push((total, slot, price));
@@ -5340,6 +5389,61 @@ mod tests {
         assert_eq!(
             bot.inn.iter().filter(|i| i.id == spear).count(),
             CHEAP_SPARES
+        );
+    }
+
+    #[test]
+    fn low_class_gear_is_stalled_by_poor_bots_and_at_plus_seven_by_all() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            race: 1,
+            class: 106,
+            stats: [255; 5],
+            slot: 0,
+            name: "Warrior".into(),
+            face: 0,
+            hair: 0,
+        };
+        // Stiletto +3 (92,000), Spear +3 (23,000) and two Rogue Half Plate
+        // Pauldrons (14,000), which a warrior cannot wear.
+        let (stiletto, spear, pauldron8, pauldron7) = (110610003, 150210003, 242001008, 242001007);
+        assert!(econ.npc_gear(catalog, stiletto) && econ.npc_gear(catalog, spear));
+        assert!(!econ.npc_gear(catalog, pauldron8) && !econ.npc_gear(catalog, pauldron7));
+        let run = |coins: u32| {
+            let mut bot = NatData {
+                coins,
+                gear: super::super::builds::GearPref::for_bot(1, 1),
+                inn: [stiletto, stiletto, stiletto, spear, pauldron8, pauldron7]
+                    .map(sword)
+                    .to_vec(),
+                ..NatData::default()
+            };
+            bot.equip[6] = sword(111010007);
+            bot.equip[8] = sword(111010007);
+            bot.dispose(Some(&econ), catalog, &ch, 60);
+            let left: Vec<u32> = bot.inn.iter().map(|i| i.id).filter(|&i| i != 0).collect();
+            let stall = bot
+                .plan_stall(&econ, catalog, &ch, 60, 0, &mut Rng::new(7))
+                .unwrap();
+            let mut listed: Vec<u32> = stall.prices.iter().map(|p| p.1).collect();
+            listed.sort_unstable();
+            (left, listed)
+        };
+        // A rich bot: only the +7 and +8 pieces.
+        assert_eq!(
+            run(20_000_000),
+            (vec![pauldron8, pauldron7], vec![pauldron7, pauldron8])
+        );
+        // A poor one: its three dearest cheap pieces too.
+        assert_eq!(
+            run(100_000),
+            (
+                vec![stiletto, stiletto, stiletto, pauldron8, pauldron7],
+                vec![stiletto, stiletto, stiletto, pauldron7, pauldron8]
+            )
         );
     }
 

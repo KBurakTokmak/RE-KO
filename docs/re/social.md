@@ -995,7 +995,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     1 to 3, which take no plus) without defence against a weapon kind or HP or MP recovery,
     which keeps room in inns and stalls. Uniques, what the bot wears, will wear or keeps as a
     quest backup, and the two best copies of each kind it could upgrade past its worn piece
-    (`NatData::keeps_spare`) are not touched.
+    (`NatData::keeps_spare`) are not touched. Upgraded gear of +7 and higher, low class
+    too, is never for the NPC but for a stall, whatever its price. A bot with less than
+    500,000 Noah (`POOR_NOAH`) also keeps its three dearest low class pieces of 20,000 or
+    more for its stall (`NatData::sells_cheap`), so low level players still find some.
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,
