@@ -291,6 +291,16 @@ enum Phase {
     Released,
 }
 
+/// A player or bot killed by one of the other nation inside a room.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BdwKill {
+    pub room: u16,
+    /// The killer's nation.
+    pub nation: u8,
+    pub killer: String,
+    pub victim: String,
+}
+
 #[derive(Clone, Debug)]
 struct Room {
     id: u16,
@@ -300,6 +310,8 @@ struct Room {
     monuments: Vec<(u16, u8)>,
     /// Kills scored by Karus and El Morad.
     kills: [u32; 2],
+    /// Minutes left when the score was last told.
+    told: i64,
     phase: Phase,
     /// Current monument defence share (see `BdwRule::monument_decay`).
     defence_percent: u16,
@@ -571,7 +583,14 @@ impl Controller {
     }
 
     /// An opposite-nation player kill inside a room.
-    pub fn bdw_kill(&mut self, room: u16, killer_nation: u8) {
+    /// The room reads who killed whom; the score follows once a minute.
+    pub fn bdw_kill(&mut self, kill: BdwKill) {
+        let BdwKill {
+            room,
+            nation: killer_nation,
+            killer,
+            victim,
+        } = kill;
         let Some(r) = self.bdw.as_mut().and_then(|b| {
             b.rooms
                 .iter_mut()
@@ -583,7 +602,7 @@ impl Controller {
             return;
         };
         r.kills[usize::from(index)] += 1;
-        let text = format!("Border Defence War score: {}", r.score());
+        let text = format!("{killer} killed {victim}.");
         self.push(Action::BdwRoomNotice { room, text });
     }
 
@@ -796,6 +815,7 @@ impl Controller {
                         members,
                         monuments: Vec::new(),
                         kills: [0; 2],
+                        told: rule.fight_minutes,
                         defence_percent: 100,
                         phase: Phase::Prepare {
                             fight_at: now + Duration::seconds(rule.prepare_seconds),
@@ -868,6 +888,17 @@ impl Controller {
                 }
                 Phase::Fight { end_at } => {
                     let left = end_at - now;
+                    let minutes = (left.num_seconds() + 59) / 60;
+                    if minutes < room.told {
+                        room.told = minutes;
+                        pending.push(Action::BdwRoomNotice {
+                            room: room.id,
+                            text: format!(
+                                "Border Defence War score: {}, {minutes} minute(s) left.",
+                                room.score()
+                            ),
+                        });
+                    }
                     let percent = rule
                         .monument_decay
                         .iter()

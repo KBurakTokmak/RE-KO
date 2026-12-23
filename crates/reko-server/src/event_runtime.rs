@@ -55,8 +55,8 @@ pub(crate) struct Shared {
     /// files without sharing, so their simultaneous zone-84 loads collide
     /// ("Invalid Map Files"); each further client of one host waits a little.
     pub bdw_entry_at: HashMap<String, Instant>,
-    /// Opposite-nation player kills inside a room: (room, killer nation).
-    pub bdw_kills: Vec<(u16, u8)>,
+    /// Opposite-nation kills inside a room.
+    pub bdw_kills: Vec<events::BdwKill>,
     /// Natural bots signed up for or fighting in the Border Defence War
     /// (lowercase names), kept by `hunt_war`.
     pub bdw_bots: HashSet<String>,
@@ -263,8 +263,8 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
         c.set_temple_alive(alive);
         c.add_deaths(pvp_deaths[0], pvp_deaths[1]);
         c.bdw_observe(&presence, &bdw_left);
-        for (room, nation) in bdw_kills {
-            c.bdw_kill(room, nation);
+        for kill in bdw_kills {
+            c.bdw_kill(kill);
         }
         for (death, (name, clan_id, clan)) in deaths.iter().zip(killers) {
             match death.tag {

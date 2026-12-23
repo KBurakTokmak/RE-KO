@@ -364,6 +364,8 @@ notice announces each step). The steps are `BDW_RULE` `monument_decay`
   leaving zone 84 is out for good; the team plays short and an empty side loses.
   A relog in zone 84 starts in the homeland (known 1453 behavior), and any
   non-administrator in zone 84 without a room is sent home.
+- Kills: the room reads `Ann killed Bob.` in the chat for each one, and the score once a
+  minute with the minutes left (owner rule).
 - Result: room notices with the score, native `WIZ_EVENT` finish (`0x5F 0A`) for
   a decided room, and after 20 s everyone returns home. Rewards (owner decision,
   queued like other event rewards, only for players still in the room at the

@@ -267,6 +267,33 @@ fn bracket_queues_form_rooms_and_tell_the_unmatched() {
     assert!(join(&mut c, "late", 1, 75).contains("not open"));
 }
 
+fn kill(room: u16, nation: u8) -> BdwKill {
+    BdwKill {
+        room,
+        nation,
+        killer: "Ann".into(),
+        victim: "Bob".into(),
+    }
+}
+
+#[test]
+fn the_room_reads_each_kill_and_the_score_once_a_minute() {
+    let (mut c, room) = fighting();
+    c.take_actions();
+    c.bdw_kill(kill(room, 2));
+    c.bdw_kill(kill(room, 2));
+    let notices = room_notices(&run(&mut c, 330, 330 + 125), room);
+    assert_eq!(
+        notices,
+        [
+            "Ann killed Bob.",
+            "Ann killed Bob.",
+            "Border Defence War score: (Karus) 0 : 2 (El Morad), 19 minute(s) left.",
+            "Border Defence War score: (Karus) 0 : 2 (El Morad), 18 minute(s) left.",
+        ]
+    );
+}
+
 #[test]
 fn nobody_matched_cancels_the_run() {
     let mut c = controller();
@@ -282,15 +309,12 @@ fn nobody_matched_cancels_the_run() {
 #[test]
 fn destroying_the_enemy_monument_wins_and_rewards_the_room() {
     let (mut c, room) = fighting();
-    c.bdw_kill(room, 1);
+    c.bdw_kill(kill(room, 1));
     // Unknown entities and the wrong room are ignored.
     c.bdw_monument_destroyed(31000, at(340));
-    c.bdw_kill(room + 1, 2);
+    c.bdw_kill(kill(room + 1, 2));
     let mut actions = c.take_actions();
-    assert_eq!(
-        room_notices(&actions, room),
-        ["Border Defence War score: (Karus) 1 : 0 (El Morad)"]
-    );
+    assert_eq!(room_notices(&actions, room), ["Ann killed Bob."]);
     c.bdw_monument_destroyed(30002, at(341));
     actions.extend(c.take_actions());
     let notices = room_notices(&actions, room);
@@ -329,9 +353,9 @@ fn destroying_the_enemy_monument_wins_and_rewards_the_room() {
 #[test]
 fn time_out_decides_by_kills_or_draws() {
     let (mut c, room) = fighting();
-    c.bdw_kill(room, 2);
-    c.bdw_kill(room, 2);
-    c.bdw_kill(room, 1);
+    c.bdw_kill(kill(room, 2));
+    c.bdw_kill(kill(room, 2));
+    c.bdw_kill(kill(room, 1));
     c.take_actions();
     let actions = run(&mut c, 330, 330 + 1199);
     assert!(rewards(&actions).is_empty(), "the fight lasts 20 minutes");
@@ -345,8 +369,8 @@ fn time_out_decides_by_kills_or_draws() {
     assert_eq!(rewards(&actions)[0].0, ["e1", "e2"]);
 
     let (mut c, room) = fighting();
-    c.bdw_kill(room, 2);
-    c.bdw_kill(room, 1);
+    c.bdw_kill(kill(room, 2));
+    c.bdw_kill(kill(room, 1));
     let actions = run(&mut c, 330, 330 + 1200);
     assert!(actions.contains(&Action::BdwResult {
         room,
@@ -1229,7 +1253,13 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
     assert!((41..=51).contains(&(respawn.x / 10)));
     assert_eq!(dead.event_room, 1);
     // A PvP kill scores for the killer's side.
-    lobby.social.lock().unwrap().events.bdw_kills.push((1, 1));
+    lobby
+        .social
+        .lock()
+        .unwrap()
+        .events
+        .bdw_kills
+        .push(kill(1, 1));
     crate::event_runtime::tick(&lobby, at(331));
     if let Some(world) = &lobby.monsters {
         let enemy = world

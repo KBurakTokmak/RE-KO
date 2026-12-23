@@ -6356,6 +6356,14 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
     for &id in &ids[..3] {
         squad.war_queue_for_test(id, now);
     }
+    // A player of the same side in the same room.
+    let nation = env.lobby.social.lock().unwrap().players[&env.player]
+        .s
+        .character
+        .nation();
+    for &id in &ids[..2] {
+        squad.set_nation_for_test(id, nation);
+    }
     // The third has a stall by the time the rooms form.
     squad.nat_mut(ids[2]).stall = Some(crate::hunt_bot::StallRec {
         until: now + 3_600_000,
@@ -6385,6 +6393,28 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
     assert_eq!(squad.war_place_for_test(&env.config, ids[2]).0, home[2]);
     assert_eq!(room(ids[2]), 0);
 
+    // The player is given a place in the bots' party and keeps it.
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        let p = hub.players.get_mut(&env.player).unwrap();
+        p.s.position.zone = 84;
+        p.s.event_room = 5;
+    }
+    for i in 0..20 {
+        squad.war_tick(&env.config, &env.lobby, now + i * 10);
+        human_tick(&env, &mut squad, now + i * 10);
+    }
+    let seated = |env: &Env| {
+        let hub = env.lobby.social.lock().unwrap();
+        hub.bot_link.party_of(env.player)
+    };
+    let party = seated(&env).expect("in the party");
+    assert_eq!(squad.humans_in_for_test(party), 1);
+    for &id in &ids[..2] {
+        let (_, plan, in_party, _) = squad.war_place_for_test(&env.config, id);
+        assert_eq!((plan, in_party), ("war", true), "the bots stay in it");
+    }
+
     // The room pays and closes.
     let before = squad.nat_mut(ids[0]).coins;
     {
@@ -6401,6 +6431,8 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
         assert_ne!(zone, 84);
         assert_eq!((plan, party, room(id)), ("hunt", false, 0));
     }
+    human_tick(&env, &mut squad, now + 600);
+    assert_eq!(seated(&env), None, "the party ends with the war");
     let nat = squad.nat_mut(ids[0]);
     let held: Vec<u32> = nat.bag.iter().map(|i| i.id).collect();
     assert_eq!(held.iter().filter(|&&id| id == 379_154_000).count(), 1);

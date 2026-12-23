@@ -4811,6 +4811,10 @@ impl Brain {
             return;
         }
         if self.war.is_some() {
+            if self.war_cast(config, view, now, acts) {
+                self.flush_motion(s, was_moving, now, acts.out);
+                return;
+            }
             self.war_pick(config, view, claims, now, info);
         }
         match self.state {

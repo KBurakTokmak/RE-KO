@@ -1526,12 +1526,19 @@ Migration `059-natural-builds` re-rolls the
   32 per bracket (four rooms of eight), at least four when no player waits; every room side
   has a priest, two when there are enough, and warriors, rogues and mages in turn, the
   highest levels first. The list is renewed every five seconds until sign-up closes.
-  - In the room the bots of a side form a party of their own. Priests buff first, then
-    follow the nearest fighter and heal. The others fight an enemy (player or bot) within
-    30 m, the near, weak and already attacked ones first, else the enemy monument; about a
-    third goes for the monument and turns only on enemies within 9 m, and every fourth goes back when enemies stand near its own monument. A group that outnumbers
-    the enemies near it by two pushes on to the monument. The dead return at their side's
-    start and go down in fours, or after 20 seconds.
+  - In the room the bots of a side form a party of their own, and a player of that side
+    without a party gets a place in it as soon as its client has loaded the map (once: who
+    leaves is not asked again). The party ends with the war. Bots answer a player's party
+    request only inside their own room, as all rooms share one map.
+  - Priests buff first, from six seconds after the entry, and the side waits on its terrace
+    for the buffs (ten seconds into the fight at most). Then they keep within 8 m of the
+    place where most of their side fights, and heal. The others fight an enemy (player or
+    bot) within 30 m, the near, weak and already attacked ones first, else the enemy
+    monument; about a third goes for the monument and turns only on enemies within 9 m, and
+    every fourth goes back when enemies stand near its own monument. A group that outnumbers
+    the enemies near it by two pushes on to the monument. Mages cast their area spells
+    (Nova, Inferno and the ice ones) when one reaches two or more enemies. The dead return
+    at their side's start and go down in threes, or after six seconds.
   - Damage, misses, spells and lasting damage follow the player-against-player rules
     (`pvp`), for bots against bots as well. A player can hit a bot only in a room of zone 84
     (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays

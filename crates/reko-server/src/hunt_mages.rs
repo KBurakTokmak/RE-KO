@@ -558,6 +558,51 @@ impl Brain {
         true
     }
 
+    /// In the Border Defence War: an area spell on two or more enemies that
+    /// stand together (`foes`, metres). `true`: it is casting.
+    pub(super) fn war_area(
+        &mut self,
+        view: &[&MobView],
+        foes: &[(u16, (f32, f32))],
+        now: u64,
+        acts: &mut Acts,
+    ) -> bool {
+        if let Some(cast) = self.area_cast {
+            self.path.clear();
+            // (The tick may come a little early.)
+            if now + 100 >= cast.lands {
+                self.area_cast = None;
+                if now < cast.lands + 2_000 {
+                    self.land(&cast, view, now, acts);
+                }
+            }
+            return true;
+        }
+        if !self.casts_free(now) || self.heal.is_some() || self.supplies.occupied() {
+            return false;
+        }
+        let points: Vec<(f32, f32)> = foes.iter().map(|f| f.1).collect();
+        let Some(sample) = foes.first().and_then(|f| view.iter().find(|m| m.id == f.0)) else {
+            return false;
+        };
+        let might = self.might(sample);
+        let best = self
+            .area_spells
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.area_ready(s, now))
+            .filter_map(|(i, s)| {
+                let (at, hits) = best_place(&points, &[], s.radius, 1.0, self.at())?;
+                (hits >= 2).then(|| (i, *s, at, might.damage(&s.skill.info) * hits as f32))
+            })
+            .max_by(|a, b| a.3.total_cmp(&b.3));
+        let Some((index, spell, at, _)) = best else {
+            return false;
+        };
+        self.begin_area(index, spell, at, now, acts);
+        true
+    }
+
     /// The ready area spell that does the most damage, and where.
     fn best_area(&self, order: &Order, view: &[&MobView], now: u64) -> Option<(usize, (f32, f32))> {
         let points: Vec<(f32, f32)> = order

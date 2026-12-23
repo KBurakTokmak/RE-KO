@@ -11,11 +11,12 @@
 //! the player-against-player rules (`pvp`).
 
 use super::life::{Party, PartyInfo};
+use super::support::HP;
 use super::{
-    Brain, Config, Found, HUNTER_FIRST, Out, Plan, Rng, Role, Squad, State, Terrain, attack_packet,
-    metres, release,
+    Acts, Brain, Config, Found, HUNTER_FIRST, Out, Plan, Rng, Role, Squad, State, Terrain,
+    attack_packet, metres, release,
 };
-use crate::events::{BDW_ZONE, BotSignup, Wanted};
+use crate::events::{BDW_ZONE, BdwKill, BotSignup, Wanted};
 use crate::lobby::Lobby;
 use crate::monsters::{Attack, BotStrike, MobView, Power};
 use crate::pvp::{self, BotBlow, Lasting};
@@ -24,6 +25,7 @@ use crate::social::Hub;
 use crate::starter::Item;
 use crate::world_entry::Session;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Rooms of one level bracket the bots fill up at most.
 const MAX_ROOMS: usize = 4;
@@ -40,8 +42,15 @@ const GRACE_MS: u64 = 15_000;
 const ENEMY_M: f32 = 30.0;
 /// The returned dead wait for each other on their terrace: this many go down
 /// together, or whoever is there after the time (ms).
-const GROUP: usize = 4;
-const GATHER_MS: u64 = 20_000;
+const GROUP: usize = 3;
+const GATHER_MS: u64 = 6_000;
+/// The priests start on the buffs this long after the entry, when the players'
+/// clients have loaded the map, and the side waits for the buffs at most this
+/// long after it (ms).
+const LOAD_MS: u64 = 6_000;
+const BUFFED_MS: u64 = 40_000;
+/// Fighters this near to each other are a group for the priests (metres).
+const CROWD_M: f32 = 15.0;
 /// Who stands this near fights alongside (metres).
 const BESIDE_M: f32 = 40.0;
 /// Those sent for the monument only turn on enemies this near (metres).
@@ -49,7 +58,7 @@ const BLOCKED_M: f32 = 9.0;
 /// Enemies this near to the own monument call its defenders back (metres).
 const GUARD_M: f32 = 25.0;
 /// A priest closes up from here, to there (metres).
-const FOLLOW_M: [f32; 2] = [12.0, 7.0];
+const FOLLOW_M: [f32; 2] = [8.0, 4.0];
 /// The gaps in the walls between each monument's yard and the field in the
 /// middle (metres), too narrow for the two-metre walking grid.
 const GAPS: [&[(f32, f32)]; 2] = [
@@ -84,6 +93,10 @@ const SURE_STARTS: [(f32, f32); 2] = [(41.0, 63.0), (218.0, 205.0)];
 /// Ids from here on are the world's: monuments, not players or bots.
 const WORLD_IDS: u16 = 10_000;
 
+/// Fighters by id and place (metres).
+type Fighters = Vec<(u16, (f32, f32))>;
+type Friends = Arc<Fighters>;
+
 /// A bot in a room (`Brain::war`).
 #[derive(Clone, Debug)]
 pub(super) struct Warrior {
@@ -98,8 +111,10 @@ pub(super) struct Warrior {
     gather_until: u64,
     /// The last points of its path that lie on the bank (`war_descend`).
     bank: usize,
-    /// Lasting damage: amount, next tick, end.
-    lasting: Vec<(u16, u64, u64)>,
+    /// Lasting damage: amount, next tick, end, and who cast it.
+    lasting: Vec<(u16, u64, u64, u16)>,
+    /// The living fighters of its side, players too (id, metres).
+    friends: Friends,
 }
 
 #[derive(Default)]
@@ -110,6 +125,8 @@ pub(super) struct War {
     next: u64,
     /// The bots' parties, one per room and nation.
     parties: HashSet<u32>,
+    /// Players that were given a place in the party of their side (room, id).
+    joined: HashSet<(u16, u16)>,
     /// What a side of a room sees: its enemies and their monument.
     pub views: HashMap<(u16, u8), Vec<MobView>>,
     /// The strikes of this tick, and whether each is a skill's.
@@ -121,6 +138,9 @@ pub(super) struct War {
     seen: HashMap<(u16, u8), [u64; 4]>,
     #[cfg(test)]
     fought: HashSet<u16>,
+    /// Hits of area spells on enemies.
+    #[cfg(test)]
+    area_hits: usize,
 }
 
 impl War {
@@ -256,6 +276,35 @@ impl Brain {
         matches!(self.plan, Plan::Hunt | Plan::War)
     }
 
+    /// Its room in the war.
+    pub(super) fn war_room(&self) -> Option<u16> {
+        self.war.as_ref().map(|w| w.room)
+    }
+
+    /// A mage's area spells on enemies that stand together.
+    pub(super) fn war_cast(
+        &mut self,
+        config: &Config,
+        view: &[&MobView],
+        now: u64,
+        acts: &mut Acts,
+    ) -> bool {
+        if self.job != 3 || self.war_descends() {
+            return false;
+        }
+        let me = self.at();
+        let foes: Vec<(u16, (f32, f32))> = view
+            .iter()
+            .filter(|m| m.id < WORLD_IDS && m.hp > 0)
+            .map(|m| (m.id, (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)))
+            .filter(|&(_, at)| {
+                (at.0 - me.0).hypot(at.1 - me.1) <= ENEMY_M
+                    && way_down(&config.terrain, me, at).is_some()
+            })
+            .collect();
+        self.war_area(view, &foes, now, acts)
+    }
+
     /// Whether a stun holds it.
     pub(super) fn war_stunned(&self, now: u64) -> bool {
         self.war.as_ref().is_some_and(|w| now < w.stunned_until)
@@ -349,12 +398,12 @@ impl Brain {
             .filter(|m| (m.x - self.x).hypot(m.z - self.z) / 10.0 <= BESIDE_M)
             .count();
         if self.war.as_ref().is_some_and(|w| now < w.gather_until)
-            && beside < GROUP
+            && (beside < GROUP || self.awaits_buffs(info))
             && matches!(way_down(&config.terrain, self.at(), FIELD), Some(Some(way)) if way.len() > 1)
         {
             return;
         }
-        if self.support_priest(info) && self.war_follow(config, info, now) {
+        if self.support_priest(info) && self.war_follow(config, now) {
             return;
         }
         if let Some((_, until)) = self.avoid.as_mut() {
@@ -425,19 +474,42 @@ impl Brain {
         self.supplies.pursuit = Some((target, now));
     }
 
-    /// Keeps a priest near the fighters. `false` when none is left standing.
-    fn war_follow(&mut self, config: &Config, info: Option<&PartyInfo>, now: u64) -> bool {
-        let far = |m: &super::life::Ally| (m.x - self.x).hypot(m.z - self.z) / 10.0;
-        let Some(ally) = info
-            .into_iter()
-            .flat_map(|i| &i.members)
-            .filter(|m| m.id != self.id && m.job != 4 && m.alive && m.zone == self.zone)
-            .min_by(|a, b| far(a).total_cmp(&far(b)))
-            .copied()
-        else {
-            return false;
+    /// Whether a priest of its party stands near and someone here still lacks
+    /// its health buff.
+    fn awaits_buffs(&self, info: Option<&PartyInfo>) -> bool {
+        let near = || {
+            info.into_iter().flat_map(|i| &i.members).filter(|m| {
+                m.alive
+                    && m.zone == self.zone
+                    && (m.x - self.x).hypot(m.z - self.z) / 10.0 <= BESIDE_M / 2.0
+            })
         };
-        let distance = far(&ally);
+        near().any(|m| m.job == 4) && near().any(|m| m.covered & (1 << HP) == 0)
+    }
+
+    /// Keeps a priest near the fighters. `false` when none is left standing.
+    fn war_follow(&mut self, config: &Config, now: u64) -> bool {
+        let me = self.at();
+        let apart = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        let friends = self
+            .war
+            .as_ref()
+            .map(|w| w.friends.clone())
+            .unwrap_or_default();
+        let others = || friends.iter().filter(|f| f.0 != self.id);
+        // Where most of them fight, rather than the nearest one.
+        let worth = |at: (f32, f32)| {
+            let crowd = others().filter(|f| apart(f.1, at) <= CROWD_M).count();
+            crowd as f32 * CROWD_M - apart(at, me)
+        };
+        let Some(goal) = others()
+            .map(|f| f.1)
+            .filter(|&at| way_down(&config.terrain, me, at).is_some())
+            .max_by(|&a, &b| worth(a).total_cmp(&worth(b)))
+        else {
+            return others().next().is_some();
+        };
+        let distance = apart(goal, me);
         let walking = matches!(self.state, State::Walk);
         if distance <= FOLLOW_M[1] {
             if walking {
@@ -446,10 +518,9 @@ impl Brain {
             }
             return true;
         }
-        let goal = (ally.x / 10.0, ally.z / 10.0);
         let kept = self
             .follow_at
-            .is_some_and(|(x, z)| (x - ally.x).hypot(z - ally.z) <= 50.0);
+            .is_some_and(|at| apart(at, (goal.0 * 10.0, goal.1 * 10.0)) <= 40.0);
         if if walking {
             kept
         } else {
@@ -460,14 +531,14 @@ impl Brain {
         if self.war_descend(config, goal) {
             if !self.path.is_empty() {
                 self.state = State::Walk;
-                self.follow_at = Some((ally.x, ally.z));
+                self.follow_at = Some((goal.0 * 10.0, goal.1 * 10.0));
             }
             return true;
         }
         if let Found::Path(leg) = config.find_path(self.zone, self.at(), goal, 4_000) {
             self.set_path(&leg);
             self.state = State::Walk;
-            self.follow_at = Some((ally.x, ally.z));
+            self.follow_at = Some((goal.0 * 10.0, goal.1 * 10.0));
             self.packet_due = true;
         }
         true
@@ -500,6 +571,7 @@ impl Squad {
         self.enter_rooms(config, lobby, now);
         self.war_blows(lobby, now);
         self.leave_rooms(config, lobby, now);
+        self.seat_players(lobby);
         self.look_around(lobby);
     }
 
@@ -689,12 +761,14 @@ impl Squad {
                 gather_until: 0,
                 bank: 0,
                 lasting: Vec::new(),
+                friends: Friends::default(),
             });
             b.left_claims = true;
             b.war_respawn(config, now);
             if let Some(w) = b.war.as_mut() {
-                w.gather_until = 0;
+                w.gather_until = now + BUFFED_MS;
             }
+            b.supplies.next_buff = now + LOAD_MS;
             // (Not all at once, and the priests' buffs first.)
             let wait = b.rng.range(500, 3_000);
             b.pause_for(now, wait);
@@ -748,6 +822,50 @@ impl Squad {
         self.counters.parties_formed += 1;
     }
 
+    /// A player without a party joins the bots' party of its side once its
+    /// client has loaded the map. It may leave; it is not asked again.
+    fn seat_players(&mut self, lobby: &Lobby) {
+        if self.war.parties.is_empty() {
+            return;
+        }
+        let mut hub = lobby.social.lock().unwrap();
+        let hub = &mut *hub;
+        let waiting: Vec<(u16, u16, u8)> = hub
+            .players
+            .iter()
+            .filter(|(id, p)| {
+                p.s.position.zone == BDW_ZONE
+                    && p.s.event_room != 0
+                    && p.s.entered
+                    && !p.s.zone_loading
+                    && !self.war.joined.contains(&(p.s.event_room, **id))
+            })
+            .map(|(&id, p)| (id, p.s.event_room, p.s.character.nation()))
+            .collect();
+        for (player, room, nation) in waiting {
+            if hub.party(player).is_some() || hub.bot_link.in_party(player) {
+                continue;
+            }
+            let seat = self.war.parties.iter().copied().find(|pid| {
+                self.parties.get(pid).is_some_and(|p| {
+                    p.members.len() + hub.bot_link.humans_of(*pid).len() < super::humans::FULL
+                        && p.members.first().is_some_and(|&m| {
+                            let b = &self.brains[Self::slot(m)];
+                            b.nation == nation && b.war_room() == Some(room)
+                        })
+                })
+            });
+            if let Some(pid) = seat {
+                self.war.joined.insert((room, player));
+                if hub.bot_link.invited(player) {
+                    hub.bot_link.answer(player, false);
+                }
+                self.seat_player(hub, pid, player);
+                tracing::info!(player, room, "player joins the bots of its side");
+            }
+        }
+    }
+
     /// What players did to the bots since the last tick, and lasting damage.
     fn war_blows(&mut self, lobby: &Lobby, now: u64) {
         let blows: Vec<BotBlow> = {
@@ -763,10 +881,11 @@ impl Squad {
             w.stunned_until = w.stunned_until.max(blow.stunned_until);
             w.slowed_until = w.slowed_until.max(blow.slowed_until);
             if let Some(l) = blow.lasting {
-                w.lasting.push((l.amount, now + 2_000, l.until));
+                w.lasting.push((l.amount, now + 2_000, l.until, l.by));
             }
             if blow.stunned_until > now {
                 b.cast = None;
+                b.area_cast = None;
                 b.heal = None;
             }
             if blow.dead {
@@ -776,7 +895,8 @@ impl Squad {
             } else if blow.damage > 0 {
                 b.hurt(blow.damage);
                 if b.hp == 0 {
-                    kills.extend(b.war.as_ref().map(|w| (w.room, 3 - b.nation)));
+                    let by = b.war.as_ref().and_then(|w| w.lasting.last()).map(|l| l.3);
+                    kills.push((blow.bot, by));
                 }
             }
         }
@@ -785,23 +905,46 @@ impl Squad {
                 continue;
             };
             let mut total = 0u32;
-            for (amount, next, _) in &mut w.lasting {
+            let mut by = None;
+            for (amount, next, _, caster) in &mut w.lasting {
                 if now >= *next {
                     *next += 2_000;
                     total += u32::from(*amount);
+                    by = Some(*caster);
                 }
             }
-            w.lasting.retain(|&(_, next, until)| next <= until);
-            let room = w.room;
+            w.lasting.retain(|&(_, next, until, _)| next <= until);
             if total > 0 {
                 b.hurt(total);
                 if b.hp == 0 {
-                    kills.push((room, 3 - b.nation));
+                    kills.push((b.id, by));
                 }
             }
         }
         if !kills.is_empty() {
-            lobby.social.lock().unwrap().events.bdw_kills.extend(kills);
+            let mut hub = lobby.social.lock().unwrap();
+            for (bot, by) in kills {
+                let b = &self.brains[Self::slot(bot)];
+                let Some(room) = b.war_room() else {
+                    continue;
+                };
+                let killer = by.and_then(|id| {
+                    let s = hub
+                        .hunters
+                        .get(&id)
+                        .map(|h| &h.session)
+                        .or_else(|| hub.players.get(&id).map(|p| &p.s))?;
+                    Some(s.character.name.clone())
+                });
+                let nation = 3 - b.nation;
+                hub.events.bdw_kills.push(BdwKill {
+                    room,
+                    nation,
+                    killer: killer
+                        .unwrap_or_else(|| ["Karus", "El Morad"][usize::from(nation == 2)].into()),
+                    victim: b.name.clone(),
+                });
+            }
         }
     }
 
@@ -903,6 +1046,9 @@ impl Squad {
             hub.place_hunter(b.id, b.pos(), true);
         }
         self.name_warriors(&mut hub);
+        if self.war.parties.is_empty() {
+            self.war.joined.clear();
+        }
         self.war.busy = !self.war.queued.is_empty() || self.brains.iter().any(|b| b.war.is_some());
     }
 
@@ -941,6 +1087,7 @@ impl Squad {
                     .push(view);
             }
         }
+        let mut friends: HashMap<(u16, u8), Fighters> = HashMap::new();
         let bots = self
             .brains
             .iter()
@@ -970,6 +1117,12 @@ impl Squad {
             } else {
                 at
             };
+            if !matches!(s.character.class % 100, 4 | 11 | 12) {
+                friends.entry((s.event_room, nation)).or_default().push((
+                    s.player_id,
+                    (f32::from(at.x) / 10.0, f32::from(at.z) / 10.0),
+                ));
+            }
             self.war
                 .views
                 .entry((s.event_room, 3 - nation))
@@ -991,6 +1144,14 @@ impl Squad {
                     speed: 4.5,
                     reach: 0.0,
                 });
+        }
+        let friends: HashMap<(u16, u8), Friends> =
+            friends.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+        for b in &mut self.brains {
+            let nation = b.nation;
+            if let Some(w) = b.war.as_mut() {
+                w.friends = friends.get(&(w.room, nation)).cloned().unwrap_or_default();
+            }
         }
     }
 
@@ -1087,6 +1248,7 @@ impl Squad {
                 let seen = self.war.seen.entry((room, nation)).or_default();
                 let on = if target >= WORLD_IDS { 3 } else { 1 };
                 seen[0] += 1;
+                self.war.area_hits += usize::from(strike.area);
                 seen[on] += u64::from(damage);
             }
             // (A skill shows through its own effect.)
@@ -1138,6 +1300,11 @@ impl Squad {
         let damage = (raw * v.received_percent() / 100).min(u32::from(v.hp));
         v.hurt(damage);
         let dead = v.hp == 0;
+        if let Some((_, ms)) = strike.slow
+            && let Some(w) = v.war.as_mut()
+        {
+            w.slowed_until = w.slowed_until.max(now + ms);
+        }
         if !dead
             && let Some((amount, ms)) = attack
                 .magic
@@ -1147,8 +1314,9 @@ impl Squad {
             let l = Lasting {
                 amount: amount.unsigned_abs(),
                 until: now + ms,
+                by: caster.player_id,
             };
-            w.lasting.push((l.amount, now + 2_000, l.until));
+            w.lasting.push((l.amount, now + 2_000, l.until, l.by));
         }
         let mut hub = lobby.social.lock().unwrap();
         if dead {
@@ -1208,7 +1376,8 @@ impl Squad {
         }
         let count = |f: &dyn Fn(&Brain) -> bool| of.iter().filter(|b| f(b)).count();
         format!(
-            "fought {} now {plans:?} zone 84 {} dead {} in a party {} at their spot {} fighting {} chests {}",
+            "area hits in the war {} fought {} now {plans:?} zone 84 {} dead {} in a party {} at their spot {} fighting {} chests {}",
+            self.war.area_hits,
             of.len(),
             count(&|b| b.zone == BDW_ZONE),
             count(&|b| b.hp == 0),

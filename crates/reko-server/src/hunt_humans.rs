@@ -702,6 +702,11 @@ impl Squad {
             party::fail(hub, player, -1);
             return;
         };
+        self.seat_player(hub, pid, player);
+    }
+
+    /// Puts a player into a bot party and shows it to its players.
+    pub(super) fn seat_player(&mut self, hub: &mut Hub, pid: u32, player: u16) {
         let party = &self.parties[&pid];
         let mut order = party.members.clone();
         order.sort_by_key(|&m| m != party.leader);
@@ -861,7 +866,8 @@ impl Squad {
             };
             for &m in &party.members {
                 let b = &mut self.brains[Self::slot(m)];
-                if b.zone == zone {
+                // (In the war everyone fights where the enemy is.)
+                if b.zone == zone && b.war.is_none() {
                     b.anchor = Some((x, z));
                 }
             }
@@ -871,7 +877,7 @@ impl Squad {
         let leaving: Vec<usize> = (0..self.brains.len())
             .filter(|&slot| {
                 let b = &self.brains[slot];
-                self.held.contains(&b.party.unwrap_or(u32::MAX)) && b.plan != Plan::Hunt
+                self.held.contains(&b.party.unwrap_or(u32::MAX)) && !b.fielding()
             })
             .collect();
         for slot in leaving {
@@ -1296,6 +1302,9 @@ impl Squad {
         let job = job_of_class(s.character.class);
         let at = (f32::from(s.position.x), f32::from(s.position.z));
         let range = f32::from(HEAR_M) * 10.0;
+        // Rooms of the Border Defence War share one map.
+        let room = s.event_room;
+        let here = |b: &Brain| b.zone == zone && b.war_room().is_none_or(|r| r == room);
         // (distance, party, the near bot) of every party with room, and the
         // nearest full one.
         let mut open: Vec<(f32, u32, u16)> = Vec::new();
@@ -1314,7 +1323,7 @@ impl Squad {
                     let b = &self.brains[Self::slot(m)];
                     let d = (b.x - at.0).hypot(b.z - at.1);
                     (alive(b)
-                        && b.zone == zone
+                        && here(b)
                         && nations_ok(zone, b.nation, nation)
                         && d <= range
                         && level_ok(level, b.level))
@@ -1337,8 +1346,8 @@ impl Squad {
         for b in &self.brains {
             let d = (b.x - at.0).hypot(b.z - at.1);
             if !(alive(b)
-                && b.plan == Plan::Hunt
-                && b.zone == zone
+                && b.fielding()
+                && here(b)
                 && nations_ok(zone, b.nation, nation)
                 && d <= range)
             {

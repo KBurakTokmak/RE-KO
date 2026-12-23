@@ -2,7 +2,7 @@
 //! No player party, inventory, or persistent effect is involved.
 use super::*;
 
-const HP: usize = 0;
+pub(super) const HP: usize = 0;
 const AC: usize = 1;
 const WOLF: usize = 2;
 const SWIFT: usize = 3;
@@ -180,7 +180,7 @@ pub(super) struct Supplies {
     drink: Option<(Potion, u64)>,
     pub(super) buffs: [(u16, u64); 4],
     channel: Option<Channel>,
-    next_buff: u64,
+    pub(super) next_buff: u64,
     pub(super) progress: u64,
     pub(super) pursuit: Option<(u16, u64)>,
     pub(super) pickup: Option<(Position, u64)>,

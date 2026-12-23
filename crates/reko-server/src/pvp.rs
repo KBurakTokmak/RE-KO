@@ -23,6 +23,8 @@ pub(crate) const fn is_player_id(id: u16) -> bool {
 pub(crate) struct Lasting {
     pub amount: u16,
     pub until: u64,
+    /// Who cast it.
+    pub by: u16,
 }
 
 /// What a player did to a fighting bot. Its health lives in the squad, which
@@ -210,9 +212,12 @@ pub(crate) fn record_bdw_kill(hub: &mut Hub, killer: &Session, victim: &Session)
         && killer.event_room == victim.event_room
         && killer.character.nation() != victim.character.nation()
     {
-        hub.events
-            .bdw_kills
-            .push((killer.event_room, killer.character.nation()));
+        hub.events.bdw_kills.push(crate::events::BdwKill {
+            room: killer.event_room,
+            nation: killer.character.nation(),
+            killer: killer.character.name.clone(),
+            victim: victim.character.name.clone(),
+        });
     }
 }
 
@@ -822,6 +827,7 @@ fn hit_bot(
             .map(|(amount, ms)| Lasting {
                 amount: amount.unsigned_abs(),
                 until: now + ms,
+                by: caster.player_id,
             });
     }
     if let Some((category, _, ms)) = debuff.filter(|_| !dead && damage > 0) {
@@ -2257,7 +2263,15 @@ mod tests {
         social::synchronize(&lobby, "bv", &mut bv);
         credit_periodic_kill(&lobby, bk.player_id, "bv", &bv);
         assert_eq!((loyalty(&lobby, "bk"), loyalty(&lobby, "bv")), (316, 288));
-        assert_eq!(lobby.social.lock().unwrap().events.bdw_kills, [(3, 1)]);
+        assert_eq!(
+            lobby.social.lock().unwrap().events.bdw_kills,
+            [crate::events::BdwKill {
+                room: 3,
+                nation: 1,
+                killer: "BdwKiller".into(),
+                victim: "BdwVictim".into(),
+            }]
+        );
 
         // A victim without NP gives none.
         lobby
@@ -2374,7 +2388,9 @@ mod tests {
             let blows = std::mem::take(&mut hub.events.bot_blows);
             assert_eq!(blows.iter().map(|b| b.damage).sum::<u32>(), 500);
             assert!(blows.last().unwrap().dead);
-            assert_eq!(std::mem::take(&mut hub.events.bdw_kills), [(3, 1)]);
+            let kills = std::mem::take(&mut hub.events.bdw_kills);
+            assert_eq!(kills.len(), 1);
+            assert_eq!((kills[0].room, kills[0].nation), (3, 1));
         }
         // National points for a bot as for a player.
         assert_eq!(loyalty(&lobby, "wk"), 316);
@@ -2440,7 +2456,12 @@ mod tests {
         }
         assert!(dead);
         let _ = friend;
-        assert_eq!(lobby.social.lock().unwrap().events.bdw_kills, [(3, 2)]);
+        {
+            let hub = lobby.social.lock().unwrap();
+            let kills = &hub.events.bdw_kills;
+            assert_eq!(kills.len(), 1);
+            assert_eq!((kills[0].room, kills[0].nation), (3, 2));
+        }
         assert_eq!(loyalty(&lobby, "wk"), 316 - 12);
         assert_eq!(accounts(&lobby), before);
     }
