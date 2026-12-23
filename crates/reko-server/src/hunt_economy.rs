@@ -250,6 +250,9 @@ pub(super) struct Anvil<'a> {
     pub level: u8,
     pub zone: u8,
     pub reserve: u64,
+    /// Also upgrade pieces it does not wear, to sell them dearer. (No trip is
+    /// made for that alone.)
+    pub stock: bool,
 }
 
 /// The stalls of the zone a bot may buy scrolls from: the listings, and the
@@ -760,16 +763,21 @@ fn dares(catalog: &Catalog, name: &str, item: u32, plan: &upgrading::Plan) -> bo
         && Rng::new(seed).range(0, DARE_ONE_IN - 1) == 0
 }
 
-/// Whether a try at +8, +9 or +10 pays on average at market prices: a bot rich
-/// enough for the risk also makes one to sell (owner rule), not only to wear.
-fn high_plus_pays(
+/// Whether a try at the next plus pays on average at market prices: a bot also
+/// upgrades to sell dearer (owner rule), not only to wear. Only for weapons and
+/// armour the market lists, itself or the plain piece of the same plus.
+fn pays_to_sell(
     econ: &Economy,
     catalog: &Catalog,
     item: u32,
     plan: &upgrading::Plan,
     cost: u64,
 ) -> bool {
-    upgrading::plus_level(catalog, plan.upgraded) >= upgrading::HIGH_PLUS
+    let plus = upgrading::plus_level(catalog, plan.upgraded);
+    let plain = plan.upgraded / 1000 * 1000 + plus;
+    plus > upgrading::plus_level(catalog, item)
+        && matches!(item / 100_000_000, 1 | 2)
+        && (econ.pool_value(plan.upgraded) > 0 || econ.pool_value(plain) > 0)
         && upgrading::success_chance(plan.rate, false)
             * econ.high_plus_value(catalog, plan.upgraded) as f64
             >= econ.high_plus_value(catalog, item).saturating_add(cost) as f64
@@ -1534,6 +1542,7 @@ impl NatData {
                 level,
                 zone: town,
                 reserve: self.upgrade_reserve(econ, catalog, book, pool, town),
+                stock: false,
             };
             after.upgrade_wanted(econ, catalog, &at)
         })
@@ -1790,7 +1799,13 @@ impl NatData {
                 && upgrading::success_chance(plan.rate, false) >= 1.0
                 && (plus + 1..=SAFE_PLUS).contains(&upgrading::plus_level(catalog, plan.upgraded))
         };
-        if item.id == 0 || item.sealed() || !self.keeps_using(catalog, level, &item) {
+        // A piece it has no use for itself: worked on only to sell it dearer.
+        let stock = !matches!(target, Target::Worn(_)) && !self.spares.contains(&item.id);
+        if item.id == 0
+            || item.sealed()
+            || (stock && !at.stock)
+            || !(stock || self.keeps_using(catalog, level, &item))
+        {
             return None;
         }
         // A spare piece is worth upgrading only into one that beats the
@@ -1798,7 +1813,7 @@ impl NatData {
         let floor = match target {
             Target::Worn(_) => None,
             Target::Bag(_) | Target::Inn(_) => {
-                if item.count != 1 || !self.spares.contains(&item.id) {
+                if item.count != 1 {
                     return None;
                 }
                 Some(
@@ -1816,6 +1831,7 @@ impl NatData {
         // not risked any more (owner rule). An empty slot beside a filled one it
         // fits (the free hand) does not count: what may go there is worn already.
         let prize = floor.is_some()
+            && !stock
             && (0..14)
                 .filter(|&s| catalog.equip_slot(item.id, s))
                 .map(|s| self.held_at(catalog, s))
@@ -1873,12 +1889,12 @@ impl NatData {
                     // (The +1 of a unique is no stronger, but opens the plus levels.)
                     && (score > self.upgrade_score(catalog, item.id)
                         || upgrading::is_unlock(catalog, item.id, &plan))
-                    && (floor.is_none_or(|f| score > f)
-                        || high_plus_pays(econ, catalog, item.id, &plan, cost))
+                    && (floor.is_none_or(|f| !stock && score > f)
+                        || pays_to_sell(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
                     && (safe
                         || self.worth_the_risk(econ, catalog, item.id, &plan, cost)
-                        || (floor.is_some_and(|f| score > f)
+                        || (floor.is_some_and(|f| !stock && score > f)
                             && dares(catalog, at.name, item.id, &plan))))
                 .then_some(Step {
                     plan,
@@ -2479,6 +2495,7 @@ pub(super) fn town_visit(
                 &Pool::of(brain),
                 brain.zone,
             ),
+            stock: true,
         };
         nat.upgrade_scrolls(econ, catalog, &at)
     };
@@ -2525,6 +2542,7 @@ pub(super) fn town_visit(
                     &Pool::of(brain),
                     brain.zone,
                 ),
+                stock: true,
             };
             brain.anvil_due = nat.upgrade_wanted(econ, catalog, &at)
                 || nat.unlock_wanted(econ, catalog, brain.zone, at.reserve);
@@ -2916,6 +2934,7 @@ impl Squad {
                     level,
                     zone,
                     reserve,
+                    stock: true,
                 },
                 &mut rng,
                 Some(&mut market),
@@ -3953,6 +3972,7 @@ mod tests {
             level: 10,
             zone,
             reserve: RESERVE,
+            stock: true,
         }
     }
 
@@ -4714,6 +4734,7 @@ mod tests {
             level: 10,
             zone: 21,
             reserve,
+            stock: true,
         };
         let edge = (1..)
             .map(|n| n * 50)
@@ -5154,6 +5175,55 @@ mod tests {
             assert!(!with(value * 2 - 2).worth_the_risk(&econ, catalog, item, &plan, 0));
             assert!(with(value * 2).worth_the_risk(&econ, catalog, item, &plan, 0));
         }
+    }
+
+    #[test]
+    fn a_bot_upgrades_gear_it_cannot_wear_to_sell_it_when_the_odds_pay() {
+        let Some((lobby, mut econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // The Blessed and the middle class Upgrade Scroll at their NPC price.
+        for scroll in [379021000, 379205000] {
+            let price = merchant_bot::npc_unit_price(catalog, scroll).unwrap();
+            println!("scroll {scroll}: {price}");
+            econ.shops.entry(21).or_default().insert(scroll, price);
+        }
+        let anvil = |stock| Anvil {
+            level: 60,
+            stock,
+            ..at("Dealer", 21)
+        };
+        let with = |id| {
+            let mut bot = NatData {
+                coins: 20_000_000,
+                ..NatData::default()
+            };
+            bot.bag[0] = sword(id);
+            bot
+        };
+        // A Shard, a Cleaver and Chitin Shell at +3, +4 and +5: the next plus pays.
+        for base in [111210000, 111010000, 206001000] {
+            let mut higher = 0;
+            for plus in [3, 4, 5] {
+                for seed in 0..12 {
+                    let mut bot = with(base + plus);
+                    assert!(
+                        bot.upgrade_gear(&econ, catalog, &anvil(true), &mut Rng::new(seed), None),
+                        "{base} +{plus}"
+                    );
+                    assert!(bot.coins >= 11_000_000, "within its 45 %");
+                    let id = bot.bag[0].id;
+                    assert!(id == 0 || id > base + plus, "{id}");
+                    higher += u32::from(id != 0);
+                }
+                // Never the reason for a trip to the anvil.
+                assert!(!with(base + plus).upgrade_wanted(&econ, catalog, &anvil(false)));
+            }
+            assert!(higher > 0, "{base}");
+        }
+        // No gain at +1: the scroll costs more than +2 adds.
+        assert!(!with(111210001).upgrade_wanted(&econ, catalog, &anvil(true)));
     }
 
     #[test]

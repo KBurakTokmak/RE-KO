@@ -675,13 +675,9 @@ fn gear_prices_are_at_least_100k_and_rise_with_value_and_plus() {
         market.gear_price(gear_of(market, 206001006)),
     );
     assert!(high >= low * 8, "+6 {high} against +1 {low}");
-    // The same plus and class: a worthier item never costs less.
-    for (plus, high_class) in (1..=6).flat_map(|p| [(p, false), (p, true)]) {
-        let mut gear: Vec<_> = market
-            .equipment
-            .iter()
-            .filter(|g| g.plus == plus && g.high_class == high_class)
-            .collect();
+    // The same plus: a worthier item never costs less.
+    for plus in 1..=6 {
+        let mut gear: Vec<_> = market.equipment.iter().filter(|g| g.plus == plus).collect();
         gear.sort_by(|a, b| a.value.total_cmp(&b.value));
         for pair in gear.windows(2) {
             assert!(
@@ -700,7 +696,7 @@ fn gear_prices_are_at_least_100k_and_rise_with_value_and_plus() {
 }
 
 #[test]
-fn high_class_prices_rise_with_the_upgrade_risk() {
+fn gear_prices_rise_with_the_upgrade_risk() {
     let Some((lobby, _)) = world() else {
         return;
     };
@@ -723,9 +719,12 @@ fn high_class_prices_rise_with_the_upgrade_risk() {
         assert!(p[3..].windows(2).all(|w| w[1] < w[0] * 3), "{base}: {p:?}");
         assert!(seven < p[5] * 5, "{base}: {seven} after {p:?}");
     }
-    // Middle class gear (Cleaver, Full Plate) keeps its prices.
-    assert!(prices(111010000)[5] < 5_000_000);
-    assert!(prices(204001000)[5] < 3_000_000);
+    // Middle class gear (Cleaver, Full Plate Pauldron) too.
+    for base in [111010000, 204001000] {
+        let p = prices(base);
+        println!("{base}: {p:?}");
+        assert!(p[3] < 2_000_000 && p[5] > 9_000_000, "{base}: {p:?}");
+    }
 }
 
 #[test]

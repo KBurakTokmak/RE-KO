@@ -907,7 +907,25 @@ class DatabaseTests(unittest.TestCase):
         data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
         dagger = {r[0]: r[3] for r in data["tables"]["world_drop_rules"]["rows"] if r[2] == manager.HARPY_DAGGER}
         for drop_id, _ in manager.HARPY_DAGGER_DROPS:
-            self.assertEqual(dagger[drop_id], 500)
+            self.assertEqual(dagger[drop_id], 99, "lowered again by migration 076")
+
+    def test_high_class_drops_are_rare_on_ordinary_monsters_and_edits_stay(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [
+            (2201, 2, 111110001, 500), (8007, 2, 111210001, 500),
+            (8012, 2, 111210001, 700),    # owner-edited chance kept
+            (2205, 2, 111110001, 500)])   # a boss is not in the list
+        for _ in range(2):
+            manager.high_class_drops(db, None)
+        got = [r[0] for r in db.execute("SELECT chance FROM world_drop_rules")]
+        self.assertEqual(got, [99, 33, 700, 500])
+        data = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")
+        shipped = {tuple(r[:3]): r[3] for r in data["tables"]["world_drop_rules"]["rows"]}
+        for drop_id, slot, item, old, new in manager.HIGH_CLASS_DROPS:
+            self.assertLess(new, old)
+            self.assertEqual(shipped[drop_id, slot, item], new)
 
     def test_bdw_monument_decay_adds_the_default_only_when_missing(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
@@ -1261,7 +1279,7 @@ class DatabaseTests(unittest.TestCase):
                           "068-keilan-hp", "069-merchant-adverts-varied",
                           "070-quest-spots", "071-kecoon-ring-owner-rates", "072-burning-skeleton-group",
                           "073-burning-skeleton-spots", "074-lard-orc-spots",
-                          "075-scorpion-side-upgrades"])
+                          "075-scorpion-side-upgrades", "076-high-class-drops"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")

@@ -411,13 +411,7 @@ struct Gear {
     value: f64,
     /// Lowest price that is still above what an NPC pays back.
     floor: u64,
-    /// Of the high class (`HIGH_CLASS`).
-    high_class: bool,
 }
-
-/// The item class (column 36) the game calls high class: the Shard, the Raptor
-/// or the Chitin Shell armour, say.
-const HIGH_CLASS: i32 = 3;
 
 /// Share of an item's value that comes from its required level (the rest is
 /// its NPC price relative to the other gear of the same kind).
@@ -954,7 +948,6 @@ impl Market {
                     product,
                     plus,
                     value,
-                    high_class: grade == HIGH_CLASS,
                 };
                 if plus >= s.high_plus[0] {
                     high_plus.push(gear.clone());
@@ -1096,12 +1089,12 @@ impl Market {
             .max(gear.floor.div_ceil(step) * step)
     }
 
-    /// What a high class item of +4 to +6 is worth to somebody who takes it on
-    /// to +7 (owner rule: the price follows the upgrade risk, as with uniques):
-    /// back from the +7 price, each level is the next one times its odds less
-    /// the price of the try. 0 for anything else.
+    /// What gear of +4 to +6 is worth to somebody who takes it on to +7 (owner
+    /// rule: the price follows the upgrade risk, as with uniques): back from
+    /// the +7 price, each level is the next one times its odds less the price
+    /// of the try. 0 for anything else.
     fn risk_price(&self, gear: &Gear) -> f64 {
-        if !gear.high_class || !(4..=6).contains(&gear.plus) {
+        if !(4..=6).contains(&gear.plus) {
             return 0.0;
         }
         let Some(&[low, high]) = self.config.settings.high_plus_price.get("7") else {

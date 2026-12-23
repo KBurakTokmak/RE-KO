@@ -1389,6 +1389,44 @@ SCORPION_UPGRADES = (
     + [(50261 + i, 379016000, rate, 1) for i, rate in enumerate((10000, 5000, 2500, 1225))])
 
 
+# Owner rule: an ordinary monster drops any one high class item (item class 3) in about 0.33 % of
+# its kills, the Harpies their Mirage Dagger in 0.99 %. Direct slots get that chance; a group slot
+# is lowered until its commonest high class item is there, two such slots together. Bosses keep
+# theirs. (drop_id, slot, item or group, shipped chance, new chance)
+HIGH_CLASS_DROPS = (
+    (1302, 2, 136110001, 90, 33), (1303, 2, 136110001, 100, 33), (1352, 2, 136110001, 90, 33),
+    (1353, 2, 136110001, 100, 33), (1694, 2, 121210001, 75, 33), (1721, 2, 156110001, 1500, 33),
+    (1722, 2, 156110001, 1800, 33), (1741, 2, 156110001, 1500, 33), (1742, 2, 156110001, 1800, 33),
+    (1771, 2, 156110001, 1500, 33), (1772, 2, 156110001, 1800, 33), (2052, 1, 22000, 1200, 990),
+    (2101, 2, 181010001, 75, 33), (2102, 2, 181010001, 150, 33), (2122, 2, 181010001, 150, 33),
+    (2151, 2, 181010001, 75, 33), (2152, 2, 181010001, 150, 33), (2201, 2, 111110001, 500, 99),
+    (2202, 2, 111110001, 500, 99), (2221, 2, 111110001, 500, 99), (2222, 2, 111110001, 500, 99),
+    (2251, 2, 111110001, 500, 99), (2252, 2, 111110001, 500, 99), (2401, 1, 22400, 1500, 990),
+    (2402, 1, 22400, 1800, 990), (2421, 1, 22400, 1500, 990), (2422, 1, 22400, 1800, 990),
+    (2451, 1, 22400, 1500, 990), (2452, 1, 22400, 1800, 990), (3051, 1, 3004, 1200, 495),
+    (3054, 1, 3004, 600, 495), (6911, 2, 136110001, 100, 33), (6913, 2, 181010001, 75, 33),
+    (6915, 2, 156110001, 1500, 33), (6916, 1, 22000, 1200, 990), (6917, 2, 181010001, 150, 33),
+    (6918, 2, 156110001, 1800, 33), (6919, 2, 111110001, 500, 99), (6921, 1, 22400, 1500, 990),
+    (6922, 1, 22400, 1800, 990), (6923, 1, 3004, 2700, 495), (6928, 2, 111110001, 500, 99),
+    (7001, 1, 7001, 1000, 330), (7015, 0, 3001, 4000, 247), (7015, 1, 7001, 4000, 165),
+    (7015, 2, 181010001, 1000, 33), (7016, 0, 3002, 4000, 330), (7016, 1, 7001, 4000, 330),
+    (7016, 2, 156110001, 1000, 33), (7017, 1, 3002, 1000, 247), (7017, 2, 111110001, 1000, 33),
+    (8004, 0, 9092, 2500, 82), (8004, 2, 181110001, 1000, 33), (8005, 0, 3001, 1000, 330),
+    (8005, 1, 2400, 1000, 660), (8006, 0, 3002, 1000, 247), (8006, 1, 2400, 1000, 742),
+    (8007, 2, 111210001, 500, 33), (8008, 0, 3001, 4000, 495), (8008, 2, 156210001, 500, 33),
+    (8012, 2, 111210001, 500, 33), (8013, 0, 3001, 4000, 495), (8013, 2, 156210001, 500, 33),
+    (8014, 0, 3001, 1000, 330), (8014, 1, 2400, 1000, 660), (8016, 0, 3002, 1000, 247),
+    (8016, 1, 2400, 1000, 742), (8017, 0, 3004, 1000, 495), (8017, 1, 7001, 1000, 330),
+)
+
+
+def high_class_drops(db, template):
+    """High class drops of ordinary monsters: shipped chance -> new one (only rows still at it)."""
+    for drop_id, slot, item, old, new in HIGH_CLASS_DROPS:
+        db.execute("UPDATE world_drop_rules SET chance=? WHERE drop_id=? AND slot=? AND item=? AND chance=?",
+                   (new, drop_id, slot, item, old))
+
+
 def scorpion_side_upgrades(db, template):
     db.execute("UPDATE world_upgrade_item_types SET item_class=3 WHERE item_id=? AND item_class=0",
                (SCORPION_SIDE,))
@@ -1680,7 +1718,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('072-burning-skeleton-group', burning_skeleton_group),
               ('073-burning-skeleton-spots', burning_skeleton_spots),
               ('074-lard-orc-spots', lard_orc_spots),
-              ('075-scorpion-side-upgrades', scorpion_side_upgrades))
+              ('075-scorpion-side-upgrades', scorpion_side_upgrades),
+              ('076-high-class-drops', high_class_drops))
 
 
 def migrate_content(db, template=None):
