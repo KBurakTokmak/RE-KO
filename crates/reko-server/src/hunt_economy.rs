@@ -163,7 +163,7 @@ pub(crate) struct Economy {
     upgrades: upgrading::Book,
     /// Per plain piece of armour the market lists: the alterations that cannot
     /// fail at Moradon's anvil, as (scroll, result).
-    alterations: HashMap<u32, Vec<(u32, u32)>>,
+    alterations: std::sync::Arc<HashMap<u32, Vec<(u32, u32)>>>,
     /// Weapons and armour the gear quests pay that no anvil can upgrade.
     quest_gear: std::sync::OnceLock<HashSet<u32>>,
     /// What the treasure chests and fragments give.
@@ -286,6 +286,11 @@ struct GearOffer<'a> {
 }
 
 impl Economy {
+    /// See `NatData::enchants`.
+    pub(super) fn enchants(&self) -> std::sync::Arc<HashMap<u32, Vec<(u32, u32)>>> {
+        self.alterations.clone()
+    }
+
     /// Gear only an NPC gets (owner rule, so that inns and stalls keep room for
     /// better pieces): what the market pays less than `CHEAP_GEAR` for, and
     /// magic, rare and craft items without a `wanted_bonus` (one with it stays
@@ -448,7 +453,7 @@ impl Economy {
         Self {
             market,
             upgrades,
-            alterations,
+            alterations: std::sync::Arc::new(alterations),
             quest_gear: std::sync::OnceLock::new(),
             prizes: prizes::Prizes::load(db, catalog),
             anvils,
@@ -625,6 +630,8 @@ const CHEAP_GEAR: u64 = 150_000;
 /// Copies of each kind of gear it could upgrade past the worn piece that a bot
 /// keeps although they are that cheap.
 const CHEAP_SPARES: usize = 2;
+/// See `NatData::works_on`.
+const SPARE_PERCENT: i32 = 80;
 /// Owner rule: a bot with less Noah than this still sells low class gear to
 /// players, its `POOR_PIECES` dearest pieces; a richer one does not bother.
 const POOR_NOAH: u32 = 500_000;
@@ -1403,6 +1410,52 @@ impl NatData {
             })
     }
 
+    /// Whether it works on a spare piece instead of selling it (owner rule): the
+    /// best of its kind for a slot, close to the worn piece (`SPARE_PERCENT`) and
+    /// better than that at +7. (True for every copy of it; a stall leaves one.)
+    fn works_on(&self, catalog: &Catalog, id: u32) -> bool {
+        // (The slot it is for, the kind of weapon, its score at +7 and now.)
+        let rank = |id: u32| {
+            let plus = upgrading::plus_level(catalog, id);
+            if !matches!(id / 100_000_000, 1 | 2) || !(1..7).contains(&plus) {
+                return None;
+            }
+            let best = id - plus + 7;
+            let slot = (0..14).find(|&s| catalog.equip_slot(id, s))?;
+            let weapon = super::natural::power(catalog, id).0 > 0;
+            (upgrading::plus_level(catalog, best) == 7).then(|| {
+                (
+                    (slot, weapon.then(|| super::natural::family(catalog, id))),
+                    (
+                        self.upgrade_score(catalog, best),
+                        self.upgrade_score(catalog, id),
+                        id,
+                    ),
+                )
+            })
+        };
+        let Some(((slot, family), own)) = rank(id) else {
+            return false;
+        };
+        let worn = self.held_at(catalog, slot);
+        if worn == 0
+            || family.is_some_and(|f| super::natural::family(catalog, worn) != f)
+            || self.gear.job == 0
+        {
+            return false;
+        }
+        let worn = self.upgrade_score(catalog, worn);
+        own.0 > worn
+            && own.1 * 100 >= worn * SPARE_PERCENT
+            && self
+                .bag
+                .iter()
+                .chain(self.inn.iter())
+                .filter(|i| i.id != 0 && !i.sealed() && self.spares.contains(&i.id))
+                .filter_map(|i| rank(i.id))
+                .all(|(k, other)| k != (slot, family) || other <= own)
+    }
+
     /// Whether it keeps a piece to upgrade for itself: one it can wear that at +7
     /// would beat the worn one, the best `CHEAP_SPARES` of each kind.
     fn keeps_spare(
@@ -2041,7 +2094,9 @@ impl NatData {
                     // (The +1 of a unique is no stronger, but opens the plus levels.)
                     && (score > self.upgrade_score(catalog, item.id)
                         || upgrading::is_unlock(catalog, item.id, &plan))
+                    // (A sure element or stat on a spare it works on is a step too.)
                     && (floor.is_none_or(|f| !stock && score > f)
+                        || (safe && !stock && self.works_on(catalog, item.id))
                         || pays_to_sell(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
                     && (safe
@@ -2500,6 +2555,8 @@ impl NatData {
             .iter()
             .map(|p| p.scroll)
             .collect();
+        // One copy of each spare it works on stays.
+        let mut spares: HashSet<u32> = HashSet::new();
         let mut inn: Vec<usize> = (0..self.inn.len())
             .filter(|&s| {
                 let item = &self.inn[s];
@@ -2507,6 +2564,9 @@ impl NatData {
                     && !own.contains(&item.id)
                     && (!prizes::is_prize(item.id) || self.sells_prize(item.id))
                     && !self.keeps_backup(econ, catalog, character, level, item)
+                    && !(self.spares.contains(&item.id)
+                        && self.works_on(catalog, item.id)
+                        && spares.insert(item.id))
             })
             .collect();
         // Uniques first, then the dearest.
@@ -2542,6 +2602,9 @@ impl NatData {
                 || crate::trade::tradable(catalog, item.id).is_err()
                 || self.needed_soon(catalog, character, level, item)
                 || self.keeps_backup(econ, catalog, character, level, item)
+                || self.spares.contains(&item.id)
+                    && self.works_on(catalog, item.id)
+                    && spares.insert(item.id)
                 || self
                     .better_slot(catalog, item.id, character, level)
                     .is_some()
@@ -2628,6 +2691,9 @@ pub(super) fn town_visit(
         return;
     };
     let econ = config.economy();
+    if let Some(econ) = econ {
+        nat.enchants = econ.enchants();
+    }
     let level = brain.level;
     let archer = brain.job == 2 && brain.spec == "archer";
     nat.equip_better(catalog, character, level, archer);
@@ -5468,6 +5534,70 @@ mod tests {
         let (fire, plain) = (110610048, 110610008);
         let ratio = econ.unit_value(catalog, fire) as f64 / econ.unit_value(catalog, plain) as f64;
         assert!((0.8..1.25).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn an_archer_wears_plain_chitin_and_keeps_the_bow_it_can_make_better() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            race: 12,
+            class: 207,
+            stats: [60, 92, 192, 50, 50],
+            slot: 0,
+            name: "Archer".into(),
+            face: 0,
+            hair: 0,
+        };
+        // Worn: a fire Crossbow and craft Full Plate with DEX. Owned: a plain
+        // Horn Crossbow +3 (two of them) and Rogue Chitin +5.
+        let (fire_bow, horn) = (168110165, 168210003);
+        let craft = [(4usize, 244001286), (10, 244002286)];
+        let chitin = [245001005, 245002005];
+        let mut bot = NatData {
+            coins: 5_814_300,
+            gear: super::super::builds::GearPref::for_bot(2, 1)
+                .with_spec("archer")
+                .with_base([60, 60, 70, 50, 50]),
+            inn: [horn, horn, chitin[0], chitin[1]].map(sword).to_vec(),
+            enchants: econ.enchants(),
+            ..NatData::default()
+        };
+        bot.equip[6] = sword(fire_bow);
+        for (slot, id) in craft {
+            bot.equip[slot] = sword(id);
+        }
+        // The Chitin is worn, plain as it is, and the craft pieces do not come back.
+        for _ in 0..3 {
+            bot.equip_better(catalog, &ch, 49, true);
+            bot.retrieve_wearable(catalog, &ch, 49);
+        }
+        assert_eq!([bot.equip[4].id, bot.equip[10].id], chitin);
+        assert_eq!(bot.equip[6].id, fire_bow, "the stronger bow for now");
+        // One Horn Crossbow is worked on, only the other is for sale.
+        let stall = bot
+            .plan_stall(&econ, catalog, &ch, 49, 0, &mut Rng::new(7))
+            .unwrap();
+        let listed: Vec<u32> = stall.prices.iter().map(|p| p.1).collect();
+        assert_eq!(listed, [horn], "neither the Chitin nor the last bow");
+        // The anvil's next step on it: a sure element, with the scroll it holds.
+        assert!(bot.works_on(catalog, horn));
+        let index = bot
+            .inn
+            .iter()
+            .position(|i| i.id == horn)
+            .map(Target::Inn)
+            .or_else(|| bot.bag.iter().position(|i| i.id == horn).map(Target::Bag))
+            .unwrap();
+        let free = bot.bag.iter().position(|i| i.id == 0).unwrap();
+        bot.bag[free] = sword(379214000);
+        let step = bot
+            .next_upgrade(&econ, catalog, &at("Archer", 21), index, 2_000_000, &[])
+            .expect("a step for the spare bow");
+        assert_eq!(upgrading::success_chance(step.plan.rate, false), 1.0);
+        assert!(bot.upgrade_score(catalog, step.plan.upgraded) > bot.upgrade_score(catalog, horn));
     }
 
     #[test]

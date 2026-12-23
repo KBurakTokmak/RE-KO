@@ -153,6 +153,10 @@ fn jobs_by_shortfall(counts: [usize; 4], jitter: u64) -> [u8; 4] {
 }
 
 /// Largest wallet (as for players).
+/// The least a plain piece of armour is worth, in percent of the worn one's score, to
+/// be worn for the stat scroll it can still take.
+const PLAIN_PERCENT: i32 = 80;
+
 pub(super) const MAX_COINS: u32 = 2_100_000_000;
 
 /// What a natural bot owns besides its level and experience.
@@ -162,6 +166,10 @@ pub(crate) struct NatData {
     /// last `equip_better` saw them: the spare pieces the anvil may risk
     /// (owner: never the worn ones). Never stored in the save.
     pub spares: Vec<u32>,
+    /// The stat scrolls that cannot fail on a plain piece of armour, as (scroll, result)
+    /// (`Economy::alterations`, shared by all bots); empty without a market.
+    /// Never saved.
+    pub enchants: std::sync::Arc<HashMap<u32, Vec<(u32, u32)>>>,
     /// Actual attempts (origin, target, succeeded) for anvil effects and
     /// announcements; never stored in the save.
     pub anvil_results: Vec<(u32, u32, bool)>,
@@ -623,7 +631,7 @@ pub(super) enum Held {
 }
 
 /// The weapon family of an item (its kind without the grade digit).
-fn family(catalog: &Catalog, id: u32) -> i32 {
+pub(super) fn family(catalog: &Catalog, id: u32) -> i32 {
     catalog
         .item(id)
         .map_or(-1, |(base, _)| integer(base, 10) / 10)
@@ -824,6 +832,18 @@ impl NatData {
         (bagged, full)
     }
 
+    /// The score a piece of armour is chosen by: that of its best result with a
+    /// stat scroll that cannot fail (the bot reads it on the worn piece once it has
+    /// the Noah), or its own.
+    fn wear_score(&self, catalog: &Catalog, id: u32) -> i32 {
+        self.enchants
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|&(_, result)| self.gear.item_score(catalog, result))
+            .fold(self.gear.item_score(catalog, id), i32::max)
+    }
+
     /// The worn slot an item would take: one it may wear and that beats what
     /// is there (armour and shields by defence plus the job's stat bonuses, a
     /// weapon of the same family by attack plus element damage, a mage's
@@ -985,14 +1005,17 @@ impl NatData {
                         worn.id == 0
                             || pref.item_score(catalog, id) > pref.item_score(catalog, worn.id)
                     }
-                    // Armour: defence plus the job's stat bonuses, and the new
-                    // piece must beat the worn one by the margin.
+                    // Armour: defence plus the job's stat bonuses, those a sure
+                    // scroll still adds too (owner: a plain Chitin +5 is worn, not
+                    // sold), and the new piece must beat the worn one by the
+                    // margin and not be much weaker until that scroll is read.
                     _ => {
                         worn.id == 0
-                            || builds::significantly_better(
-                                pref.item_score(catalog, id),
-                                pref.item_score(catalog, worn.id),
-                            )
+                            || (builds::significantly_better(
+                                self.wear_score(catalog, id),
+                                self.wear_score(catalog, worn.id),
+                            ) && pref.item_score(catalog, id) * 100
+                                >= pref.item_score(catalog, worn.id) * PLAIN_PERCENT)
                     }
                 }
             })
@@ -1635,6 +1658,9 @@ pub(super) fn fit(
         return Ok(false);
     };
     nat.real = config.economy().is_some();
+    if let Some(econ) = config.economy() {
+        nat.enchants = econ.enchants();
+    }
     if let Some(book) = config.quests() {
         nat.refresh_quests(book, brain.job, brain.nation);
     }

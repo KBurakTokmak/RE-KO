@@ -1002,6 +1002,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     Gear no market list has (all low class, some middle class) has one NPC price from +3
     up; on a stall +4 to +10 cost 1.25, 1.6, 2.25, 4, 8, 16 and 32 times that
     (`UNLISTED_PLUS`): dearer with the risk, but gently (owner rule).
+    Armour is compared with what a stat scroll that cannot fail still adds to it
+    (`NatData::wear_score`), so a plain Chitin +5 is worn over craft Full Plate at once and
+    gets its scroll on the body, instead of going to the stall. The best spare of a slot
+    that is within 80 % of the worn piece and better at +7 (`NatData::works_on`) is not sold
+    either: the anvil first gives it the sure element or stat, then the plus levels.
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,

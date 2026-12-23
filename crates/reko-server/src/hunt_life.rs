@@ -610,6 +610,9 @@ pub(super) fn relevel(
     if brain.nat.is_some() {
         // A natural bot keeps what it owns; a new level may open an item it carries.
         if let Some(nat) = brain.nat.as_mut() {
+            if let Some(econ) = config.economy() {
+                nat.enchants = econ.enchants();
+            }
             nat.gear = builds::GearPref::for_bot(brain.job, brain.seed)
                 .with_spec(&brain.spec)
                 .with_base(base);
