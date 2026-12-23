@@ -411,7 +411,13 @@ struct Gear {
     value: f64,
     /// Lowest price that is still above what an NPC pays back.
     floor: u64,
+    /// Of the high class (`HIGH_CLASS`).
+    high_class: bool,
 }
+
+/// The item class (column 36) the game calls high class: the Shard, the Raptor
+/// or the Chitin Shell armour, say.
+const HIGH_CLASS: i32 = 3;
 
 /// Share of an item's value that comes from its required level (the rest is
 /// its NPC price relative to the other gear of the same kind).
@@ -948,6 +954,7 @@ impl Market {
                     product,
                     plus,
                     value,
+                    high_class: grade == HIGH_CLASS,
                 };
                 if plus >= s.high_plus[0] {
                     high_plus.push(gear.clone());
@@ -1081,12 +1088,30 @@ impl Market {
             .or(s.plus_multipliers.last())
             .copied()
             .unwrap_or(1.0);
-        let raw = (base * factor).round() as u64;
+        let raw = (base * factor).max(self.risk_price(gear)).round() as u64;
         let step = s.gear_round;
         let price = (raw.max(s.min_gear_price).max(gear.floor) + step / 2) / step * step;
         price
             .max(s.min_gear_price)
             .max(gear.floor.div_ceil(step) * step)
+    }
+
+    /// What a high class item of +4 to +6 is worth to somebody who takes it on
+    /// to +7 (owner rule: the price follows the upgrade risk, as with uniques):
+    /// back from the +7 price, each level is the next one times its odds less
+    /// the price of the try. 0 for anything else.
+    fn risk_price(&self, gear: &Gear) -> f64 {
+        if !gear.high_class || !(4..=6).contains(&gear.plus) {
+            return 0.0;
+        }
+        let Some(&[low, high]) = self.config.settings.high_plus_price.get("7") else {
+            return 0.0;
+        };
+        let top = low as f64 + gear.value * (high - low) as f64;
+        (gear.plus as usize - 4..UNIQUE_ODDS.len())
+            .rev()
+            .fold(top, |next, odds| next * UNIQUE_ODDS[odds] - UNIQUE_STEP)
+            .max(0.0)
     }
 
     /// Price of a high-plus item: its value places it inside its plus

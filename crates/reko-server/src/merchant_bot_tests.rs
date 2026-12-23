@@ -675,9 +675,13 @@ fn gear_prices_are_at_least_100k_and_rise_with_value_and_plus() {
         market.gear_price(gear_of(market, 206001006)),
     );
     assert!(high >= low * 8, "+6 {high} against +1 {low}");
-    // The same plus: a worthier item never costs less.
-    for plus in 1..=6 {
-        let mut gear: Vec<_> = market.equipment.iter().filter(|g| g.plus == plus).collect();
+    // The same plus and class: a worthier item never costs less.
+    for (plus, high_class) in (1..=6).flat_map(|p| [(p, false), (p, true)]) {
+        let mut gear: Vec<_> = market
+            .equipment
+            .iter()
+            .filter(|g| g.plus == plus && g.high_class == high_class)
+            .collect();
         gear.sort_by(|a, b| a.value.total_cmp(&b.value));
         for pair in gear.windows(2) {
             assert!(
@@ -693,6 +697,35 @@ fn gear_prices_are_at_least_100k_and_rise_with_value_and_plus() {
     for gear in market.equipment.iter().chain(&market.high_plus) {
         assert!(market.gear_price(gear) > npc_sell_back(catalog, gear.product.id, 1).unwrap());
     }
+}
+
+#[test]
+fn high_class_prices_rise_with_the_upgrade_risk() {
+    let Some((lobby, _)) = world() else {
+        return;
+    };
+    let market = market(&lobby);
+    let prices = |base: u32| -> Vec<u64> {
+        (1..=6)
+            .map(|plus| market.gear_price(gear_of(market, base + plus)))
+            .collect()
+    };
+    // Mirage Dagger, Shard, Iron Impact, Raptor and Elixir Staff.
+    for base in [111110000, 111210000, 146210000, 156210000, 181110000] {
+        let p = prices(base);
+        println!("{base}: {p:?}");
+        assert!(p[2] <= 2_200_000 && p[3] >= 4_000_000, "{base}: {p:?}");
+        assert!(p[4] > 9_000_000 && p[5] > 24_000_000, "{base}: {p:?}");
+        // No step from +3 up is dearer than the odds explain, +7 included.
+        let mut rng = Rng::new(3);
+        let seven = market.high_plus.iter().find(|g| g.product.id == base + 7);
+        let seven = market.high_plus_price(seven.unwrap(), &mut rng);
+        assert!(p[3..].windows(2).all(|w| w[1] < w[0] * 3), "{base}: {p:?}");
+        assert!(seven < p[5] * 5, "{base}: {seven} after {p:?}");
+    }
+    // Middle class gear (Cleaver, Full Plate) keeps its prices.
+    assert!(prices(111010000)[5] < 5_000_000);
+    assert!(prices(204001000)[5] < 3_000_000);
 }
 
 #[test]

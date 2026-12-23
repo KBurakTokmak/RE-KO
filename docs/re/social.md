@@ -336,7 +336,10 @@ and character creation and renaming refuse it while the server runs.
   the same kind, so Full Plate < Chitin < Chitin Shell and pauldron > pads > helmet > gloves
   and boots. Normal gear +1 to +6 costs `gear_base_price` (150,000 to 1,000,000 by value) times
   `plus_multipliers` (1, 1.5, 2.2, 3.5, 6, 10), never under `min_gear_price` (100,000) nor an
-  NPC sell-back, rounded to 10,000. High-plus +7 to +10 costs a value position inside the
+  NPC sell-back, rounded to 10,000. High class items (class 3) at +4 to +6 cost at least what
+  the way to +7 makes them worth (owner rule, `Market::risk_price`): back from the +7 price,
+  each level is the next one times its odds (25, 50 and 70 %) less 2.65 million for the try, so
+  a Shard costs about 7, 13 and 32 million there. High-plus +7 to +10 costs a value position inside the
   plus level's band (`high_plus_price`: +7 30 to 150 million, +8 80 to 350, +9 200 to 650,
   +10 400 to 999) with a random 5 percent jitter, rounded to 1 million. The plus level is
   drawn by weight first (`normal_plus_weights` 6,5,4,3,2,1; `high_plus_weights` 12,5,2,1),
