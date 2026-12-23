@@ -945,8 +945,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     bot does not wear waits in the inn and is listed first on its stall. The
     price of a unique weapon or shield (merchant bots too, `Market::unique_price`)
     follows its attack or defence next to the best unique of its kind and its bonuses:
-    from 5 million at +0, more with each plus level, +7 and up in the bands of the
-    high-plus gear. Weapons named after their owner ("Dagger of ...") are no uniques.
+    from 5 million at +0, one blessed try (2.65 million) more per step up to +4,
+    then what making it costs with the tries lost, so +7 and up are dearer than
+    any usual gear of that plus. Weapons named after their owner ("Dagger of ...") are no uniques.
     Upgrades follow the player's anvil rules and have no bot-only limit on
     rate or plus level: the shared rule functions of `upgrading` (class and
     accessory/rebirth/reverse checks, recipe selection by the anvil object, the

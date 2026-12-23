@@ -4458,7 +4458,10 @@ mod tests {
             assert!(value(id) > last * 95 / 100, "{id}");
             last = value(id);
         }
-        assert!(value(169101237) >= 30_000_000 && value(169101238) >= 80_000_000);
+        // Up to +4 a blessed try more per step; +7 and +8 above the dearest usual
+        // gear of that plus (150 and 350 million).
+        assert!((8_000_000..14_000_000).contains(&(value(169101234) - value(169101104))));
+        assert!(value(169101237) > 150_000_000 && value(169101238) > 350_000_000);
     }
 
     /// Owner rule: a scroll of the item's own class, no other.

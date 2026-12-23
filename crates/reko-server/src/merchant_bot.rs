@@ -587,9 +587,16 @@ impl Category {
 /// Owner rule: what a unique weapon or shield costs at +0, from the weakest to
 /// the best (`unique_price`).
 const UNIQUE_PRICE: [f64; 2] = [5_000_000.0, 45_000_000.0];
-/// The +1 to +6 of a unique cost this many times the +0 one; +7 and up lie in
-/// the bands of the other high-plus gear.
-const UNIQUE_PLUS: [f64; 7] = [1.0, 1.05, 1.1, 1.2, 1.5, 2.0, 3.0];
+/// What one try with a Blessed Upgrade Scroll costs (the scroll and the anvil):
+/// each step up to +4 adds this much.
+const UNIQUE_STEP: f64 = 2_650_000.0;
+/// From +5 to +7 a unique costs what making it does: the tries lost at these odds
+/// are paid too. The odds beyond would end above all the Noah there is, so
+/// +8 to +10 cost this many times the level before.
+const UNIQUE_ODDS: [f64; 3] = [0.7, 0.5, 0.25];
+const UNIQUE_HIGH: [f64; 3] = [2.5, 1.8, 1.5];
+/// No price above this (a character holds 2.1 billion).
+const UNIQUE_MAX: f64 = 2_000_000_000.0;
 /// Bonus points (`unique_bonus`) that count as the best.
 const UNIQUE_BEST_BONUS: f64 = 80.0;
 
@@ -676,20 +683,20 @@ impl Market {
     fn unique_price(&self, id: u32, rng: &mut Rng) -> Option<u32> {
         let &(quality, plus) = self.unique_quality.get(&id)?;
         let [low, high] = UNIQUE_PRICE;
-        let jitter = 1.0 + rng.range(0, 1000) as f64 / 10_000.0;
-        let (raw, step) = if let Some(growth) = UNIQUE_PLUS.get(plus as usize) {
-            let plain = low + quality.powi(3) * (high - low);
-            (plain * growth * jitter, 50_000.0)
+        let mut raw = low + quality.powi(3) * (high - low);
+        for level in 1..=plus as usize {
+            raw = match level {
+                0..=4 => raw + UNIQUE_STEP,
+                5..=7 => (raw + UNIQUE_STEP) / UNIQUE_ODDS[level - 5],
+                _ => raw * UNIQUE_HIGH.get(level - 8).copied().unwrap_or(1.0),
+            };
+        }
+        let jitter = 1.0 + rng.range(0, 500) as f64 / 10_000.0;
+        let raw = (raw * jitter).min(UNIQUE_MAX);
+        let step = if raw < 100_000_000.0 {
+            50_000.0
         } else {
-            let [low, high] = self
-                .config
-                .settings
-                .high_plus_price
-                .get(&plus.to_string())
-                .copied()
-                .unwrap_or([100_000_000, 999_000_000]);
-            let raw = low as f64 + quality * (high - low) as f64;
-            ((raw * jitter).min(high as f64), 1_000_000.0)
+            1_000_000.0
         };
         Some(((raw / step).floor() * step) as u32)
     }
@@ -701,6 +708,27 @@ impl Market {
             .iter()
             .filter_map(|p| Some((first_plus(p.id)?, p.id)))
             .collect();
+        // The plus levels are judged by the +0 piece they are made from.
+        let plain: Vec<(u32, f64)> = self
+            .unique_quality
+            .iter()
+            .filter(|(_, (_, plus))| *plus == 0)
+            .map(|(&id, &(quality, _))| (id, quality))
+            .collect();
+        for (id, quality) in plain {
+            let Some(first) = first_plus(id) else {
+                continue;
+            };
+            for (plus, id) in (1..=10).zip(first..) {
+                if let Some(own) = self
+                    .unique_quality
+                    .get_mut(&id)
+                    .filter(|(_, own)| *own == plus)
+                {
+                    own.0 = quality;
+                }
+            }
+        }
     }
 
     /// `None` when the save carries no merchant bot rows.
