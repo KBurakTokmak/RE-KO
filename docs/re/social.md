@@ -934,6 +934,13 @@ It shares the movement, combat, party and support code of the seeded hunters
     The scroll a unique needs for +1 (`Book::unlocks`) is taken out of the inn or
     bought from a stall, and never sold while the unique waits for it. A unique with
     plus levels is priced at least like the +0 one (`Market::link_uniques`).
+    Owner rule: a worn weapon or piece of armour goes to +3 at once while the
+    steps cannot fail (`SAFE_PLUS`): the weapon first, plus levels before elements
+    and stats, with all the Noah above the reserve instead of the 45 % cap. Putting on another
+    weapon or piece of armour outside the anvil ends the back-off and makes the
+    gear check due (`fit`).
+    Owner rule: a tradable unique is never sold to an NPC (`stall_unique`); one a
+    bot does not wear waits in the inn and is listed first on its stall.
     Upgrades follow the player's anvil rules and have no bot-only limit on
     rate or plus level: the shared rule functions of `upgrading` (class and
     accessory/rebirth/reverse checks, recipe selection by the anvil object, the

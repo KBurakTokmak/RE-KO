@@ -43,6 +43,9 @@ const INN_SPARE: usize = 16;
 pub(super) const STACK_KEEP: u32 = 10;
 /// Most attempts up one worn item an upgrade visit counts when it reserves scrolls.
 const UPGRADE_CHAIN: u64 = 9;
+/// Owner rule: a worn weapon or piece of armour is brought up to this plus at
+/// once while the attempts cannot fail, with all the Noah above the reserve.
+const SAFE_PLUS: u32 = 3;
 /// Largest share (percent) of the Noah it had when a visit's upgrading began
 /// that a bot spends on upgrades there (scrolls and the anvil's Noah).
 pub(super) const UPGRADE_PERCENT: u64 = 45;
@@ -596,7 +599,16 @@ fn white_gear(catalog: &Catalog, id: u32) -> bool {
         && matches!(catalog.item(id), Some((_, Some(ext))) if integer(ext, 7) == 0)
 }
 
+/// Owner rule: a unique never goes to an NPC; what the bot does not wear waits
+/// in the inn and is offered on its stall, however little it is worth to it.
+fn stall_unique(catalog: &Catalog, id: u32) -> bool {
+    crate::unique_notice::is_unique(catalog, id) && crate::trade::tradable(catalog, id).is_ok()
+}
+
 fn npc_direct(catalog: &Catalog, id: u32) -> bool {
+    if stall_unique(catalog, id) {
+        return false;
+    }
     super::builds::dead_end_armour(catalog, id)
         || white_gear(catalog, id)
         || NPC_DIRECT.contains(&id)
@@ -869,6 +881,9 @@ impl NatData {
         item: &Item,
         net_worth: u64,
     ) -> bool {
+        if stall_unique(catalog, item.id) {
+            return true;
+        }
         let value = stack_value(econ, catalog, item);
         econ.is_some_and(|e| e.market.is_some() && !e.plain_shop_gear(catalog, item.id))
             && !npc_direct(catalog, item.id)
@@ -895,6 +910,7 @@ impl NatData {
         if id == 0
             || is_supply(id)
             || prizes::is_prize(id)
+            || stall_unique(catalog, id)
             || !matches!(catalog.item(id), Some((_, Some(_))))
         {
             return false;
@@ -1701,6 +1717,15 @@ impl NatData {
             Target::Inn(index) => *self.inn.get(index)?,
         };
         let anvils = econ.anvils.get(&zone)?;
+        let plus = upgrading::plus_level(catalog, item.id);
+        // A step up to `SAFE_PLUS` of a worn piece that cannot fail.
+        let basic = |plan: &upgrading::Plan| {
+            matches!(target, Target::Worn(_))
+                && matches!(item.id / 100_000_000, 1 | 2)
+                && upgrading::success_chance(plan.rate, false) >= 1.0
+                && (plus + 1..=SAFE_PLUS).contains(&upgrading::plus_level(catalog, plan.upgraded))
+        };
+        let above_reserve = u64::from(self.coins).saturating_sub(at.reserve);
         if item.id == 0 || item.sealed() || !self.keeps_using(catalog, level, &item) {
             return None;
         }
@@ -1782,7 +1807,12 @@ impl NatData {
                         || upgrading::is_unlock(catalog, item.id, &plan))
                     && (floor.is_none_or(|f| score > f)
                         || high_plus_pays(econ, catalog, item.id, &plan, cost))
-                    && cost <= budget
+                    && cost
+                        <= if basic(&plan) {
+                            budget.max(above_reserve)
+                        } else {
+                            budget
+                        }
                     && (safe
                         || self.worth_the_risk(econ, catalog, item.id, &plan, cost)
                         || (floor.is_some_and(|f| score > f)
@@ -1797,6 +1827,8 @@ impl NatData {
             .max_by_key(|s| {
                 (
                     s.plan.rate,
+                    // The plus levels first, elements and stats afterwards.
+                    basic(&s.plan),
                     self.upgrade_score(catalog, s.plan.upgraded),
                     // Its own scroll before one it would have to buy.
                     matches!(s.source, Source::Carried),
@@ -1959,9 +1991,12 @@ impl NatData {
             .any(|p| u64::from(p.coins) < budget)
     }
 
-    /// Every place an upgrade may work on: the worn slots, then the bag.
+    /// Every place an upgrade may work on: the worn slots (the weapons first),
+    /// then the bag.
     fn targets(&self) -> Vec<Target> {
-        (0..14)
+        [6, 8]
+            .into_iter()
+            .chain((0..14).filter(|s| !matches!(s, 6 | 8)))
             .map(Target::Worn)
             .chain((0..self.bag.len()).map(Target::Bag))
             .chain((0..self.inn.len()).map(Target::Inn))
@@ -2036,7 +2071,8 @@ impl NatData {
                     cost,
                     tax,
                     source,
-                }) = self.next_upgrade(econ, catalog, at, target, cap - spent, offers)
+                }) =
+                    self.next_upgrade(econ, catalog, at, target, cap.saturating_sub(spent), offers)
                 else {
                     break;
                 };
@@ -2214,7 +2250,14 @@ impl NatData {
                     && !self.keeps_backup(econ, catalog, character, level, item)
             })
             .collect();
-        inn.sort_by_key(|&s| std::cmp::Reverse(stack_value(Some(econ), catalog, &self.inn[s])));
+        // Uniques first, then the dearest.
+        inn.sort_by_key(|&s| {
+            let item = &self.inn[s];
+            std::cmp::Reverse((
+                stall_unique(catalog, item.id),
+                stack_value(Some(econ), catalog, item),
+            ))
+        });
         for slot in inn.into_iter().take(12) {
             if !self.retrieve(catalog, slot) {
                 break;
@@ -2253,16 +2296,25 @@ impl NatData {
             {
                 continue;
             }
-            let Some(price) = market.price_item(catalog, item.id, rng) else {
-                continue;
+            let unique = stall_unique(catalog, item.id);
+            let payout = npc_payout(catalog, item);
+            let mut price = match market.price_item(catalog, item.id, rng) {
+                Some(price) => price,
+                None if unique => 0,
+                None => continue,
             };
+            if unique {
+                // (Always listed, never under the smallest price worth a stall.)
+                let least = TRADE_MIN_VALUE.max(payout.saturating_mul(2));
+                price = price.max(u32::try_from(least).unwrap_or(u32::MAX).min(MAX_COINS));
+            }
             let total = u64::from(price) * u64::from(item.count);
-            if total <= npc_payout(catalog, item) || total < TRADE_MIN_VALUE.min(worth) {
+            if !unique && (total <= payout || total < TRADE_MIN_VALUE.min(worth)) {
                 continue;
             }
             lines.push((total, slot, price));
         }
-        lines.sort_by_key(|l| std::cmp::Reverse(l.0));
+        lines.sort_by_key(|l| std::cmp::Reverse((stall_unique(catalog, self.bag[l.1].id), l.0)));
         lines.truncate(12);
         if lines.is_empty() {
             return None;
@@ -2476,6 +2528,7 @@ fn wants(
     (!from_bot
         && price <= coins * BUY_RESALE_PERCENT / 100
         && value.saturating_mul(100) >= price.saturating_mul(RESALE_MARGIN_PERCENT)
+        && value >= TRADE_MIN_VALUE
         && nat.worth_trading(Some(econ), catalog, &item, worth.max(coins)))
     .then_some(false)
 }
@@ -4231,18 +4284,20 @@ mod tests {
             reserve: 0,
             ..at("Cap", 21)
         };
+        // (Spare pieces: a worn one may use all above the reserve up to +3.)
         // Two upgradable weapons, 3,000 Noah: the cap is 1,350 and one
         // attempt costs 1,100, so exactly one of them is upgraded.
         let mut bot = NatData {
             coins: 3_000,
             ..NatData::default()
         };
-        bot.equip[6] = sword(110110001);
-        bot.equip[8] = sword(110110001);
+        bot.bag[0] = sword(110110001);
+        bot.bag[1] = sword(110110001);
+        bot.spares = vec![110110001, 110110001];
         assert!(bot.upgrade_gear(&econ, catalog, &no_reserve, &mut Rng::new(5), None));
-        let upgraded = [6, 8]
+        let upgraded = [0, 1]
             .iter()
-            .filter(|&&s| bot.equip[s].id == 110110002)
+            .filter(|&&s| bot.bag[s].id == 110110002)
             .count();
         assert_eq!((upgraded, bot.coins), (1, 1_900));
         // One slot, a chain: with 4,000 the cap is 1,800, so the second
@@ -4252,20 +4307,22 @@ mod tests {
                 coins,
                 ..NatData::default()
             };
-            b.equip[6] = sword(110110001);
+            b.bag[0] = sword(110110001);
+            b.spares = vec![110110001];
             b.upgrade_gear(&econ, catalog, &no_reserve, &mut Rng::new(1), None);
-            assert_eq!((b.equip[6].id, b.coins), (id, left));
+            assert_eq!((b.bag[0].id, b.coins), (id, left));
         }
         // The trip check is the same figure: 2,300 gives a cap of 1,035 (no
         // trip), 2,500 a cap of 1,125 (a trip); the reserve can also forbid it.
         let wanted = |coins: u32, reserve: u64| {
             let b = NatData {
                 coins,
-                equip: {
-                    let mut e = [Item::default(); 14];
-                    e[6] = sword(110110001);
-                    e
+                bag: {
+                    let mut bag = [Item::default(); 28];
+                    bag[0] = sword(110110001);
+                    bag
                 },
+                spares: vec![110110001],
                 ..NatData::default()
             };
             b.upgrade_wanted(
@@ -4281,6 +4338,78 @@ mod tests {
         assert!(wanted(2_500, 0));
         assert!(!wanted(2_500, 2_000));
         assert!(wanted(3_200, 2_000));
+    }
+
+    /// Owner rule: what it wears goes to +3 at once while nothing can fail, the
+    /// weapon first, with all the Noah above the reserve.
+    #[test]
+    fn a_worn_piece_goes_to_plus_three_with_all_the_noah_above_the_reserve() {
+        let Some((lobby, econ)) = setup_rates(10_000, 10_000) else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // One attempt costs 1,100 and the reserve is 2,000.
+        for (coins, id, left) in [
+            (3_000, 110110001, 3_000),
+            (3_100, 110110002, 2_000),
+            (4_200, 110110003, 2_000),
+            (9_000, 110110003, 6_800),
+        ] {
+            let mut b = NatData {
+                coins,
+                ..NatData::default()
+            };
+            b.equip[6] = sword(110110001);
+            assert_eq!(
+                b.upgrade_wanted(&econ, catalog, &at("Safe", 21)),
+                coins > 3_000
+            );
+            b.upgrade_gear(&econ, catalog, &at("Safe", 21), &mut Rng::new(1), None);
+            assert_eq!((b.equip[6].id, b.coins), (id, left));
+        }
+        assert_eq!(
+            NatData::default().targets()[..3],
+            [Target::Worn(6), Target::Worn(8), Target::Worn(0)]
+        );
+    }
+
+    /// Owner rule: nobody sells a unique to an NPC; it goes on a stall.
+    #[test]
+    fn a_unique_is_never_sold_to_an_npc_but_listed_on_a_stall() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            slot: 0,
+            name: "Rich".into(),
+            race: 1,
+            class: 105,
+            face: 0,
+            hair: 0,
+            stats: [255, 255, 60, 60, 60],
+        };
+        // The shield of a rich bot (Defender of the Lord): far below one
+        // percent of what it owns.
+        const SHIELD: u32 = 179101110;
+        let mut bot = NatData {
+            coins: 50_000_000,
+            inn: vec![Item::default(); INN_SLOTS],
+            ..NatData::default()
+        };
+        // (A two-handed weapon in its hands: it has no use for a shield.)
+        bot.equip[6] = ring(156110043);
+        bot.bag[0] = ring(SHIELD);
+        bot.dispose(Some(&econ), catalog, &ch, 60);
+        assert_eq!(bot.coins, 50_000_000);
+        let held = |b: &NatData| b.bag.iter().chain(&b.inn).any(|i| i.id == SHIELD);
+        assert!(held(&bot));
+        assert!(!bot.is_litter(Some(&econ), catalog, &ch, 60, SHIELD));
+        let stall = bot
+            .plan_stall(&econ, catalog, &ch, 60, 1, &mut Rng::new(1))
+            .expect("a stall");
+        let price = stall.prices.iter().find(|p| p.1 == SHIELD).unwrap().2;
+        assert!(u64::from(price) >= TRADE_MIN_VALUE, "{price}");
     }
 
     #[test]

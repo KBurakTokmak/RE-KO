@@ -1631,12 +1631,24 @@ pub(super) fn fit(
         .with_base(nat.gear.base);
     nat.strip_ineligible(catalog, &session.character, brain.level);
     nat.grant_master_scroll(catalog, brain.job, brain.level);
+    let held: Vec<u32> = nat.equip.iter().map(|i| i.id).collect();
     nat.equip_better(
         catalog,
         &session.character,
         brain.level,
         brain.job == 2 && brain.spec == "archer",
     );
+    if nat
+        .equip
+        .iter()
+        .any(|i| matches!(i.id / 100_000_000, 1 | 2) && !held.contains(&i.id))
+    {
+        // It just put on another weapon or piece of armour (bought from a
+        // stall, looted): the anvil is worth a look now, not after the back-off
+        // of an earlier visit.
+        brain.anvil_backoff = 0;
+        brain.gear_check = 0;
+    }
     // Which quests pay an upgrade is known from the login on, not only after
     // the first town visit (`gear_targets` lets only those past a full spot).
     if !nat.gear_known

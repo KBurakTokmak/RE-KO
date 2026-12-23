@@ -8244,6 +8244,39 @@ fn a_bot_with_noah_and_bare_slots_goes_to_town_for_gear_by_itself() {
     );
 }
 
+/// A weapon bought from a stall after the town visit waited for the back-off of
+/// that visit's anvil check and stayed unupgraded.
+#[test]
+fn a_newly_worn_weapon_ends_the_anvil_back_off() {
+    let Some(mut env) = natural_env(0, 1) else {
+        return;
+    };
+    with_sword_recipe(&env, false);
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    squad.natural_edit(id, |nat| {
+        nat.bag = bag_without_supplies(&env);
+        nat.equip = Default::default();
+        nat.equip[6] = item_of(110110001, 1);
+        nat.coins = 0;
+    });
+    run(&env, &mut squad, &mut now, 2);
+    let place = squad.town_start_for_test(&env.config, id).unwrap();
+    squad.set_anvil_for_test(id, 3, "hunt", place);
+    // The same gear refitted: the back-off stays.
+    squad.natural_edit(id, |_| {});
+    run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.anvil_state_for_test(id).0, 3);
+    squad.natural_edit(id, |nat| nat.bag[0] = item_of(110110003, 1));
+    run(&env, &mut squad, &mut now, 1);
+    assert_eq!(squad.natural_data(id).equip[6].id, 110110003);
+    assert_eq!(squad.anvil_state_for_test(id).0, 0);
+}
+
 #[test]
 fn a_bot_out_in_the_fields_walks_to_town_before_it_shops() {
     let Some(mut env) = natural_env(0, 1) else {
@@ -15259,7 +15292,8 @@ fn natural_bots_bin_cheap_unstackable_loot_by_level() {
         .expect("a cheap wearable");
     assert!(!litter(30, wearable));
     // Without a market only the NPC payout counts: a cheap unique is binned.
-    assert!(litter(30, 190250255) || nat.would_wear(catalog, &character, 40, 190250255));
+    // (Owner rule: a unique is never thrown away, it goes on a stall.)
+    assert!(!litter(30, 190250255));
 }
 
 #[test]
