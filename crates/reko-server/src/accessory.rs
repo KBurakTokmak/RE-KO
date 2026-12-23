@@ -12,6 +12,8 @@ use crate::{combat, lobby::Lobby, starter, world_entry::Session};
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
 
+/// The highest level compounding makes.
+pub(crate) const TOP_LEVEL: u32 = 5;
 pub(crate) const COMPOUND_SCROLL: u32 = 379_159_000;
 
 /// Native reply codes for refusals (client texts 6702-6704).
@@ -65,7 +67,7 @@ fn level(recipes: &[Recipe], recipe: &Recipe) -> u8 {
 }
 
 /// Name text of an extension row (column 1).
-fn header(ext: &[reko_assets::CellValue]) -> &str {
+pub(crate) fn header(ext: &[reko_assets::CellValue]) -> &str {
     match ext.get(1) {
         Some(reko_assets::CellValue::String(text)) => text.trim(),
         _ => "",
@@ -73,7 +75,7 @@ fn header(ext: &[reko_assets::CellValue]) -> &str {
 }
 
 /// An item name without its trailing "(+N)" upgrade suffix.
-fn family(name: &str) -> &str {
+pub(crate) fn family(name: &str) -> &str {
     match name.rfind("(+") {
         Some(at) if name.ends_with(')') => name[..at].trim_end(),
         _ => name,

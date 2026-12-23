@@ -639,6 +639,9 @@ impl PriceList {
             || npc_direct(catalog, id)
             || prizes::is_prize(id)
             || is_supply(id)
+            // Nobody can make an accessory above +5.
+            || matches!(catalog.item(id), Some((row, _)) if (91..=94).contains(&integer(row, 10)))
+                && upgrading::plus_level(catalog, id) > crate::accessory::TOP_LEVEL
         {
             return None;
         }

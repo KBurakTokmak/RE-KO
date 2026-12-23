@@ -218,5 +218,43 @@ mod tests {
         for pair in bow.cells.windows(2) {
             assert!(pair[0].market.unwrap()[1] < pair[1].market.unwrap()[0]);
         }
+        let of = |row: &PriceRow, plus: u32| {
+            let cell = row.cells.iter().find(|c| c.plus == plus).unwrap();
+            cell.market.map(|m| m[0])
+        };
+        // Reverse +1, +5 and +11 cost about what +7, +8 and +9 do.
+        let reverse = |name: &str, grade: i32| {
+            rows.iter()
+                .find(|r| r.name == name && r.grade == grade)
+                .unwrap()
+        };
+        let breaker = rows
+            .iter()
+            .find(|r| r.name == "Hell Breaker" && r.grade == 4)
+            .unwrap();
+        for grade in [11, 12] {
+            let row = match grade {
+                11 => reverse("Light Hell Breaker", 11),
+                _ => reverse("Hell Breaker", 12),
+            };
+            for (plus, level) in [(7, 1), (8, 5), (9, 11)] {
+                let (a, b) = (of(breaker, plus).unwrap(), of(row, level).unwrap());
+                assert!(b.abs_diff(a) < a / 8, "+{plus}: {a} {b}");
+            }
+            assert!(of(row, 3) > of(row, 1) && of(row, 3) < of(row, 5));
+        }
+        // Three accessories make the next one, up to +5.
+        let earring = rows
+            .iter()
+            .find(|r| r.cells.iter().any(|c| c.id == 310_110_101))
+            .unwrap();
+        for plus in 1..=3 {
+            assert_eq!(
+                of(earring, plus).unwrap(),
+                3 * of(earring, plus - 1).unwrap()
+            );
+        }
+        assert!(of(earring, 5) > of(earring, 4));
+        assert_eq!(of(earring, 6), None);
     }
 }

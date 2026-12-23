@@ -597,6 +597,14 @@ const UNIQUE_ODDS: [f64; 3] = [0.7, 0.5, 0.25];
 const UNIQUE_HIGH: [f64; 3] = [2.5, 1.8, 1.5];
 /// No price above this (a character holds 2.1 billion).
 const UNIQUE_MAX: f64 = 2_000_000_000.0;
+/// Compounding takes three accessories of one level for one of the next, so each
+/// level costs this many times the one before (owner rule).
+const COMPOUND_FACTOR: u64 = 3;
+/// The reverse level each plus level becomes at the anvil. Owner rule: a reverse
+/// item costs about what its plus counterpart does.
+const REVERSE_LEVELS: [(u32, u32); 4] = [(7, 1), (8, 5), (9, 11), (10, 21)];
+/// What each reverse level beyond the last counterpart adds.
+const REVERSE_GROWTH: f64 = 1.03;
 /// Bonus points (`unique_bonus`) that count as the best.
 const UNIQUE_BEST_BONUS: f64 = 80.0;
 
@@ -631,15 +639,78 @@ fn unique_quality(catalog: &Catalog) -> HashMap<u32, (f64, u32)> {
             let (kind, value) = main(id);
             let power = f64::from(value) / f64::from(*best.get(&kind)?);
             let bonus = f64::from(unique_bonus(ext)) / UNIQUE_BEST_BONUS;
-            // (A rebirth item was at least +7 before.)
-            let plus = if combat::integer(ext, 7) == 12 {
-                8
-            } else {
-                crate::upgrading::plus_level(catalog, id)
-            };
+            // (Reverse uniques are priced by their plus counterpart.)
+            if combat::integer(ext, 7) == 12 {
+                return None;
+            }
+            let plus = crate::upgrading::plus_level(catalog, id);
             Some((id, (0.6 * power.min(1.0) + 0.4 * bonus.min(1.0), plus)))
         })
         .collect()
+}
+
+/// Whether an extension row belongs to a base item (0: to all of its group).
+fn row_of(ext: &[CellValue], base: u32) -> bool {
+    let owner = combat::integer(ext, 2);
+    owner == 0 || owner as u32 == base
+}
+
+/// Each accessory that compounding makes: the +0 one it takes and its level.
+fn compounds(catalog: &Catalog) -> HashMap<u32, (u32, u32)> {
+    let mut found = HashMap::new();
+    for base in catalog.base_ids() {
+        let Some((row, _)) = catalog.item(base) else {
+            continue;
+        };
+        if !(91..=94).contains(&combat::integer(row, 10)) {
+            continue;
+        }
+        let mut plain: HashMap<&str, u32> = HashMap::new();
+        let mut made: Vec<(&str, u32, u32)> = Vec::new();
+        for ext in catalog.extension_rows(combat::integer(row, 1) as u8) {
+            let number = combat::integer(ext, 0);
+            if !(0..1000).contains(&number) || !row_of(ext, base) {
+                continue;
+            }
+            let id = base + number as u32;
+            let name = crate::accessory::family(crate::accessory::header(ext));
+            match crate::upgrading::plus_level(catalog, id) {
+                0 => {
+                    let first = plain.entry(name).or_insert(id);
+                    *first = id.min(*first);
+                }
+                level @ 1..=crate::accessory::TOP_LEVEL => made.push((name, id, level)),
+                _ => {}
+            }
+        }
+        for (name, id, level) in made {
+            if let Some(&origin) = plain.get(name) {
+                found.insert(id, (origin, level));
+            }
+        }
+    }
+    found
+}
+
+/// The base item number a reverse one was made from: the anvil's conversions
+/// add 1 or 10 to a weapon's number and 10,000 to an armour's. Both carry the
+/// same name, but for a few spelled differently.
+fn reverse_origin(catalog: &Catalog, number: u32) -> Option<u32> {
+    let name = |number: u32| match catalog.item(number * 1000)?.0.get(2) {
+        Some(CellValue::String(name)) => Some(name.trim()),
+        _ => None,
+    };
+    let own = name(number);
+    let usual = if number / 100_000 == 1 { 1 } else { 10_000 };
+    [1, 10, 10_000]
+        .into_iter()
+        .filter_map(|step| number.checked_sub(step))
+        .find(|&origin| own.is_some() && name(origin) == own)
+        .or_else(|| {
+            number
+                .checked_sub(usual)
+                .filter(|&origin| name(origin).is_some())
+        })
 }
 
 /// The bonuses of a unique in points: element damage counts once, defence
@@ -674,6 +745,20 @@ pub(crate) struct Market {
     unlocked: HashMap<u32, u32>,
     /// See `unique_quality`.
     unique_quality: HashMap<u32, (f64, u32)>,
+    /// The real unique of a base item number at +7 to +10.
+    unique_plus: HashMap<(u32, u32), u32>,
+    /// See `compounds`.
+    compounds: HashMap<u32, (u32, u32)>,
+}
+
+/// A price as sellers write it, never above `UNIQUE_MAX`.
+fn rounded(raw: f64) -> u32 {
+    let step = match raw {
+        raw if raw < 1_000_000.0 => 1_000.0,
+        raw if raw < 100_000_000.0 => 50_000.0,
+        _ => 1_000_000.0,
+    };
+    ((raw.min(UNIQUE_MAX) / step).floor() * step) as u32
 }
 
 impl Market {
@@ -692,13 +777,55 @@ impl Market {
             };
         }
         let jitter = 1.0 + rng.range(0, 500) as f64 / 10_000.0;
-        let raw = (raw * jitter).min(UNIQUE_MAX);
-        let step = if raw < 100_000_000.0 {
-            50_000.0
-        } else {
-            1_000_000.0
+        Some(rounded(raw * jitter))
+    }
+
+    /// The market price of a reverse item: that of its plus counterpart
+    /// (`REVERSE_LEVELS`), the levels between rising evenly. `None` for any
+    /// other item and when the market has no price for the counterpart.
+    fn reverse_price(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
+        let (base, Some(ext)) = catalog.item(id)? else {
+            return None;
         };
-        Some(((raw / step).floor() * step) as u32)
+        let grade = combat::integer(ext, 7);
+        if !matches!(grade, 11 | 12) {
+            return None;
+        }
+        let level = combat::extension_level(combat::integer(base, 1), ext)?.max(1);
+        let number = reverse_origin(catalog, id / 1000)?;
+        let mut counterpart = |plus: u32| -> Option<f64> {
+            let unique = self.unique_plus.get(&(number, plus)).copied();
+            let plain = Some(number * 1000 + plus).filter(|&id| {
+                crate::upgrading::plus_level(catalog, id) == plus
+                    && !crate::unique_notice::is_unique(catalog, id)
+            });
+            let id = if grade == 12 {
+                unique.or(plain)
+            } else {
+                plain.or(unique)
+            }?;
+            self.price_item(catalog, id, rng).map(f64::from)
+        };
+        let at = REVERSE_LEVELS
+            .iter()
+            .rposition(|&(_, from)| from <= level)?;
+        let (plus, from) = REVERSE_LEVELS[at];
+        let low = counterpart(plus)?;
+        let steps = level - from;
+        let raw = match REVERSE_LEVELS.get(at + 1).filter(|_| steps > 0) {
+            Some(&(next, to)) => {
+                let high = counterpart(next)?.max(low);
+                low * (high / low).powf(f64::from(steps) / f64::from(to - from))
+            }
+            None => low * REVERSE_GROWTH.powi(steps as i32),
+        };
+        Some(rounded(raw))
+    }
+
+    /// The market price of an accessory made by compounding.
+    fn compound_price(&self, price: Option<u32>, level: u32) -> Option<u32> {
+        let price = u64::from(price?) * COMPOUND_FACTOR.pow(level);
+        Some(price.min(UNIQUE_MAX as u64) as u32)
     }
 
     /// Reads from the upgrade table which +1 each unique of the pool becomes.
@@ -832,6 +959,24 @@ impl Market {
                 }
             }
         }
+        let unique_quality = unique_quality(catalog);
+        let mut unique_plus: HashMap<(u32, u32), u32> = HashMap::new();
+        // (A row of the item itself goes before one of its whole group.)
+        let rank = |id: u32| match catalog.item(id) {
+            Some((_, Some(ext))) if row_of(ext, id / 1000 * 1000) => {
+                Some((combat::integer(ext, 2) == 0, id))
+            }
+            _ => None,
+        };
+        for (&id, &(_, plus)) in &unique_quality {
+            if plus < REVERSE_LEVELS[0].0 || rank(id).is_none() {
+                continue;
+            }
+            let best = unique_plus.entry((id / 1000, plus)).or_insert(id);
+            if rank(id) < rank(*best) {
+                *best = id;
+            }
+        }
         Self {
             // Quest materials are exempt from the minimum price.
             scrolls: pool("scrolls", s.min_price),
@@ -842,7 +987,9 @@ impl Market {
             equipment,
             high_plus,
             unlocked: HashMap::new(),
-            unique_quality: unique_quality(catalog),
+            unique_plus,
+            compounds: compounds(catalog),
+            unique_quality,
             config,
         }
     }
@@ -986,6 +1133,12 @@ impl Market {
         if let Some(price) = self.unique_price(id, rng) {
             return Some(price);
         }
+        if let Some(price) = self.reverse_price(catalog, id, rng) {
+            return Some(price);
+        }
+        if let Some(&(origin, level)) = self.compounds.get(&id) {
+            return self.compound_price(self.price_item(catalog, origin, rng), level);
+        }
         if let Some(g) = self.equipment.iter().find(|g| g.product.id == id) {
             return u32::try_from(self.gear_price(g)).ok();
         }
@@ -1072,6 +1225,9 @@ impl Market {
     pub(crate) fn pool_price(&self, id: u32, rng: &mut Rng) -> Option<u32> {
         if let Some(price) = self.unique_price(id, rng) {
             return Some(price);
+        }
+        if let Some(&(origin, level)) = self.compounds.get(&id) {
+            return self.compound_price(self.pool_price(origin, rng), level);
         }
         if let Some(g) = self.equipment.iter().find(|g| g.product.id == id) {
             return u32::try_from(self.gear_price(g)).ok();

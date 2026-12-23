@@ -947,7 +947,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     follows its attack or defence next to the best unique of its kind and its bonuses:
     from 5 million at +0, one blessed try (2.65 million) more per step up to +4,
     then what making it costs with the tries lost, so +7 and up are dearer than
-    any usual gear of that plus. Weapons named after their owner ("Dagger of ...") are no uniques.
+    any usual gear of that plus. A reverse item costs what its plus counterpart does
+    (+7, +8, +9 and +10 become reverse +1, +5, +11 and +21; the levels between rise
+    evenly, `Market::reverse_price`). An accessory made by compounding costs three
+    times the level before, as it takes three of them. Weapons named after their owner ("Dagger of ...") are no uniques.
     Upgrades follow the player's anvil rules and have no bot-only limit on
     rate or plus level: the shared rule functions of `upgrading` (class and
     accessory/rebirth/reverse checks, recipe selection by the anvil object, the
