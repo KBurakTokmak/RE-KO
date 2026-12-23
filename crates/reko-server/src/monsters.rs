@@ -1909,6 +1909,99 @@ impl World {
             })
             .collect()
     }
+    /// The standing Border Defence War monuments: room, nation and view.
+    pub(crate) fn war_monuments(&self) -> Vec<(u16, u8, MobView)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .mobs
+            .values()
+            .filter_map(|m| {
+                let Some(Restriction::Room { nation, room }) = m.event.restriction else {
+                    return None;
+                };
+                let definition = m.definition.as_ref();
+                let scale = definition.map_or(1.0, |s| f32::from(s.size) / 100.0);
+                (m.hp > 0).then(|| {
+                    (
+                        room,
+                        nation,
+                        MobView {
+                            id: m.id,
+                            zone: m.position.zone,
+                            x: m.position.x,
+                            z: m.position.z,
+                            hp: m.hp,
+                            max_hp: m.maximum(),
+                            level: m.level,
+                            defence: m.defence(),
+                            prototype: definition.map_or(0, |d| d.prototype),
+                            radius: self
+                                .radii
+                                .monsters
+                                .get(&m.resource)
+                                .map_or(0.0, |r| r * scale),
+                            respawn_seconds: 0,
+                            chasing: None,
+                            slowed_until: 0,
+                            speed: 0.0,
+                            reach: 0.0,
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// A bot's hit on the other nation's monument in its room. The caller
+    /// checks that the room fights.
+    pub(crate) fn war_strike(
+        &self,
+        strike: &BotStrike,
+        (nation, room): (u8, u16),
+        now: u64,
+    ) -> Option<BotOutcome> {
+        let mut inner = self.inner.lock().unwrap();
+        let mob = inner.mobs.get_mut(&strike.target)?;
+        let open = matches!(mob.event.restriction, Some(Restriction::Room { .. }))
+            && permits(mob.event.restriction, Some((nation, 0, room, 0)), None)
+            && mob.hp > 0
+            && mob.position.zone == strike.from.zone
+            && f32::from(mob.position.x.abs_diff(strike.from.x))
+                .hypot(f32::from(mob.position.z.abs_diff(strike.from.z)))
+                <= (strike.reach + 2.0) * 10.0;
+        if !open {
+            return None;
+        }
+        let damage = strike
+            .power
+            .map_or(strike.amount, |p| {
+                self.natural_damage_roll(mob, &p, strike.bot, now)
+            })
+            .min(mob.hp);
+        mob.hp -= damage;
+        *mob.damage_by.entry(format!("#{}", strike.bot)).or_default() += damage;
+        let dead = mob.hp == 0;
+        let outcome = BotOutcome {
+            bot: strike.bot,
+            target: strike.target,
+            damage,
+            dead,
+            refused: false,
+            health: (mob.maximum(), mob.hp),
+            struck: None,
+        };
+        let events = if dead {
+            self.finish_death(mob, now, false)
+        } else {
+            Vec::new()
+        };
+        drop(inner);
+        for event in events {
+            let _ = self.events.send(event);
+        }
+        Some(outcome)
+    }
+
     /// Applies hunting bot swings under the world lock (the guard strike
     /// pattern). Damage is credited to the key `#<bot id>`, which the monster
     /// AI counts but `reward_damage` ignores; a monster hit this way fights

@@ -6324,6 +6324,122 @@ fn a_natural_bot_resells_what_a_stall_sells_far_under_its_value_but_not_at_marke
     }
 }
 
+#[test]
+fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
+    let Some(env) = natural_env(0, 3) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    let ids = squad.natural_ids();
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO world_town_starts VALUES(84,41,53,218,195,10,30,'test')",
+            [],
+        )
+        .unwrap();
+    let names: Vec<String> = squad
+        .natural_names()
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    let home: Vec<_> = ids
+        .iter()
+        .map(|&id| squad.war_place_for_test(&env.config, id))
+        .map(|p| p.0)
+        .collect();
+    for &id in &ids[..3] {
+        squad.war_queue_for_test(id, now);
+    }
+    // The third has a stall by the time the rooms form.
+    squad.nat_mut(ids[2]).stall = Some(crate::hunt_bot::StallRec {
+        until: now + 3_600_000,
+        prices: Vec::new(),
+    });
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.events.gates.bdw = Some(crate::events::BdwGate {
+            signup: false,
+            fighting: vec![],
+        });
+        for name in &names {
+            hub.events.bdw_rooms.insert(name.clone(), 5);
+        }
+    }
+    squad.war_tick(&env.config, &env.lobby, now);
+    let room = |id: u16| {
+        env.lobby.social.lock().unwrap().hunters[&id]
+            .session
+            .event_room
+    };
+    for (i, &id) in ids[..2].iter().enumerate() {
+        let (zone, plan, _, saved) = squad.war_place_for_test(&env.config, id);
+        assert_eq!((zone, plan, room(id)), (84, "war", 5));
+        assert_eq!(saved, home[i], "a restart brings it back home");
+    }
+    assert_eq!(squad.war_place_for_test(&env.config, ids[2]).0, home[2]);
+    assert_eq!(room(ids[2]), 0);
+
+    // The room pays and closes.
+    let before = squad.nat_mut(ids[0]).coins;
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.events
+            .bot_rewards
+            .push((names[0].clone(), vec![(379_154_000, 1), (900_002_000, 250)]));
+        hub.events.bdw_rooms.clear();
+        hub.events.gates.bdw = None;
+    }
+    squad.war_tick(&env.config, &env.lobby, now + 500);
+    for &id in &ids[..2] {
+        let (zone, plan, party, _) = squad.war_place_for_test(&env.config, id);
+        assert_ne!(zone, 84);
+        assert_eq!((plan, party, room(id)), ("hunt", false, 0));
+    }
+    let nat = squad.nat_mut(ids[0]);
+    let held: Vec<u32> = nat.bag.iter().map(|i| i.id).collect();
+    assert_eq!(held.iter().filter(|&&id| id == 379_154_000).count(), 1);
+    assert!(!held.contains(&900_002_000), "bots have no national points");
+    assert_eq!(nat.coins, before);
+}
+
+#[test]
+fn a_bot_with_plenty_of_noah_buys_a_red_chest_from_a_poor_ones_stall() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let chest = crate::starter::Item {
+        flag: 0,
+        id: 379_154_000,
+        count: 1,
+        durability: 1,
+    };
+    // (`squad_reset` gives the buyer five times the value in Noah.)
+    for (value, bought) in [(1_500_000, false), (2_000_000, true)] {
+        squad_reset(
+            &mut squad, ids[0], ids[1], chest, 2_200_000, value, &env, now,
+        );
+        squad.browse_for_test(&env.config, &env.lobby, now);
+        let owns =
+            |squad: &mut Squad, id: u16| squad.nat_mut(id).bag.iter().any(|i| i.id == chest.id);
+        assert_eq!(owns(&mut squad, ids[1]), bought, "Noah {}", value * 5);
+        if bought {
+            assert_eq!(squad.nat_mut(ids[1]).coins, value * 5 - 2_200_000);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn squad_reset(
     squad: &mut Squad,
@@ -13142,6 +13258,51 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 world.tick(now);
             }
             hunt_bot::tick_once(&lobby, &mut squad, now);
+            if std::env::var("SIM_WAR").is_ok() {
+                // A whole Border Defence War: sign-up after half a minute,
+                // closed half a minute later, then as the rule says.
+                let clock = chrono::DateTime::from_timestamp_millis(now as i64)
+                    .unwrap()
+                    .naive_utc();
+                if tick == 0 {
+                    let rules = crate::event_runtime::load(&lobby.db.lock().unwrap());
+                    *lobby.events.lock().unwrap() = rules.unwrap();
+                }
+                if tick == 60 {
+                    lobby.events.lock().unwrap().start_bdw(clock).unwrap();
+                }
+                if tick == 120 {
+                    let said = lobby.events.lock().unwrap().advance_bdw(clock);
+                    println!("WAR {said:?}");
+                }
+                if tick == 1440 {
+                    // (The fights end after eleven minutes.)
+                    let said = lobby.events.lock().unwrap().advance_bdw(clock);
+                    println!("WAR {said:?}");
+                }
+                if tick % 2 == 0 {
+                    crate::event_runtime::tick(&lobby, clock);
+                }
+                if tick % 120 == 0 {
+                    for line in squad.war_places_for_test(config, 1) {
+                        println!("PLACE {:.2} {line}", tick as f64 / 120.0);
+                    }
+                }
+                if tick % 120 == 0 {
+                    println!(
+                        "WAR {:.2} min [{:?}] signed up and inside {:?}",
+                        tick as f64 / 120.0,
+                        wall.elapsed(),
+                        squad.war_counts_for_test()
+                    );
+                    println!("WAR AFTER {}", squad.war_after_for_test(config));
+                    let mut lines = Vec::new();
+                    lobby.events.lock().unwrap().bdw_status(clock, &mut lines);
+                    for line in lines.into_iter().chain(squad.war_report_for_test()) {
+                        println!("WAR   {line}");
+                    }
+                }
+            }
             if std::env::var("SIM_ESCORT").is_ok() {
                 squad.escort_for_test(config, &mut escort);
                 if tick % 240 == 0 {

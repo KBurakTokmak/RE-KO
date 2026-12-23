@@ -656,7 +656,7 @@ impl Brain {
         // swift); the other buffs wait for a pause.
         let walking = matches!(self.state, State::Walk) && self.job == 2;
         if now < self.supplies.next_buff
-            || self.plan != Plan::Hunt
+            || !self.fielding()
             || !(matches!(self.state, State::Idle { .. }) || walking)
             || self.heal.is_some()
             || self.cast.is_some()

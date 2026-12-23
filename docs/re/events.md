@@ -329,6 +329,9 @@ notice announces each step). The steps are `BDW_RULE` `monument_decay`
 - The bracket follows the current level until sign-up closes: a player who
   levels into another bracket is told and matched there; one who leaves every
   bracket is dropped with a notice.
+- Natural bots fill the queues up behind the players
+  ([natural bots](social.md#natural-bots)); with bots on a side the players come first and
+  every room side is led by a priest while there are any (`bdw::seat`).
 - Rooms: per bracket, repeatedly `n = min(Karus, El Morad, 8)` from each side,
   first queued first (14 against 15 gives 8v8 and 6v6; the last El Morad player is
   told no opponent was available, nothing is charged). Only players alive, loaded

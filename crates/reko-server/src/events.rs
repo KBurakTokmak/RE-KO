@@ -12,8 +12,8 @@ use std::collections::HashMap;
 #[path = "bdw.rs"]
 mod bdw;
 pub(crate) use bdw::{
-    BDW_SOURCE, BDW_ZONE, BdwGate, BdwRule, MONUMENT_LOOKS, MONUMENT_PROTOTYPES, Presence,
-    parse_rule as parse_bdw_rule, room_visible, same_room,
+    BDW_SOURCE, BDW_ZONE, BdwGate, BdwRule, BotSignup, MONUMENT_LOOKS, MONUMENT_PROTOTYPES,
+    NATIONAL_POINTS, Presence, Wanted, parse_rule as parse_bdw_rule, room_visible, same_room,
 };
 
 pub(crate) const TEMPLE_ZONE: u8 = 55;

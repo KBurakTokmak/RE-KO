@@ -21,6 +21,12 @@ pub(crate) struct NatSale {
     pub cost: u32,
 }
 
+/// Whether a player may see a bot: always, but for the rooms of the Border
+/// Defence War (an administrator sees them all).
+fn in_room_of(viewer: &Session, bot: &Session) -> bool {
+    viewer.is_admin || crate::events::same_room(viewer, bot)
+}
+
 #[derive(Default)]
 pub(crate) struct Hub {
     pub players: HashMap<u16, Player>,
@@ -293,9 +299,13 @@ impl Hub {
     /// never see each other (operators see every room).
     pub fn can_see(&self, viewer: u16, target: u16) -> bool {
         // Merchant and hunting bots are shown to every player nearby, whatever
-        // the nation or room.
+        // the nation; in the Border Defence War only to those of their room.
         if self.bots.contains_key(&target) || self.hunters.contains_key(&target) {
-            return self.players.contains_key(&viewer);
+            return self.players.get(&viewer).is_some_and(|v| {
+                self.hunters
+                    .get(&target)
+                    .is_none_or(|h| in_room_of(&v.s, &h.session))
+            });
         }
         self.identity_visible(viewer, target)
             && self
@@ -532,8 +542,9 @@ impl Hub {
                         .then_some(bot)
                 }));
                 now.extend(self.hunters.iter().filter_map(|(&bot, h)| {
-                    crate::population::same_region_view(seen_from.position, h.session.position)
-                        .then_some(bot)
+                    (crate::population::same_region_view(seen_from.position, h.session.position)
+                        && in_room_of(seen_from, &h.session))
+                    .then_some(bot)
                 }));
             }
             let old = self.visible.insert(viewer, now.clone()).unwrap_or_default();
@@ -742,6 +753,7 @@ impl Hub {
             return;
         };
         hunter.session.position = position;
+        let bot = &self.hunters[&id].session;
         let viewers: Vec<(u16, bool)> = self
             .players
             .iter()
@@ -749,7 +761,8 @@ impl Hub {
                 (
                     viewer,
                     !p.s.zone_loading
-                        && crate::population::same_region_view(p.s.position, position),
+                        && crate::population::same_region_view(p.s.position, position)
+                        && in_room_of(&p.s, bot),
                 )
             })
             .collect();

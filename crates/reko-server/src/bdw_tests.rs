@@ -797,6 +797,95 @@ fn place(s: &mut crate::world_entry::Session, zone: u8, room: u16) {
     };
 }
 
+/// Bots `name0..` of a nation, the first `priests` of them priests.
+fn bots(name: &str, nation: u8, level: u8, count: usize, priests: usize) -> Vec<BotSignup> {
+    (0..count)
+        .map(|i| BotSignup {
+            name: format!("{name}{i}"),
+            nation,
+            level,
+            priest: i < priests,
+        })
+        .collect()
+}
+
+#[test]
+fn bots_fill_the_rooms_behind_the_players_with_a_priest_in_each() {
+    let mut c = controller();
+    assert!(c.bdw_wanted().is_none(), "no sign-up, no bots");
+    c.bdw_set_bots(&bots("x", 1, 75, 4, 1));
+    c.start_bdw(at(0)).unwrap();
+    join(&mut c, "human", 1, 75);
+    let (size, wanted) = c.bdw_wanted().unwrap();
+    assert_eq!(size, 8);
+    assert_eq!(
+        wanted
+            .iter()
+            .map(|w| (w.level, w.players))
+            .collect::<Vec<_>>(),
+        [([50, 59], [0, 0]), ([60, 69], [0, 0]), ([70, 80], [1, 0])]
+    );
+    let mut all = bots("k", 1, 75, 15, 2);
+    all.extend(bots("e", 2, 72, 16, 4));
+    // Another bracket, and one that fits none.
+    all.extend(bots("low", 1, 55, 4, 1));
+    all.extend(bots("low_e", 2, 55, 4, 1));
+    all.extend(bots("tiny", 1, 30, 2, 1));
+    c.bdw_set_bots(&all);
+    // Signing up again replaces the bots, never the players.
+    c.bdw_set_bots(&all);
+    assert_eq!(c.bdw_wanted().unwrap().1[2].players, [1, 0]);
+    let names: Vec<String> = all
+        .iter()
+        .map(|b| b.name.clone())
+        .chain(["human".to_owned()])
+        .collect();
+    let present: Vec<(&str, u16)> = names.iter().map(|n| (n.as_str(), 0)).collect();
+    c.bdw_observe(&queued(&c, &present), &[]);
+    let formed = rooms(&run(&mut c, 0, 600));
+    assert_eq!(
+        formed.iter().map(|r| r.1.len()).collect::<Vec<_>>(),
+        [8, 16, 16]
+    );
+    let priest = |n: &String| all.iter().any(|b| b.name == *n && b.priest);
+    for (_, names) in &formed {
+        for side in ['k', 'e'] {
+            let of = |n: &&String| match n.as_str() {
+                "human" => side == 'k',
+                n if n.starts_with("low_e") => side == 'e',
+                n if n.starts_with("low") => side == 'k',
+                n => n.starts_with(side),
+            };
+            let healers = names.iter().filter(of).filter(|n| priest(n)).count();
+            assert!(healers >= 1, "{side} {names:?}");
+            assert!(healers <= 2, "{side} {names:?}");
+        }
+        assert!(names.iter().all(|n| !n.starts_with("tiny")));
+    }
+    assert!(formed[1].1.contains(&"human".to_owned()), "players first");
+    assert!(c.bdw_wanted().is_none(), "closed");
+}
+
+#[test]
+fn a_players_priest_leads_a_room_and_a_side_of_players_keeps_its_order() {
+    let mut c = controller();
+    c.start_bdw(at(0)).unwrap();
+    for i in 0..9 {
+        join(&mut c, &format!("k{i}"), 1, 75);
+    }
+    c.bdw_mark_priest("k8");
+    let side = |c: &Controller| -> Vec<Signup> {
+        let queue = &c.bdw.as_ref().unwrap().queue;
+        queue.iter().filter(|s| s.nation == 1).cloned().collect()
+    };
+    let names = |v: Vec<Signup>| v.into_iter().map(|s| s.name).collect::<Vec<_>>();
+    assert_eq!(names(seat(side(&c), 8)), names(side(&c)));
+    c.bdw_set_bots(&bots("b", 1, 75, 1, 1));
+    let seated = names(seat(side(&c), 8));
+    assert_eq!(seated.len(), 10);
+    assert_eq!((seated[0].as_str(), seated[8].as_str()), ("k8", "b0"));
+}
+
 #[test]
 fn rooms_isolate_visibility_hostility_and_area_targets() {
     let lobby = crate::social::tests::lobby();

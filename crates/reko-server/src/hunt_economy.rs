@@ -637,7 +637,7 @@ impl PriceList {
     pub(crate) fn range(&self, catalog: &Catalog, id: u32) -> Option<[u32; 2]> {
         if crate::trade::tradable(catalog, id).is_err()
             || npc_direct(catalog, id)
-            || prizes::is_prize(id)
+            || prizes::is_prize(id) && id != prizes::RED_CHEST
             || is_supply(id)
             // Nobody can make an accessory above +5.
             || matches!(catalog.item(id), Some((row, _)) if (91..=94).contains(&integer(row, 10)))
@@ -952,7 +952,7 @@ impl NatData {
         let value = stack_value(econ, catalog, item);
         econ.is_some_and(|e| e.market.is_some() && !e.plain_shop_gear(catalog, item.id))
             && !npc_direct(catalog, item.id)
-            && !prizes::is_prize(item.id)
+            && (!prizes::is_prize(item.id) || self.sells_prize(item.id))
             && value >= TRADE_MIN_VALUE
             && value.saturating_mul(100) >= net_worth.saturating_mul(TRADE_NET_WORTH_PERCENT)
             && crate::trade::tradable(catalog, item.id).is_ok()
@@ -2337,7 +2337,7 @@ impl NatData {
                 let item = &self.inn[s];
                 item.id != 0
                     && !own.contains(&item.id)
-                    && !prizes::is_prize(item.id)
+                    && (!prizes::is_prize(item.id) || self.sells_prize(item.id))
                     && !self.keeps_backup(econ, catalog, character, level, item)
             })
             .collect();
@@ -2366,7 +2366,7 @@ impl NatData {
             if item.id == 0
                 || item.sealed()
                 || own.contains(&item.id)
-                || prizes::is_prize(item.id)
+                || prizes::is_prize(item.id) && !self.sells_prize(item.id)
                 || is_supply(item.id)
                 || npc_direct(catalog, item.id)
                 || econ.plain_shop_gear(catalog, item.id)
@@ -2581,6 +2581,9 @@ fn wants(
     worth: u64,
 ) -> Option<bool> {
     let item = offer.item;
+    if !from_bot && nat.buys_chest(&item, offer.price) {
+        return Some(false);
+    }
     if item.count != 1 || item.sealed() || is_supply(item.id) || offer.count != 1 {
         return None;
     }

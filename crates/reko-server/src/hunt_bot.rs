@@ -92,6 +92,8 @@ mod raids;
 mod search;
 #[path = "hunt_support.rs"]
 mod support;
+#[path = "hunt_war.rs"]
+mod war;
 pub(crate) use life::{Closed, Counters, Deps};
 #[cfg(test)]
 pub(crate) use natural::StallRec;
@@ -893,7 +895,11 @@ impl Config {
             zones.dedup();
             zones
         };
-        config.terrain = Arc::new(Terrain::load(&reko_common::game_dir(), &zones));
+        let mut walked = zones.clone();
+        walked.push(crate::events::BDW_ZONE);
+        let mut terrain = Terrain::load(&reko_common::game_dir(), &walked);
+        war::open_gaps(&mut terrain);
+        config.terrain = Arc::new(terrain);
         config.gates = gates::Links::load(db, &zones);
         Ok(Some(config))
     }
@@ -1807,6 +1813,8 @@ enum Plan {
     Transfer,
     /// A natural bot standing at its stall in town until the time.
     Stall(u64),
+    /// In the Border Defence War: nothing else is decided (`hunt_war.rs`).
+    War,
 }
 
 /// A hunter that reached the end of its way out.
@@ -2083,6 +2091,8 @@ struct Brain {
     summon_cd: u64,
     /// On the daily boss hunt (`hunt_raids.rs`).
     raid: Option<raids::Raider>,
+    /// In a room of the Border Defence War (`hunt_war.rs`).
+    war: Option<war::Warrior>,
     gear_check: u64,
     /// Natural bots: the clan it is in (0 none), kept by `hunt_clans`.
     clan: u16,
@@ -2266,6 +2276,7 @@ impl Brain {
             stall_goal: None,
             summon_cd: 0,
             raid: None,
+            war: None,
             gear_check: 0,
             clan: 0,
             trade_at: 0,
@@ -2345,6 +2356,7 @@ pub(crate) struct Squad {
     boss_areas: Vec<(usize, u64)>,
     /// The daily boss hunts.
     raids: raids::Raids,
+    war: war::War,
     mages: mages::MageParties,
     /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
     pick: std::sync::atomic::AtomicU64,
@@ -3355,6 +3367,7 @@ fn realize(
         stall_goal: None,
         summon_cd: 0,
         raid: None,
+        war: None,
         gear_check: 0,
         clan: 0,
         trade_at: 0,
@@ -3478,6 +3491,7 @@ pub(crate) fn spawn(
         next_boss_scan: 0,
         boss_areas: Vec::new(),
         raids: raids::Raids::default(),
+        war: war::War::default(),
         mages: mages::MageParties::default(),
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         regroups: Vec::new(),
@@ -3981,7 +3995,7 @@ impl Brain {
             tag
         } else {
             match self.plan {
-                Plan::Hunt => search::TO_SPOT,
+                Plan::Hunt | Plan::War => search::TO_SPOT,
                 Plan::Visit(_) | Plan::Shelter => search::TOWN,
                 Plan::Transfer => search::TRANSFER,
                 Plan::Logout => search::LOGOUT,
@@ -4450,7 +4464,7 @@ impl Brain {
             packet: crate::social::death_packet(self.id).to_vec(),
         });
         forgotten.push(self.id);
-        if self.nat.is_some() {
+        if self.nat.is_some() && self.war.is_none() {
             // The player's death experience loss (nothing is lost to a seeded hunter).
             self.lose_on_death(config);
         }
@@ -4458,6 +4472,9 @@ impl Brain {
 
     /// Back at the town start with full health, walking to the area.
     fn respawn(&mut self, config: &Config, now: u64) -> bool {
+        if self.war.is_some() {
+            return self.war_respawn(config, now);
+        }
         let area = &config.areas[self.area];
         let Some(route) = config.route(area.zone, self.nation) else {
             return false;
@@ -4710,8 +4727,12 @@ impl Brain {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
         }
-        let step = f32::from(self.speed(s)) * tick;
-        let support_priest = self.support_priest(info) && self.plan == Plan::Hunt;
+        if self.war_stunned(now) {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
+        }
+        let step = f32::from(self.speed(s)) * tick * self.war_pace(now);
+        let support_priest = self.support_priest(info) && self.fielding();
         if support_priest && let State::Fight { mob } = self.state {
             if let Some(cast) = self.cast.take() {
                 let packet = skill_end_packet(
@@ -4789,10 +4810,13 @@ impl Brain {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
         }
+        if self.war.is_some() {
+            self.war_pick(config, view, claims, now, info);
+        }
         match self.state {
             State::Idle { until } => {
                 self.regen_for(s, tick, 0.2);
-                if now >= until {
+                if now >= until && self.war.is_none() {
                     if self.walk_to_pickup(config, now) {
                         acts.counters.loot_walks += 1;
                     } else {
@@ -4808,8 +4832,9 @@ impl Brain {
             }
             State::Walk => {
                 self.regen_for(s, tick, 0.2);
-                if !self.edge_wait(config, info, view, now)
-                    && !self.hold_for_party(config, info, now)
+                if (self.war.is_some()
+                    || !self.edge_wait(config, info, view, now)
+                        && !self.hold_for_party(config, info, now))
                     && self.walk(config, step)
                 {
                     self.arrive(config, now);
@@ -5015,8 +5040,15 @@ impl Brain {
         if !self.path.is_empty() && moved <= s.chase_hysteresis_m {
             return true;
         }
+        if self.war_descends() {
+            return true;
+        }
         let here = self.at();
         let centre = (mob.0 / 10.0, mob.1 / 10.0);
+        if self.war_descend(config, centre) {
+            self.chase_at = Some(mob);
+            return true;
+        }
         // Spread around the monster: each hunter keeps its own side.
         let mut tried = 0;
         for turn in [0.0f32, 3.1, 0.7, -0.7, 1.4, -1.4, 2.1, -2.1] {
@@ -6080,6 +6112,12 @@ pub(crate) fn step(
                 config.settings.heal_range_m,
             );
         }
+        // In the war a bot sees the enemies and the monument of its room.
+        let war_views = std::mem::take(&mut squad.war.views);
+        let war_views: HashMap<(u16, u8), Vec<&MobView>> = war_views
+            .iter()
+            .map(|(&side, view)| (side, view.iter().collect()))
+            .collect();
         for &index in &active {
             let info = squad.brains[index]
                 .party
@@ -6095,7 +6133,11 @@ pub(crate) fn step(
                 })
                 .is_some_and(|f| boss_of(brain.raid_boss(), f).is_some());
             let zones = if on_boss { &boss_zone } else { &by_zone };
-            let zone_view = zones.get(&brain.zone).map_or(&[][..], Vec::as_slice);
+            let zone_view = match &brain.war {
+                Some(w) => war_views.get(&(w.room, brain.nation)),
+                None => zones.get(&brain.zone),
+            };
+            let zone_view = zone_view.map_or(&[][..], Vec::as_slice);
             let mut acts = Acts {
                 out: &mut out,
                 strikes: &mut strikes,
@@ -6122,6 +6164,27 @@ pub(crate) fn step(
         }
         squad.load.lap(load::BRAINS, &mut mark);
         stepped.strikes = strikes.len();
+        // Those of the war land by the rules between players (`war_strikes`).
+        let fighters: HashSet<u16> = active
+            .iter()
+            .map(|&i| &squad.brains[i])
+            .filter(|b| b.war.is_some())
+            .map(|b| b.id)
+            .collect();
+        if !fighters.is_empty() {
+            let (war, rest) = strikes
+                .into_iter()
+                .partition(|s: &BotStrike| fighters.contains(&s.bot));
+            strikes = rest;
+            let war: Vec<BotStrike> = war;
+            squad.war.strikes = war
+                .into_iter()
+                .map(|s| {
+                    let skill = skill_hits.contains(&s.bot);
+                    (s, skill)
+                })
+                .collect();
+        }
         for (bot, mob, curse, at) in curses {
             // Malice is paid (mana, recast) when cast; the world applies the curse.
             let _ = world.curse(mob, at, 15.0, curse, &format!("#{bot}"), || Ok(()));
@@ -6348,6 +6411,9 @@ pub(crate) fn step(
         hunter.session.skills.hp = brain.hp;
         hunter.session.skills.max_hp = brain.max_hp;
         hunter.session.skills.mana = brain.supplies.mana;
+        if brain.war.is_some() {
+            war::mirror_hp(&mut hub, brain.id, brain.hp);
+        }
         hub.place_hunter(brain.id, position, respawned);
         if brain.dirty {
             brain.dirty = false;
@@ -6447,7 +6513,9 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
             ),
         );
         squad.load.lap(load::PRE, &mut mark);
+        squad.war_tick(config, lobby, now);
         step(world, &lobby.social, config, &deps, squad, now);
+        squad.war_strikes(config, lobby, now);
         mark = std::time::Instant::now();
         squad.clan_tick(config, lobby, now);
         squad.human_tick(config, lobby, now);

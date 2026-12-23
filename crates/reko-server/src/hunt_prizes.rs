@@ -7,6 +7,10 @@
 //! chest, then one of its prizes by weight. As with the shops, the way to the
 //! NPC inside the town is not walked. What comes out is treated as loot: worn
 //! if it is better, kept for a stall, or sold.
+//!
+//! The Red chest is the pay of the Border Defence War (owner rule: its owner
+//! breaks or sells it, and other bots buy and break it): a bot that is short of
+//! Noah puts it on its stall, and one with plenty buys it there.
 use super::natural::NatData;
 use super::*;
 use crate::chests::CHESTS;
@@ -21,6 +25,12 @@ pub(super) const PRIZE_TOWN: u8 = 21;
 const SPARE: usize = 2;
 /// Fragments that are worth a trip to Moradon (a chest always is).
 const TRIP_FRAGMENTS: u32 = 10;
+/// The chest the Border Defence War pays.
+pub(super) const RED_CHEST: u32 = 379_154_000;
+/// A bot with less Noah than this sells its Red chests.
+const SELL_BELOW: u32 = 2_000_000;
+/// A Red chest on a stall is bought for this share of the Noah at most (percent).
+const BUY_PERCENT: u64 = 25;
 /// The seven fragments the Chaotic Generator breaks.
 const FRAGMENTS: std::ops::RangeInclusive<u32> = 389_160_000..=389_166_000;
 
@@ -34,7 +44,8 @@ pub(super) fn is_fragment(id: u32) -> bool {
     FRAGMENTS.contains(&id) && id.is_multiple_of(1000)
 }
 
-/// Whether a bot opens the item in Moradon (and so never sells it).
+/// Whether a bot opens the item in Moradon (and sells it only by
+/// `NatData::sells_prize`).
 pub(super) fn is_prize(id: u32) -> bool {
     is_chest(id) || is_fragment(id)
 }
@@ -111,12 +122,42 @@ impl NatData {
         self.bag.iter().filter(|i| i.id == 0).count()
     }
 
+    /// Whether it puts the prize on its stall instead of opening it.
+    pub(super) fn sells_prize(&self, id: u32) -> bool {
+        id == RED_CHEST && self.coins < SELL_BELOW
+    }
+
+    /// Whether it buys this Red chest off a stall, to open it.
+    pub(super) fn buys_chest(&self, item: &Item, price: u32) -> bool {
+        item.id == RED_CHEST
+            && !item.sealed()
+            && u64::from(price) * 100 <= u64::from(self.coins) * BUY_PERCENT
+            && self.free_slots() > SPARE
+    }
+
+    /// Takes an event's chest: into the bag, or the inn when that is full.
+    pub(super) fn receive_prize(&mut self, catalog: &Catalog, item: Item) -> bool {
+        if self.give(catalog, item) {
+            return true;
+        }
+        if self.inn.len() < super::natural::INN_SLOTS {
+            self.inn.resize(super::natural::INN_SLOTS, Item::default());
+        }
+        let Some(slot) = self.inn.iter_mut().find(|i| i.id == 0) else {
+            return false;
+        };
+        *slot = item;
+        self.items_dirty = true;
+        self.inn_dirty = true;
+        true
+    }
+
     /// Whether what it holds is worth a trip to Moradon: a chest or some
     /// fragments, with room in the bag for what comes out.
     pub(super) fn prizes_wait(&self) -> bool {
         let held = self.bag.iter().chain(self.inn.iter());
         let (mut chest, mut fragments) = (false, 0);
-        for item in held.filter(|i| !i.sealed()) {
+        for item in held.filter(|i| !i.sealed() && !self.sells_prize(i.id)) {
             chest |= is_chest(item.id);
             if is_fragment(item.id) {
                 fragments += u32::from(item.count);
@@ -140,7 +181,11 @@ impl NatData {
             for slot in 0..slots {
                 loop {
                     let held = if inn { self.inn[slot] } else { self.bag[slot] };
-                    if !is_prize(held.id) || held.sealed() || self.free_slots() <= SPARE {
+                    if !is_prize(held.id)
+                        || self.sells_prize(held.id)
+                        || held.sealed()
+                        || self.free_slots() <= SPARE
+                    {
                         break;
                     }
                     let Some(prize) = prizes.draw(held.id, rng) else {
@@ -331,5 +376,22 @@ mod tests {
         nat.inn[0] = item(GREEN, 1);
         assert!(!nat.prizes_wait(), "no room for what comes out");
         assert_eq!(nat.open_prizes(&prizes, catalog, "Test", &mut rng), 0);
+        // A Red chest is sold by a bot short of Noah and opened by any other.
+        nat.bag = Default::default();
+        nat.inn = vec![Item::default(); INN_SLOTS];
+        nat.coins = SELL_BELOW - 1;
+        assert!(nat.receive_prize(catalog, item(RED_CHEST, 1)));
+        assert!(!nat.prizes_wait());
+        nat.dispose(None, catalog, &character, 60);
+        assert_eq!(nat.open_prizes(&prizes, catalog, "Test", &mut rng), 0);
+        assert_eq!(held(&nat, RED_CHEST), 1, "kept for the stall");
+        nat.coins = SELL_BELOW;
+        assert!(nat.prizes_wait());
+        assert_eq!(nat.open_prizes(&prizes, catalog, "Test", &mut rng), 1);
+        assert_eq!(held(&nat, RED_CHEST), 0);
+        // With a full bag it goes into the inn.
+        nat.bag = [item(130_410_001, 1); 28];
+        assert!(nat.receive_prize(catalog, item(RED_CHEST, 1)));
+        assert_eq!(held(&nat, RED_CHEST), 1);
     }
 }

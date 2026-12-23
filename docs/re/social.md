@@ -1115,7 +1115,10 @@ It shares the movement, combat, party and support code of the seeded hunters
   fragments are a reason for a trip to Moradon (`NatData::prizes_wait`). A castle
   quest that pays a chest (874 and 875, 30 Grell) counts as a gear quest, so
   parties gather for it. Fragments drop only in Bifrost, which bots do not enter
-  yet. Log line: `natural bot opened a chest or fragment`.
+  yet. Log line: `natural bot opened a chest or fragment`. The Red chest, the pay of
+  the Border Defence War, is the exception: a bot with less than 2,000,000 Noah lists it
+  on its stall (`NatData::sells_prize`), and a bot buys one from a bot's or player's
+  stall for at most 25% of its Noah and opens it (`buys_chest`).
 - Quests (`hunt_quests.rs`, table `natural_bot_quests`, migration
   `057-natural-quests`; natural bots only). A natural bot takes the quests a
   player of its class, nation and level would, from the same tables the NPC
@@ -1514,6 +1517,34 @@ Migration `059-natural-builds` re-rolls the
   the merchant message lists (ASCII, at most 40 characters).
 - Keilan: migration 068 sets prototype 256's health back to the original
   1,610 (the template had 13,420).
+
+- Border Defence War (owner rule, `hunt_war.rs`; the event itself is in
+  [events](events.md#border-defence-war-zone-84)): while sign-up is open, natural bots
+  sign up behind the players, each in the bracket of its level. Only bots hunting at an
+  ordinary spot are taken: not on a quest spot, a boss hunt, a mage party, a town trip or
+  in a party with a player, and with potions left. Both sides get the same number, at most
+  32 per bracket (four rooms of eight), at least four when no player waits; every room side
+  has a priest, two when there are enough, and warriors, rogues and mages in turn, the
+  highest levels first. The list is renewed every five seconds until sign-up closes.
+  - In the room the bots of a side form a party of their own. Priests buff first, then
+    follow the nearest fighter and heal. The others fight an enemy (player or bot) within
+    30 m, the near, weak and already attacked ones first, else the enemy monument; about a
+    third goes for the monument and turns only on enemies within 9 m, and every fourth goes back when enemies stand near its own monument. A group that outnumbers
+    the enemies near it by two pushes on to the monument. The dead return at their side's
+    start and go down in fours, or after 20 seconds.
+  - Damage, misses, spells and lasting damage follow the player-against-player rules
+    (`pvp`), for bots against bots as well. A player can hit a bot only in a room of zone 84
+    (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays
+    NP like a player and scores for the room; a bot has no NP to win or lose. Stuns and
+    slows hold a bot, other curses do nothing to it, and bot priests cast no malice there.
+  - The two starting terraces are left down a bank nobody climbs, and the gaps between the
+    monument yards and the field are narrower than the walking grid: both are listed in
+    `hunt_war.rs` (`BANKS`, `GAPS`).
+  - After the result each bot gets what the room pays players (the chest; no NP), returns
+    whole to the town of its spot and hunts on. A bot loses no experience in the war, and
+    a restart during it brings the bot back where it was called from.
+  - Log lines: `natural bots sign up for the Border Defence War`, `natural bots enter the
+    Border Defence War`, `natural bot rewarded for the Border Defence War`.
 
 ### Hunting bots
 

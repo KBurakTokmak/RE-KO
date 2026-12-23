@@ -428,6 +428,25 @@ impl Terrain {
         Some(ZoneMap::build(tiles, heights, &faces))
     }
 
+    /// Opens a narrow way the two-metre cells do not show, such as a gap
+    /// between two walls: the cells along the line (metres) become walkable.
+    pub(crate) fn open_way(&mut self, zone: u8, line: &[(f32, f32)]) {
+        let Some(map) = self.zones.get_mut(&zone) else {
+            return;
+        };
+        for leg in line.windows(2) {
+            let (a, b) = (leg[0], leg[1]);
+            let steps = ((b.0 - a.0).hypot(b.1 - a.1) / 0.25).ceil().max(1.0) as usize;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                if let Some(cell) = map.index(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) {
+                    map.flags[cell] &= !BLOCKED;
+                }
+            }
+        }
+        map.label();
+    }
+
     /// A flat test zone of `tiles` height tiles per edge with the given
     /// squares (x, z, half-width in metres) blocked.
     #[cfg(test)]

@@ -18,6 +18,77 @@ pub(crate) const fn is_player_id(id: u16) -> bool {
     id < 10_000
 }
 
+/// A bot's lasting damage from a spell (every two seconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Lasting {
+    pub amount: u16,
+    pub until: u64,
+}
+
+/// What a player did to a fighting bot. Its health lives in the squad, which
+/// applies this on its next tick; the hub's copy is lowered at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BotBlow {
+    pub bot: u16,
+    pub damage: u32,
+    /// The blow killed it (and the kill is already credited).
+    pub dead: bool,
+    /// It cannot act, or walks at half its speed, until then (0: as before).
+    pub stunned_until: u64,
+    pub slowed_until: u64,
+    pub lasting: Option<Lasting>,
+}
+
+impl BotBlow {
+    fn new(bot: u16) -> Self {
+        Self {
+            bot,
+            damage: 0,
+            dead: false,
+            stunned_until: 0,
+            slowed_until: 0,
+            lasting: None,
+        }
+    }
+
+    /// The stun or slow of a curse of this category.
+    fn cursed(mut self, category: u8, until: u64) -> Self {
+        match category {
+            47 => self.stunned_until = until,
+            6 | 40 => self.slowed_until = until,
+            _ => {}
+        }
+        self
+    }
+}
+
+/// A bot a player can fight: one in a room of the Border Defence War. Bots
+/// everywhere else are out of reach, whatever the zone's rules.
+fn fighting_bot(hub: &Hub, id: u16) -> Option<&Session> {
+    hub.hunters
+        .get(&id)
+        .map(|h| &h.session)
+        .filter(|s| s.position.zone == crate::events::BDW_ZONE && s.event_room != 0)
+}
+
+/// Session of a player, or of a bot that can be fought.
+pub(crate) fn opponent(hub: &Hub, id: u16) -> Option<&Session> {
+    hub.players
+        .get(&id)
+        .map(|p| &p.s)
+        .or_else(|| fighting_bot(hub, id))
+}
+
+fn is_bot(hub: &Hub, id: u16) -> bool {
+    hub.hunters.contains_key(&id)
+}
+
+/// `Hub::can_see` for an attacker that may be a bot (its room is part of
+/// `is_hostile`).
+fn sees(hub: &Hub, attacker: u16, target: u16) -> bool {
+    is_bot(hub, attacker) || hub.can_see(attacker, target)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hit {
     pub damage: u32,
@@ -132,7 +203,7 @@ pub(crate) fn quest_kill_counts(
 }
 
 /// Scores an opposite-nation kill inside a fighting Border Defence War room.
-fn record_bdw_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
+pub(crate) fn record_bdw_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
     if killer.position.zone == crate::events::BDW_ZONE
         && victim.position.zone == crate::events::BDW_ZONE
         && killer.event_room != 0
@@ -228,10 +299,21 @@ pub(crate) fn credit_kill_in(
     }
     record_bdw_kill(hub, killer, victim);
     if enemy && let Some((gain, loss)) = kill_np(&hub.events.gates, killer, victim) {
-        let mut victim_totals = quest_rewards::load(tx, victim_account, victim.character.slot)?;
+        // Bots have no account and no NP: a player gets the full value for one,
+        // and loses as much to one as to a player.
+        let mut victim_totals = if is_bot(hub, victim.player_id) {
+            None
+        } else {
+            Some(quest_rewards::load(
+                tx,
+                victim_account,
+                victim.character.slot,
+            )?)
+        };
         // A victim without NP gives none (known 1453 rule).
-        if victim_totals.loyalty > 0 {
+        if victim_totals.as_ref().is_none_or(|t| t.loyalty > 0) {
             let recipients: Vec<(u16, String, u8, u32)> = match hub.party(killer.player_id) {
+                _ if is_bot(hub, killer.player_id) => Vec::new(),
                 Some(key) => {
                     let online: Vec<&crate::social::Player> = hub.parties[&key]
                         .iter()
@@ -277,23 +359,25 @@ pub(crate) fn credit_kill_in(
                 save_totals(tx, &account, slot, &totals)?;
                 credit.loyalty.push((id, totals.loyalty, totals.monthly));
             }
-            victim_totals.loyalty = victim_totals.loyalty.saturating_sub(loss);
-            save_totals(tx, victim_account, victim.character.slot, &victim_totals)?;
-            credit.loyalty.push((
-                victim.player_id,
-                victim_totals.loyalty,
-                victim_totals.monthly,
-            ));
+            if let Some(totals) = victim_totals.as_mut() {
+                totals.loyalty = totals.loyalty.saturating_sub(loss);
+                save_totals(tx, victim_account, victim.character.slot, totals)?;
+                credit
+                    .loyalty
+                    .push((victim.player_id, totals.loyalty, totals.monthly));
+            }
         }
     }
     // Opposing-nation kills advance "kill opponent country" quests.
     // A failed credit never undoes the kill.
-    if quest_kill_counts(
-        &hub.events.gates,
-        victim.position.zone,
-        killer.character.nation(),
-        victim.character.nation(),
-    ) {
+    if !is_bot(hub, killer.player_id)
+        && quest_kill_counts(
+            &hub.events.gates,
+            victim.position.zone,
+            killer.character.nation(),
+            victim.character.nation(),
+        )
+    {
         // A savepoint keeps partial counter writes from committing with the kill.
         tx.execute_batch("SAVEPOINT pvp_quest_credit")?;
         match crate::quests::player_kill(
@@ -344,11 +428,16 @@ pub(crate) fn credit_periodic_kill(
 ) {
     let mut db = lobby.db.lock().unwrap();
     let mut hub = lobby.social.lock().unwrap();
+    let bot = fighting_bot(&hub, killer).map(|s| crate::social::Player {
+        account: String::new(),
+        s: s.clone(),
+    });
     let Some(source) = hub
         .players
         .get(&killer)
-        .filter(|p| p.s.position.zone == victim.position.zone)
         .cloned()
+        .or(bot)
+        .filter(|p| p.s.position.zone == victim.position.zone)
     else {
         return;
     };
@@ -404,10 +493,7 @@ pub(crate) fn can_target(lobby: &Lobby, caster: &Session, target_id: u16) -> boo
     }
     let hub = lobby.social.lock().unwrap();
     hub.can_see(caster.player_id, target_id)
-        && hub
-            .players
-            .get(&target_id)
-            .is_some_and(|t| is_hostile(&hub, caster, &t.s))
+        && opponent(&hub, target_id).is_some_and(|t| is_hostile(&hub, caster, t))
 }
 
 pub(crate) fn validate_target(
@@ -421,16 +507,11 @@ pub(crate) fn validate_target(
         return Err("Unknown combat target.");
     }
     let hub = lobby.social.lock().unwrap();
-    let target = hub
-        .players
-        .get(&target_id)
-        .ok_or("Unknown combat target.")?;
-    if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target.s) {
+    let target = opponent(&hub, target_id).ok_or("Unknown combat target.")?;
+    if !sees(&hub, caster.player_id, target_id) || !is_hostile(&hub, caster, target) {
         return Err("You cannot attack this player here.");
     }
-    if pvp_distance_meters(caster, origin, &target.s, false, std::time::Instant::now())
-        > range + 4.5
-    {
+    if pvp_distance_meters(caster, origin, target, false, std::time::Instant::now()) > range + 4.5 {
         return Err("The target is too far away.");
     }
     Ok(())
@@ -444,14 +525,20 @@ pub(crate) fn area_targets(
 ) -> Vec<u16> {
     let now = std::time::Instant::now();
     let hub = lobby.social.lock().unwrap();
+    let bots = hub
+        .hunters
+        .keys()
+        .filter_map(|&id| Some((id, fighting_bot(&hub, id)?)));
     hub.players
         .iter()
-        .filter_map(|(&id, player)| {
-            let target_curr = player.s.movement.current_position(player.s.position, now);
-            let dist = distance_meters(center, player.s.position)
-                .min(distance_meters(center, target_curr));
+        .map(|(&id, player)| (id, &player.s))
+        .chain(bots)
+        .filter_map(|(id, target)| {
+            let target_curr = target.movement.current_position(target.position, now);
+            let dist =
+                distance_meters(center, target.position).min(distance_meters(center, target_curr));
             (hub.can_see(caster.player_id, id)
-                && is_hostile(&hub, caster, &player.s)
+                && is_hostile(&hub, caster, target)
                 && dist <= radius + 4.5)
                 .then_some(id)
         })
@@ -522,7 +609,7 @@ pub(crate) fn skill_lands(
     )
 }
 
-fn compute_damage(
+pub(crate) fn compute_damage(
     caster: &Session,
     target: &Session,
     target_hp: u16,
@@ -649,7 +736,10 @@ fn compute_damage(
     total.min(32767)
 }
 
-fn periodic_tick_amount(target: &Session, magic: monsters::MagicDamage) -> Option<(i16, u64)> {
+pub(crate) fn periodic_tick_amount(
+    target: &Session,
+    magic: monsters::MagicDamage,
+) -> Option<(i16, u64)> {
     if magic.over_time == 0 || magic.duration == 0 {
         return None;
     }
@@ -692,6 +782,82 @@ fn is_shield(catalog: Option<&combat::Catalog>, item_id: u32) -> bool {
         .is_some_and(|(base, _)| combat::integer(base, 10) / 10 == 6)
 }
 
+/// Owner requirement: Mage 75 Armor reflects flat unreduced 2000 damage in PvP.
+const MAGE_ARMOR_FLAT_DAMAGE: u16 = 2000;
+
+/// A player's hit on a fighting bot: the damage of `hit_player`, but the bot
+/// has no save. Its squad gets the blow and the hub's copy shows it at once.
+fn hit_bot(
+    db: &mut rusqlite::Connection,
+    hub: &mut Hub,
+    (account, caster): (&str, &Session),
+    id: u16,
+    attack: &monsters::Attack,
+    debuff: Option<(u8, u32, u64)>,
+    now: u64,
+) -> Result<Hit, &'static str> {
+    let victim = fighting_bot(hub, id)
+        .cloned()
+        .ok_or("The target is no longer online.")?;
+    if !sees(hub, caster.player_id, id) || !is_hostile(hub, caster, &victim) {
+        return Err("You cannot attack this player here.");
+    }
+    let mut seed = now
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u64::from(caster.player_id))
+        .wrapping_add(u64::from(id) << 16);
+    let hp = victim.skills.hp;
+    let raw = compute_damage(caster, &victim, hp, attack, &mut seed);
+    let damage =
+        u32::from(utility::damage_received(raw.min(65535) as u16, &victim)).min(u32::from(hp));
+    let left = hp - damage as u16;
+    let dead = left == 0;
+    let mut blow = BotBlow::new(id);
+    blow.damage = damage;
+    blow.dead = dead;
+    if !dead && (attack.attack == 0 || damage > 0) {
+        blow.lasting = attack
+            .magic
+            .and_then(|m| periodic_tick_amount(&victim, m))
+            .map(|(amount, ms)| Lasting {
+                amount: amount.unsigned_abs(),
+                until: now + ms,
+            });
+    }
+    if let Some((category, _, ms)) = debuff.filter(|_| !dead && damage > 0) {
+        blow = blow.cursed(category, now + ms);
+    }
+    let credit = if dead {
+        let saved = (|| -> anyhow::Result<KillCredit> {
+            let tx = db.transaction()?;
+            let credit = credit_kill_in(&tx, hub, account, caster, "", &victim)?;
+            tx.commit()?;
+            Ok(credit)
+        })();
+        saved.unwrap_or_else(|error| {
+            tracing::error!(%error, "PvP kill credit could not be saved");
+            KillCredit::default()
+        })
+    } else {
+        KillCredit::default()
+    };
+    if let Some(h) = hub.hunters.get_mut(&id) {
+        h.session.skills.hp = left;
+    }
+    hub.events.bot_blows.push(blow);
+    let max_hp = u32::from(victim.skills.max_hp);
+    let mut packet = target_hp::packet(id, max_hp, u32::from(left));
+    packet[12..14].copy_from_slice(&(-(damage.min(32767) as i16)).to_le_bytes());
+    hub.send(caster.player_id, packet);
+    hub.notify_target_hp(id, caster.player_id, max_hp, u32::from(left));
+    apply_kill_credit(hub, caster.player_id, credit);
+    Ok(Hit {
+        damage,
+        dead,
+        wear: raw,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_player(
     lobby: &Lobby,
@@ -710,11 +876,8 @@ pub(crate) fn hit_player(
     // Phase 1: pre-validate hostility and range before spending caster resources.
     {
         let hub = lobby.social.lock().unwrap();
-        let target = hub
-            .players
-            .get(&target_id)
-            .ok_or("Unknown combat target.")?;
-        if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target.s) {
+        let target = opponent(&hub, target_id).ok_or("Unknown combat target.")?;
+        if !sees(&hub, caster.player_id, target_id) || !is_hostile(&hub, caster, target) {
             return Err("You cannot attack this player here.");
         }
         let max_range = if attack.skill {
@@ -726,7 +889,7 @@ pub(crate) fn hit_player(
         if pvp_distance_meters(
             caster,
             attack.position,
-            &target.s,
+            target,
             use_movement_segment,
             std::time::Instant::now(),
         ) > max_range
@@ -741,10 +904,22 @@ pub(crate) fn hit_player(
     // Phase 3: lock `db` before `social` (deadlock-free order) and apply damage atomically.
     let mut db = lobby.db.lock().unwrap();
     let mut hub = lobby.social.lock().unwrap();
+    if fighting_bot(&hub, target_id).is_some() {
+        return hit_bot(
+            &mut db,
+            &mut hub,
+            (attacker_account, caster),
+            target_id,
+            &attack,
+            debuff,
+            now,
+        );
+    }
+    let bot_attacks = is_bot(&hub, caster.player_id);
     let Some(target_player) = hub.players.get(&target_id).cloned() else {
         return Err("The target is no longer online.");
     };
-    if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target_player.s) {
+    if !sees(&hub, caster.player_id, target_id) || !is_hostile(&hub, caster, &target_player.s) {
         return Err("You cannot attack this player here.");
     }
 
@@ -775,6 +950,8 @@ pub(crate) fn hit_player(
         experience: Option<Session>,
         armor_wear: Option<crate::durability::Worn>,
         raw_damage: u32,
+        returned: u32,
+        armor: bool,
     }
 
     let result = (|| -> anyhow::Result<HitOutcome> {
@@ -809,11 +986,20 @@ pub(crate) fn hit_player(
         if armor {
             next.buffs.remove(&25);
         }
-        let mut reflected = if armor || mirror > 0 {
+        // (A bot has no save: its squad applies what comes back to it.)
+        let returned = if bot_attacks {
+            u32::from(mirror)
+                + if armor {
+                    u32::from(MAGE_ARMOR_FLAT_DAMAGE)
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        let mut reflected = if !bot_attacks && (armor || mirror > 0) {
             let mut caster_next = skills::load(&tx, attacker_account, caster.character.slot)?;
             if caster_next.hp > 0 {
-                // Owner requirement: Mage 75 Armor reflects flat unreduced 2000 damage in PvP.
-                const MAGE_ARMOR_FLAT_DAMAGE: u16 = 2000;
                 let reflect = if armor { MAGE_ARMOR_FLAT_DAMAGE } else { 0 }.saturating_add(mirror);
                 let caster_actual = u32::from(reflect).min(u32::from(caster_next.hp));
                 caster_next.hp = caster_next.hp.saturating_sub(reflect);
@@ -974,6 +1160,8 @@ pub(crate) fn hit_player(
             periodic_key,
             debuff_applied,
             reflected,
+            returned,
+            armor,
         })
     })();
 
@@ -990,6 +1178,8 @@ pub(crate) fn hit_player(
         experience,
         armor_wear,
         raw_damage,
+        returned,
+        armor,
     } = match result {
         Ok(ok) => ok,
         Err(_) => return Err("The target is unavailable."),
@@ -1085,6 +1275,14 @@ pub(crate) fn hit_player(
     if stealth_broken {
         hub.send(target_id, vec![0x31, 5, 91]);
         crate::magic::visibility(lobby, &target_player.s, false);
+    }
+    if returned > 0 {
+        if armor {
+            hub.send(target_id, vec![0x31, 5, 25]);
+        }
+        let mut blow = BotBlow::new(caster.player_id);
+        blow.damage = returned;
+        hub.events.bot_blows.push(blow);
     }
     if let Some(refl) = reflected {
         if refl.armor {
@@ -1306,14 +1504,11 @@ pub(crate) fn curse_player_roll(
     }
     {
         let hub = lobby.social.lock().unwrap();
-        let target = hub
-            .players
-            .get(&target_id)
-            .ok_or("Unknown combat target.")?;
-        if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target.s) {
+        let target = opponent(&hub, target_id).ok_or("Unknown combat target.")?;
+        if !sees(&hub, caster.player_id, target_id) || !is_hostile(&hub, caster, target) {
             return Err("You cannot curse this player here.");
         }
-        if pvp_distance_meters(caster, origin, &target.s, false, std::time::Instant::now())
+        if pvp_distance_meters(caster, origin, target, false, std::time::Instant::now())
             > range + 4.5
         {
             return Err("The target is too far away.");
@@ -1324,10 +1519,17 @@ pub(crate) fn curse_player_roll(
     let now = skills::now_ms();
     let mut db = lobby.db.lock().unwrap();
     let mut hub = lobby.social.lock().unwrap();
+    if fighting_bot(&hub, target_id).is_some() {
+        // (Stuns and slows hold a bot; the other curses do nothing to it.)
+        hub.events
+            .bot_blows
+            .push(BotBlow::new(target_id).cursed(category, now + duration_ms));
+        return Ok(());
+    }
     let Some(target_player) = hub.players.get(&target_id).cloned() else {
         return Err("The target is no longer online.");
     };
-    if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target_player.s) {
+    if !sees(&hub, caster.player_id, target_id) || !is_hostile(&hub, caster, &target_player.s) {
         return Err("You cannot curse this player here.");
     }
     let mut victim_id = target_id;
@@ -1414,14 +1616,11 @@ pub(crate) fn drain_player_mana(
     }
     {
         let hub = lobby.social.lock().unwrap();
-        let target = hub
-            .players
-            .get(&target_id)
-            .ok_or("Unknown combat target.")?;
-        if !hub.can_see(caster.player_id, target_id) || !is_hostile(&hub, caster, &target.s) {
+        let target = opponent(&hub, target_id).ok_or("Unknown combat target.")?;
+        if !sees(&hub, caster.player_id, target_id) || !is_hostile(&hub, caster, target) {
             return Err("You cannot attack this player here.");
         }
-        if pvp_distance_meters(caster, origin, &target.s, false, std::time::Instant::now())
+        if pvp_distance_meters(caster, origin, target, false, std::time::Instant::now())
             > range + 4.5
         {
             return Err("The target is too far away.");
@@ -1430,6 +1629,9 @@ pub(crate) fn drain_player_mana(
     charge()?;
     let mut db = lobby.db.lock().unwrap();
     let mut hub = lobby.social.lock().unwrap();
+    if fighting_bot(&hub, target_id).is_some() {
+        return Ok(0);
+    }
     let Some(target_player) = hub.players.get(&target_id).cloned() else {
         return Err("The target is no longer online.");
     };
@@ -2069,6 +2271,178 @@ mod tests {
             .unwrap();
         credit_periodic_kill(&lobby, bk.player_id, "bv", &bv);
         assert_eq!((loyalty(&lobby, "bk"), loyalty(&lobby, "bv")), (316, 0));
+    }
+
+    /// A bot's session as the hub holds it.
+    fn bot(lobby: &Lobby, like: &Session, id: u16, room: u16, x: u16) -> Session {
+        let mut s = like.clone();
+        s.player_id = id;
+        s.character.name = format!("Bot{id}");
+        s.position.x = x;
+        s.event_room = room;
+        s.skills.hp = 500;
+        s.skills.max_hp = 500;
+        let session = s.clone();
+        let mut hub = lobby.social.lock().unwrap();
+        hub.hunters.insert(id, crate::hunt_bot::Hunter { session });
+        s
+    }
+
+    #[test]
+    fn players_fight_bots_only_in_their_room_of_the_border_defence_war() {
+        let lobby = test_lobby();
+        let mut k = spawn(&lobby, "wk", "WarKarus", 1, 84, 1000, 1000);
+        let mut e = spawn(&lobby, "we", "WarElmo", 2, 84, 1010, 1000);
+        for (account, s) in [("wk", &mut k), ("we", &mut e)] {
+            s.event_room = 3;
+            // Concentration: the hits land.
+            s.skills.buffs.insert(
+                9,
+                skills::Buff {
+                    skill: 108775,
+                    until: skills::now_ms() + 60_000,
+                },
+            );
+            skills::save(&lobby.db.lock().unwrap(), account, 0, &s.skills).unwrap();
+            social::synchronize(&lobby, account, s);
+        }
+        let near = bot(&lobby, &e, 8600, 3, 1015);
+        let _other_room = bot(&lobby, &e, 8601, 4, 1015);
+        let friend = bot(&lobby, &k, 8602, 3, 1005);
+        let mut outside = bot(&lobby, &e, 8603, 3, 1015);
+        outside.position.zone = 71;
+        let gone = outside.position;
+        lobby
+            .social
+            .lock()
+            .unwrap()
+            .hunters
+            .get_mut(&8603)
+            .unwrap()
+            .session
+            .position = gone;
+        assert!(!can_target(&lobby, &k, near.player_id), "not fighting yet");
+        lobby.social.lock().unwrap().events.gates.bdw = Some(crate::events::BdwGate {
+            signup: false,
+            fighting: vec![3, 4],
+        });
+        let hittable: Vec<u16> = [8600, 8601, 8602, 8603]
+            .into_iter()
+            .filter(|&id| can_target(&lobby, &k, id))
+            .collect();
+        assert_eq!(hittable, [8600]);
+        let mut area = area_targets(&lobby, &k, k.position, 20.0);
+        area.sort_unstable();
+        assert_eq!(area, [e.player_id, 8600]);
+        // Room 4's bot is not even shown.
+        {
+            let hub = lobby.social.lock().unwrap();
+            assert!(hub.can_see(k.player_id, 8600) && !hub.can_see(k.player_id, 8601));
+        }
+        // Bots away from the war stay out of reach in the war zones as well.
+        let mut away = k.clone();
+        away.position.zone = 71;
+        away.event_room = 0;
+        assert!(!can_target(&lobby, &away, 8603));
+
+        // The player's hits lower the bot's shown health and reach its squad.
+        let mut damage = 0;
+        let mut dead = false;
+        for _ in 0..50 {
+            let hit = hit_player(
+                &lobby,
+                "wk",
+                &k,
+                8600,
+                poke(k.position),
+                false,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            damage += hit.damage;
+            dead = hit.dead;
+            if dead {
+                break;
+            }
+        }
+        assert!(dead);
+        assert_eq!(damage, 500);
+        {
+            let mut hub = lobby.social.lock().unwrap();
+            assert_eq!(hub.hunters[&8600].session.skills.hp, 0);
+            let blows = std::mem::take(&mut hub.events.bot_blows);
+            assert_eq!(blows.iter().map(|b| b.damage).sum::<u32>(), 500);
+            assert!(blows.last().unwrap().dead);
+            assert_eq!(std::mem::take(&mut hub.events.bdw_kills), [(3, 1)]);
+        }
+        // National points for a bot as for a player.
+        assert_eq!(loyalty(&lobby, "wk"), 316);
+        assert!(
+            hit_player(
+                &lobby,
+                "wk",
+                &k,
+                8600,
+                poke(k.position),
+                false,
+                None,
+                || Ok(())
+            )
+            .is_err(),
+            "a dead bot is no target"
+        );
+        // A stun and a slow hold a bot, on its own clock.
+        let live = bot(&lobby, &e, 8600, 3, 1015);
+        let now = skills::now_ms();
+        curse_player(
+            &lobby,
+            &k,
+            live.player_id,
+            k.position,
+            20.0,
+            47,
+            1,
+            3_000,
+            || Ok(()),
+        )
+        .unwrap();
+        let held = lobby.social.lock().unwrap().events.bot_blows.pop().unwrap();
+        assert!(held.stunned_until >= now + 3_000 && held.damage == 0);
+
+        // A bot kills a player: the room scores, the player pays, nobody is
+        // credited in the save.
+        let accounts = |lobby: &Lobby| -> i64 {
+            let db = lobby.db.lock().unwrap();
+            db.query_row("SELECT count(*) FROM character_quest_rewards", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let before = accounts(&lobby);
+        let mut dead = false;
+        for _ in 0..50 {
+            dead = hit_player(
+                &lobby,
+                "",
+                &live,
+                k.player_id,
+                poke(live.position),
+                false,
+                None,
+                || Ok(()),
+            )
+            .unwrap()
+            .dead;
+            if dead {
+                break;
+            }
+        }
+        assert!(dead);
+        let _ = friend;
+        assert_eq!(lobby.social.lock().unwrap().events.bdw_kills, [(3, 2)]);
+        assert_eq!(loyalty(&lobby, "wk"), 316 - 12);
+        assert_eq!(accounts(&lobby), before);
     }
 
     fn poke(position: Position) -> monsters::Attack {

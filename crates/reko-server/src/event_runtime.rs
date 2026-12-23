@@ -57,6 +57,13 @@ pub(crate) struct Shared {
     pub bdw_entry_at: HashMap<String, Instant>,
     /// Opposite-nation player kills inside a room: (room, killer nation).
     pub bdw_kills: Vec<(u16, u8)>,
+    /// Natural bots signed up for or fighting in the Border Defence War
+    /// (lowercase names), kept by `hunt_war`.
+    pub bdw_bots: HashSet<String>,
+    /// What a room paid to bots, by lowercase name: item and count.
+    pub bot_rewards: Vec<(String, Vec<(u32, u32)>)>,
+    /// Hits of players on fighting bots the squad has not applied yet.
+    pub bot_blows: Vec<crate::pvp::BotBlow>,
     /// Assigned players who disconnected or relogged (out of the match).
     pub bdw_left: Vec<String>,
     /// Lowercase names of the current war captains. Known 1453 behavior keeps
@@ -200,6 +207,13 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
                 level: p.s.progress.level,
                 ready: p.s.entered && !p.s.zone_loading && p.s.skills.hp > 0,
             })
+            .chain(war_bots(&hub).map(|s| events::Presence {
+                key: s.character.name.to_ascii_lowercase(),
+                zone: s.position.zone,
+                room: s.event_room,
+                level: s.progress.level,
+                ready: s.skills.hp > 0,
+            }))
             .collect();
         let killers: Vec<_> = deaths
             .iter()
@@ -275,6 +289,14 @@ pub(crate) fn tick(lobby: &Lobby, now: chrono::NaiveDateTime) {
     publish(lobby, gates);
     apply(lobby, &mut c, actions);
     crate::war_gates::sync(lobby, &c, now);
+}
+
+/// The natural bots signed up for or fighting in the Border Defence War.
+fn war_bots(hub: &crate::social::Hub) -> impl Iterator<Item = &Session> {
+    let named = &hub.events.bdw_bots;
+    hub.hunters.values().map(|h| &h.session).filter(move |s| {
+        !named.is_empty() && named.contains(&s.character.name.to_ascii_lowercase())
+    })
 }
 
 /// Runs an operator command and applies its actions immediately.
@@ -733,7 +755,7 @@ fn spawn_monuments(
 }
 
 /// A random point of the side's zone-84 start area.
-fn bdw_start(db: &Connection, nation: u8) -> anyhow::Result<Position> {
+pub(crate) fn bdw_start(db: &Connection, nation: u8) -> anyhow::Result<Position> {
     let (kx, kz, ex, ez, rx, rz): (u16, u16, u16, u16, u16, u16) = db.query_row(
         "SELECT karus_x,karus_z,elmo_x,elmo_z,range_x,range_z FROM world_town_starts WHERE zone=?1",
         [events::BDW_ZONE],
@@ -783,7 +805,8 @@ pub(crate) fn bdw_chat(lobby: &Lobby, s: &Session, text: &[u8]) -> Option<Vec<u8
     if !signup {
         return None;
     }
-    let reply = lobby.events.lock().unwrap().bdw_toggle(
+    let mut events = lobby.events.lock().unwrap();
+    let reply = events.bdw_toggle(
         &s.character.name.to_ascii_lowercase(),
         &s.character.name,
         s.character.nation(),
@@ -792,6 +815,10 @@ pub(crate) fn bdw_chat(lobby: &Lobby, s: &Session, text: &[u8]) -> Option<Vec<u8
         s.position.zone,
         s.skills.hp > 0,
     );
+    if matches!(s.character.class % 100, 4 | 11 | 12) {
+        events.bdw_mark_priest(&s.character.name.to_ascii_lowercase());
+    }
+    drop(events);
     Some(crate::operator_chat::notice(&latin(&reply)))
 }
 
@@ -851,7 +878,15 @@ fn reward(
     eligible: impl Fn(&Session) -> bool,
 ) -> anyhow::Result<()> {
     let recipients: Vec<(String, u8, String)> = {
-        let hub = lobby.social.lock().unwrap();
+        let mut hub = lobby.social.lock().unwrap();
+        // (Bots have no account: their squad hands them their share.)
+        let bots: Vec<String> = war_bots(&hub)
+            .filter(|s| eligible(s))
+            .map(|s| s.character.name.to_ascii_lowercase())
+            .collect();
+        hub.events
+            .bot_rewards
+            .extend(bots.into_iter().map(|name| (name, items.to_vec())));
         hub.players
             .values()
             .filter(|p| eligible(&p.s))

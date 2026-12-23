@@ -358,17 +358,20 @@ pub(crate) fn transport(
             }
             player.s.position
         } else if crate::pvp::is_player_id(target) {
-            let player = hub
-                .players
-                .get(&target)
-                .ok_or("The selected target is offline.")?;
-            if !crate::pvp::is_hostile(&hub, s, &player.s)
-                || !hub.can_see_stealthed(s.player_id, target)
-                || !social::near(s.position, player.s.position, radius)
+            let enemy =
+                crate::pvp::opponent(&hub, target).ok_or("The selected target is offline.")?;
+            let seen = if hub.players.contains_key(&target) {
+                hub.can_see_stealthed(s.player_id, target)
+            } else {
+                hub.can_see(s.player_id, target)
+            };
+            if !crate::pvp::is_hostile(&hub, s, enemy)
+                || !seen
+                || !social::near(s.position, enemy.position, radius)
             {
                 return Err("The selected enemy is out of range or cannot be targeted.");
             }
-            player.s.position
+            enemy.position
         } else {
             monster.ok_or("Combat targets unavailable.")?
         };

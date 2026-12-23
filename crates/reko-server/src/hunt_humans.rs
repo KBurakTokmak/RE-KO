@@ -551,7 +551,7 @@ impl Squad {
     /// Whether a bot party has a player in it, or is on the boss hunt (its
     /// bots then stay put).
     pub(super) fn held_party(&self, party: Option<u32>) -> bool {
-        party.is_some_and(|p| self.held.contains(&p) || self.raids.holds(p))
+        party.is_some_and(|p| self.held.contains(&p) || self.raids.holds(p) || self.war.holds(p))
     }
 
     /// Runs after each step with the lobby: answers the players' requests.
@@ -1202,6 +1202,10 @@ impl Squad {
 
     /// Whether a bot's logout waits because a player is in its party.
     pub(super) fn holds_logout(&mut self, slot: usize, now: u64) -> bool {
+        // Nobody walks out of the war.
+        if self.brains[slot].war.is_some() {
+            return true;
+        }
         let Some(pid) = self.brains[slot].party.filter(|p| self.held.contains(p)) else {
             return false;
         };

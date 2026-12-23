@@ -724,7 +724,7 @@ impl Brain {
             },
             // A member on a trip of its own (walking back included) is no
             // hunter of the party yet: nobody holds or waits for it.
-            hunting: self.plan == Plan::Hunt && !self.trip_member,
+            hunting: self.fielding() && !self.trip_member,
             coming: self.trip_member && matches!(self.plan, Plan::Hunt | Plan::Visit(_)),
         }
     }
@@ -753,6 +753,11 @@ impl Brain {
 
     /// The identity to save.
     pub(super) fn identity(&self, config: &Config) -> Identity {
+        // (Out of the war it is where it was called from.)
+        let (zone, x, z) = match &self.war {
+            Some(w) => w.home,
+            None => (self.zone, self.x, self.z),
+        };
         Identity {
             name: self.name.clone(),
             nation: self.nation,
@@ -764,10 +769,10 @@ impl Brain {
             level: self.level,
             xp: self.xp,
             seed: self.seed,
-            zone: self.zone,
+            zone,
             area: config.areas[self.area].name.clone(),
-            x: self.x / 10.0,
-            z: self.z / 10.0,
+            x: x / 10.0,
+            z: z / 10.0,
             next_login: 0,
             session_end: self.session_end,
             born: self.born,
@@ -1429,6 +1434,10 @@ impl Brain {
                 }
             }
             Plan::Transfer => self.done = Some(Done::Transfer),
+            Plan::War => {
+                self.pause_for(now, 0);
+                return;
+            }
         }
         // Arriving at the hunting spot: pick the first monster without a long wait.
         let ready = self.plan == Plan::Hunt;
@@ -1440,6 +1449,7 @@ impl Brain {
     pub(super) fn plan_step(&mut self, config: &Config, now: u64) -> bool {
         match self.plan {
             Plan::Hunt => false,
+            Plan::War => true,
             Plan::Visit(Some(until)) => {
                 if now >= until.max(self.yield_retry) {
                     self.row_dirty = true;
@@ -2047,7 +2057,7 @@ impl Squad {
         let b = &self.brains[slot];
         if b.hp == 0
             || matches!(b.state, State::Away | State::Dead { .. })
-            || matches!(b.plan, Plan::Stall(_))
+            || matches!(b.plan, Plan::Stall(_) | Plan::War)
         {
             return;
         }
@@ -3918,6 +3928,7 @@ impl Squad {
                     Plan::Logout => "logout",
                     Plan::Transfer => "transfer",
                     Plan::Stall(_) => "stall",
+                    Plan::War => "war",
                 },
                 party: b.party,
             })

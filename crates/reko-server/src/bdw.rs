@@ -208,6 +208,70 @@ struct Signup {
     name: String,
     nation: u8,
     bracket: usize,
+    priest: bool,
+    /// A natural bot (`bdw_set_bots`): it fills the rooms up behind the players.
+    bot: bool,
+}
+
+/// A natural bot that takes part.
+#[derive(Clone, Debug)]
+pub(crate) struct BotSignup {
+    pub name: String,
+    pub nation: u8,
+    pub level: u8,
+    pub priest: bool,
+}
+
+/// One bracket during sign-up: its levels and the players queued per nation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Wanted {
+    pub level: [u8; 2],
+    pub players: [usize; 2],
+}
+
+/// The queue order of one side: as queued without bots. With bots the players
+/// come first, and every room is led by a priest while there are any, so no
+/// party goes without one (owner rule).
+fn seat(side: Vec<Signup>, size: usize) -> Vec<Signup> {
+    if !side.iter().any(|s| s.bot) {
+        return side;
+    }
+    let total = side.len();
+    let (players, bots): (Vec<_>, Vec<_>) = side.into_iter().partition(|s| !s.bot);
+    let rooms = total.div_ceil(size.max(1));
+    // Priests beyond the leaders are spread over the rooms too.
+    let mut leaders = Vec::new();
+    let mut spare = Vec::new();
+    let mut rest = Vec::new();
+    for s in players.into_iter().chain(bots) {
+        match (s.priest, s.bot) {
+            (true, _) if leaders.len() < rooms => leaders.push(s),
+            (true, true) => spare.push(s),
+            _ => rest.push(s),
+        }
+    }
+    let share = spare.len().div_ceil(rooms.max(1));
+    let mut spare = spare.into_iter();
+    let mut leaders = leaders.into_iter();
+    let mut rest = rest.into_iter();
+    let mut out = Vec::with_capacity(total);
+    while out.len() < total {
+        let end = (out.len() + size.max(1)).min(total);
+        out.extend(leaders.next());
+        let healers = (end - out.len()).min(share);
+        out.extend(spare.by_ref().take(healers));
+        while out.len() < end {
+            match rest
+                .next()
+                .or_else(|| spare.next())
+                .or_else(|| leaders.next())
+            {
+                Some(s) => out.push(s),
+                None => return out,
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -360,6 +424,8 @@ impl Controller {
             name: name.to_owned(),
             nation,
             bracket,
+            priest: false,
+            bot: false,
         });
         let b = &bdw.rule.brackets[bracket];
         let count = |n: u8| {
@@ -375,6 +441,52 @@ impl Controller {
             count(1),
             count(2)
         )
+    }
+
+    /// The queued player is a priest: its room needs no other one.
+    pub fn bdw_mark_priest(&mut self, key: &str) {
+        if let Some(s) = self
+            .bdw
+            .as_mut()
+            .and_then(|b| b.queue.iter_mut().find(|s| s.key == key))
+        {
+            s.priest = true;
+        }
+    }
+
+    /// The brackets while sign-up is open, and the size of a room.
+    pub fn bdw_wanted(&self) -> Option<(usize, Vec<Wanted>)> {
+        let bdw = self.bdw.as_ref().filter(|b| b.signup_until.is_some())?;
+        let wanted = bdw.rule.brackets.iter().enumerate().map(|(i, b)| Wanted {
+            level: [b.level_min, b.level_max],
+            players: [1, 2].map(|n| {
+                bdw.queue
+                    .iter()
+                    .filter(|s| !s.bot && s.bracket == i && s.nation == n)
+                    .count()
+            }),
+        });
+        Some((bdw.rule.room_size, wanted.collect()))
+    }
+
+    /// The bots signed up from now on (in place of those before).
+    pub fn bdw_set_bots(&mut self, bots: &[BotSignup]) {
+        let Some(bdw) = self.bdw.as_mut().filter(|b| b.signup_until.is_some()) else {
+            return;
+        };
+        bdw.queue.retain(|s| !s.bot);
+        for bot in bots {
+            if let Some(bracket) = bdw.rule.bracket(bot.level) {
+                bdw.queue.push(Signup {
+                    key: bot.name.to_ascii_lowercase(),
+                    name: bot.name.clone(),
+                    nation: bot.nation,
+                    bracket,
+                    priest: bot.priest,
+                    bot: true,
+                });
+            }
+        }
     }
 
     /// Online players, and names that left (disconnect or relog), sampled
@@ -620,7 +732,11 @@ impl Controller {
                         .cloned()
                         .collect()
                 };
-                let (rooms, leftover) = form_rooms(&side(1), &side(2), rule.room_size);
+                let (rooms, leftover) = form_rooms(
+                    &seat(side(1), rule.room_size),
+                    &seat(side(2), rule.room_size),
+                    rule.room_size,
+                );
                 // Players who could not be moved at the close (busy in another
                 // activity, dead or loading) are dropped, never pulled out.
                 let busy: Vec<String> = bdw
@@ -813,7 +929,7 @@ impl Controller {
         self.push(Action::Despawn(EventTag::Bdw));
     }
 
-    pub(super) fn advance_bdw(&mut self, now: NaiveDateTime) -> Result<String, String> {
+    pub(crate) fn advance_bdw(&mut self, now: NaiveDateTime) -> Result<String, String> {
         let bdw = self
             .bdw
             .as_mut()
@@ -871,7 +987,7 @@ impl Controller {
         Ok(format!("Border Defence War room {room} result applied."))
     }
 
-    pub(super) fn bdw_status(&self, now: NaiveDateTime, lines: &mut Vec<String>) {
+    pub(crate) fn bdw_status(&self, now: NaiveDateTime, lines: &mut Vec<String>) {
         let Some(bdw) = &self.bdw else {
             return;
         };

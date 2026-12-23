@@ -3059,6 +3059,10 @@ impl Brain {
         let Some((skill, (category, percent, seconds))) = self.malice else {
             return false;
         };
+        // (Curses on players and their bots are not worked out.)
+        if self.war.is_some() {
+            return false;
+        }
         if self.party.is_none()
             || self.malice_at > now
             || self
@@ -4222,6 +4226,7 @@ impl Squad {
             Plan::Logout => "logout",
             Plan::Transfer => "transfer",
             Plan::Stall(_) => "stall",
+            Plan::War => "war",
         }
     }
 }
