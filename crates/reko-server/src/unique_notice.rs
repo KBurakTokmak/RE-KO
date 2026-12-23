@@ -9,9 +9,11 @@ use crate::starter::Item;
 /// The item grades (extension column 7) of a unique and a reverse unique.
 const GRADES: [i32; 2] = [4, 12];
 
-/// Whether the client shows the item as a unique.
+/// Whether the client shows the item as a unique. The weapons named after their
+/// owner ("Dagger of <selfname>") share the grade but are no uniques.
 pub(crate) fn is_unique(catalog: &Catalog, id: u32) -> bool {
-    matches!(catalog.item(id), Some((_, Some(ext))) if GRADES.contains(&integer(ext, 7)))
+    matches!(catalog.item(id), Some((_, Some(ext))) if GRADES.contains(&integer(ext, 7))
+        && !matches!(ext.get(1), Some(reko_assets::CellValue::String(n)) if n.contains("<selfname>")))
 }
 
 /// The notice of a unique item, `None` for any other item.

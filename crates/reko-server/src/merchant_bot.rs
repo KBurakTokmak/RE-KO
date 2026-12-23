@@ -584,6 +584,72 @@ impl Category {
     }
 }
 
+/// Owner rule: what a unique weapon or shield costs at +0, from the weakest to
+/// the best (`unique_price`).
+const UNIQUE_PRICE: [f64; 2] = [5_000_000.0, 45_000_000.0];
+/// The +1 to +6 of a unique cost this many times the +0 one; +7 and up lie in
+/// the bands of the other high-plus gear.
+const UNIQUE_PLUS: [f64; 7] = [1.0, 1.05, 1.1, 1.2, 1.5, 2.0, 3.0];
+/// Bonus points (`unique_bonus`) that count as the best.
+const UNIQUE_BEST_BONUS: f64 = 80.0;
+
+/// How good each unique weapon and shield of the game is (0 to 1) and its plus
+/// level: 60 % its attack or defence next to the best unique of its kind, 40 %
+/// its bonuses.
+fn unique_quality(catalog: &Catalog) -> HashMap<u32, (f64, u32)> {
+    let main = |id: u32| {
+        catalog.item(id).map_or((0, 0), |(row, ext)| {
+            let extra = |c| ext.map_or(0, |e| combat::integer(e, c).max(0));
+            let attack = combat::integer(row, 15).max(0) + extra(8);
+            let defence = combat::integer(row, 22).max(0) + extra(14);
+            (combat::integer(row, 10), attack + defence)
+        })
+    };
+    let ids: Vec<u32> = catalog
+        .item_ids()
+        .filter(|&id| id / 100_000_000 == 1 && crate::unique_notice::is_unique(catalog, id))
+        .collect();
+    let mut best: HashMap<i32, i32> = HashMap::new();
+    for &id in &ids {
+        if crate::upgrading::plus_level(catalog, id) == 0 {
+            let (kind, value) = main(id);
+            let top = best.entry(kind).or_insert(1);
+            *top = (*top).max(value);
+        }
+    }
+    ids.into_iter()
+        .filter_map(|id| {
+            let (_, ext) = catalog.item(id)?;
+            let ext = ext?;
+            let (kind, value) = main(id);
+            let power = f64::from(value) / f64::from(*best.get(&kind)?);
+            let bonus = f64::from(unique_bonus(ext)) / UNIQUE_BEST_BONUS;
+            // (A rebirth item was at least +7 before.)
+            let plus = if combat::integer(ext, 7) == 12 {
+                8
+            } else {
+                crate::upgrading::plus_level(catalog, id)
+            };
+            Some((id, (0.6 * power.min(1.0) + 0.4 * bonus.min(1.0), plus)))
+        })
+        .collect()
+}
+
+/// The bonuses of a unique in points: element damage counts once, defence
+/// against a weapon kind twice, a drain three times, a stat four times,
+/// resistances half and HP and MP a fifth.
+fn unique_bonus(ext: &[CellValue]) -> i32 {
+    let sum = |from: usize, to: usize| -> i32 {
+        (from..=to).map(|c| combat::integer(ext, c).max(0)).sum()
+    };
+    sum(21, 24)
+        + 2 * sum(15, 20)
+        + 3 * sum(25, 29)
+        + 4 * sum(30, 34)
+        + sum(37, 42) / 2
+        + sum(35, 36) / 5
+}
+
 /// Config plus everything derived from the item catalog.
 pub(crate) struct Market {
     config: Config,
@@ -599,9 +665,35 @@ pub(crate) struct Market {
     /// The +1 of each unique of the pool and the +0 it is made from: a unique
     /// with plus levels is worth at least the +0 one.
     unlocked: HashMap<u32, u32>,
+    /// See `unique_quality`.
+    unique_quality: HashMap<u32, (f64, u32)>,
 }
 
 impl Market {
+    /// The market price of a unique weapon or shield (owner rule): by how good it
+    /// is, from 5 million for a +0 one, more with each plus level. `None` for
+    /// anything else.
+    fn unique_price(&self, id: u32, rng: &mut Rng) -> Option<u32> {
+        let &(quality, plus) = self.unique_quality.get(&id)?;
+        let [low, high] = UNIQUE_PRICE;
+        let jitter = 1.0 + rng.range(0, 1000) as f64 / 10_000.0;
+        let (raw, step) = if let Some(growth) = UNIQUE_PLUS.get(plus as usize) {
+            let plain = low + quality.powi(3) * (high - low);
+            (plain * growth * jitter, 50_000.0)
+        } else {
+            let [low, high] = self
+                .config
+                .settings
+                .high_plus_price
+                .get(&plus.to_string())
+                .copied()
+                .unwrap_or([100_000_000, 999_000_000]);
+            let raw = low as f64 + quality * (high - low) as f64;
+            ((raw * jitter).min(high as f64), 1_000_000.0)
+        };
+        Some(((raw / step).floor() * step) as u32)
+    }
+
     /// Reads from the upgrade table which +1 each unique of the pool becomes.
     pub(crate) fn link_uniques(&mut self, first_plus: impl Fn(u32) -> Option<u32>) {
         self.unlocked = self
@@ -722,6 +814,7 @@ impl Market {
             equipment,
             high_plus,
             unlocked: HashMap::new(),
+            unique_quality: unique_quality(catalog),
             config,
         }
     }
@@ -862,6 +955,9 @@ impl Market {
     /// else by the NPC price with the ordinary markup. `None` for items a
     /// stall cannot sell (an NPC pays full price for them, or no price).
     pub(crate) fn price_item(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(price) = self.unique_price(id, rng) {
+            return Some(price);
+        }
         if let Some(g) = self.equipment.iter().find(|g| g.product.id == id) {
             return u32::try_from(self.gear_price(g)).ok();
         }
@@ -928,6 +1024,11 @@ impl Market {
     /// `None` for lower plus levels and gear the market does not list.
     pub(crate) fn high_plus_value(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
         let plus = crate::upgrading::plus_level(catalog, id);
+        if plus >= self.config.settings.high_plus[0]
+            && let Some(price) = self.unique_price(id, rng)
+        {
+            return Some(price);
+        }
         let gear = self
             .high_plus
             .iter()
@@ -941,6 +1042,9 @@ impl Market {
     /// (generic NPC goods are priced from the NPC buy price, which says
     /// nothing about demand).
     pub(crate) fn pool_price(&self, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(price) = self.unique_price(id, rng) {
+            return Some(price);
+        }
         if let Some(g) = self.equipment.iter().find(|g| g.product.id == id) {
             return u32::try_from(self.gear_price(g)).ok();
         }
@@ -1013,9 +1117,11 @@ impl Market {
                     line
                 }),
                 Category::Chests => pick_weighted(rng, &self.chests).map(|p| self.ordinary(p, rng)),
-                Category::Uniques => {
-                    pick_weighted(rng, &self.uniques).map(|p| self.ordinary(p, rng))
-                }
+                Category::Uniques => pick_weighted(rng, &self.uniques).map(|p| {
+                    let mut line = self.ordinary(p, rng);
+                    line.price = self.unique_price(p.id, rng).unwrap_or(line.price);
+                    line
+                }),
                 Category::Fragments => pick_weighted(rng, &self.fragments).map(|p| {
                     let index = self
                         .fragments

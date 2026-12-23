@@ -6376,7 +6376,7 @@ fn with_sword_recipe(env: &Env, chain: bool) {
 fn with_piece_recipe(env: &Env, id: u32, chain: bool) {
     let db = env.lobby.db.lock().unwrap();
     db.execute(
-        "INSERT OR IGNORE INTO world_upgrade_item_types VALUES(?1,1,0)",
+        "INSERT OR IGNORE INTO world_upgrade_item_types VALUES(?1,3,0)",
         [id / 1000 * 1000],
     )
     .unwrap();

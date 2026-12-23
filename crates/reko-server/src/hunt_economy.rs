@@ -44,7 +44,7 @@ pub(super) const STACK_KEEP: u32 = 10;
 /// Most attempts up one worn item an upgrade visit counts when it reserves scrolls.
 const UPGRADE_CHAIN: u64 = 9;
 /// Owner rule: a worn weapon or piece of armour is brought up to this plus at
-/// once while the attempts cannot fail, with all the Noah above the reserve.
+/// first (before elements and stats) while the attempts cannot fail.
 const SAFE_PLUS: u32 = 3;
 /// Largest share (percent) of the Noah it had when a visit's upgrading began
 /// that a bot spends on upgrades there (scrolls and the anvil's Noah).
@@ -643,6 +643,7 @@ fn alterations(
                 .options(catalog, id, anvils)
                 .into_iter()
                 .filter(|p| upgrading::success_chance(p.rate, false) >= 1.0)
+                .filter(|p| upgrades.own_class_scroll(catalog, id, p.scroll))
                 .map(|p| (p.scroll, p.upgraded))
                 .collect();
             (!safe.is_empty()).then_some((id, safe))
@@ -1725,7 +1726,6 @@ impl NatData {
                 && upgrading::success_chance(plan.rate, false) >= 1.0
                 && (plus + 1..=SAFE_PLUS).contains(&upgrading::plus_level(catalog, plan.upgraded))
         };
-        let above_reserve = u64::from(self.coins).saturating_sub(at.reserve);
         if item.id == 0 || item.sealed() || !self.keeps_using(catalog, level, &item) {
             return None;
         }
@@ -1763,9 +1763,13 @@ impl NatData {
             .options(catalog, item.id, anvils)
             .into_iter()
             .filter(|plan| !stat_bonus_on_weapon(catalog, item.id, plan.upgraded))
+            .filter(|plan| {
+                econ.upgrades
+                    .own_class_scroll(catalog, item.id, plan.scroll)
+            })
             .filter_map(|plan| {
                 let coins = u64::from(plan.coins);
-                let (scroll, tax, source) = if self.carries_scroll(plan.scroll) {
+                let (scroll, tax, source) = if self.owns_scroll(plan.scroll) {
                     (0, 0, Source::Carried)
                 } else {
                     let shop = econ.quote(catalog, zone, plan.scroll);
@@ -1807,12 +1811,7 @@ impl NatData {
                         || upgrading::is_unlock(catalog, item.id, &plan))
                     && (floor.is_none_or(|f| score > f)
                         || high_plus_pays(econ, catalog, item.id, &plan, cost))
-                    && cost
-                        <= if basic(&plan) {
-                            budget.max(above_reserve)
-                        } else {
-                            budget
-                        }
+                    && cost <= budget
                     && (safe
                         || self.worth_the_risk(econ, catalog, item.id, &plan, cost)
                         || (floor.is_some_and(|f| score > f)
@@ -2003,6 +2002,34 @@ impl NatData {
             .collect()
     }
 
+    /// Whether it has a scroll it may use, in the bag or at the inn (the anvil
+    /// town's inn hands it over).
+    fn owns_scroll(&self, id: u32) -> bool {
+        self.carries_scroll(id)
+            || self
+                .inn
+                .iter()
+                .any(|i| i.id == id && i.count > 0 && !i.sealed())
+    }
+
+    /// Uses up one scroll of its own, one it carries first.
+    fn use_scroll(&mut self, id: u32) {
+        if self.take_where(1, |i| i.id == id && !i.sealed()) {
+            return;
+        }
+        if let Some(item) = self
+            .inn
+            .iter_mut()
+            .find(|i| i.id == id && i.count > 0 && !i.sealed())
+        {
+            item.count -= 1;
+            if item.count == 0 {
+                *item = Item::default();
+            }
+            self.inn_dirty = true;
+        }
+    }
+
     /// Whether it carries a scroll it may use (a sealed one is not).
     fn carries_scroll(&self, id: u32) -> bool {
         self.bag
@@ -2078,7 +2105,7 @@ impl NatData {
                 };
                 let from = match &source {
                     Source::Carried => {
-                        self.take_where(1, |i| i.id == plan.scroll && !i.sealed());
+                        self.use_scroll(plan.scroll);
                         self.pay(econ, zone, cost, 0);
                         "carried".to_string()
                     }
@@ -3893,7 +3920,7 @@ mod tests {
         let economy = {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO world_upgrade_item_types VALUES(110110000,1,0)",
+                "INSERT INTO world_upgrade_item_types VALUES(110110000,3,0)",
                 [],
             )
             .unwrap();
@@ -4284,7 +4311,6 @@ mod tests {
             reserve: 0,
             ..at("Cap", 21)
         };
-        // (Spare pieces: a worn one may use all above the reserve up to +3.)
         // Two upgradable weapons, 3,000 Noah: the cap is 1,350 and one
         // attempt costs 1,100, so exactly one of them is upgraded.
         let mut bot = NatData {
@@ -4340,32 +4366,40 @@ mod tests {
         assert!(wanted(3_200, 2_000));
     }
 
-    /// Owner rule: what it wears goes to +3 at once while nothing can fail, the
-    /// weapon first, with all the Noah above the reserve.
+    /// Owner rule: what it wears goes to +3 while nothing can fail, the weapon
+    /// first, for at most 45 % of its Noah; a scroll it keeps at the inn is used.
     #[test]
-    fn a_worn_piece_goes_to_plus_three_with_all_the_noah_above_the_reserve() {
+    fn a_worn_piece_goes_to_plus_three_within_the_cap_and_with_scrolls_of_the_inn() {
         let Some((lobby, econ)) = setup_rates(10_000, 10_000) else {
             return;
         };
         let catalog = lobby.combat.as_ref().unwrap();
-        // One attempt costs 1,100 and the reserve is 2,000.
-        for (coins, id, left) in [
-            (3_000, 110110001, 3_000),
-            (3_100, 110110002, 2_000),
-            (4_200, 110110003, 2_000),
-            (9_000, 110110003, 6_800),
+        // One attempt costs 1,100, 100 with a scroll of its own.
+        for (coins, scrolls, id, left) in [
+            (2_400, 0, 110110001, 2_400),
+            (4_000, 0, 110110002, 2_900),
+            (9_000, 0, 110110003, 6_800),
+            (2_400, 2, 110110003, 2_200),
+            (2_000, 2, 110110001, 2_000),
         ] {
             let mut b = NatData {
                 coins,
+                inn: vec![Item {
+                    id: if scrolls > 0 { 379021000 } else { 0 },
+                    count: scrolls,
+                    durability: 1,
+                    flag: 0,
+                }],
                 ..NatData::default()
             };
             b.equip[6] = sword(110110001);
             assert_eq!(
                 b.upgrade_wanted(&econ, catalog, &at("Safe", 21)),
-                coins > 3_000
+                id != 110110001
             );
             b.upgrade_gear(&econ, catalog, &at("Safe", 21), &mut Rng::new(1), None);
             assert_eq!((b.equip[6].id, b.coins), (id, left));
+            assert!(id == 110110001 || b.inn[0].id == 0, "used up");
         }
         assert_eq!(
             NatData::default().targets()[..3],
@@ -4409,7 +4443,46 @@ mod tests {
             .plan_stall(&econ, catalog, &ch, 60, 1, &mut Rng::new(1))
             .expect("a stall");
         let price = stall.prices.iter().find(|p| p.1 == SHIELD).unwrap().2;
-        assert!(u64::from(price) >= TRADE_MIN_VALUE, "{price}");
+        assert!((8_000_000..=12_000_000).contains(&price), "{price}");
+        // The usual gear and the accessories keep their prices. The better the
+        // unique weapon the dearer, and each plus level costs more.
+        let value = |id| econ.unit_value(catalog, id);
+        assert!(value(110110001) < 5_000_000);
+        assert!(value(125350258) >= 5_000_000);
+        assert!(value(125350258) < value(120510255));
+        assert!(value(120510255) < value(169101104));
+        assert!(value(169101104) < value(155550255));
+        // (Enion Bow +1 to +10.)
+        let mut last = 0;
+        for id in 169101231..=169101240 {
+            assert!(value(id) > last * 95 / 100, "{id}");
+            last = value(id);
+        }
+        assert!(value(169101237) >= 30_000_000 && value(169101238) >= 80_000_000);
+    }
+
+    /// Owner rule: a scroll of the item's own class, no other.
+    #[test]
+    fn a_bot_uses_scrolls_of_the_class_of_the_item() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // High, middle and low class pieces with their upgrade scrolls.
+        let scrolls = [379016000, 379205000, 379221000];
+        for (id, own) in [(205001001, 0), (168210001, 1), (110110001, 2)] {
+            for (n, scroll) in scrolls.into_iter().enumerate() {
+                assert_eq!(
+                    econ.upgrades.own_class_scroll(catalog, id, scroll),
+                    n == own,
+                    "{id} {scroll}"
+                );
+            }
+        }
+        assert!(
+            econ.upgrades
+                .own_class_scroll(catalog, 169101104, 379020000)
+        );
     }
 
     #[test]
@@ -4783,7 +4856,7 @@ mod tests {
         let (econ, catalog) = {
             let db = lobby.db.lock().unwrap();
             db.execute(
-                "INSERT INTO world_upgrade_item_types VALUES(110110000,1,0)",
+                "INSERT INTO world_upgrade_item_types VALUES(110110000,3,0)",
                 [],
             )
             .unwrap();

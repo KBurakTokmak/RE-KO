@@ -936,11 +936,17 @@ It shares the movement, combat, party and support code of the seeded hunters
     plus levels is priced at least like the +0 one (`Market::link_uniques`).
     Owner rule: a worn weapon or piece of armour goes to +3 at once while the
     steps cannot fail (`SAFE_PLUS`): the weapon first, plus levels before elements
-    and stats, with all the Noah above the reserve instead of the 45 % cap. Putting on another
+    and stats, within the 45 % cap. Scrolls kept at the inn count as its own
+    (`owns_scroll`). A bot uses only scrolls of the item's own class, Low, Middle
+    or High (`own_class_scroll`; uniques take the High Class ones). Putting on another
     weapon or piece of armour outside the anvil ends the back-off and makes the
     gear check due (`fit`).
     Owner rule: a tradable unique is never sold to an NPC (`stall_unique`); one a
-    bot does not wear waits in the inn and is listed first on its stall.
+    bot does not wear waits in the inn and is listed first on its stall. The
+    price of a unique weapon or shield (merchant bots too, `Market::unique_price`)
+    follows its attack or defence next to the best unique of its kind and its bonuses:
+    from 5 million at +0, more with each plus level, +7 and up in the bands of the
+    high-plus gear. Weapons named after their owner ("Dagger of ...") are no uniques.
     Upgrades follow the player's anvil rules and have no bot-only limit on
     rate or plus level: the shared rule functions of `upgrading` (class and
     accessory/rebirth/reverse checks, recipe selection by the anvil object, the

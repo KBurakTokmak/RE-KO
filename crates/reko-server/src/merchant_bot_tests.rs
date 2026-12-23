@@ -875,14 +875,19 @@ fn unique_items_are_stocked_with_fixed_bands_and_weighted_picks() {
             b.pick(&market.scrolls).map(|p| p.id)
         );
     }
-    // Real stalls: at most two uniques, priced inside their bands.
+    // Real stalls: at most two uniques, accessories priced inside their bands.
     let mut seen = HashSet::new();
     for stock in stocks(&lobby, 1000) {
         let mut found = 0;
         for line in &stock.lines {
             if let Some(p) = market.uniques.iter().find(|p| p.id == line.item.id) {
                 let band = p.fixed.unwrap();
-                assert!((band[0]..=band[1]).contains(&u64::from(line.price)));
+                if market.unique_quality.contains_key(&p.id) {
+                    // (Weapons and shields: by how good they are.)
+                    assert!((5_000_000..50_000_000).contains(&line.price));
+                } else {
+                    assert!((band[0]..=band[1]).contains(&u64::from(line.price)));
+                }
                 assert!(line.price % 50_000 == 0 && line.item.count == 1);
                 seen.insert(p.id);
                 found += 1;

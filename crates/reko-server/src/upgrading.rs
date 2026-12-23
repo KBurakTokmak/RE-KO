@@ -249,6 +249,21 @@ impl Book {
         })
     }
 
+    /// Whether a scroll is of the item's own class (Low, Middle or High). A
+    /// policy of the bots, not a rule of the anvil: uniques and scrolls without a class pass.
+    pub(crate) fn own_class_scroll(&self, catalog: &combat::Catalog, id: u32, scroll: u32) -> bool {
+        let scroll_class = match scroll / 1000 {
+            379_221..=379_235 => 1,
+            379_205..=379_220 => 2,
+            379_016..=379_035 | 379_138..=379_141 => 3,
+            _ => return true,
+        };
+        crate::unique_notice::is_unique(catalog, id)
+            || self
+                .class_of(id)
+                .is_none_or(|(class, _)| class.min(3) == scroll_class)
+    }
+
     fn class_of(&self, id: u32) -> Option<(u8, u8)> {
         self.classes
             .get(&id)
