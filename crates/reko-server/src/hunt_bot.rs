@@ -475,6 +475,10 @@ pub(crate) struct Area {
     /// spawns (`quests::quest_areas`).
     #[serde(default)]
     pub quest: bool,
+    /// A spot only mage parties are made for (`mages::mage_areas`, from the
+    /// spawns).
+    #[serde(default)]
+    pub mages: bool,
 }
 
 fn default_min_party() -> usize {
@@ -871,6 +875,11 @@ impl Config {
         let book = quests::Book::build(db, catalog);
         let spots = quests::quest_areas(&book, db, &config.areas);
         for spot in spots {
+            if config.route(spot.zone, spot.nation).is_some() {
+                config.areas.push(spot);
+            }
+        }
+        for spot in mages::mage_areas(db, &config.areas) {
             if config.route(spot.zone, spot.nation).is_some() {
                 config.areas.push(spot);
             }

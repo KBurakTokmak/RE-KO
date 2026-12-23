@@ -187,6 +187,7 @@ pub(super) fn boss_spots(db: &Connection, areas: &mut Vec<Area>) -> HashMap<u16,
             min_party: RAID_ONLY,
             removed: false,
             quest: false,
+            mages: false,
         });
     }
     out
@@ -335,6 +336,7 @@ impl Squad {
                 a.zone == at.zone
                     && a.natural
                     && !a.quest
+                    && !a.mages
                     && a.min_party <= PARTY_FULL
                     && a.open(nation, true)
                     && !self.claims.claimed(*i)

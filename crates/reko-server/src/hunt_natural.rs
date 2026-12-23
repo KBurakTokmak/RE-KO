@@ -1759,6 +1759,7 @@ impl Config {
     pub(crate) fn party_only_band(&self, nation: u8, level: u8) -> bool {
         self.areas.iter().any(|a| {
             a.min_party >= BIG_PARTY[0]
+                && !a.mages
                 && a.open(nation, true)
                 && a.level[0] <= level
                 && level <= a.level[1]
@@ -3373,6 +3374,7 @@ impl Squad {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
+                || a.mages
                 || self.claims.claimed(i)
                 || occ
                     .get(i)
@@ -3476,6 +3478,7 @@ impl Squad {
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
                 || a.quest
+                || a.mages
                 || self.claims.claimed(i)
                 || members.iter().any(|&m| {
                     self.brains[m].banned_from(config, &a.name)
@@ -3844,7 +3847,7 @@ impl Squad {
         let mut gear = Vec::new();
         for (i, area) in config.areas.iter().enumerate() {
             // (A quest spot serves the gear quests only.)
-            let inside = level <= area.level[1] && !area.quest;
+            let inside = level <= area.level[1] && !area.quest && !area.mages;
             if area.min_party <= BIG_PARTY[1]
                 && (area.min_party > 1 || !inside)
                 && zones.contains(&area.zone)

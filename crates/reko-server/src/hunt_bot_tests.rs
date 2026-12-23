@@ -12863,7 +12863,8 @@ fn repeated_asks_go_round_the_nearby_parties_and_start_again() {
 /// `SIM_HOURS` simulated hours and reports quest and gear statistics per level
 /// band: the loop of the server (economy, quests, profiles, step, stalls,
 /// saves) without clans and player favours. `SIM_NATURAL` is the head count.
-/// `SIM_MAGES=1` prints the mage parties every quarter of a minute.
+/// `SIM_MAGES=1` prints the mage parties every quarter of a minute;
+/// `SIM_MAGE_SPOT` names the only spots they may have (`|` between).
 /// `SIM_RAID=1` starts the day's boss hunts after three minutes and prints them.
 /// Natural bots are always simulated in detail, players or not (`SIM_PLAYERS=1`
 /// only adds three players in the towns, which matters for seeded hunters).

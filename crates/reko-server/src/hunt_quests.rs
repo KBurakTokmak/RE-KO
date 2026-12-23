@@ -297,6 +297,7 @@ pub(super) fn quest_areas(book: &Book, db: &Connection, areas: &[Area]) -> Vec<A
                 min_party: QUEST_SPOT_PARTY,
                 removed: false,
                 quest: true,
+                mages: false,
             });
             free.retain(|s| s.zone != zone || !near(s, x, z, QUEST_SPOT_RADIUS));
         }
@@ -588,6 +589,7 @@ impl Book {
         let zones = Squad::natural_zones(nation, level);
         config.areas.iter().any(|a| {
             zones.contains(&a.zone)
+                && !a.mages
                 && a.open(nation, true)
                 && a.protos.iter().any(|p| wanted.contains(p))
         })
@@ -1314,6 +1316,7 @@ impl Squad {
             .collect();
         for (at, area) in config.areas.iter().enumerate() {
             if area.min_party <= 1
+                || area.mages
                 || area.min_party > super::natural::BIG_PARTY[1]
                 || self.boss_areas.iter().any(|&(a, _)| a == at)
                 || self.claims.claimed(at)

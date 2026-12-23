@@ -9,9 +9,25 @@
 use super::*;
 use crate::monsters::{Home, MobView};
 
-/// Uruk Hai, Uruk Blade, Uruk Tron, and the Harpies and Raven Harpies of both
-/// homelands.
-const PROTOS: [u16; 7] = [1692, 1693, 1694, 2251, 2201, 2252, 2202];
+/// The monsters they hunt and the levels of a party for them (owner rule: from
+/// 55): slow ones that stand together and only hit from near. Fighting from
+/// afar, a mage party may be below the levels of an ordinary one.
+const PREY: [(u16, [u8; 2]); 9] = [
+    (2251, [55, 74]), // Harpy
+    (2201, [55, 74]),
+    (1692, [55, 64]), // Uruk Hai
+    (1693, [55, 74]), // Uruk Blade
+    (2451, [55, 74]), // Stone golem
+    (1694, [55, 80]), // Uruk Tron
+    (2252, [55, 80]), // Raven Harpy
+    (2202, [55, 80]),
+    (2452, [62, 80]), // Giant golem (it killed mages of 57)
+];
+/// Harpies want one of this level at least in the party (owner rule).
+const LED: [u16; 4] = [2251, 2201, 2252, 2202];
+const LED_BY: u8 = 60;
+/// Fewest monsters of a pack worth a spot of its own.
+const PACK_MOBS: usize = 4;
 /// Mages of a party made for this, and the fewest it goes on with.
 const MAGES: [usize; 2] = [5, 6];
 const MAGES_LEAST: usize = 4;
@@ -163,6 +179,115 @@ pub(super) struct MageParties {
     next: u64,
     /// When the next one may be made, by nation (0: not drawn yet).
     due: [u64; 2],
+    /// When a nation's last party for each monster was made.
+    hunted: HashMap<(u8, u16), u64>,
+}
+
+/// Simulation: only spots whose name holds one of `SIM_MAGE_SPOT` (`|` between).
+#[cfg(test)]
+fn sim_spot(name: &str) -> bool {
+    std::env::var("SIM_MAGE_SPOT").map_or(true, |v| v.split('|').any(|v| name.contains(v)))
+}
+#[cfg(not(test))]
+fn sim_spot(_: &str) -> bool {
+    true
+}
+
+/// What a mage party hunts at a spot of these monsters, and its levels for it.
+fn prey(protos: &[u16]) -> Option<(u16, [u8; 2])> {
+    PREY.iter().find(|(p, _)| protos.contains(p)).copied()
+}
+
+/// Spots for mage parties (owner rule: nobody has to define them): each group of
+/// packs of their monsters, found in the spawns, where the data has no spot.
+pub(super) fn mage_areas(db: &Connection, areas: &[Area]) -> Vec<Area> {
+    type Spawn = (u16, u8, (f32, f32), String);
+    let spawns: Vec<Spawn> = db
+        .prepare(
+            "SELECT prototype,zone,(x0+x1)/20.0,(z0+z1)/20.0,name FROM world_spawns
+             WHERE monster=1 AND kind=0 AND regen_type=0 AND zone IN(1,2,11,12) ORDER BY id",
+        )
+        .and_then(|mut q| {
+            q.query_map([], |r| {
+                let at = (r.get::<_, f64>(2)? as f32, r.get::<_, f64>(3)? as f32);
+                Ok((r.get(0)?, r.get(1)?, at, r.get(4)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    let mut out: Vec<Area> = Vec::new();
+    for (proto, level) in PREY {
+        for zone in [1u8, 2, 11, 12] {
+            let nation = zone % 10;
+            let mut name = "";
+            let mut packs: Vec<((f32, f32), usize)> = Vec::new();
+            for (_, _, at, text) in spawns.iter().filter(|s| s.0 == proto && s.1 == zone) {
+                name = text.trim();
+                match packs
+                    .iter_mut()
+                    .find(|(home, _)| apart(*home, *at) <= HOME_M)
+                {
+                    Some(pack) => pack.1 += 1,
+                    None => packs.push((*at, 1)),
+                }
+            }
+            packs.retain(|p| p.1 >= PACK_MOBS);
+            let mut number = 0;
+            while let Some((first, _)) = packs.pop() {
+                // Packs near one another are hunted in turn: one spot for them.
+                let mut group = vec![first];
+                while let Some(i) = packs
+                    .iter()
+                    .position(|p| group.iter().any(|&g| apart(g, p.0) <= ROUND_M))
+                {
+                    group.push(packs.swap_remove(i).0);
+                }
+                let listed = areas.iter().any(|a| {
+                    a.zone == zone
+                        && a.natural
+                        && !a.quest
+                        && !a.removed
+                        && a.protos.contains(&proto)
+                        && group
+                            .iter()
+                            .any(|&g| apart(g, (a.x, a.z)) <= a.radius + SPOT_MARGIN_M)
+                });
+                if listed {
+                    continue;
+                }
+                let mid = middle(group.iter().copied()).unwrap_or(first);
+                let (x, z) = group
+                    .into_iter()
+                    .min_by(|&a, &b| apart(a, mid).total_cmp(&apart(b, mid)))
+                    .unwrap_or(first);
+                number += 1;
+                let land = match zone {
+                    1 => "Luferson",
+                    2 => "El Morad",
+                    11 => "Karus Eslant",
+                    _ => "El Morad Eslant",
+                };
+                out.push(Area {
+                    name: format!("Mages {land} {name} {number}"),
+                    zone,
+                    nation,
+                    x,
+                    z,
+                    radius: 20.0,
+                    level,
+                    hunters: [0, 0],
+                    protos: vec![proto],
+                    natural: true,
+                    min_party: MAGES[0] + 1,
+                    removed: false,
+                    quest: false,
+                    mages: true,
+                });
+            }
+        }
+    }
+    tracing::info!(spots = out.len(), "mage spots made from the spawns");
+    out
 }
 
 /// Monsters that appear at one place, dead ones too.
@@ -717,11 +842,7 @@ impl Squad {
         self.mages.called.retain(|_, until| *until > now);
         let fits = |i: usize| {
             let a = &config.areas[i];
-            a.natural
-                && !a.quest
-                && !a.removed
-                && matches!(a.zone, 1 | 2)
-                && a.protos.iter().any(|p| PROTOS.contains(p))
+            a.natural && !a.quest && !a.removed && prey(&a.protos).is_some() && sim_spot(&a.name)
         };
         let there: Vec<(u32, usize)> = self
             .parties
@@ -750,7 +871,7 @@ impl Squad {
             if has || now < self.mages.due[n] {
                 continue;
             }
-            // Another spot first each time.
+            // The monster hunted longest ago first, at another spot each time.
             let mut spots: Vec<usize> = (0..config.areas.len())
                 .filter(|&i| {
                     fits(i)
@@ -762,6 +883,10 @@ impl Squad {
                 let shift = self.rng.range(0, spots.len() as u64 - 1) as usize;
                 spots.rotate_left(shift);
             }
+            spots.sort_by_key(|&i| {
+                prey(&config.areas[i].protos)
+                    .and_then(|(proto, _)| self.mages.hunted.get(&(nation, proto)).copied())
+            });
             if spots
                 .into_iter()
                 .any(|area| self.make_mage_party(config, area, nation, now))
@@ -813,6 +938,9 @@ impl Squad {
     fn make_mage_party(&mut self, config: &Config, at: usize, nation: u8, now: u64) -> bool {
         let area = &config.areas[at];
         let spread = config.settings.party_level_spread;
+        let Some((proto, levels)) = prey(&area.protos) else {
+            return false;
+        };
         if !area.open(nation, true)
             || (config.terrain.has_zone(area.zone) && config.route_to_area(at, nation).is_empty())
         {
@@ -824,7 +952,7 @@ impl Squad {
                 matches!(b.job, 3 | 4)
                     && b.nation == nation
                     && b.zone == area.zone
-                    && (area.level[0]..=area.level[1]).contains(&b.level)
+                    && (levels[0]..=levels[1]).contains(&b.level)
                     && (b.job == 4 || b.slows())
                     && !b.banned_from(config, &area.name)
                     && !b.unsupplied(config)
@@ -851,8 +979,22 @@ impl Squad {
         priests.retain(|&i| near(first, i));
         mages.sort_by_key(order);
         priests.sort_by_key(order);
+        let strong = |b: &Brain| b.level >= LED_BY;
+        let led = mages.iter().find(|&&i| strong(&self.brains[i])).copied();
         mages.truncate(MAGES[1]);
         priests.truncate(natural::BIG_PARTY[1] - MAGES[1]);
+        if LED.contains(&proto)
+            && !mages
+                .iter()
+                .chain(&priests)
+                .any(|&i| strong(&self.brains[i]))
+        {
+            let Some(led) = led else {
+                return false;
+            };
+            mages.pop();
+            mages.push(led);
+        }
         if mages.len() < MAGES[0]
             || priests.is_empty()
             || mages.len() + priests.len() < area.min_party
@@ -868,6 +1010,7 @@ impl Squad {
         self.make_party(config, &mages, now);
         let id = self.brains[first].party.expect("a party");
         self.lead_mages(config, id, at, now);
+        self.mages.hunted.insert((nation, proto), now);
         tracing::info!(
             spot = area.name,
             members = mages.len(),
@@ -880,7 +1023,7 @@ impl Squad {
     /// Learns where the monsters of the mage parties appear, once.
     pub(super) fn learn_homes(&mut self, world: &World) {
         if self.mages.homes.is_empty() && !self.mages.list.is_empty() {
-            self.mages.homes = world.homes_of(&PROTOS);
+            self.mages.homes = world.homes_of(&PREY.map(|(proto, _)| proto));
         }
     }
 
@@ -1282,7 +1425,7 @@ impl Squad {
         config: &Config,
         now: u64,
     ) -> Vec<String> {
-        let view = world.hunt_view(&[1, 2]);
+        let view = world.hunt_view(&[1, 2, 11, 12]);
         let orders = self.mage_orders(config, &view, now);
         let mut lines: Vec<String> = orders
             .iter()
@@ -1363,6 +1506,40 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_without_a_spot_become_mage_spots() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE world_spawns(id INTEGER PRIMARY KEY,prototype,zone,x0,z0,x1,z1,name,monster DEFAULT 1,kind DEFAULT 0,regen_type DEFAULT 0);
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<4)
+             INSERT INTO world_spawns(prototype,zone,x0,z0,x1,z1,name)
+             SELECT 2251,1,1000+i*10,1000,1000+i*10,1000,'Harpy' FROM n
+             UNION ALL SELECT 2251,1,5000+i*10,5000,5000+i*10,5000,'Harpy' FROM n
+             UNION ALL SELECT 2251,1,5700+i*10,5000,5700+i*10,5000,'Harpy' FROM n
+             UNION ALL SELECT 2251,11,3000+i*10,3000,3000+i*10,3000,'Harpy' FROM n
+             UNION ALL SELECT 2251,1,9000+i*300,9000,9000+i*300,9000,'Harpy' FROM n
+             UNION ALL SELECT 700,1,7000,7000,7000,7000,'Other' FROM n;",
+        )
+        .unwrap();
+        let listed: Area = serde_json::from_value(serde_json::json!({
+            "name": "Listed", "zone": 1, "nation": 1, "x": 101, "z": 100, "radius": 20,
+            "level": [67, 72], "hunters": [0, 0], "protos": [2251], "natural": true
+        }))
+        .unwrap();
+        let spots = mage_areas(&db, &[listed]);
+        // Two packs near one another are one spot; scattered ones are none.
+        assert_eq!(
+            spots.iter().map(|s| s.zone).collect::<Vec<_>>(),
+            [1, 11],
+            "the open packs of the homeland and of Eslant"
+        );
+        assert!((500.0..575.0).contains(&spots[0].x));
+        for s in &spots {
+            assert!(s.mages && s.natural && s.nation == 1 && s.hunters == [0, 0]);
+            assert_eq!(s.level, [55, 74]);
+        }
+    }
 
     #[test]
     fn only_a_bot_with_time_left_is_called() {

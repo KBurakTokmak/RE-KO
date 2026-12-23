@@ -1993,7 +1993,7 @@ impl Squad {
                 || !area.open(nation, natural)
                 // (A party-only spot binds the natural bots; the seeded hunters, whose
                 // rotation, transfers and logins must always find a spot, may take any.)
-                || (natural && (area.min_party > size || area.quest))
+                || (natural && (area.min_party > size || area.quest || area.mages))
                 || !config.suits(area, levels.0)
                 || !config.suits(area, levels.1)
                 || occ[i] + size > config.area_cap(natural)
