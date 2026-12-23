@@ -1536,8 +1536,9 @@ Migration `059-natural-builds` re-rolls the
     bot) within 30 m, the near, weak and already attacked ones first, else the enemy
     monument; about a third goes for the monument and turns only on enemies within 9 m, and
     every fourth goes back when enemies stand near its own monument. A group that outnumbers
-    the enemies near it by two pushes on to the monument. Mages cast their area spells
-    (Nova, Inferno and the ice ones) when one reaches two or more enemies. The dead return
+    the enemies near it by two pushes on to the monument. Mages cast their single
+    spells first; an area spell (Nova, Inferno and the ice ones) takes four enemies or more
+    together, or two while the good single spells are on recast (owner rule). The dead return
     at their side's start and go down in threes, or after six seconds.
   - Damage, misses, spells and lasting damage follow the player-against-player rules
     (`pvp`), for bots against bots as well. A player can hit a bot only in a room of zone 84

@@ -140,14 +140,8 @@ pub(crate) async fn handle(
         if spell.skill_group.is_multiple_of(10) && now < session.next_attack {
             return Err("Your bow is not ready for another shot.");
         }
-        let valid_monster = lobby
-            .monsters
-            .as_ref()
-            .and_then(|world| world.health(target, session.position.zone))
-            .is_some_and(|packet| u32::from_le_bytes(packet[8..12].try_into().unwrap()) > 0);
-        if !valid_monster && !crate::pvp::can_target(lobby, session, target) {
-            return Err("Select a known combat target.");
-        }
+        // As in 1453 the target is not looked at here: an arrow drawn at a
+        // monster that has just died flies on, and each impact is judged.
         let paid = resources::commit(
             lobby,
             account,

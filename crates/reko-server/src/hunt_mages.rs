@@ -402,6 +402,18 @@ fn best_place(
 }
 
 /// The packets of an area spell: no target, the place in whole metres.
+/// Enemies together that a mage in the war leaves its single spells for.
+const WAR_GROUP: usize = 4;
+
+/// Whether one of a mage's good single spells (half its best one's damage or
+/// more) is off recast.
+fn single_ready(skills: &[Skill], mana: u16, might: &builds::Might, now: u64) -> bool {
+    let harm = |s: &Skill| might.damage(&s.info);
+    let spells = || skills.iter().filter(|s| s.info.kind == 3);
+    let best = spells().map(harm).fold(0.0, f32::max);
+    spells().any(|s| s.ready_at <= now && s.info.mana <= mana && harm(s) * 2.0 >= best)
+}
+
 fn area_packet(stage: u8, skill: u32, caster: u16, at: (f32, f32)) -> Vec<u8> {
     let mut p = skill_packet(stage, skill, caster, u16::MAX, 3, 0);
     p[10..12].copy_from_slice(&(at.0 as i16).to_le_bytes());
@@ -558,8 +570,9 @@ impl Brain {
         true
     }
 
-    /// In the Border Defence War: an area spell on two or more enemies that
-    /// stand together (`foes`, metres). `true`: it is casting.
+    /// In the Border Defence War: an area spell on enemies that stand together
+    /// (`foes`, metres). Single spells come first (owner rule): one of those
+    /// ready, it takes a group of four, else two. `true`: it is casting.
     pub(super) fn war_area(
         &mut self,
         view: &[&MobView],
@@ -586,6 +599,11 @@ impl Brain {
             return false;
         };
         let might = self.might(sample);
+        let least = if single_ready(&self.skills, self.supplies.mana, &might, now) {
+            WAR_GROUP
+        } else {
+            2
+        };
         let best = self
             .area_spells
             .iter()
@@ -593,7 +611,7 @@ impl Brain {
             .filter(|(_, s)| self.area_ready(s, now))
             .filter_map(|(i, s)| {
                 let (at, hits) = best_place(&points, &[], s.radius, 1.0, self.at())?;
-                (hits >= 2).then(|| (i, *s, at, might.damage(&s.skill.info) * hits as f32))
+                (hits >= least).then(|| (i, *s, at, might.damage(&s.skill.info) * hits as f32))
             })
             .max_by(|a, b| a.3.total_cmp(&b.3));
         let Some((index, spell, at, _)) = best else {
@@ -1551,6 +1569,39 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_war_mage_keeps_its_single_spells_until_they_are_on_recast() {
+        let spell = |percent: u16, mana: u16, ready_at: u64| Skill {
+            id: 1,
+            info: SkillInfo {
+                extra: 0,
+                hit: None,
+                kind: 3,
+                mana,
+                cast_ms: 1500,
+                cooldown_ms: 5000,
+                flies: false,
+                arrows: 1,
+                heal: 0,
+                magic: None,
+                percent,
+            },
+            ready_at,
+        };
+        let might = builds::Might {
+            base: 100.0,
+            charisma: 0,
+            swing_ms: 1000,
+        };
+        let ready = |skills: &[Skill], mana: u16| single_ready(skills, mana, &might, 1_000);
+        assert!(ready(&[spell(300, 100, 0), spell(200, 50, 5_000)], 500));
+        assert!(ready(&[spell(300, 100, 5_000), spell(200, 50, 0)], 500));
+        // Only a weak one is left, or the mana does not reach.
+        assert!(!ready(&[spell(300, 100, 5_000), spell(100, 10, 0)], 500));
+        assert!(!ready(&[spell(300, 100, 0)], 50));
+        assert!(!ready(&[], 500));
+    }
 
     #[test]
     fn packs_without_a_spot_become_mage_spots() {

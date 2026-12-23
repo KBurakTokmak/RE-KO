@@ -404,6 +404,22 @@ async fn arrows_are_paid_once_and_impacts_are_bounded() {
 }
 
 #[tokio::test]
+async fn an_arrow_at_a_target_that_is_gone_flies_and_may_hit_another() {
+    let Some((lobby, mut session, mut socket, _client, peer)) = setup().await else {
+        return;
+    };
+    // (Nothing carries this number: the monster died while the bow was drawn.)
+    cast(&lobby, &mut session, &mut socket, peer, 108515, 10999, 2).await;
+    assert_eq!(session.skills.mana, 4070);
+    assert!(session.arrows.contains_key(&108515));
+    let before = hp(&lobby);
+    cast(&lobby, &mut session, &mut socket, peer, 108515, 10999, 3).await;
+    assert_eq!(hp(&lobby), before);
+    cast(&lobby, &mut session, &mut socket, peer, 108515, 10000, 3).await;
+    assert!(hp(&lobby) < before);
+}
+
+#[tokio::test]
 async fn captured_multi_arrow_cleanup_and_cross_skill_combo_keep_all_paid_hits() {
     let Some((lobby, mut session, mut socket, _client, peer)) = setup().await else {
         return;

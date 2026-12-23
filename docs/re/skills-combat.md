@@ -403,6 +403,12 @@ erase a currently active shared index or create a new damage entitlement.
 Native result data3 is0 on success or
 -104 on a miss, rather than echoing a projectile index as a result code.
 
+The flight stage is not refused for its target: an arrow drawn at a monster that died
+meanwhile is paid and flies on, as in 1453 (a refusal cost the whole draw and wrote a
+chat line). The pace of a player's shots is the client's: it counts the table's cast time
+(13 or 15 tenths) down by frame time alone. In 1453 the attack speed factor changes only
+the interval of the automatic attack, so nothing the server sends shortens a draw.
+
 Flight range validation retains the paid launch position after movement; damage
 and ordinary monster defenses remain unchanged. Independent arrows may hit the
 same close/large body, separate bodies or nothing. The server does not force all

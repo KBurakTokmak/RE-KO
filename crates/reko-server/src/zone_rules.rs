@@ -57,7 +57,6 @@ pub(crate) struct ZoneRule {
     pub ability: u8,
     pub pvp: Pvp,
     pub trade_other_nation: bool,
-    pub talk_other_nation: bool,
     /// Cross-nation parties allowed (Moradon, Forgotten Temple).
     pub party_other_nation: bool,
     pub min_level: u8,
@@ -85,7 +84,6 @@ const fn z(zone: u8, name: &'static str, ability: u8, pvp: Pvp) -> ZoneRule {
         ability,
         pvp,
         trade_other_nation: false,
-        talk_other_nation: false,
         party_other_nation: false,
         min_level: 1,
         max_level: MAX,
@@ -102,10 +100,6 @@ const fn z(zone: u8, name: &'static str, ability: u8, pvp: Pvp) -> ZoneRule {
 impl ZoneRule {
     const fn trade(mut self) -> Self {
         self.trade_other_nation = true;
-        self
-    }
-    const fn talk(mut self) -> Self {
-        self.talk_other_nation = true;
         self
     }
     const fn party(mut self) -> Self {
@@ -154,7 +148,10 @@ impl ZoneRule {
             1,
             u8::from(self.trade_other_nation),
             ability.unwrap_or(self.ability),
-            u8::from(self.talk_other_nation),
+            // Whether the nations read each other: without it the client turns
+            // the other nation's chat, shouts and upgrade notices into signs.
+            // 1453 sets it in some zones only; here in all (owner rule).
+            1,
             tariff,
             0,
         ]
@@ -211,13 +208,9 @@ pub(crate) static RULES: [ZoneRule; 36] = [
             nation: 2,
             invadable: false,
         }),
-    z(21, "Moradon", ABILITY_NEUTRAL, Pvp::None)
-        .trade()
-        .talk()
-        .party(),
+    z(21, "Moradon", ABILITY_NEUTRAL, Pvp::None).trade().party(),
     z(30, "Delos", ABILITY_SIEGE_DISABLED, Pvp::Runtime)
         .trade()
-        .talk()
         .levels(HOME, MAX)
         .no_xp_loss()
         .relog(Relog::Gated),
@@ -232,42 +225,31 @@ pub(crate) static RULES: [ZoneRule; 36] = [
         ABILITY_PVP_NEUTRAL_NPCS,
         Pvp::OtherNation,
     )
-    .talk()
     .levels(HOME, MAX),
-    z(33, "Hell Abyss", ABILITY_PVP_NEUTRAL_NPCS, Pvp::OtherNation)
-        .talk()
-        .levels(HOME, MAX),
+    z(33, "Hell Abyss", ABILITY_PVP_NEUTRAL_NPCS, Pvp::OtherNation).levels(HOME, MAX),
     z(
         34,
         "Dragon Cave",
         ABILITY_PVP_NEUTRAL_NPCS,
         Pvp::OtherNation,
     )
-    .talk()
     .levels(HOME, MAX),
     z(48, "Colosseum", ABILITY_NEUTRAL, Pvp::Everyone)
-        .talk()
         .entry(Entry::Event)
         .no_xp_loss()
         .safe(),
     z(51, "Orc Arena", ABILITY_NEUTRAL, Pvp::None)
         .trade()
-        .talk()
         .no_town_scroll(),
     z(52, "Blood Don Arena", ABILITY_NEUTRAL, Pvp::None)
         .trade()
-        .talk()
         .no_town_scroll(),
     z(53, "Goblin Arena", ABILITY_NEUTRAL, Pvp::None)
         .trade()
-        .talk()
         .no_town_scroll(),
-    z(54, "Caitharos Arena", ABILITY_CAITHAROS, Pvp::OtherNation)
-        .talk()
-        .no_town_scroll(),
+    z(54, "Caitharos Arena", ABILITY_CAITHAROS, Pvp::OtherNation).no_town_scroll(),
     z(55, "Forgotten Temple", ABILITY_NEUTRAL, Pvp::None)
         .trade()
-        .talk()
         .party()
         .entry(Entry::Event)
         .no_xp_loss()
@@ -318,7 +300,6 @@ pub(crate) static RULES: [ZoneRule; 36] = [
         ABILITY_PVP_NEUTRAL_NPCS,
         Pvp::OtherNation,
     )
-    .talk()
     .levels(70, MAX)
     .no_xp_loss(),
     z(81, "Monster Squad 1", ABILITY_PVP, Pvp::None).entry(Entry::Event),
@@ -352,7 +333,6 @@ pub(crate) static RULES: [ZoneRule; 36] = [
         ABILITY_PVP_NEUTRAL_NPCS,
         Pvp::OtherNation,
     )
-    .talk()
     .entry(Entry::Event)
     .no_xp_loss(),
     z(
@@ -361,7 +341,6 @@ pub(crate) static RULES: [ZoneRule; 36] = [
         ABILITY_PVP_NEUTRAL_NPCS,
         Pvp::OtherNation,
     )
-    .talk()
     .entry(Entry::Event)
     .no_xp_loss(),
 ];
@@ -460,16 +439,16 @@ mod tests {
             rule(30).ability_packet(Some(3), 17),
             [0x5e, 1, 1, 3, 1, 17, 0]
         );
-        assert_eq!(p(31), [0x5e, 1, 0, 8, 0, 10, 0]);
+        assert_eq!(p(31), [0x5e, 1, 0, 8, 1, 10, 0]);
         assert_eq!(p(33), [0x5e, 1, 0, 8, 1, 10, 0]);
         assert_eq!(p(48), [0x5e, 1, 0, 0, 1, 10, 0]);
         assert_eq!(p(52), [0x5e, 1, 1, 0, 1, 10, 0]);
         assert_eq!(p(54), [0x5e, 1, 0, 7, 1, 10, 0]);
         assert_eq!(p(55), [0x5e, 1, 1, 0, 1, 10, 0]);
         for zone in [1, 2, 11, 12, 61, 71, 72, 81, 84, 91, 200] {
-            assert_eq!(p(zone), [0x5e, 1, 0, 1, 0, 10, 0], "{zone}");
+            assert_eq!(p(zone), [0x5e, 1, 0, 1, 1, 10, 0], "{zone}");
         }
-        assert_eq!(p(92), [0x5e, 1, 0, 8, 0, 10, 0]);
+        assert_eq!(p(92), [0x5e, 1, 0, 8, 1, 10, 0]);
     }
 
     #[test]

@@ -752,7 +752,9 @@ packet `5E/1`. Moradon uses neutral NPCs and permits cross-nation trade and
 chat. The client can select an opposite-nation NPC without opening its service
 if it still has the previous map's hostility setting. The server refreshes
 this setting before sending the destination's NPCs. The ability flags follow
-the supplied1453 `SetZoneAbilityChange` and map rules.
+the supplied1453 `SetZoneAbilityChange` and map rules. The exception is the chat flag,
+which is on in every zone (owner rule): without it the client scrambles shouts, nearby
+chat and failed-upgrade notices that do not come from the reader's own nation.
 
 Town via menu and `/town` share source eligibility and persisted travel.
 Clickable nation gates use historical SMD warp data; Eslant walkthrough triggers

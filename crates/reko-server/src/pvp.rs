@@ -492,6 +492,8 @@ fn pvp_distance_meters(
     best
 }
 
+/// Whether the caster sees the target and may attack it.
+#[cfg(test)]
 pub(crate) fn can_target(lobby: &Lobby, caster: &Session, target_id: u16) -> bool {
     if !is_player_id(target_id) {
         return false;
