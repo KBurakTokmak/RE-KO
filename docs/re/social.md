@@ -1439,7 +1439,9 @@ Migration `059-natural-builds` re-rolls the
   priests HP and INT. A priest weighs defence fifteen times its attack
   (`item_score`). An accessory with more of the wanted stats replaces a
   weaker one.
-- Weapons: a warrior or mage takes a two-hander when it beats both hands
+- Weapons: only a mage holds a staff (owner rule; no staff names a
+  class, so the equipment rules alone would let a warrior use it). A warrior
+  or mage takes a two-hander when it beats both hands
   (`hands_score`: the main weapon, plus half the attack and all the element
   damage of the off hand, as the server adds them up). One-handed weapons of
   a warrior or rogue are never judged one by one: `best_hands` takes the pair

@@ -2758,6 +2758,16 @@ fn is_bow(catalog: &Catalog, id: u32) -> bool {
         .is_some_and(|(row, _)| matches!(combat::integer(row, 10), 70 | 71))
 }
 
+/// Whether the item is a mage's staff. (They name no class, so the equipment
+/// rules alone let anybody hold one whose INT they meet; the king's one-handed
+/// sceptre is no mage's staff.)
+fn is_staff(catalog: &Catalog, id: u32) -> bool {
+    catalog
+        .item(id)
+        .is_some_and(|(row, _)| combat::integer(row, 10) == 110)
+        && catalog.two_handed(id)
+}
+
 impl Config {
     /// Gear tier of a job (and specialisation) at a level.
     fn gear_row(&self, job: u8, spec: &str, level: u8) -> Option<&Gear> {

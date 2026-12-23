@@ -2093,6 +2093,7 @@ mod tests {
                     && f(row)
                     && combat.eligible(id, &ch, 60).is_ok()
                     && combat.equip_slot(id, if kind == 2 { 8 } else { 6 })
+                    && !super::super::is_staff(&combat, id)
             })
         };
         let one = find(1, &|row| integer(row, 15) > 0 && integer(row, 14) <= 1).unwrap();
@@ -2332,6 +2333,7 @@ mod tests {
                         && combat.two_handed(id)
                         && combat.equip_slot(id, 6)
                         && !is_bow(&combat, id)
+                        && !super::super::is_staff(&combat, id)
                         && combat.eligible(id, &warrior, 60).is_ok()
                         && significantly_better(10 * pref.weapon_score(&combat, id), hands)
                 })
@@ -2509,6 +2511,7 @@ mod tests {
                         && combat.equip_slot(id, 6)
                         && (two || combat.equip_slot(id, 8))
                         && !is_bow(&combat, id)
+                        && !super::super::is_staff(&combat, id)
                         && super::super::natural::power(&combat, id).0 > 0
                         && combat.eligible(id, &warrior, 60).is_ok()
                 })
@@ -2565,6 +2568,53 @@ mod tests {
             nat.bag[0] = item(b);
             assert!(!nat.equip_better(&combat, &warrior, 60, false));
         }
+    }
+
+    /// No staff names a class, and a Wood Staff hits harder than the first sword: only a
+    /// mage takes it, and a warrior that holds one goes back to its sword.
+    #[test]
+    fn only_a_mage_holds_a_staff() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        const STAFF: u32 = 180_110_001;
+        const SWORD: u32 = 120_150_001;
+        let item = |id| Item {
+            id,
+            count: 1,
+            durability: 5000,
+            ..Item::default()
+        };
+        let warrior = character(1, 101, [90; 5]);
+        assert!(combat.eligible(STAFF, &warrior, 20).is_ok());
+        for job in [1u8, 2, 4] {
+            let ch = character(1, 100 + u16::from(job), [90; 5]);
+            let mut nat = NatData {
+                gear: GearPref::for_bot(job, 1),
+                ..NatData::default()
+            };
+            assert_eq!(nat.better_slot(&combat, STAFF, &ch, 20), None);
+            nat.bag[0] = item(STAFF);
+            nat.equip_better(&combat, &ch, 20, false);
+            assert_ne!(nat.equip[6].id, STAFF, "job {job}");
+        }
+        let mut nat = NatData {
+            gear: GearPref::for_bot(1, 1),
+            ..NatData::default()
+        };
+        nat.equip[6] = item(STAFF);
+        nat.bag[0] = item(SWORD);
+        assert!(nat.equip_better(&combat, &warrior, 20, false));
+        assert_eq!(nat.equip[6].id, SWORD);
+        assert!(nat.bag.iter().any(|i| i.id == STAFF), "nothing is lost");
+        let mage = character(1, 103, [90; 5]);
+        let mut nat = NatData {
+            gear: GearPref::for_bot(3, 1),
+            ..NatData::default()
+        };
+        nat.bag[0] = item(STAFF);
+        assert!(nat.equip_better(&combat, &mage, 20, false));
+        assert_eq!(nat.equip[6].id, STAFF);
     }
 
     /// Staffs a level-80 mage may wield: (id, attack, [fire, glacier, lightning]).

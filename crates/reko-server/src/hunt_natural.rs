@@ -639,6 +639,7 @@ pub(super) const GEAR_QUEST_OVER: u8 = 20;
 /// should be taken off (one at a time: ask again after each):
 /// - an item in a slot the item table does not allow for it;
 /// - a bow in anything but the archer build's hands;
+/// - a staff in the hands of anybody but a mage;
 /// - a bow or two-handed weapon with anything in the other hand (the bow wins
 ///   for an archer, else the stronger of two two-handers; a shield or one-hander
 ///   never sits beside one);
@@ -662,6 +663,9 @@ pub(crate) fn hand_conflicts(
     for slot in [6usize, 8] {
         let id = equip[slot].id;
         if known(id) && is_bow(catalog, id) && !archer {
+            return vec![slot];
+        }
+        if known(id) && !matches!(job, 0 | 3) && is_staff(catalog, id) {
             return vec![slot];
         }
     }
@@ -859,6 +863,11 @@ impl NatData {
         // warrior (one that chose one-handed weapons too, when it beats both
         // hands) or by a mage (its staff).
         let mage = pref.job == 3;
+        // A staff is a mage's weapon (owner), though none names a class
+        // and the first ones hit harder than a warrior's first sword.
+        if !mage && pref.job != 0 && is_staff(catalog, id) {
+            return None;
+        }
         if (two && !((pref.job == 1 || mage) && !is_bow(catalog, id)))
             || catalog.eligible(id, character, level).is_err()
         {
