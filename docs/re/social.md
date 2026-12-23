@@ -990,6 +990,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     (`Economy::alterations`, `NatData::better_altered`). Owner rule: looted
     What only an NPC takes (these pieces, white gear) is sold out of the bag and
     the inn at every town visit (`sell_npc_goods_of_inn`).
+    So is, by owner rule (`Economy::npc_gear`), any weapon, armour or accessory with a market
+    price under 150,000 (`CHEAP_GEAR`) and every magic, rare or craft item (extension kinds
+    1 to 3, which take no plus) without defence against a weapon kind or HP or MP recovery,
+    which keeps room in inns and stalls. Uniques, what the bot wears, will wear or keeps as a
+    quest backup, and the two best copies of each kind it could upgrade past its worn piece
+    (`NatData::keeps_spare`) are not touched.
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,

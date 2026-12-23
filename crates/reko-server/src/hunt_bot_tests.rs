@@ -8221,7 +8221,7 @@ fn armour_pair(
 }
 
 #[test]
-fn a_quest_reward_piece_is_worn_and_the_replaced_one_goes_to_the_inn() {
+fn a_quest_reward_piece_is_worn_and_a_cheap_replaced_one_goes_to_the_npc() {
     let Some(mut env) = natural_env(0, 4) else {
         return;
     };
@@ -8254,8 +8254,9 @@ fn a_quest_reward_piece_is_worn_and_the_replaced_one_goes_to_the_inn() {
     let nat = squad.nat_mut(id).clone();
     assert_eq!(nat.equip[slot].id, better, "the reward piece is worn");
     assert!(
-        nat.inn.iter().any(|i| i.id == old),
-        "the replaced piece is in the inn"
+        nat.inn.iter().all(|i| i.id != old),
+        "gear under 150,000 takes no room in the inn: {old}, {} Noah",
+        nat.coins
     );
     assert!(nat.bag.iter().all(|i| i.id != old), "not left in the bag");
 }

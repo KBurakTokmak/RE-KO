@@ -20,6 +20,7 @@ use crate::merchant;
 use crate::merchant_bot::{self, Market, ShopRules};
 use crate::starter::Item;
 use crate::upgrading;
+use reko_assets::CellValue;
 use rusqlite::Connection;
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -285,6 +286,30 @@ struct GearOffer<'a> {
 }
 
 impl Economy {
+    /// Gear only an NPC gets (owner rule, so that inns and stalls keep room for
+    /// better pieces): what the market pays less than `CHEAP_GEAR` for, and
+    /// magic, rare and craft items without a `wanted_bonus` (one with it stays
+    /// even if cheap). Uniques never.
+    fn npc_gear(&self, catalog: &Catalog, id: u32) -> bool {
+        if self.market.is_none()
+            || !(100_000_000..400_000_000).contains(&id)
+            || stack_limit(catalog, id) > 1
+            || stall_unique(catalog, id)
+        {
+            return false;
+        }
+        let Some((row, Some(ext))) = catalog.item(id) else {
+            return false;
+        };
+        if id >= 300_000_000 && !(91..=94).contains(&integer(row, 10)) {
+            return false;
+        }
+        if id < 300_000_000 && matches!(integer(ext, 7), 1..=3) {
+            return !wanted_bonus(ext);
+        }
+        self.unit_value(catalog, id) < CHEAP_GEAR
+    }
+
     /// A plain piece of gear an NPC sells as it is (owner: the white shop
     /// items without bonuses have no place in a stall, and nobody buys them
     /// there to sell again).
@@ -592,6 +617,20 @@ const NPC_DIRECT: [u32; 6] = [
     379010000, 379014000, 379015000, 379043000, 379044000, 379045000,
 ];
 const NPC_DIRECT_MIN: u64 = 4_000;
+
+/// Owner rule: weapons, armour and accessories with a market price under this (a
+/// Middle Class Elemental Scroll) go to an NPC, never on a stall or in the inn.
+const CHEAP_GEAR: u64 = 150_000;
+/// Copies of each kind of gear it could upgrade past the worn piece that a bot
+/// keeps although they are that cheap.
+const CHEAP_SPARES: usize = 2;
+
+/// Whether a magic, rare or craft item (extension kinds 1 to 3: no anvil gives
+/// them a plus) has a bonus somebody wants (owner rule): defence against a
+/// weapon kind, or HP or MP recovery.
+fn wanted_bonus(ext: &[CellValue]) -> bool {
+    (15..=20).chain([25, 27]).any(|c| integer(ext, c) > 0)
+}
 
 /// A white +0 weapon or piece of armour: no bonus and no upgrade. Owner rule:
 /// it goes to an NPC, never on a stall.
@@ -954,6 +993,18 @@ impl NatData {
         item: &Item,
         net_worth: u64,
     ) -> bool {
+        self.worth_storing(econ, catalog, item, net_worth)
+            && !econ.is_some_and(|e| e.npc_gear(catalog, item.id))
+    }
+
+    /// `worth_trading`, but for the gear that only an NPC gets (`npc_gear`).
+    fn worth_storing(
+        &self,
+        econ: Option<&Economy>,
+        catalog: &Catalog,
+        item: &Item,
+        net_worth: u64,
+    ) -> bool {
         if stall_unique(catalog, item.id) {
             return true;
         }
@@ -1201,6 +1252,8 @@ impl NatData {
             }
             if econ.is_some_and(|e| self.keeps_backup(e, catalog, character, level, &item))
                 || self.worth_trading(econ, catalog, &item, worth)
+                || (self.worth_storing(econ, catalog, &item, worth)
+                    && self.keeps_spare(catalog, character, level, &item))
                 || self.worth_keeping(econ, catalog, &item)
             {
                 if self.store(catalog, index) {
@@ -1239,7 +1292,7 @@ impl NatData {
     }
 
     /// What only an NPC takes (`npc_direct`: Destruction and Talia pieces, white
-    /// gear) is sold out of the inn too, at every town visit: before, it left
+    /// gear; `Economy::npc_gear`: cheap gear and bonuses nobody wants) is sold out of the inn too, at every town visit: before, it left
     /// only with a stall. A piece better than the worn one stays for
     /// `retrieve_wearable`, a backup of quest gear stays too.
     fn sell_npc_goods_of_inn(
@@ -1254,7 +1307,9 @@ impl NatData {
             let item = self.inn[index];
             if item.id == 0
                 || item.sealed()
-                || !npc_direct(catalog, item.id)
+                || !(npc_direct(catalog, item.id)
+                    || econ.is_some_and(|e| e.npc_gear(catalog, item.id))
+                        && !self.keeps_spare(catalog, character, level, &item))
                 || (self.needed_soon(catalog, character, level, &item)
                     && !super::builds::dead_end_armour(catalog, item.id))
                 || econ.is_some_and(|e| self.keeps_backup(e, catalog, character, level, &item))
@@ -1302,11 +1357,62 @@ impl NatData {
             })
     }
 
+    /// Whether it keeps a piece to upgrade for itself: one it can wear that at +7
+    /// would beat the worn one, the best `CHEAP_SPARES` of each kind.
+    fn keeps_spare(
+        &self,
+        catalog: &Catalog,
+        character: &Character,
+        level: u8,
+        item: &Item,
+    ) -> bool {
+        // (Its kind, and its score at +7 and now.)
+        let rank = |id: u32| {
+            let plus = upgrading::plus_level(catalog, id);
+            if !matches!(id / 100_000_000, 1 | 2) || !(1..7).contains(&plus) {
+                return None;
+            }
+            let best = id - plus + 7;
+            (upgrading::plus_level(catalog, best) == 7
+                && catalog.eligible(id, character, level).is_ok())
+            .then(|| {
+                (
+                    catalog.item(id).map_or(0, |(row, _)| integer(row, 10)),
+                    (
+                        self.upgrade_score(catalog, best),
+                        self.upgrade_score(catalog, id),
+                    ),
+                )
+            })
+        };
+        let Some((kind, own)) = rank(item.id) else {
+            return false;
+        };
+        let worn = (0..14)
+            .filter(|&s| catalog.equip_slot(item.id, s))
+            .map(|s| match self.held_at(catalog, s) {
+                0 => i32::MIN,
+                id => self.upgrade_score(catalog, id),
+            })
+            .min();
+        worn.is_some_and(|worn| own.0 > worn)
+            && self
+                .bag
+                .iter()
+                .chain(self.inn.iter())
+                .filter(|i| i.id != 0 && !i.sealed())
+                .filter_map(|i| rank(i.id))
+                .filter(|&(k, other)| k == kind && other >= own)
+                .count()
+                <= CHEAP_SPARES
+    }
+
     /// A piece an upgrade replaced goes to the inn rather than to an NPC when
     /// it is worth that much and the inn has room to spare.
     fn worth_keeping(&self, econ: Option<&Economy>, catalog: &Catalog, item: &Item) -> bool {
         self.replaced.contains(&item.id)
             && !npc_direct(catalog, item.id)
+            && !econ.is_some_and(|e| e.npc_gear(catalog, item.id))
             && stack_value(econ, catalog, item) >= INN_KEEP_VALUE
             && crate::trade::tradable(catalog, item.id).is_ok()
             && self.inn.iter().filter(|i| i.id == 0).count()
@@ -2385,6 +2491,7 @@ impl NatData {
                 || prizes::is_prize(item.id) && !self.sells_prize(item.id)
                 || is_supply(item.id)
                 || npc_direct(catalog, item.id)
+                || econ.npc_gear(catalog, item.id)
                 || econ.plain_shop_gear(catalog, item.id)
                 || crate::trade::tradable(catalog, item.id).is_err()
                 || self.needed_soon(catalog, character, level, item)
@@ -5175,6 +5282,65 @@ mod tests {
             assert!(!with(value * 2 - 2).worth_the_risk(&econ, catalog, item, &plan, 0));
             assert!(with(value * 2).worth_the_risk(&econ, catalog, item, &plan, 0));
         }
+    }
+
+    #[test]
+    fn cheap_and_useless_gear_leaves_the_inn_for_the_npc() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            race: 1,
+            class: 106,
+            stats: [255; 5],
+            slot: 0,
+            name: "Warrior".into(),
+            face: 0,
+            hair: 0,
+        };
+        // Craft pads, a magic and a rare item without a wanted
+        // bonus; an HP recovery staff, a Bone Cleaver +1 and Chitin pads +5 stay.
+        let (pads, cleaver) = (244002286, 136110001);
+        let stay = [cleaver, 245002005];
+        for id in [pads, 180110124] {
+            assert!(econ.npc_gear(catalog, id), "{id}");
+        }
+        for id in stay {
+            assert!(!econ.npc_gear(catalog, id), "{id}");
+        }
+        // Bone Staffs: one with an element, one with HP recovery.
+        let (plain, recovery) = (180550161, 180550201);
+        assert!(matches!(catalog.item(recovery), Some((_, Some(e))) if wanted_bonus(e)));
+        assert!(!econ.npc_gear(catalog, recovery) && econ.npc_gear(catalog, plain));
+        let mut bot = NatData {
+            coins: 5_000_000,
+            gear: super::super::builds::GearPref::for_bot(1, 1),
+            inn: [pads, plain, recovery, cleaver, 245002005]
+                .map(sword)
+                .to_vec(),
+            ..NatData::default()
+        };
+        bot.equip[6] = sword(136110005);
+        bot.dispose(Some(&econ), catalog, &ch, 60);
+        let left: Vec<u32> = bot.inn.iter().map(|i| i.id).filter(|&i| i != 0).collect();
+        assert_eq!(left, [recovery, cleaver, 245002005]);
+        assert!(bot.coins > 5_000_000);
+        // Cheap copies of a weapon it upgrades for itself: the best two stay.
+        let spear = 150_210_001;
+        let mut bot = NatData {
+            coins: 5_000_000,
+            gear: super::super::builds::GearPref::for_bot(1, 1),
+            inn: vec![sword(spear); 5],
+            ..NatData::default()
+        };
+        assert!(econ.npc_gear(catalog, spear));
+        bot.equip[6] = sword(spear);
+        bot.dispose(Some(&econ), catalog, &ch, 60);
+        assert_eq!(
+            bot.inn.iter().filter(|i| i.id == spear).count(),
+            CHEAP_SPARES
+        );
     }
 
     #[test]
