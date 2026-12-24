@@ -338,6 +338,60 @@ pub(crate) struct GearPref {
     pub element: u8,
     /// The race's base stats, to see which stats it will have in a few levels.
     pub base: [u8; 5],
+    /// What a point of fire, glacier, lightning and poison damage is worth to a
+    /// warrior or rogue of its level, in thousandths of a point of weapon attack
+    /// (`element_worth`); all 0 while the level is not known (`UNKNOWN_WORTH`).
+    pub worth: [u16; 4],
+}
+
+/// The monsters bots hunt, by level (0-9, 10-19, ... 70 and up): their mean
+/// armour, and the percent of fire, glacier, lightning and poison damage their
+/// resistances let through (means over the spawns of the hunting zones).
+const PREY: [(f32, [f32; 4]); 8] = [
+    (40.0, [90.0, 90.0, 90.0, 90.0]),
+    (72.0, [85.0, 85.0, 85.0, 85.0]),
+    (159.0, [81.0, 78.0, 78.0, 78.0]),
+    (256.0, [63.0, 57.0, 53.0, 51.0]),
+    (356.0, [62.0, 59.0, 58.0, 51.0]),
+    (419.0, [47.0, 28.0, 36.0, 38.0]),
+    (474.0, [31.0, 12.0, 26.0, 14.0]),
+    (525.0, [40.0, 37.0, 40.0, 36.0]),
+];
+
+/// The worth of an element point while the level is not known.
+const UNKNOWN_WORTH: u16 = 500;
+
+/// See `GearPref::worth`: every hit adds the whole element damage, less the
+/// monster's resistance, while its stats, level and skill percents multiply the
+/// weapon's attack (`combat.rs`, `monsters.rs`). So element damage counts for a
+/// beginner and little for a level 60 with strong skills.
+fn element_worth(job: u8, archer: bool, level: u8, stat: u8) -> [u16; 4] {
+    // The mean percent of its hits (arrows): an assassin's Pierce, Thrust and
+    // Spike once per ten seconds between plain ones, a warrior's strong and
+    // cheap skills in turn, an archer's volleys at 99 an arrow.
+    let percent = match (job, archer, level) {
+        (2, true, 40..) => 145.0,
+        (2, true, _) => 120.0,
+        (2, false, 55..) => 205.0,
+        (2, false, 35..) => 150.0,
+        (2, false, 15..) => 115.0,
+        (1, _, 70..) => 215.0,
+        (1, _, 45..) => 190.0,
+        (1, _, 25..) => 150.0,
+        _ => 100.0,
+    };
+    // (The class coefficients of the dagger, the bow and the warrior's weapons.)
+    let coefficient = match (job, archer, level) {
+        (2, true, _) => 0.000_35,
+        (2, false, _) => 0.000_32,
+        (_, _, 60..) => 0.000_32,
+        _ => 0.000_25,
+    };
+    let (stat, tier) = (f32::from(stat), usize::from(level / 10).min(PREY.len() - 1));
+    let (armour, passes) = PREY[tier];
+    let attack = 0.005 * (stat + 40.0) + coefficient * f32::from(level) * stat;
+    let hit = attack * 200.0 / (armour + 240.0) * percent / 100.0;
+    passes.map(|p| (1_000.0 * p / 100.0 / hit).clamp(1.0, 2_000.0) as u16)
 }
 
 impl GearPref {
@@ -347,6 +401,7 @@ impl GearPref {
             job,
             two_handed,
             base: [0; 5],
+            worth: [0; 4],
             element: 0,
             archer: false,
             shield: job == 4,
@@ -372,8 +427,7 @@ impl GearPref {
     /// poison). A mage counts them all with the staff's attack, its main element
     /// a little more; a warrior or rogue gets every element on each
     /// hit, so a fire or poison variant of the same weapon beats the plain one.
-    /// A point of attack adds about twice what a point of element does to such
-    /// a hit (its stats multiply only the attack), so elements count half.
+    /// Each counts there what it really adds next to the attack (`worth`).
     pub(super) fn weapon_score(&self, catalog: &Catalog, id: u32) -> i32 {
         let attack = super::natural::power(catalog, id).0;
         let element = |column: usize| {
@@ -386,7 +440,21 @@ impl GearPref {
                 let main = element(21 + usize::from(self.element));
                 attack + main + ((21..25).map(element).sum::<i32>() - main) * 9 / 10
             }
-            1 | 2 => attack + (21..25).map(element).sum::<i32>() / 2,
+            1 | 2 => {
+                let bonus: i32 = (21..25)
+                    .zip(self.worth)
+                    .map(|(column, worth)| {
+                        let worth = if self.worth == [0; 4] {
+                            UNKNOWN_WORTH
+                        } else {
+                            worth
+                        };
+                        element(column) * i32::from(worth)
+                    })
+                    .sum();
+                // (Rounded up: a little is still better than none.)
+                attack + (bonus + 999) / 1_000
+            }
             _ => attack,
         }
     }
@@ -400,6 +468,17 @@ impl GearPref {
     /// The same choices with the race's base stats.
     pub(super) fn with_base(self, base: [u8; 5]) -> Self {
         Self { base, ..self }
+    }
+
+    /// The same choices at a level: how much element damage counts there. (After
+    /// `with_spec` and `with_base`.)
+    pub(super) fn at_level(self, level: u8) -> Self {
+        let main = if self.job == 2 { 2 } else { 0 };
+        let stat = stats(self.base, self.job, level)[main];
+        Self {
+            worth: element_worth(self.job, self.archer, level.max(1), stat),
+            ..self
+        }
     }
 
     /// Whether the character cannot wear the item now but its build will
@@ -2351,6 +2430,155 @@ mod tests {
         assert!(nat.bag.iter().any(|i| i.id == a) && nat.bag.iter().any(|i| i.id == b));
         // Settled: the swords never come back.
         assert!(!nat.equip_better(&combat, &warrior, 60, false));
+    }
+
+    /// Owner report: a poison Stiletto +8 was held over a Mirage Dagger +3 that
+    /// hits harder with every skill.
+    #[test]
+    fn a_level_60_rogue_holds_mirage_daggers_over_the_poison_stiletto_plus_eight() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        let item = |id| Item {
+            id,
+            durability: 100,
+            count: 1,
+            flag: 0,
+        };
+        let (stiletto, mirage) = (110610048, 111110043);
+        let rogue = character(1, 107, [60, 110, 220, 60, 60]);
+        let gear = GearPref::for_bot(2, 1)
+            .with_base([60, 60, 70, 50, 50])
+            .at_level(60);
+        let hands = |nat: &NatData| (nat.equip[6].id, nat.equip[8].id);
+        let mut nat = NatData {
+            gear,
+            ..NatData::default()
+        };
+        nat.equip[6] = item(stiletto);
+        nat.equip[8] = item(stiletto);
+        nat.bag[0] = item(mirage);
+        assert!(nat.equip_better(&combat, &rogue, 60, false));
+        assert_eq!(hands(&nat), (mirage, stiletto));
+        nat.bag[1] = item(mirage);
+        assert!(nat.equip_better(&combat, &rogue, 60, false));
+        assert_eq!(hands(&nat), (mirage, mirage));
+        assert!(!nat.equip_better(&combat, &rogue, 60, false), "settled");
+    }
+
+    /// Element damage is worth much to a beginner and little to a level 60, less
+    /// where the monsters resist it, and never nothing.
+    #[test]
+    fn element_damage_counts_less_as_a_fighter_grows() {
+        for (job, spec, base) in [
+            (1, "warrior", [65, 65, 60, 50, 50]),
+            (2, "assassin", [60, 60, 70, 50, 50]),
+            (2, "archer", [60, 60, 70, 50, 50]),
+        ] {
+            let worth = |level| {
+                GearPref::for_bot(job, 1)
+                    .with_spec(spec)
+                    .with_base(base)
+                    .at_level(level)
+                    .worth
+            };
+            let (young, grown, old) = (worth(15), worth(40), worth(60));
+            for e in 0..4 {
+                assert!(young[e] > grown[e] && grown[e] > old[e], "{spec} {e}");
+                assert!(old[e] > 0, "{spec} {e}");
+            }
+            assert!(old.iter().all(|&w| w < 250), "{spec} {old:?}");
+        }
+    }
+
+    /// The scores put pairs of one-handed weapons in the order of the damage the
+    /// server deals with them: the pair a warrior or an assassin picks comes
+    /// within 2 percent of the best one.
+    #[test]
+    fn the_pair_with_the_best_score_deals_the_most_damage() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        for (job, class, base, level) in [
+            (1u8, 105u16, [65u8, 65, 60, 50, 50], 40u8),
+            (1, 106, [65, 65, 60, 50, 50], 60),
+            (2, 107, [60, 60, 70, 50, 50], 40),
+            (2, 108, [60, 60, 70, 50, 50], 60),
+        ] {
+            let pref = GearPref::for_bot(job, 1).with_base(base).at_level(level);
+            let who = character(1, class, stats(base, job, level));
+            // Every usable plus 3 to 8, plain and with an element.
+            let mut ids: Vec<u32> = combat
+                .item_ids()
+                .filter(|&base| base % 1_000 == 0)
+                .flat_map(|base| [3, 5, 8, 23, 25, 28, 33, 35, 38, 43, 45, 48].map(|v| base + v))
+                .filter(|&id| {
+                    combat.item(id).is_some_and(|(_, ext)| ext.is_some())
+                        && super::super::natural::power(&combat, id).0 > 0
+                        && !combat.two_handed(id)
+                        && !is_bow(&combat, id)
+                        && !super::super::is_staff(&combat, id)
+                        && combat.equip_slot(id, 6)
+                        && combat.equip_slot(id, 8)
+                        && (job == 1 || id / 10_000_000 == 11)
+                        && combat.eligible(id, &who, level).is_ok()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            // (A spread of them keeps the test short.)
+            let step = (ids.len() / 60).max(1);
+            let ids: Vec<u32> = ids.into_iter().step_by(step).collect();
+            assert!(ids.len() >= 10, "{class}: {} weapons", ids.len());
+            let (armour, passes) = PREY[usize::from(level / 10)];
+            // The mean hit: skills of the level's mean percent on its monsters.
+            let percent = match (job, level) {
+                (1, 60) => 190.0,
+                (2, 60) => 205.0,
+                _ => 150.0,
+            };
+            let damage = |main: u32, off: u32| {
+                let mut gear = [Item::default(); 14];
+                for (slot, id) in [(6, main), (8, off)] {
+                    gear[slot] = Item {
+                        id,
+                        durability: 100,
+                        count: 1,
+                        flag: 0,
+                    };
+                }
+                let progress = crate::progress::Progress {
+                    level,
+                    ..Default::default()
+                };
+                let s = combat.calculate(&who, &progress, &gear).unwrap();
+                let element: f32 = s
+                    .elemental
+                    .iter()
+                    .zip(passes)
+                    .map(|(&e, p)| f32::from(e) * p / 100.0)
+                    .sum();
+                f32::from(s.attack) * 200.0 / (armour + 240.0) * percent / 100.0 + element
+            };
+            let mut best = (i32::MIN, 0.0f32);
+            let mut most = 0.0f32;
+            for &main in &ids {
+                for &off in &ids {
+                    let score =
+                        10 * pref.weapon_score(&combat, main) + pref.off_hand_score(&combat, off);
+                    let dealt = damage(main, off);
+                    most = most.max(dealt);
+                    if score > best.0 {
+                        best = (score, dealt);
+                    }
+                }
+            }
+            assert!(
+                best.1 >= most * 0.98,
+                "{class} at {level}: {} of {most}",
+                best.1
+            );
+        }
     }
 
     /// Owner report: a rogue with two Sword breakers left its quest's Cleaver

@@ -1484,8 +1484,15 @@ Migration `059-natural-builds` re-rolls the
   two-hander keeps its best one-handed weapon until a second one completes the
   pair (`keeps_partner`). A mage's staff counts attack and all its element
   damage together; a priest's weapon counts what it defends (defence and the
-  priest's stats), its attack only between equals. Element damage counts half a point of attack for
-  warriors and rogues (`weapon_score`). Bows are never paired.
+  priest's stats), its attack only between equals. Element damage counts for warriors and rogues
+  what it really adds next to the attack (`GearPref::worth`, `element_worth`):
+  a hit adds the element once, less the monster's resistance, while stats,
+  level and skill percents multiply the attack. The values come from the mean
+  armour and resistances of the hunting zones' monsters per ten levels (`PREY`)
+  and the mean skill percent of the build: more than a point of attack for a beginner,
+  under a fifth of one at level 60 (so a Mirage Dagger +3 is held over a
+  poison Stiletto +8). Before, it counted half a point at every level. Bows are
+  never paired.
 - A natural bot's hit adds the fire, ice, lightning and poison damage of its
   equipment less the monster's resistance (`Power::elemental`), as a
   player's hit and scaled spells do. Before, element weapons gave it nothing.

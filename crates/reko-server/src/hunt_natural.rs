@@ -1678,7 +1678,8 @@ pub(super) fn fit(
     }
     nat.gear = builds::GearPref::for_bot(brain.job, brain.seed)
         .with_spec(&brain.spec)
-        .with_base(nat.gear.base);
+        .with_base(nat.gear.base)
+        .at_level(brain.level);
     nat.strip_ineligible(catalog, &session.character, brain.level);
     nat.grant_master_scroll(catalog, brain.job, brain.level);
     let held: Vec<u32> = nat.equip.iter().map(|i| i.id).collect();

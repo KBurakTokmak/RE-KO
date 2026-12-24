@@ -615,7 +615,8 @@ pub(super) fn relevel(
             }
             nat.gear = builds::GearPref::for_bot(brain.job, brain.seed)
                 .with_spec(&brain.spec)
-                .with_base(base);
+                .with_base(base)
+                .at_level(level);
             nat.strip_ineligible(deps.catalog, &session.character, level);
             nat.equip_better(
                 deps.catalog,
