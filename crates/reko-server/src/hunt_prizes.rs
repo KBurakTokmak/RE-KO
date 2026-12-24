@@ -8,9 +8,10 @@
 //! NPC inside the town is not walked. What comes out is treated as loot: worn
 //! if it is better, kept for a stall, or sold.
 //!
-//! The Red chest is the pay of the Border Defence War (owner rule: its owner
-//! breaks or sells it, and other bots buy and break it): a bot that is short of
-//! Noah puts it on its stall, and one with plenty buys it there.
+//! The Red chest, the pay of the Border Defence War, and the fragments of
+//! Bifrost are traded too (owner rule: who has Noah breaks them, who has none
+//! sells them, and who has plenty buys more to break): a bot that is short of
+//! Noah puts them on its stall, and one with plenty buys them there.
 use super::natural::NatData;
 use super::*;
 use crate::chests::CHESTS;
@@ -27,10 +28,14 @@ const SPARE: usize = 2;
 const TRIP_FRAGMENTS: u32 = 10;
 /// The chest the Border Defence War pays.
 pub(super) const RED_CHEST: u32 = 379_154_000;
-/// A bot with less Noah than this sells its Red chests.
+/// A bot with less Noah than this sells its Red chests and fragments.
 const SELL_BELOW: u32 = 2_000_000;
 /// A Red chest on a stall is bought for this share of the Noah at most (percent).
 const BUY_PERCENT: u64 = 25;
+/// And a fragment for this share: it is bought by the rich, one after the other.
+const BUY_FRAGMENT_PERCENT: u64 = 10;
+/// What a stall asks for a fragment, of what comes out on average (percent).
+const FRAGMENT_PRICE_PERCENT: u64 = 80;
 /// The seven fragments the Chaotic Generator breaks.
 const FRAGMENTS: std::ops::RangeInclusive<u32> = 389_160_000..=389_166_000;
 
@@ -48,6 +53,11 @@ pub(super) fn is_fragment(id: u32) -> bool {
 /// `NatData::sells_prize`).
 pub(super) fn is_prize(id: u32) -> bool {
     is_chest(id) || is_fragment(id)
+}
+
+/// Whether bots sell the prize to each other: the Red chest and the fragments.
+pub(super) fn is_traded(id: u32) -> bool {
+    id == RED_CHEST || is_fragment(id)
 }
 
 /// Per chest and fragment: the exchange rows, each a list of (prize, weight
@@ -73,6 +83,29 @@ impl Prizes {
             }
         }
         Self(all)
+    }
+
+    /// The stall price of each fragment, by what comes out of it at the prices of
+    /// `worth`. (A fragment may hold one of the later kinds, so those go first.)
+    pub(super) fn fragment_prices(&self, worth: impl Fn(u32) -> u64) -> HashMap<u32, u32> {
+        let mut prices: HashMap<u32, u32> = HashMap::new();
+        for id in FRAGMENTS.rev().filter(|id| id.is_multiple_of(1000)) {
+            let Some(pool) = self.0.get(&id).and_then(|rows| rows.first()) else {
+                continue;
+            };
+            let sum: u64 = pool
+                .iter()
+                .map(|&(prize, weight)| {
+                    let one = prices
+                        .get(&prize)
+                        .map_or_else(|| worth(prize), |&p| p.into());
+                    one * u64::from(weight)
+                })
+                .sum();
+            let price = sum / 10_000 * FRAGMENT_PRICE_PERCENT / 100 / 10_000 * 10_000;
+            prices.insert(id, u32::try_from(price).unwrap_or(u32::MAX).max(10_000));
+        }
+        prices
     }
 
     /// What opening one gives, by the player's odds.
@@ -124,14 +157,20 @@ impl NatData {
 
     /// Whether it puts the prize on its stall instead of opening it.
     pub(super) fn sells_prize(&self, id: u32) -> bool {
-        id == RED_CHEST && self.coins < SELL_BELOW
+        is_traded(id) && self.coins < SELL_BELOW
     }
 
-    /// Whether it buys this Red chest off a stall, to open it.
+    /// Whether it buys this Red chest or fragment off a stall, to open it.
     pub(super) fn buys_chest(&self, item: &Item, price: u32) -> bool {
-        item.id == RED_CHEST
+        let percent = if is_fragment(item.id) {
+            BUY_FRAGMENT_PERCENT
+        } else {
+            BUY_PERCENT
+        };
+        is_traded(item.id)
             && !item.sealed()
-            && u64::from(price) * 100 <= u64::from(self.coins) * BUY_PERCENT
+            && self.coins >= SELL_BELOW
+            && u64::from(price) * 100 <= u64::from(self.coins) * percent
             && self.free_slots() > SPARE
     }
 
@@ -328,13 +367,95 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_opens_what_the_bag_has_room_for_and_never_sells_a_chest_or_fragment() {
+    fn fragments_are_worth_what_is_in_them() {
+        let Some((_, prizes)) = setup() else {
+            return;
+        };
+        let prices = prizes.fragment_prices(|_| 1_000_000);
+        assert_eq!(prices.len(), 7);
+        // (With every prize at a million, four fifths of it, a little less for
+        // those that hold other fragments.)
+        for (id, price) in prices {
+            assert!((700_000..=800_000).contains(&price), "{id} {price}");
+        }
+    }
+
+    #[test]
+    fn the_rings_out_of_the_fragments_are_not_given_away() {
+        let Some((lobby, _)) = setup() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let db = lobby.db.lock().unwrap();
+        let Some(list) = super::super::economy::PriceList::load(&db, catalog).unwrap() else {
+            return;
+        };
+        // The Flame, Ice and Lightning rings and the Foverin; the earring that is
+        // listed on another base costs what it does there.
+        for id in [330_910_140, 330_920_141, 330_930_142, 330_940_143] {
+            let [low, high] = list.range(catalog, id).expect("a price");
+            assert!(low >= 20_000_000 && high <= 60_000_000, "{id} {low} {high}");
+        }
+        let [low, high] = list.range(catalog, 310_150_105).expect("a price");
+        assert!(low >= 15_000_000 && high <= 21_000_000, "{low} {high}");
+    }
+
+    #[test]
+    fn a_ring_out_of_a_fragment_is_worn_by_the_class_it_suits_best() {
+        let Some((lobby, _)) = setup() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // The Flame, Ice and Lightning rings and the Foverin.
+        let rings = [330_910_140, 330_920_141, 330_930_142, 330_940_143];
+        for (job, class) in [(1u8, 106u16), (2, 108), (3, 110), (4, 112)] {
+            let mut nat = NatData {
+                gear: super::super::builds::GearPref::for_bot(job, 1),
+                ..Default::default()
+            };
+            for (n, id) in rings.into_iter().enumerate() {
+                nat.bag[n] = item(id, 1);
+            }
+            let character = Character {
+                slot: 0,
+                name: "Test".into(),
+                race: 1,
+                class,
+                face: 0,
+                hair: 0,
+                stats: [200; 5],
+            };
+            nat.equip_better(catalog, &character, 70, false);
+            let mut best = rings;
+            best.sort_by_key(|&id| std::cmp::Reverse(nat.gear.item_score(catalog, id)));
+            let worn: Vec<u32> = nat
+                .equip
+                .iter()
+                .map(|i| i.id)
+                .filter(|id| rings.contains(id))
+                .collect();
+            assert_eq!(worn.len(), 2, "job {job}: {worn:?}");
+            let least = worn
+                .iter()
+                .map(|&id| nat.gear.item_score(catalog, id))
+                .min();
+            assert_eq!(
+                least,
+                Some(nat.gear.item_score(catalog, best[1])),
+                "job {job}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_opens_what_the_bag_has_room_for_and_never_bins_a_chest_or_fragment() {
         let Some((lobby, prizes)) = setup() else {
             return;
         };
         let catalog = lobby.combat.as_ref().unwrap();
         let mut nat = NatData {
             inn: vec![Item::default(); INN_SLOTS],
+            coins: SELL_BELOW,
             ..Default::default()
         };
         nat.inn[3] = item(GREEN, 1);
@@ -394,6 +515,19 @@ mod tests {
         assert!(nat.prizes_wait());
         assert_eq!(nat.open_prizes(&prizes, catalog, "Test", &mut rng), 1);
         assert_eq!(held(&nat, RED_CHEST), 0);
+        // So are fragments; the rich buy more of them.
+        nat.bag = Default::default();
+        nat.bag[0] = item(FRAGMENT, 12);
+        nat.coins = SELL_BELOW - 1;
+        assert!(!nat.prizes_wait());
+        nat.dispose(None, catalog, &character, 60);
+        assert_eq!(held(&nat, FRAGMENT), 12, "kept for the stall");
+        assert!(!nat.buys_chest(&item(FRAGMENT, 1), 10_000), "too poor");
+        nat.coins = 9_000_000;
+        assert!(nat.prizes_wait());
+        assert!(!nat.buys_chest(&item(FRAGMENT, 1), 1_000_000));
+        nat.coins = 10_000_000;
+        assert!(nat.buys_chest(&item(FRAGMENT, 1), 1_000_000));
         // With a full bag it goes into the inn.
         nat.bag = [item(130_410_001, 1); 28];
         assert!(nat.receive_prize(catalog, item(RED_CHEST, 1)));

@@ -653,6 +653,36 @@ fn unique_quality(catalog: &Catalog) -> HashMap<u32, (f64, u32)> {
         .collect()
 }
 
+/// Noah per point of `accessory_points`, and the least a unique accessory costs.
+const ACCESSORY_POINT: f64 = 350_000.0;
+const ACCESSORY_LEAST: f64 = 5_000_000.0;
+
+/// How good an accessory is: defence one point, a stat point three, element
+/// damage one and a half, resistances and health a tenth. At `ACCESSORY_POINT`
+/// it gives about what the plain uniques of the market's list cost.
+fn accessory_points(ext: &[CellValue]) -> f64 {
+    let sum = |from: usize, to: usize| -> f64 {
+        (from..=to)
+            .map(|c| f64::from(combat::integer(ext, c).max(0)))
+            .sum()
+    };
+    sum(14, 14)
+        + 3.0 * sum(30, 34)
+        + 1.5 * sum(21, 24)
+        + sum(15, 20) / 3.0
+        + (sum(35, 36) + sum(37, 42)) / 10.0
+}
+
+/// The price of a unique accessory the market does not list: one of the rings out
+/// of the fragments, or the same earring as a listed one on another base.
+fn accessory_price(catalog: &Catalog, id: u32) -> Option<u32> {
+    let (row, ext) = catalog.item(id)?;
+    ((91..=94).contains(&combat::integer(row, 10)) && crate::unique_notice::is_unique(catalog, id))
+        .then_some(())?;
+    let raw = ACCESSORY_POINT * accessory_points(ext?);
+    Some(rounded(raw.max(ACCESSORY_LEAST)))
+}
+
 /// Whether an extension row belongs to a base item (0: to all of its group).
 fn row_of(ext: &[CellValue], base: u32) -> bool {
     let owner = combat::integer(ext, 2);
@@ -753,6 +783,8 @@ pub(crate) struct Market {
     unique_plus: HashMap<(u32, u32), u32>,
     /// See `compounds`.
     compounds: HashMap<u32, (u32, u32)>,
+    /// What an outside owner asks for a fragment (`link_fragments`).
+    fragment_values: HashMap<u32, u32>,
 }
 
 /// A price as sellers write it, never above `UNIQUE_MAX`.
@@ -843,6 +875,11 @@ impl Market {
     fn compound_price(&self, price: Option<u32>, level: u32) -> Option<u32> {
         let price = u64::from(price?) * COMPOUND_FACTOR.pow(level);
         Some(price.min(UNIQUE_MAX as u64) as u32)
+    }
+
+    /// The prices of the fragments bots sell, by what is in them.
+    pub(crate) fn link_fragments(&mut self, prices: HashMap<u32, u32>) {
+        self.fragment_values = prices;
     }
 
     /// Reads from the upgrade table which +1 each unique of the pool becomes.
@@ -1006,6 +1043,7 @@ impl Market {
             unlocked: HashMap::new(),
             unique_plus,
             compounds: compounds(catalog),
+            fragment_values: HashMap::new(),
             unique_quality,
             config,
         }
@@ -1165,6 +1203,9 @@ impl Market {
     /// else by the NPC price with the ordinary markup. `None` for items a
     /// stall cannot sell (an NPC pays full price for them, or no price).
     pub(crate) fn price_item(&self, catalog: &Catalog, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(&price) = self.fragment_values.get(&id) {
+            return Some(price);
+        }
         if let Some(price) = self.unique_price(id, rng) {
             return Some(price);
         }
@@ -1195,6 +1236,9 @@ impl Market {
         let product = match found {
             Some(p) => p,
             None => {
+                if let Some(price) = accessory_price(catalog, id) {
+                    return Some(price);
+                }
                 own = product(catalog, id, 1, 1, None, 1)?;
                 &own
             }

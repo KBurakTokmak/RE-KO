@@ -38,16 +38,16 @@ pub(super) const SLOTS: [Slot; 11] = [
     // Ego
     slot(238.0, 766.0, 65),
     // Glutton
-    slot(806.0, 785.0, 68),
+    slot(806.0, 785.0, 72),
     // Ashiton, in the east
-    slot(742.0, 582.0, 68),
+    slot(742.0, 582.0, 72),
     // Wratch
-    slot(643.0, 367.0, 70),
+    slot(643.0, 367.0, 73),
     // Sloth
-    slot(412.0, 480.0, 74),
-    slot(475.0, 440.0, 74),
+    slot(412.0, 480.0, 75),
+    slot(475.0, 440.0, 75),
     // Ashiton, behind the maze
-    slot(139.0, 318.0, 74),
+    slot(139.0, 318.0, 76),
     // Lust
     slot(152.0, 161.0, 78),
     // Envy
@@ -57,14 +57,23 @@ pub(super) const SLOTS: [Slot; 11] = [
     slot(788.0, 180.0, 80),
 ];
 
+/// The place nearest to `at`.
+pub(super) fn nearest(at: At) -> &'static Slot {
+    let far = |s: &Slot| (s.at.0 - at.0).hypot(s.at.1 - at.1);
+    SLOTS
+        .iter()
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .expect("a place")
+}
+
 /// The average level a party needs for this monster; `None`: it leaves it alone
 /// (the towers, the chamber bosses).
 pub(super) fn level_for(prototype: u16) -> Option<u8> {
     Some(match prototype {
         5851 => 65,
-        5951 | 6651 => 68,
-        6051 => 70,
-        6151 => 74,
+        5951 | 6651 => 72,
+        6051 => 73,
+        6151 => 75,
         6251 | 6351 => 78,
         6451 => 80,
         _ => return None,

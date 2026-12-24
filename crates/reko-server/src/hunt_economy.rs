@@ -462,13 +462,17 @@ impl Economy {
         if let (Some(market), Some(anvils)) = (market.as_mut(), anvils.get(&21)) {
             market.link_uniques(|id| Some(upgrades.unlocks(catalog, id, anvils).first()?.upgraded));
         }
+        let prizes = prizes::Prizes::load(db, catalog);
+        if let Some(market) = market.as_mut() {
+            link_fragments(market, &prizes, catalog);
+        }
         let alterations = alterations(catalog, market.as_ref(), &upgrades, anvils.get(&21));
         Self {
             market,
             upgrades,
             alterations: std::sync::Arc::new(alterations),
             quest_gear: std::sync::OnceLock::new(),
-            prizes: prizes::Prizes::load(db, catalog),
+            prizes,
             anvils,
             anvil_spots,
             anvil_npcs,
@@ -707,6 +711,17 @@ fn asking_price(market: &Market, catalog: &Catalog, item: &Item, rng: &mut Rng) 
     Some(price.unwrap_or(0).max(least))
 }
 
+/// Prices the fragments by what the market or an NPC pays for their prizes.
+fn link_fragments(market: &mut Market, prizes: &prizes::Prizes, catalog: &Catalog) {
+    let prices = prizes.fragment_prices(|id| {
+        let npc = npc_payout(catalog, &one(id));
+        let item = one(id);
+        let stall = asking_price(market, catalog, &item, &mut Rng::new(u64::from(id)));
+        npc.max(stall.map_or(0, u64::from))
+    });
+    market.link_fragments(prices);
+}
+
 /// The bots' prices for the admin tool.
 pub(crate) struct PriceList(Market);
 
@@ -718,6 +733,7 @@ impl PriceList {
         };
         let upgrades = upgrading::Book::load(db).unwrap_or_default();
         market.link_uniques(|id| Some(upgrades.unlocks(catalog, id, &[5001]).first()?.upgraded));
+        link_fragments(&mut market, &prizes::Prizes::load(db, catalog), catalog);
         Ok(Some(Self(market)))
     }
 
@@ -726,8 +742,8 @@ impl PriceList {
     pub(crate) fn range(&self, catalog: &Catalog, id: u32) -> Option<[u32; 2]> {
         if crate::trade::tradable(catalog, id).is_err()
             || npc_direct(catalog, id)
-            || prizes::is_prize(id) && id != prizes::RED_CHEST
-            || is_supply(id)
+            || prizes::is_prize(id) && !prizes::is_traded(id)
+            || is_supply(id) && !prizes::is_traded(id)
             // Nobody can make an accessory above +5.
             || matches!(catalog.item(id), Some((row, _)) if (91..=94).contains(&integer(row, 10)))
                 && upgrading::plus_level(catalog, id) > crate::accessory::TOP_LEVEL
@@ -2772,7 +2788,7 @@ impl NatData {
                 || item.sealed()
                 || own.contains(&item.id)
                 || prizes::is_prize(item.id) && !self.sells_prize(item.id)
-                || is_supply(item.id)
+                || is_supply(item.id) && !prizes::is_fragment(item.id)
                 || npc_direct(catalog, item.id)
                 || econ.npc_gear(catalog, item.id) && !self.sells_cheap(econ, catalog, item)
                 || econ.plain_shop_gear(catalog, item.id)
@@ -2983,6 +2999,14 @@ pub(super) fn supply_visit(config: &Config, catalog: &Catalog, brain: &mut Brain
     brain.nat = Some(nat);
 }
 
+/// Whether a bought fragment goes onto this stack of the bag.
+fn joins(stack: &Item, bought: &Item) -> bool {
+    prizes::is_fragment(bought.id)
+        && stack.id == bought.id
+        && !stack.sealed()
+        && stack.count < 9_000
+}
+
 /// What a bot browsing stalls wants of a listing: `Some(true)` an upgrade
 /// for itself, `Some(false)` an underpriced item to resell.
 #[allow(clippy::too_many_arguments)]
@@ -3112,7 +3136,7 @@ impl Squad {
             let (Some(character), Some(nat)) = (looks.get(&b.id), b.nat.as_ref()) else {
                 continue;
             };
-            let Some(dest) = nat.bag.iter().position(|i| i.id == 0) else {
+            let Some(free) = nat.bag.iter().position(|i| i.id == 0) else {
                 continue;
             };
             let worth = nat.net_worth(Some(econ), catalog);
@@ -3132,6 +3156,12 @@ impl Squad {
                 }
             }
             if let Some((_, _, offer)) = pick {
+                // (A fragment joins those it has.)
+                let dest = nat
+                    .bag
+                    .iter()
+                    .position(|i| joins(i, &offer.item))
+                    .unwrap_or(free);
                 buys.push((
                     slot,
                     dest,
@@ -3159,13 +3189,14 @@ impl Squad {
             let Some(nat) = ident.nat.as_mut() else {
                 continue;
             };
-            let bought = Item {
-                count: 1,
-                ..offer.item
-            };
-            if nat.bag[dest].id != 0 || nat.coins < offer.price {
+            let held = nat.bag[dest];
+            if held.id != 0 && !joins(&held, &offer.item) || nat.coins < offer.price {
                 continue;
             }
+            let bought = Item {
+                count: held.count + 1,
+                ..offer.item
+            };
             nat.bag[dest] = bought;
             nat.coins -= offer.price;
             nat.items_dirty = true;
@@ -3189,6 +3220,11 @@ impl Squad {
                     nat.items_dirty = true;
                     b.refit = true;
                     b.row_dirty = true;
+                    if prizes::is_traded(bought.id) {
+                        // Opened at once, and it looks for another.
+                        b.sell_requested = true;
+                        b.trade_at = now + 5_000;
+                    }
                 }
                 Err(error) => {
                     tracing::debug!(%error, name, "natural bot purchase refused");

@@ -4463,6 +4463,7 @@ impl Brain {
     }
 
     fn die(&mut self, config: &Config, now: u64, out: &mut Vec<Out>, forgotten: &mut Vec<u16>) {
+        let by_monster = self.hurt_by.is_some_and(|id| id >= war::WORLD_IDS);
         if self.natural() {
             self.supplies.tier.died(now);
             self.forget_party_wait();
@@ -4490,6 +4491,7 @@ impl Brain {
         forgotten.push(self.id);
         if let Some(trip) = self.war.as_mut().and_then(|w| w.trip.as_mut()) {
             trip.deaths = trip.deaths.saturating_add(1);
+            trip.fallen = trip.fallen.saturating_add(u8::from(by_monster));
         }
         if self.nat.is_some() && self.war.is_none() {
             // The player's death experience loss (nothing is lost to a seeded hunter).

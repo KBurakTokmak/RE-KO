@@ -1141,9 +1141,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     natural tables lack migration 056; apply it with the server stopped.
   - Admin tool: bots are not accounts; the admin tool does not edit these
     tables (they are readable), so `ops.rs` is unchanged.
-- Treasure chests and fragments (`hunt_prizes.rs`, owner rule): a bot never sells,
-  bins, trades or lists the Red, Green and Blue Treasure Chests and the seven
-  fragments. They wait in its inn and are opened on a town visit in Moradon,
+- Treasure chests and fragments (`hunt_prizes.rs`, owner rule): a bot never bins the
+  Red, Green and Blue Treasure Chests and the seven fragments or sells them to an NPC.
+  They wait in its inn and are opened on a town visit in Moradon,
   where `[Operator] Moira` and the Chaotic Generator stand, with the player's
   draws (`chests::CHESTS` rows, `chaotic::pool`); like the shops, the NPC is not
   walked to. Two bag slots stay free; after each bagful the bot wears what is
@@ -1151,10 +1151,16 @@ It shares the movement, combat, party and support code of the seeded hunters
   fragments are a reason for a trip to Moradon (`NatData::prizes_wait`). A castle
   quest that pays a chest (874 and 875, 30 Grell) counts as a gear quest, so
   parties gather for it. Fragments drop only in Bifrost (see the daily outing
-  there below). Log line: `natural bot opened a chest or fragment`. The Red chest, the pay of
-  the Border Defence War, is the exception: a bot with less than 2,000,000 Noah lists it
-  on its stall (`NatData::sells_prize`), and a bot buys one from a bot's or player's
-  stall for at most 25% of its Noah and opens it (`buys_chest`).
+  there below). Log line: `natural bot opened a chest or fragment`. Bots trade the
+  Red chest, the pay of the Border Defence War, and the fragments (`is_traded`): one with less
+  than 2,000,000 Noah lists them on its stall (`NatData::sells_prize`), one with more opens
+  its own, and a bot buys them from a bot's or player's stall and opens them at once, a Red
+  chest for at most 25% of its Noah, a fragment for at most 10%, one after the other
+  (`buys_chest`). A fragment costs 80% of what comes out of it on average at the market's
+  prices (`Prizes::fragment_prices`: 0.9 to 3 million). Unique accessories the market does not
+  list, such as the four rings out of the fragments, are priced by their bonuses, from
+  5 million (`merchant_bot::accessory_price`). A bot wears the best accessories for its class
+  (`GearPref::item_score`).
 - Quests (`hunt_quests.rs`, table `natural_bot_quests`, migration
   `057-natural-quests`; natural bots only). A natural bot takes the quests a
   player of its class, nation and level would, from the same tables the NPC
@@ -1607,8 +1613,8 @@ Migration `059-natural-builds` re-rolls the
   come home early when out of potions, after ten deaths or when a war closes the zone.
   Nothing starts while the Border Defence War is announced or fought.
   - Each side forms parties around its priests; a few, rogues first, go alone. About a third
-    of the full parties hunt a pack of monsters of their level and fight only who attacks
-    them; the others look for enemies: in the middle of the zone, before the towns, at the
+    of the full parties hunt a pack of monsters of their level, another one after five to ten
+    minutes and often one that the enemy hunts (no pack belongs to anybody); the others look for enemies: in the middle of the zone, before the towns, at the
     enemy's hunting parties and now and then at the edges. The place most of them look at
     changes every four to eight minutes. Mostly, though, a group walks to where the nearest
     enemies are, and after them when they move on.
@@ -1621,11 +1627,15 @@ Migration `059-natural-builds` re-rolls the
     attacked. The dead return at their nation's town; a mage of the party summons them when
     no enemy is near. A death costs neither experience nor Noah.
   - Bosses are left alone, but two parties of a nation near one they can beat may go for it
-    together, once in an outing at most.
+    together, once in an outing at most. While they fight it every party of the other nation
+    within 350 m that is not beaten comes to take it from them. The box is for the bot
+    that did the most damage, and so for its party.
+  - Whoever sees an enemy within 35 m attacks, on the way, at monsters and at a boss too,
+    unless the enemies are too many.
   - Players and these bots can fight each other, with the zone's NP for the player. Every kill
     of one nation by the other there, player or bot, is told to the players in the zone:
     `X killed Y.`
-  - Log lines: `natural bots go out in their break`, `natural bots go for a boss together`,
+  - Log lines: `natural bots go out in their break`, `natural bots go for a boss together`, `natural bots go for the enemy's boss`,
     `a kill in an open war zone`,
     `the natural bots' outing is over`.
 - Bifrost (31) (owner rule, `hunt_fields.rs`, `hunt_bifrost.rs`): once a day, from 17:45 to
@@ -1635,24 +1645,30 @@ Migration `059-natural-builds` re-rolls the
   spots. They appear at their nation's entrance. After a server start they go in 20 minutes
   later, if 20 minutes are left.
   - Only parties of five to eight with a priest go, the strongest bots together. A
-    fighter needs level 65, a priest 62, and the party an average of 65.
-  - The average decides where a party hunts, since all monsters there are of nominal level
-    110 and more: Ego 65, Glutton and the Ashitons of the east 68, Wratch 70, Sloth and the
-    Ashitons behind the maze 74, Lust and Envy 78, Greed 80 (`SLOTS`, `level_for`). Of the
-    places its level allows it takes the one with the fewest parties, mostly the hardest of
-    these. The guard towers and the chamber bosses are left alone. There is no limit to
-    kills or fragments.
-  - Where parties of both nations hunt at one place they fight for it for one and a half to
-    three minutes, then hunt side by side for eight to fifteen. A party that lost more than half
-    gathers at its entrance and picks a place anew. A player who attacks bots is always
-    fought back.
+    fighter needs level 65, a priest 62.
+  - The average level decides where a party hunts, since all monsters there are of nominal
+    level 110 and more: Ego 65, Glutton and the Ashitons of the east 72, Wratch 73, Sloth 75,
+    the Ashitons behind the maze 76, Lust and Envy 78, Greed 80 (`SLOTS`, `level_for`).
+    Beyond the Egos only a party that set out with all eight goes, while six are left. Of the
+    places its level allows it takes the one with the fewest parties of its own nation, mostly
+    the hardest of these; enemies there keep it from nothing. Once the monsters of a place have killed as many of a party as it has members, it
+    keeps to easier places. The guard towers and the chamber bosses are left alone. There is
+    no limit to kills or fragments.
+  - A party that holds a place attacks every enemy who comes near, whatever the odds and
+    without pauses, from 60 m before its place on; on the way it attacks who
+    comes within 18 m, unless they are more than it is. Parties
+    that lost more than half gather before their entrance until they are as many as the
+    enemies among the Egos or nearly all that are near have come (four minutes at most), and
+    go back in together, each to a place picked anew. Who died alone waits at the entrance up
+    to 75 seconds for the call of the party's mage or for two others to go with
+    (`Trip::waits`). Nobody goes home for his deaths.
   - Everybody stocks up before entering, and who runs out of potions or arrows buys more
     with its own Noah and is back at the entrance after a minute; without the Noah it goes
-    home, as after twenty deaths or when the time is up.
+    home, as when the time is up.
   - Roads: the walk map holds the ground alone, so the long bridge between the Egos and the
     Gluttons and the ramp into the maze are laid over it (`Terrain::raise_way`), and the way
     through the maze, whose passages are narrower than a cell, is listed point by point.
-  - Log lines: `natural bots enter Bifrost`, `a fight for a place in Bifrost`.
+  - Log lines: `natural bots enter Bifrost`, `a place in Bifrost is too hard for a party`.
   - A bot's row keeps the place it returns to; `natural_bot_away` holds where the bots on a
     trip or in the Border Defence War are now, for the admin tool (every 5 s, cleared at start).
 

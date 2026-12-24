@@ -544,6 +544,19 @@ impl GearPref {
         attack_weight * self.weapon_score(catalog, id)
             + defence_weight * defence
             + self.stat_score(catalog, id)
+            + guard_score(catalog, id)
+    }
+}
+
+/// What an accessory's resistances (Item_Ext columns 37 to 42) are worth to
+/// anybody, in the units of `item_score`: little, but more than nothing. (Those
+/// of armour come with bonuses that are weighed by the owner's rules.)
+fn guard_score(catalog: &Catalog, id: u32) -> i32 {
+    match catalog.item(id) {
+        Some((row, Some(ext))) if (91..=94).contains(&integer(row, 10)) => {
+            (37..=42).map(|c| integer(ext, c).max(0)).sum()
+        }
+        _ => 0,
     }
 }
 

@@ -13,7 +13,7 @@
 //! Bifrost (owner rule) is an outing of its own kind: once a day, at a fixed
 //! hour, parties with a priest hunt there for its fragments, each at a place
 //! that fits its average level (`hunt_bifrost.rs`). Where parties of both
-//! nations share a place they fight for it now and then.
+//! nations meet they fight for the place until one is driven off.
 
 use super::bifrost;
 use super::humans::{Want, spell_for};
@@ -31,6 +31,8 @@ type At = (f32, f32);
 /// The rooms of the Border Defence War have small numbers; a zone's fighters
 /// are told apart by this plus the zone.
 const KEYS: u16 = 1_000;
+/// Off closed ground it steps at most this far (metres).
+const STEP_OUT_M: f32 = 16.0;
 /// Nobody comes nearer to the other nation's town than this (metres); its
 /// towers hit up to 30 m from a ring of 80 m.
 const KEEP_OUT_M: f32 = 125.0;
@@ -38,6 +40,8 @@ const KEEP_OUT_M: f32 = 125.0;
 const SIGHT_M: f32 = 35.0;
 /// Friends this near count when it weighs up a fight.
 const BESIDE_M: f32 = 40.0;
+/// Whom a party on its way through Bifrost attacks (metres).
+const PASSING_M: f32 = 18.0;
 /// So many more enemies than friends are still fought.
 const ODDS: usize = 2;
 /// A party that was hit fights back this long (ms).
@@ -70,6 +74,10 @@ const BOSS_M: f32 = 60.0;
 /// And from monsters far above their level.
 const DANGER_M: f32 = 20.0;
 const RALLY_MS: u64 = 8 * 60_000;
+/// A boss the enemy fights is seen, or heard of, from this far (metres).
+const RALLY_M: f32 = 350.0;
+/// How often a party that hunts monsters goes to a pack the enemy hunts (%).
+const TAKE_PERCENT: u64 = 40;
 /// A monster that returns later than this is a boss (seconds).
 const BOSS_SECONDS: u64 = 1_200;
 /// Fewest and most of a side.
@@ -80,19 +88,36 @@ const QUIET_MS: u64 = 20 * 60_000;
 const LOOK_MS: u64 = 30_000;
 const SUMMON_M: f32 = 100.0;
 /// Bifrost: fewest of a party, the level from which a priest comes along with a
-/// stronger party, how many of the towers' and monsters' deaths are borne, how
-/// long a party stays at a place without monsters (some return after three
-/// minutes) and how long it may be on its way (ms).
+/// stronger party, how long a party stays at a place without monsters (some
+/// return after three minutes) and how long it may be on its way (ms).
 const CAVE_PARTY: usize = 5;
 const CAVE_PRIEST: u8 = 62;
-const CAVE_DEATHS: u8 = 20;
+/// Beyond the Egos only a party that set out full goes, while this many are left.
+const CAVE_FULL: usize = PARTY - 2;
+/// Back from the dead, a member waits at the entrance this long for its mage's
+/// call or for so many others of its party: alone nobody gets past the monsters.
+const CAVE_BACK_MS: u64 = 75_000;
+const CAVE_TOGETHER: usize = 3;
+/// As many deaths by monsters as it has members within this long are too many
+/// for a party (ms).
+const CAVE_HARD_MS: u64 = 10 * 60_000;
+/// Beaten parties gather before their entrance until they are as many as the
+/// enemies among the Egos, or most of those between the entrance and the Egos
+/// are there, at most this long (ms); who is this near to the gathering place
+/// counts, and who is between (metres). From the first distance a party attacks
+/// those who hold the place it goes to.
+const CAVE_WAVE_MS: u64 = 240_000;
+const CAVE_WAVE_M: f32 = 60.0;
+const CAVE_GATE_M: f32 = 220.0;
+/// Within this of its town's start it counts as back there (metres).
+const CAVE_START_M: f32 = 45.0;
 const CAVE_BARE_MS: u64 = 200_000;
 const CAVE_WAY_MS: u64 = 25 * 60_000;
 /// A way to town for potions and back takes this long (ms).
 const CAVE_SHOP_MS: u64 = 60_000;
 const MORADON: u8 = 21;
-/// A place is fought for by who is this near to it (metres).
-const CONTEST_M: f32 = 70.0;
+/// Who is this near to a place of Bifrost hunts there (metres).
+const PLACE_M: f32 = 35.0;
 
 struct Field {
     zone: u8,
@@ -160,7 +185,8 @@ const FIELDS: [Field; 3] = [
         minutes: [90, 90],
         gap: [180, 180],
         middle: &[(238.0, 766.0)],
-        fronts: [&[(95.0, 768.0)], &[(228.0, 920.0)]],
+        // (Equally far from the Egos: a hundred metres.)
+        fronts: [&[(135.0, 770.0)], &[(220.0, 865.0)]],
     },
 ];
 /// The level bands of an outing to Ardream: its bots are near in strength.
@@ -203,10 +229,16 @@ pub(super) struct Trip {
     goal: At,
     /// It hunts the monsters around `goal`.
     camp: bool,
-    /// Average level of its group.
+    /// Bifrost: the level its group picks monsters by (`Group::level`).
     level: u8,
-    /// Bifrost: its place is fought for now.
-    contest: bool,
+    /// Bifrost: its group holds a place and attacks every enemy who comes.
+    holds: bool,
+    /// Bifrost: since when it is back at the entrance, far from its party (0:
+    /// it need not wait any more), and whether it waits there.
+    back: Option<u64>,
+    waits: bool,
+    /// How often monsters killed it.
+    pub fallen: u8,
     /// The one it follows, and where that is; none: it leads.
     lead: Option<(u16, At)>,
     /// It waits for members that fell behind.
@@ -228,8 +260,12 @@ pub(super) struct Trip {
 struct Group {
     nation: u8,
     camp: bool,
-    /// Average level when it set out.
+    /// Average level when it set out. In Bifrost it falls below that of a
+    /// place whose monsters were too much for the party.
     level: u8,
+    /// Bifrost: how often monsters had killed its members when the count for its
+    /// place began, and when that was.
+    fallen: (usize, u64),
     party: Option<u32>,
     /// Slot and name: the slot may get another bot.
     members: Vec<(usize, String)>,
@@ -268,8 +304,6 @@ struct Outing {
     rallies: [bool; 2],
     /// Since when a nation has no enemy in the zone.
     alone: [Option<u64>; 2],
-    /// Bifrost: until when each place is fought for, and when it may be again.
-    contests: [(u64, u64); bifrost::SLOTS.len()],
 }
 
 /// A pack of monsters: its middle and highest level.
@@ -359,6 +393,18 @@ impl Brain {
         if walking && kept {
             return true;
         }
+        // A fight may leave it on ground where no way begins: off it first.
+        if !config.terrain.connected(zone, me, goal)
+            && let Some(p) = config.terrain.nearest(zone, me.0, me.1, STEP_OUT_M, 2_000)
+            && config.terrain.connected(zone, p, goal)
+        {
+            self.set_path(&[p]);
+            self.state = State::Walk;
+            self.follow_at = Some((goal.0 * 10.0, goal.1 * 10.0));
+            self.chase_at = None;
+            self.packet_due = true;
+            return true;
+        }
         let nodes = if far <= 60.0 { 4_000 } else { LONG_SEARCH };
         let found = config.find_path(zone, me, goal, nodes);
         let leg = match found {
@@ -435,6 +481,13 @@ impl Brain {
             .filter(|f| f.0 != self.id && apart(f.1, self.at()) <= BESIDE_M)
             .count();
         let me = self.at();
+        if trip.waits && now >= trip.angry_until {
+            if matches!(self.state, State::Walk) {
+                self.pause_for(now, 0);
+                self.packet_due = true;
+            }
+            return;
+        }
         if self.support_priest(info) {
             self.keep_by(config, info, &trip, now);
             return;
@@ -446,29 +499,29 @@ impl Brain {
         let avoided = self.avoid.filter(|a| now < a.1).map(|a| a.0);
         let angry = now < trip.angry_until;
         let joined = |m: &MobView| config.terrain.connected(trip.zone, me, place(m));
-        // In Bifrost the bots of both nations hunt side by side but for the
-        // times a place is fought for; a player who hits them is hit back.
-        let cave = trip.zone == bifrost::ZONE;
-        let fought =
-            |m: &MobView| !cave || trip.contest || angry && m.id < crate::bots::HUNTER_FIRST;
         let foes: Vec<&&MobView> = view
             .iter()
             .filter(|m| {
                 m.id < WORLD_IDS
                     && m.hp > 0
-                    && fought(m)
                     && Some(m.id) != avoided
                     && apart(place(m), me) <= SIGHT_M
                     && apart(place(m), trip.enemy) > KEEP_OUT_M
                     && joined(m)
             })
             .collect();
-        let looks = !trip.camp || trip.contest;
-        // (For a place in Bifrost they fight whatever the odds.)
-        let willing = angry || looks && (trip.contest || foes.len() <= friends + 1 + ODDS);
+        // (Whoever they see, on the way and at their monsters too, as players do;
+        // for its place in Bifrost a party fights whatever the odds.
+        // On the one road of Bifrost, where everybody meets, a party that is going
+        // on takes only who is close by and not in greater numbers: else no party
+        // would get beyond the Egos.)
+        let passing = trip.zone == bifrost::ZONE && !trip.holds;
+        let close = |m: &MobView| !passing || angry || apart(place(m), me) <= PASSING_M;
+        let more = if passing { 0 } else { ODDS };
+        let willing = angry || trip.holds || foes.len() <= friends + 1 + more;
         let foe = foes
             .iter()
-            .filter(|_| willing)
+            .filter(|m| willing && close(m))
             .map(|m| {
                 // The near and the weak first, and together.
                 let health = m.hp as f32 / m.max_hp.max(1) as f32;
@@ -587,13 +640,18 @@ impl Brain {
             s.max_respawn_seconds
         };
         let level = if cave { trip.level } else { self.level };
+        // (Too strong a monster of Bifrost is fought when it bites.)
+        let suits = |m: &MobView| {
+            fits(trip.zone, level, m)
+                || cave && m.chasing.is_some_and(mine) && fits(trip.zone, u8::MAX, m)
+        };
         let fair = |m: &MobView| {
             m.id >= WORLD_IDS
                 && m.hp > 0
                 && near(m) <= BESIDE_M
                 && Some(m.id) != avoided
                 && m.respawn_seconds <= rare.min(BOSS_SECONDS)
-                && fits(trip.zone, level, m)
+                && suits(m)
                 && config.terrain.connected(trip.zone, me, place(m))
         };
         let current = match self.state {
@@ -894,7 +952,7 @@ impl Squad {
             groups = groups.len(),
             "natural bots go out in their break"
         );
-        self.start_outing(lobby, f, groups, until, rallies, now);
+        self.start_outing(lobby, f, groups, until, rallies);
         true
     }
 
@@ -975,11 +1033,7 @@ impl Squad {
                 let side = &mut sides[usize::from(nation == 2)];
                 let mut members = vec![priest];
                 members.extend(others.iter().take(f.most.saturating_sub(*side + 1)));
-                let sum: usize = members
-                    .iter()
-                    .map(|&i| usize::from(self.brains[i].level))
-                    .sum();
-                if members.len() < CAVE_PARTY || sum < members.len() * usize::from(f.level[0]) {
+                if members.len() < CAVE_PARTY {
                     break;
                 }
                 *side += members.len();
@@ -999,7 +1053,7 @@ impl Squad {
             minutes = left / 60_000,
             "natural bots enter Bifrost"
         );
-        self.start_outing(lobby, f, groups, now + left, [false; 2], now);
+        self.start_outing(lobby, f, groups, now + left, [false; 2]);
         true
     }
 
@@ -1010,7 +1064,6 @@ impl Squad {
         groups: Vec<Group>,
         until: u64,
         rallies: [bool; 2],
-        now: u64,
     ) {
         self.war.busy = true;
         self.fields.outings.push(Outing {
@@ -1020,8 +1073,6 @@ impl Squad {
             hot: (f.middle[0], 0),
             rallies,
             alone: [None; 2],
-            // (First everybody finds a place.)
-            contests: [(0, now + 4 * 60_000); bifrost::SLOTS.len()],
         });
         let mut hub = lobby.social.lock().unwrap();
         for b in &self.brains {
@@ -1093,7 +1144,13 @@ impl Squad {
                 .iter()
                 .map(|&i| usize::from(self.brains[i].level))
                 .sum();
-            sum / members.len()
+            // (A priest of Bifrost may be below the level of the others.)
+            let least = if f.zone == bifrost::ZONE {
+                usize::from(f.level[0])
+            } else {
+                0
+            };
+            (sum / members.len()).max(least)
         };
         let margin = if members.len() >= 5 {
             ABOVE + 3
@@ -1127,7 +1184,10 @@ impl Squad {
                 goal: own,
                 camp,
                 level: level as u8,
-                contest: false,
+                holds: false,
+                back: None,
+                waits: false,
+                fallen: 0,
                 lead: None,
                 hold: true,
                 press_until: 0,
@@ -1157,7 +1217,12 @@ impl Squad {
         Group {
             nation,
             camp,
-            level: level as u8,
+            level: if cave && members.len() < PARTY {
+                f.level[0]
+            } else {
+                level as u8
+            },
+            fallen: (0, now),
             party: self.brains[members[0]].party,
             members: members
                 .iter()
@@ -1211,8 +1276,9 @@ impl Squad {
     /// Sends home who is through: the time is up, it died too often, has no
     /// potions left, or the zone closed.
     fn go_home(&mut self, config: &Config, lobby: &Lobby, o: &mut Outing, shut: bool, now: u64) {
+        // (In Bifrost who dies comes back, as often as it takes.)
         let most = if o.zone == bifrost::ZONE {
-            CAVE_DEATHS
+            u8::MAX
         } else {
             MAX_DEATHS
         };
@@ -1310,6 +1376,12 @@ impl Squad {
             )
             .collect();
         self.rally(config, o, &bosses, starts, now);
+        // (Where a boss is fought the enemy is met.)
+        let calm: Vec<MobView> = bosses
+            .iter()
+            .filter(|b| !self.boss_fought(o, b.id, 1) && !self.boss_fought(o, b.id, 2))
+            .cloned()
+            .collect();
         let camps: Vec<(u8, At)> = o
             .groups
             .iter()
@@ -1333,11 +1405,22 @@ impl Squad {
             })
             .collect();
         let cave = o.zone == bifrost::ZONE;
-        let contested = if cave {
-            self.contest(&mut o.contests, &about, now)
-        } else {
-            Vec::new()
-        };
+        // Bifrost: whether the beaten parties of a nation are strong enough
+        // together to go back in. (All of them go at the same moment.)
+        let strong = [1u8, 2].map(|nation| {
+            let front = f.fronts[usize::from(nation == 2)][0];
+            let count = |own: bool, at: At, reach: f32| -> usize {
+                about
+                    .iter()
+                    .filter(|a| (a.0 == nation) == own && apart(a.1, at) <= reach)
+                    .map(|a| a.2)
+                    .sum()
+            };
+            let gate = bifrost::SLOTS[0].at;
+            let here = count(true, front, CAVE_WAVE_M);
+            here >= count(false, gate, CAVE_WAVE_M)
+                || here * 5 >= count(true, front, CAVE_GATE_M) * 4
+        });
         let attacks: HashSet<u16> = bosses
             .iter()
             .filter(|boss| {
@@ -1373,7 +1456,13 @@ impl Squad {
                 .map(|m| m.0)
                 .filter(|&i| self.brains[i].hp > 0)
                 .collect();
-            if g.lead.is_none_or(|l| !up.contains(&l)) {
+            // (A priest keeps to the fighters, who follow their leader: with it as
+            // the leader nobody would move.)
+            let priest = |i: usize| self.brains[i].job == 4;
+            let fighters = up.iter().any(|&i| !priest(i));
+            if g.lead
+                .is_none_or(|l| !up.contains(&l) || priest(l) && fighters)
+            {
                 // One where most of them are, a warrior before the others.
                 g.lead = up.iter().copied().min_by_key(|&i| {
                     let b = &self.brains[i];
@@ -1406,6 +1495,33 @@ impl Squad {
             if !g.camp || g.reached.is_none() || monsters.iter().any(|m| alive(&m)) {
                 g.prey_at = now;
             }
+            let fallen: usize = g
+                .members
+                .iter()
+                .filter_map(|m| self.brains[m.0].trip())
+                .map(|t| usize::from(t.fallen))
+                .sum();
+            // Many deaths by the monsters while it is there: too hard for it.
+            if g.reached.is_none() || now >= g.fallen.1 + CAVE_HARD_MS {
+                g.fallen = (fallen, now);
+            }
+            let slot = cave.then(|| bifrost::nearest(g.goal));
+            let beyond = slot.filter(|p| {
+                p.level > f.level[0]
+                    && g.level >= p.level
+                    && !g.regroups
+                    && (fallen >= g.fallen.0 + g.members.len() || g.members.len() < CAVE_FULL)
+            });
+            if let Some(p) = beyond {
+                g.level = p.level - 1;
+                tracing::info!(
+                    nation = g.nation,
+                    level = p.level,
+                    x = p.at.0,
+                    z = p.at.1,
+                    "a place in Bifrost is too hard for a party"
+                );
+            }
             let lost = self.brains[lead].trip().is_some_and(|t| t.lost);
             let beaten = g.members.len() >= 4 && near * 2 < g.members.len();
             let there = apart(at, g.goal) <= 14.0;
@@ -1413,14 +1529,20 @@ impl Squad {
                 g.refused = 0;
                 g.reached = Some(now);
                 g.stay = match (g.regroups, g.camp) {
+                    (true, _) if cave => CAVE_WAVE_MS,
                     (true, _) => 45_000,
+                    // (Elsewhere than in Bifrost they try another pack then.)
+                    (_, true) if !cave => self.rng.range(5, 10) * 60_000,
                     (_, true) => u64::MAX / 2,
                     _ if g.tracks => self.rng.range(3, 8) * 1_000,
                     _ => self.rng.range(12, 50) * 1_000,
                 };
             }
             let stayed = g.reached.is_some_and(|r| now >= r + g.stay)
-                || g.regroups && there && near * 4 >= g.members.len() * 3;
+                || g.regroups
+                    && there
+                    && near * 4 >= g.members.len() * 3
+                    && (!cave || strong[usize::from(g.nation == 2)]);
             // The nearest enemies it could fight: not those at their town, nor
             // far more than they are.
             let foe = about
@@ -1459,7 +1581,7 @@ impl Squad {
                             .spot_near(o.zone, short, 14.0, own, &mut self.rng)
                     })
                     .flatten()
-            } else if stayed || given_up || lost || bare || chased || moved {
+            } else if stayed || given_up || lost || bare || chased || moved || beyond.is_some() {
                 g.refused = if lost { g.refused.saturating_add(1) } else { 0 };
                 g.regroups = false;
                 let level = {
@@ -1467,12 +1589,10 @@ impl Squad {
                     (sum / up.len()) as u8
                 };
                 let pack = if cave {
-                    Some(self.pick_slot(config, g, own, &camps, &about))
+                    Some(self.pick_slot(config, g, own, &camps))
                 } else {
                     g.camp
-                        .then(|| {
-                            self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &bosses)
-                        })
+                        .then(|| self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &calm))
                         .flatten()
                 };
                 // (No pack for them: they look for enemies.)
@@ -1482,7 +1602,7 @@ impl Squad {
                     // (After a way that was refused another place is tried.)
                     let track = !lost && (moved || self.rng.range(1, 100) <= TRACK_PERCENT);
                     let found = foe.filter(|_| track).and_then(|p| {
-                        self.near_foe(config, f.zone, p, own, enemy, &bosses, &g.danger)
+                        self.near_foe(config, f.zone, p, own, enemy, &calm, &g.danger)
                     });
                     g.tracks = found.is_some();
                     found.or_else(|| {
@@ -1526,8 +1646,21 @@ impl Squad {
             {
                 self.fields.seen[3] += usize::from(boss.is_some());
             }
+            // Bifrost: who is back at the entrance goes on with others, or is
+            // called by a mage of the party (`field_summons`).
+            let back: Vec<usize> = up
+                .iter()
+                .copied()
+                .filter(|&i| cave && apart(self.brains[i].at(), own) <= CAVE_START_M)
+                .filter(|_| apart(at, own) > CAVE_START_M * 3.0)
+                .collect();
+            let caller = up
+                .iter()
+                .any(|&i| self.brains[i].job == 3 && apart(self.brains[i].at(), at) <= BESIDE_M);
+            let company = back.len() >= CAVE_TOGETHER && !caller;
             for (slot, _) in &g.members {
                 let here = self.brains[*slot].at();
+                let returned = back.contains(slot);
                 let angry = hurt
                     .iter()
                     .filter(|(i, _)| apart(self.brains[*i].at(), here) <= BESIDE_M * 2.0)
@@ -1541,7 +1674,14 @@ impl Squad {
                 if let Some(t) = b.war.as_mut().and_then(|w| w.trip.as_mut()) {
                     t.goal = g.goal;
                     t.camp = g.camp;
-                    t.contest = contested.iter().any(|&s| apart(s, here) <= CONTEST_M);
+                    t.level = g.level;
+                    t.holds = cave
+                        && !g.regroups
+                        && (g.reached.is_some() || apart(here, g.goal) <= CAVE_WAVE_M);
+                    // (0: it goes, though the others are off before it.)
+                    let since = if company { 0 } else { t.back.unwrap_or(now) };
+                    t.back = returned.then_some(since);
+                    t.waits = t.back.is_some_and(|b| now < b + CAVE_BACK_MS);
                     t.lead = (*slot != lead).then_some((id, at));
                     t.hold = hold && now >= g.press_until;
                     t.press_until = g.press_until;
@@ -1559,62 +1699,21 @@ impl Squad {
         }
     }
 
-    /// Bifrost: the places fought for now. Where parties of both nations hunt a
-    /// fight breaks out from time to time; in between they leave each other be.
-    fn contest(
-        &mut self,
-        contests: &mut [(u64, u64)],
-        about: &[(u8, At, usize)],
-        now: u64,
-    ) -> Vec<At> {
-        let mut open = Vec::new();
-        for (slot, (until, next)) in bifrost::SLOTS.iter().zip(contests) {
-            let there = |nation: u8| {
-                about
-                    .iter()
-                    .any(|a| a.0 == nation && apart(a.1, slot.at) <= CONTEST_M * 0.7)
-            };
-            if now >= *next && there(1) && there(2) {
-                *until = now + self.rng.range(90, 180) * 1_000;
-                *next = *until + self.rng.range(8, 15) * 60_000;
-                tracing::info!(
-                    x = slot.at.0,
-                    z = slot.at.1,
-                    "a fight for a place in Bifrost"
-                );
-            }
-            if now < *until {
-                open.push(slot.at);
-            }
-        }
-        open
-    }
-
     /// Bifrost: the place for a party, of those its level allows the one with
-    /// the fewest parties, mostly the hardest of these.
-    fn pick_slot(
-        &mut self,
-        config: &Config,
-        g: &Group,
-        own: At,
-        camps: &[(u8, At)],
-        about: &[(u8, At, usize)],
-    ) -> Pack {
+    /// the fewest parties of its own nation, mostly the hardest of these. Enemies
+    /// there keep nobody away (owner rule): the place is fought for.
+    fn pick_slot(&mut self, config: &Config, g: &Group, own: At, camps: &[(u8, At)]) -> Pack {
         let mut fit: Vec<(usize, &bifrost::Slot)> = bifrost::SLOTS
             .iter()
             .filter(|s| s.level <= g.level)
             .map(|s| {
-                let near = |at: At| apart(at, s.at) <= CONTEST_M / 2.0;
+                let near = |at: At| apart(at, s.at) <= PLACE_M;
                 let mates = camps
                     .iter()
                     .filter(|c| c.0 == g.nation && near(c.1))
                     .count();
-                let foes = about
-                    .iter()
-                    .filter(|a| a.0 != g.nation && near(a.1))
-                    .count();
                 // (Its own goal is among the camps; one it leaves comes last.)
-                (mates * 2 + foes, s)
+                (mates, s)
             })
             .collect();
         let least = fit.iter().map(|f| f.0).min().unwrap_or(0);
@@ -1632,8 +1731,20 @@ impl Squad {
         (spot.unwrap_or(slot.at), slot.level)
     }
 
+    /// Whether parties of this nation fight this boss now.
+    fn boss_fought(&self, o: &Outing, boss: u16, nation: u8) -> bool {
+        o.groups
+            .iter()
+            .filter(|g| g.nation == nation)
+            .flat_map(|g| &g.members)
+            .map(|m| &self.brains[m.0])
+            .any(|b| b.hp > 0 && b.trip().is_some_and(|t| t.boss == Some(boss)))
+    }
+
     /// Two parties of a nation that are near a boss they can beat may go for
-    /// it together, once in an outing.
+    /// it together, once in an outing. While they fight it any party of the other
+    /// nation near it comes to take it from them, as often as it likes: the box
+    /// is for the party that did the most damage.
     fn rally(
         &mut self,
         config: &Config,
@@ -1661,9 +1772,6 @@ impl Squad {
         self.fields.next_rally = now + 10_000;
         for nation in [1u8, 2] {
             let side = usize::from(nation == 2);
-            if !o.rallies[side] || now + RALLY_MS > o.until {
-                continue;
-            }
             let ready: Vec<(usize, At, usize, usize)> = o
                 .groups
                 .iter()
@@ -1683,10 +1791,33 @@ impl Squad {
                     (up.len() >= 5 && healer && calm).then_some((n, at, up.len(), levels))
                 })
                 .collect();
+            for boss in bosses.iter().filter(|b| b.hp > 0) {
+                if !self.boss_fought(o, boss.id, 3 - nation) {
+                    continue;
+                }
+                for &(n, at, count, levels) in &ready {
+                    if o.groups[n].rally.is_none()
+                        && apart(at, place(boss)) <= RALLY_M
+                        && usize::from(boss.level) <= levels / count + 20
+                        && config.terrain.connected(o.zone, at, place(boss))
+                    {
+                        o.groups[n].rally = Some((boss.id, now + RALLY_MS));
+                        tracing::info!(
+                            zone = o.zone,
+                            nation,
+                            boss = boss.id,
+                            "natural bots go for the enemy's boss"
+                        );
+                    }
+                }
+            }
+            if !o.rallies[side] || now + RALLY_MS > o.until {
+                continue;
+            }
             let enemy = starts[1 - side];
             let found = bosses.iter().filter(|b| b.hp > 0).find_map(|boss| {
                 let at = place(boss);
-                let near: Vec<_> = ready.iter().filter(|r| apart(r.1, at) <= 350.0).collect();
+                let near: Vec<_> = ready.iter().filter(|r| apart(r.1, at) <= RALLY_M).collect();
                 let count: usize = near.iter().map(|r| r.2).sum();
                 let level = near.iter().map(|r| r.3).sum::<usize>() / count.max(1);
                 (near.len() >= 2
@@ -1782,7 +1913,8 @@ impl Squad {
         None
     }
 
-    /// A pack for a party of this level that none of its nation has.
+    /// A pack for a party of this level that none of its nation has. One the
+    /// enemy hunts is as good as any (owner rule): often they go to take it.
     #[allow(clippy::too_many_arguments)]
     fn pick_pack(
         &mut self,
@@ -1805,6 +1937,14 @@ impl Squad {
                     && bosses.iter().all(|b| apart(place(b), at) > BOSS_M)
             })
             .collect();
+        let theirs = |p: &Pack| {
+            camps
+                .iter()
+                .any(|c| c.0 != nation && apart(c.1, p.0) < 60.0)
+        };
+        if self.rng.range(1, 100) <= TAKE_PERCENT && fit.iter().any(theirs) {
+            fit.retain(theirs);
+        }
         // One of the nearest, not always the same.
         fit.sort_by(|a, b| apart(a.0, own).total_cmp(&apart(b.0, own)));
         fit.truncate(6);
@@ -2084,6 +2224,103 @@ impl Squad {
     }
 
     /// Zone, plan, party and session end of a bot.
+    /// One party of each nation beside a boss that the first fights: whether each
+    /// party goes for it, now and once nobody fights it any more.
+    pub(crate) fn field_boss_for_test(
+        &mut self,
+        config: &Config,
+        boss: &MobView,
+        now: u64,
+    ) -> [[bool; 2]; 2] {
+        let mut o = self.fields.outings.remove(0);
+        o.rallies = [false; 2];
+        o.groups.retain(|g| g.members.len() >= 5);
+        assert_eq!(o.groups.len(), 2, "a party of each nation");
+        let starts = self.fields.starts[&o.zone];
+        let middle = field(o.zone).middle[0];
+        let at = config
+            .terrain
+            .spot_near(o.zone, middle, 20.0, starts[0], &mut self.rng)
+            .expect("open ground in the middle");
+        let boss = &MobView {
+            x: metres(at.0) as u16,
+            z: metres(at.1) as u16,
+            ..boss.clone()
+        };
+        for g in &mut o.groups {
+            (g.camp, g.regroups, g.lead) = (false, false, Some(g.members[0].0));
+            for m in &g.members {
+                let b = &mut self.brains[m.0];
+                (b.x, b.z) = (f32::from(boss.x), f32::from(boss.z));
+                b.war.as_mut().unwrap().trip.as_mut().unwrap().boss =
+                    (g.nation == 1).then_some(boss.id);
+            }
+        }
+        [true, false].map(|fought| {
+            for g in &mut o.groups {
+                g.rally = None;
+                for m in g.members.iter().filter(|_| !fought) {
+                    self.brains[m.0]
+                        .war
+                        .as_mut()
+                        .unwrap()
+                        .trip
+                        .as_mut()
+                        .unwrap()
+                        .boss = None;
+                }
+            }
+            self.fields.next_rally = 0;
+            self.rally(config, &mut o, std::slice::from_ref(boss), starts, now);
+            [1, 2].map(|n| o.groups.iter().any(|g| g.nation == n && g.rally.is_some()))
+        })
+    }
+
+    /// Makes the priest of each party its leader, as when it alone was left.
+    pub(crate) fn field_priests_lead_for_test(&mut self) {
+        for g in self.fields.outings.iter_mut().flat_map(|o| &mut o.groups) {
+            let priest = g.members.iter().find(|m| self.brains[m.0].job == 4);
+            g.lead = priest.map(|m| m.0).or(g.lead);
+        }
+    }
+
+    /// The classes of the parties' leaders.
+    pub(crate) fn field_leads_for_test(&self) -> Vec<u8> {
+        let groups = self.fields.outings.iter().flat_map(|o| &o.groups);
+        groups
+            .filter(|g| g.members.len() >= 5)
+            .filter_map(|g| Some(self.brains[g.lead?].job))
+            .collect()
+    }
+
+    /// Puts the leaders on closed ground; how many of them then walk off it.
+    pub(crate) fn field_step_out_for_test(&mut self, config: &Config, now: u64) -> [usize; 2] {
+        let mut seen = [0; 2];
+        let o = &self.fields.outings[0];
+        let (zone, goal) = (o.zone, self.fields.starts[&o.zone][0]);
+        let leads: Vec<usize> = o.groups.iter().filter_map(|g| g.lead).collect();
+        let open = |x: f32, z: f32| config.terrain.walkable(zone, x, z);
+        let closed = (0..400)
+            .map(|n| (goal.0 + 1.0 + n as f32 * 0.5, goal.1 + 1.0))
+            .find(|p| {
+                !open(p.0, p.1)
+                    && config
+                        .terrain
+                        .nearest(zone, p.0, p.1, STEP_OUT_M, 2_000)
+                        .is_some_and(|q| config.terrain.connected(zone, q, goal))
+            })
+            .expect("closed ground by the town");
+        for lead in leads {
+            let b = &mut self.brains[lead];
+            (b.x, b.z) = (closed.0 * 10.0, closed.1 * 10.0);
+            b.pause_for(now, 0);
+            seen[0] += 1;
+            let ways = b.roam_to(config, goal, 1.0, now);
+            seen[1] += usize::from(ways && matches!(b.state, State::Walk));
+        }
+        seen
+    }
+
     pub(crate) fn field_name_for_test(&self, id: u16) -> &str {
         &self.brains[Self::slot(id)].name
     }
@@ -2103,6 +2340,37 @@ mod tests {
         assert!(passes((0.0, 0.0), (100.0, 0.0), (50.0, 10.0), 20.0));
         assert!(!passes((0.0, 0.0), (100.0, 0.0), (50.0, 30.0), 20.0));
         assert!(!passes((0.0, 0.0), (100.0, 0.0), (150.0, 0.0), 20.0));
+    }
+
+    #[test]
+    fn beaten_parties_gather_equally_far_from_the_egos() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/Zones.tbl").exists() {
+            return;
+        }
+        let mut t = Terrain::load(&game, &[bifrost::ZONE]);
+        bifrost::open_roads(&mut t);
+        let mut rng = Rng::new(3);
+        let starts = [(78.0, 730.0), (245.0, 950.0)];
+        let ego = bifrost::SLOTS[0].at;
+        let far = [0, 1].map(|n| {
+            let front = field(bifrost::ZONE).fronts[n][0];
+            let near = |at: At, spread: f32, rng: &mut Rng| {
+                t.spot_near(bifrost::ZONE, at, spread, starts[n], rng)
+            };
+            let front = near(front, 15.0, &mut rng).expect("open ground");
+            let ego = near(ego, 12.0, &mut rng).expect("open ground");
+            let way = t
+                .path(bifrost::ZONE, front, ego, 300_000)
+                .expect("a way to the Egos");
+            let mut from = front;
+            way.iter()
+                .map(|&p| apart(std::mem::replace(&mut from, p), p))
+                .sum::<f32>()
+        });
+        println!("{far:?}");
+        assert!((far[0] - far[1]).abs() < 30.0, "{far:?}");
+        assert!(far.iter().all(|f| (75.0..160.0).contains(f)), "{far:?}");
     }
 
     #[test]

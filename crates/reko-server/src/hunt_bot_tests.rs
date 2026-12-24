@@ -6493,6 +6493,11 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
 
 /// Three bots of each nation that may go to Ronark Land and one of each that may not.
 fn ronark_env() -> Option<(Env, Squad, Vec<u16>, u64)> {
+    ronark_env_of(8, 6)
+}
+
+/// So many bots, the first `strong` of them above level 60.
+fn ronark_env_of(count: usize, strong: usize) -> Option<(Env, Squad, Vec<u16>, u64)> {
     let mut env = natural_env_with(0, 16, Some(40))?;
     with_economy(&mut env);
     env.config.terrain = std::sync::Arc::new(Terrain::load(&reko_common::game_dir(), &[71]));
@@ -6505,13 +6510,13 @@ fn ronark_env() -> Option<(Env, Squad, Vec<u16>, u64)> {
     for _ in 0..12 {
         run(&env, &mut squad, &mut now, 24);
         now += 11 * 60_000;
-        if squad.natural_ids().len() >= 8 {
+        if squad.natural_ids().len() >= count {
             break;
         }
     }
     let mut ids = squad.natural_ids();
-    assert!(ids.len() >= 8, "{} natural bots logged in", ids.len());
-    ids.truncate(8);
+    assert!(ids.len() >= count, "{} natural bots logged in", ids.len());
+    ids.truncate(count);
     env.lobby
         .db
         .lock()
@@ -6521,9 +6526,8 @@ fn ronark_env() -> Option<(Env, Squad, Vec<u16>, u64)> {
             [],
         )
         .unwrap();
-    // Three of each nation above level 60, one bot of each below it.
     for (n, &id) in ids.iter().enumerate() {
-        let level = if n < 6 { 62 } else { 59 };
+        let level = if n < strong { 62 } else { 59 };
         squad.field_level_for_test(id, 1 + (n % 2) as u8, level, now);
     }
     Some((env, squad, ids, now))
@@ -6684,6 +6688,53 @@ fn switching_pvp_off_brings_the_bots_home_and_on_lets_them_go_again() {
 }
 
 #[test]
+fn a_party_comes_to_take_the_boss_the_enemy_fights() {
+    let Some((env, mut squad, ids, now)) = ronark_env_of(14, 14) else {
+        return;
+    };
+    for (n, &id) in ids.iter().enumerate() {
+        squad.field_job_for_test(id, if n < 2 { 4 } else { 1 });
+    }
+    squad.fields_soon_for_test(71, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    let boss = MobView {
+        id: 20_000,
+        zone: 71,
+        hp: 100_000,
+        max_hp: 100_000,
+        level: 70,
+        respawn_seconds: 7_200,
+        ..env.world.hunt_view(&[21]).remove(0)
+    };
+    // (Neither may start on one itself in this outing.)
+    let goes = squad.field_boss_for_test(&env.config, &boss, now);
+    assert_eq!(goes, [[false, true], [false, false]]);
+}
+
+#[test]
+fn no_party_out_there_stands_still_for_good() {
+    let Some((env, mut squad, ids, now)) = ronark_env_of(14, 14) else {
+        return;
+    };
+    for (n, &id) in ids.iter().enumerate() {
+        squad.field_job_for_test(id, if n < 2 { 4 } else { 1 });
+    }
+    squad.fields_soon_for_test(71, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    squad.field_priests_lead_for_test();
+    assert_eq!(squad.field_leads_for_test(), [4, 4]);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 500);
+    assert_eq!(
+        squad.field_leads_for_test(),
+        [1, 1],
+        "a fighter leads again"
+    );
+    // Pushed onto closed ground a bot finds its way back.
+    let [all, walk] = squad.field_step_out_for_test(&env.config, now + 1_000);
+    assert!(all >= 2 && walk == all, "{walk} of {all}");
+}
+
+#[test]
 fn bots_leave_ronark_land_when_no_enemy_is_left() {
     let Some((env, mut squad, ids, now)) = ronark_env() else {
         return;
@@ -6734,6 +6785,43 @@ fn a_bot_with_plenty_of_noah_buys_a_red_chest_from_a_poor_ones_stall() {
             assert_eq!(squad.nat_mut(ids[1]).coins, value * 5 - 2_200_000);
         }
     }
+}
+
+#[test]
+fn the_rich_buy_a_poor_bots_fragments_one_after_the_other() {
+    let Some(mut env) = natural_env(0, 2) else {
+        return;
+    };
+    with_economy(&mut env);
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 2);
+    let ids = squad.natural_ids();
+    let stack = crate::starter::Item {
+        flag: 0,
+        id: 389_160_000,
+        count: 5,
+        durability: 1,
+    };
+    squad_reset(
+        &mut squad, ids[0], ids[1], stack, 1_000_000, 2_200_000, &env, now,
+    );
+    // Eleven million: the first is a tenth of it at most, the second too, the
+    // third no longer.
+    for _ in 0..4 {
+        squad.browse_for_test(&env.config, &env.lobby, now);
+        now += 6_000;
+    }
+    let units = |squad: &mut Squad, id: u16| -> Vec<u16> {
+        let bag = &squad.nat_mut(id).bag;
+        bag.iter()
+            .filter(|i| i.id == stack.id)
+            .map(|i| i.count)
+            .collect()
+    };
+    assert_eq!(units(&mut squad, ids[1]), [2], "on one stack");
+    assert_eq!(squad.nat_mut(ids[1]).coins, 9_000_000);
 }
 
 #[allow(clippy::too_many_arguments)]
