@@ -80,6 +80,13 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   now are listed last and not counted. Chests, quests and NPC exchanges are not searched.
   Click a monster to open its loot.
 
+- **Log** (header button): the latest 2,000 anvil attempts of bots and players (who, the item,
+  what it became or that it burned, the scroll, the Noah paid, the zone) and the latest 2,000
+  unique finds from monsters, chests and fragments. Filters: character, item name or ID,
+  result, lowest plus level aimed at, bots or players. Hover an item for its tooltip. The
+  server writes the entries to the runtime table `item_log` with the bots' rows, within
+  about 15 seconds.
+
 - **Monster drops** (header button): search monsters by name or id, see coins, drop table and which
   other monsters share it, and edit the base coins (with the resulting 70-100% range, capped at 32,000)
   and the five loot slots. Slots 0-1 are a generated item (grade code) or an item group; slots 2-4 hold one

@@ -26,26 +26,33 @@ pub(crate) fn packet(catalog: &Catalog, name: &str, id: u32) -> Option<Vec<u8>> 
     Some(crate::upgrading::upgrade_notice_packet(&message, true))
 }
 
-/// Tells everybody online that a player got an item, if it is a unique. The
-/// caller holds neither the database nor the social lock.
-pub(crate) fn announce(lobby: &Lobby, name: &str, id: u32) {
+/// Tells everybody online that a player got an item, if it is a unique, and
+/// logs it. The caller holds neither the database nor the social lock.
+pub(crate) fn announce(lobby: &Lobby, (name, zone): (&str, u8), id: u32, source: &str) {
     let packet = lobby
         .combat
         .as_ref()
         .and_then(|catalog| packet(catalog, name, id));
     if let Some(packet) = packet {
         crate::event_runtime::send_where(lobby, &packet, |_| true);
+        crate::item_log::record(
+            lobby,
+            crate::item_log::Entry {
+                zone,
+                ..crate::item_log::Entry::unique(name, id, source)
+            },
+        );
     }
 }
 
-/// Announces the uniques a bag holds more of than before.
-pub(crate) fn announce_gained(lobby: &Lobby, name: &str, before: &[Item], after: &[Item]) {
+/// Announces the uniques a bag holds more of than before (a chest, a fragment).
+pub(crate) fn announce_gained(lobby: &Lobby, who: (&str, u8), before: &[Item], after: &[Item]) {
     let count = |bag: &[Item], id: u32| bag.iter().filter(|i| i.id == id).count();
     let mut seen = Vec::new();
     for item in after.iter().filter(|i| i.id != 0) {
         if !seen.contains(&item.id) && count(after, item.id) > count(before, item.id) {
             seen.push(item.id);
-            announce(lobby, name, item.id);
+            announce(lobby, who, item.id, "chest");
         }
     }
 }
@@ -73,16 +80,16 @@ mod tests {
             flag: 0,
         };
         for (id, name) in [(330_310_014, "Kekuri Ring"), (155_550_255, "Scorpion Side")] {
-            announce_gained(&lobby, "Finder", &[], &[item(id)]);
+            announce_gained(&lobby, ("Finder", 21), &[], &[item(id)]);
             let text = format!("Finder has obtained the unique item {name}!");
             let expected = crate::operator_chat::notice(text.as_bytes());
             assert_eq!(queue().iter().filter(|p| **p == expected).count(), 1);
             // Already held: moving the bag about announces nothing.
-            announce_gained(&lobby, "Finder", &[item(id)], &[item(0), item(id)]);
+            announce_gained(&lobby, ("Finder", 21), &[item(id)], &[item(0), item(id)]);
             assert!(queue().is_empty());
         }
         for id in [130_410_001, 379_155_000, 389_014_000] {
-            announce_gained(&lobby, "Finder", &[], &[item(id)]);
+            announce_gained(&lobby, ("Finder", 21), &[], &[item(id)]);
             assert!(queue().is_empty(), "{id}");
         }
     }

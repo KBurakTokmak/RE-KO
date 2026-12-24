@@ -40,6 +40,7 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
     crate::friends::initialize(db)?;
     crate::letters::initialize(db)?;
     crate::online::initialize(db)?;
+    crate::item_log::initialize(db)?;
     crate::hunt_bot::initialize_roster(db)?;
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())

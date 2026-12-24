@@ -9,6 +9,7 @@ mod bots;
 mod drops;
 mod finder;
 mod icons;
+mod log;
 mod ops;
 mod picker;
 mod prices;

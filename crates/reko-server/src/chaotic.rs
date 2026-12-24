@@ -236,7 +236,7 @@ pub(crate) async fn handle(
             // Known 1453 order: each stack change is followed by a weight update.
             crate::unique_notice::announce_gained(
                 lobby,
-                &s.character.name,
+                (&s.character.name, s.position.zone),
                 &result.paid,
                 &result.bag,
             );

@@ -60,6 +60,7 @@ mod inventory;
 #[cfg(test)]
 mod inventory_service_tests;
 mod item_drain;
+mod item_log;
 #[cfg(test)]
 mod item_scroll_tests;
 mod item_skills;

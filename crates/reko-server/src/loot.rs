@@ -859,7 +859,12 @@ fn pickup(
     drop(db);
     drop(inner);
     if item != GOLD {
-        crate::unique_notice::announce(lobby, &session.character.name, item);
+        crate::unique_notice::announce(
+            lobby,
+            (&session.character.name, session.position.zone),
+            item,
+            "monster",
+        );
     }
     Ok((response, changed))
 }

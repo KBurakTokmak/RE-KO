@@ -159,6 +159,18 @@ const PLAIN_PERCENT: i32 = 80;
 
 pub(super) const MAX_COINS: u32 = 2_100_000_000;
 
+/// One attempt at an anvil.
+#[derive(Clone, Debug)]
+pub(crate) struct AnvilResult {
+    pub origin: u32,
+    pub target: u32,
+    pub ok: bool,
+    pub scroll: u32,
+    pub cost: u32,
+    /// Where the scroll came from.
+    pub source: String,
+}
+
 /// What a natural bot owns besides its level and experience.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NatData {
@@ -170,12 +182,12 @@ pub(crate) struct NatData {
     /// (`Economy::alterations`, shared by all bots); empty without a market.
     /// Never saved.
     pub enchants: std::sync::Arc<HashMap<u32, Vec<(u32, u32)>>>,
-    /// Actual attempts (origin, target, succeeded) for anvil effects and
-    /// announcements; never stored in the save.
-    pub anvil_results: Vec<(u32, u32, bool)>,
-    /// Uniques out of chests and fragments not announced yet; never stored in
-    /// the save.
-    pub new_uniques: Vec<u32>,
+    /// Actual attempts for anvil effects, announcements and the item log;
+    /// never stored with the bot.
+    pub anvil_results: Vec<AnvilResult>,
+    /// Uniques got and not announced yet, with where they came from; never
+    /// stored with the bot.
+    pub new_uniques: Vec<(u32, &'static str)>,
     /// The active quests whose reward is a gear upgrade for it (`gear_quest`),
     /// as noted at login and at each town visit. Until then (`gear_known`)
     /// keeping a quest counts every quest that pays gear, while the spot
@@ -2140,7 +2152,7 @@ impl Squad {
             let (bagged, _full) = nat.receive(deps.catalog, weight, &mine, deps.coin_percent);
             for (id, before) in held {
                 if nat.bag.iter().filter(|i| i.id == id).count() > before {
-                    nat.new_uniques.push(id);
+                    nat.new_uniques.push((id, "monster"));
                 }
             }
             b.row_dirty = true;
@@ -2719,6 +2731,7 @@ impl Squad {
         }
         self.nat_allowed.clear();
         self.upgrade_notices.clear();
+        self.item_log.clear();
         self.clans = clanning::Book::default();
         // Sales and coins queued for stalls that are gone.
         hub.nat_sales.clear();

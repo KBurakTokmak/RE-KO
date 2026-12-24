@@ -286,6 +286,20 @@ pub(crate) fn attempt(
     tx.commit()
         .map_err(|e| refuse(CANNOT_UPGRADE, &e.to_string()))?;
     tracing::info!(character=%s.character.name,origin,upgraded,success,rate,cost=recipe.coins,"accessory compound committed");
+    drop(db);
+    crate::item_log::record(
+        lobby,
+        crate::item_log::Entry {
+            zone: s.position.zone,
+            scroll: recipe.scroll,
+            cost: recipe.coins,
+            ..crate::item_log::Entry::upgrade(
+                &s.character.name,
+                origin,
+                success.then_some(upgraded),
+            )
+        },
+    );
     Ok((bag, left, reply, u8::from(success)))
 }
 

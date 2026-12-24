@@ -2527,8 +2527,14 @@ impl NatData {
                         }
                     }
                 }
-                self.anvil_results
-                    .push((item.id, plan.upgraded, result != "burned"));
+                self.anvil_results.push(super::natural::AnvilResult {
+                    origin: item.id,
+                    target: plan.upgraded,
+                    ok: result != "burned",
+                    scroll: plan.scroll,
+                    cost: u32::try_from(cost).unwrap_or(u32::MAX),
+                    source: from.to_string(),
+                });
                 #[cfg(test)]
                 UPGRADE_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::info!(
@@ -3224,15 +3230,25 @@ impl Squad {
                 && !results.is_empty()
             {
                 let mut hub = lobby.social.lock().unwrap();
-                for &(_, _, ok) in &results {
-                    hub.broadcast_anvil_effect(self.brains[slot].pos(), npc, u8::from(ok), None);
+                for r in &results {
+                    hub.broadcast_anvil_effect(self.brains[slot].pos(), npc, u8::from(r.ok), None);
                 }
             }
-            for (origin, target, ok) in results {
-                if let Some(message) = upgrading::upgrade_notice(catalog, &name, origin, target, ok)
-                {
-                    self.upgrade_notices
-                        .push((name.clone(), upgrading::upgrade_notice_packet(&message, ok)));
+            for r in results {
+                let notice = upgrading::upgrade_notice(catalog, &name, r.origin, r.target, r.ok);
+                self.item_log.push(crate::item_log::Entry {
+                    bot: true,
+                    zone,
+                    scroll: r.scroll,
+                    cost: r.cost,
+                    source: r.source,
+                    ..crate::item_log::Entry::upgrade(&name, r.origin, r.ok.then_some(r.target))
+                });
+                if let Some(message) = notice {
+                    self.upgrade_notices.push((
+                        name.clone(),
+                        upgrading::upgrade_notice_packet(&message, r.ok),
+                    ));
                     self.urgent = true;
                 }
             }

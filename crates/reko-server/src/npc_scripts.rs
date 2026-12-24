@@ -2025,7 +2025,7 @@ pub(crate) async fn handle(
             if result.context.npc == crate::chests::MOIRA {
                 crate::unique_notice::announce_gained(
                     lobby,
-                    &s.character.name,
+                    (&s.character.name, s.position.zone),
                     &s.inventory,
                     &result.bag,
                 );

@@ -703,6 +703,19 @@ pub(crate) fn attempt_seeded(
     tx.commit()?;
     drop(db);
     tracing::info!(character=%s.character.name,origin,upgraded,success,cost=recipe.coins,"anvil upgrade committed");
+    crate::item_log::record(
+        lobby,
+        crate::item_log::Entry {
+            zone: s.position.zone,
+            scroll: ingredients.first().copied().unwrap_or(0),
+            cost: recipe.coins,
+            ..crate::item_log::Entry::upgrade(
+                &s.character.name,
+                origin,
+                success.then_some(upgraded),
+            )
+        },
+    );
     if let Some(message) = upgrade_notice(catalog, &s.character.name, origin, upgraded, success) {
         let packet = upgrade_notice_packet(&message, success);
         crate::event_runtime::send_where(lobby, &packet, |_| true);

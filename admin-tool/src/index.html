@@ -83,7 +83,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <button id="dbBrowse" title="Choose a .db file with the system file dialog">Browse…</button>
   <button class="primary" id="dbLoad">Load</button>
   <span id="dbInfo" class="dim"></span>
-  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button> <button id="modeFind">Item search</button></span>
+  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button> <button id="modeFind">Item search</button> <button id="modeLog">Log</button></span>
 </header>
 <div id="banner" class="banner" style="display:none"></div>
 <main id="charMain">
@@ -164,6 +164,21 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
     <div class="tablewrap"><table><thead><tr id="fiHead"></tr></thead><tbody id="fiMonsters"></tbody></table></div>
   </section>
 </main>
+<main id="logMain" style="display:none">
+  <section style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0">
+    <div class="filters">
+      <div class="span"><input id="loWho" placeholder="Character name" style="flex:1"><input id="loItem" placeholder="Item name or ID" style="flex:1"><button id="loGo" class="primary">Search</button><button id="loClear">Clear</button></div>
+      <label>Show<select id="loKind"><option value="upgrade">Upgrades</option><option value="unique">Unique drops</option><option value="">Both</option></select></label>
+      <label>Result<select id="loOutcome"><option value="">Any</option><option value="ok">Succeeded</option><option value="burned">Burned</option></select></label>
+      <label>To at least<select id="loPlus"><option value="">Any level</option></select></label>
+      <label>Who<select id="loBy"><option value="">Bots and players</option><option value="bot">Bots</option><option value="player">Players</option></select></label>
+      <label>Auto-refresh<select id="loAuto"><option value="on">Every 15 s</option><option value="off">Off</option></select></label>
+    </div>
+    <div id="loSum" class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)"></div>
+    <div class="tablewrap"><table><thead><tr id="loHead"></tr></thead><tbody id="loRows"></tbody></table></div>
+    <div class="row" style="padding:4px 12px"><button id="loPrev">Previous</button><span id="loCount" class="dim"></span><button id="loNext">Next</button></div>
+  </section>
+</main>
 <main id="dropsMain" style="display:none">
   <section id="dropLeft" style="width:46%;min-width:420px;display:flex;flex-direction:column;border-right:1px solid var(--line);min-height:0">
     <div class="filters"><div class="span"><input id="dropQ" placeholder="monster name or id (case and punctuation ignored)" style="flex:1"><button class="primary" id="dropGo">Search</button></div></div>
@@ -235,6 +250,7 @@ async function loadDb() {
   renderTabs(); await refreshState(); await buildFilters(); await search();
   if (mode === 'bots') await botSearch();
   if (mode === 'prices') await priceSearch();
+  if (mode === 'log') await logSearch();
   findReset(); if (mode === 'find') await findSearch();
 }
 $('#dbLoad').onclick = loadDb;
@@ -713,18 +729,22 @@ function setMode(m) {
   $('#modePrices').classList.toggle('primary', m === 'prices');
   $('#findMain').style.display = m === 'find' ? '' : 'none';
   $('#modeFind').classList.toggle('primary', m === 'find');
+  $('#logMain').style.display = m === 'log' ? '' : 'none';
+  $('#modeLog').classList.toggle('primary', m === 'log');
   $('#modeChars').classList.toggle('primary', m === 'chars');
   $('#modeDrops').classList.toggle('primary', m === 'drops');
   $('#modeBots').classList.toggle('primary', m === 'bots');
   if (m === 'drops' && !$('#dropRes').children.length) dropSearch();
   if (m === 'bots') botSearch();
   if (m === 'prices') priceSearch();
+  if (m === 'log') logSearch();
   if (m === 'find') { findSearch(); $('#fiQ').focus(); }
 }
 $('#modeChars').onclick = () => setMode('chars'); $('#modeDrops').onclick = () => setMode('drops');
 $('#modeBots').onclick = () => setMode('bots');
 $('#modePrices').onclick = () => setMode('prices');
 $('#modeFind').onclick = () => setMode('find');
+$('#modeLog').onclick = () => setMode('log');
 $('#dropQ').onkeydown = (e) => { if (e.key === 'Enter') dropSearch(); };
 $('#dropGo').onclick = () => dropSearch();
 async function dropSearch() {
@@ -1276,6 +1296,50 @@ $('#fiClear').onclick = () => { for (const id of ['fiQ', 'fiGrade', 'fiKind', 'f
 for (const id of ['fiGrade', 'fiKind', 'fiDropped']) $('#' + id).onchange = findStart;
 $('#fiPrev').onclick = () => { if (findPage > 1) { findPage--; findSearch(); } };
 $('#fiNext').onclick = () => { if (findPage < findPages) { findPage++; findSearch(); } };
+
+// ------------------------------------------------- log: upgrades and uniques
+let logPage = 1, logPages = 1, logRequest = 0, logLoading = false;
+$('#loPlus').append(...[...Array(10).keys()].map(n => el('option', { value: n + 1 }, '+' + (n + 1))));
+function logItem(item) {
+  if (!item) return el('td', { class: 'err' }, 'Burned');
+  const d = item.details || {}, cell = el('td', {},
+    d.icon ? el('img', { src: '/icon/' + d.icon, alt: '', style: 'width:45px;height:45px;object-fit:none;object-position:0 0;zoom:.5;vertical-align:middle;margin-right:10px', onerror: e => e.target.remove() }) : null,
+    el('strong', { class: 'g' + d.grade }, item.name));
+  if (item.details) {
+    cell.addEventListener('mouseenter', e => showTip(item, e)); cell.addEventListener('mousemove', placeTip); cell.addEventListener('mouseleave', hideTip);
+  }
+  return cell;
+}
+async function logSearch() {
+  const request = ++logRequest; logLoading = true;
+  const r = await act(() => api('POST', '/api/log', { kind: $('#loKind').value, who: $('#loWho').value, item: $('#loItem').value,
+    outcome: $('#loOutcome').value, by: $('#loBy').value, plus: num($('#loPlus').value), page: logPage }));
+  if (request !== logRequest) return;
+  logLoading = false; hideTip();
+  if (!r) { $('#loRows').replaceChildren(); $('#loCount').textContent = ''; $('#loSum').textContent = ''; return; }
+  logPage = r.page; logPages = r.pages;
+  const tries = r.ok + r.burned;
+  $('#loSum').textContent = r.missing ? 'This save has no log yet: the server starts one the next time it runs.'
+    : [tries ? `${fmt(tries)} upgrades: ${fmt(r.ok)} succeeded, ${fmt(r.burned)} burned` : '', r.uniques ? `${fmt(r.uniques)} unique drops` : ''].filter(Boolean).join(' · ')
+      || 'Nothing found.';
+  $('#loHead').replaceChildren(...['Time', 'Who', 'Item', 'Result', 'Scroll', 'Noah paid', 'Where'].map(h => el('th', { style: 'cursor:default' }, h)));
+  $('#loRows').replaceChildren(...r.rows.map(x => el('tr', { style: 'cursor:default' },
+    el('td', { class: 'dim' }, new Date(x.at * 1000).toLocaleString()),
+    el('td', {}, el('strong', {}, x.name), x.bot ? null : el('span', { class: 'badge on', style: 'margin-left:6px' }, 'player')),
+    logItem(x.item), x.upgrade ? logItem(x.result) : el('td', { class: 'g4' }, x.source === 'chest' ? 'Unique from a chest' : 'Unique drop'),
+    el('td', { class: 'dim' }, x.upgrade ? (x.scroll || '') : ''), el('td', {}, x.upgrade && x.cost ? fmt(x.cost) : ''), el('td', { class: 'dim' }, x.zone))));
+  $('#loCount').textContent = r.total ? `${fmt(r.total)} entries · Page ${r.page} of ${r.pages}` : '';
+  $('#loPrev').disabled = logPage <= 1; $('#loNext').disabled = logPage >= logPages;
+}
+const logStart = () => { logPage = 1; logSearch(); };
+$('#loGo').onclick = logStart;
+for (const id of ['loWho', 'loItem']) $('#' + id).onkeydown = e => { if (e.key === 'Enter') logStart(); };
+for (const id of ['loKind', 'loOutcome', 'loPlus', 'loBy']) $('#' + id).onchange = logStart;
+$('#loClear').onclick = () => { for (const id of ['loWho', 'loItem', 'loOutcome', 'loPlus', 'loBy']) $('#' + id).value = ''; logStart(); };
+$('#loPrev').onclick = () => { if (logPage > 1) { logPage--; logSearch(); } };
+$('#loNext').onclick = () => { if (logPage < logPages) { logPage++; logSearch(); } };
+// (Only the first page refreshes: a later one would shift under the reader.)
+setInterval(() => { if (mode === 'log' && $('#loAuto').value === 'on' && logPage === 1 && !logLoading) logSearch(); }, 15000);
 
 // -------------------------------------------------------------------- init
 (async () => {

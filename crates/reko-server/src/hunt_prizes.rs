@@ -216,7 +216,7 @@ impl NatData {
                     self.items_dirty = true;
                     opened += 1;
                     if crate::unique_notice::is_unique(catalog, prize) {
-                        self.new_uniques.push(prize);
+                        self.new_uniques.push((prize, "chest"));
                     }
                     tracing::info!(
                         target: "reko_server::hunt_bot",
@@ -240,7 +240,12 @@ impl Squad {
             let Some(nat) = b.nat.as_mut().filter(|n| !n.new_uniques.is_empty()) else {
                 continue;
             };
-            for id in std::mem::take(&mut nat.new_uniques) {
+            for (id, source) in std::mem::take(&mut nat.new_uniques) {
+                self.item_log.push(crate::item_log::Entry {
+                    bot: true,
+                    zone: b.zone,
+                    ..crate::item_log::Entry::unique(&b.name, id, source)
+                });
                 if let Some(packet) = crate::unique_notice::packet(catalog, &b.name, id) {
                     self.upgrade_notices.push((b.name.clone(), packet));
                     self.urgent = true;
@@ -366,7 +371,7 @@ mod tests {
         assert!(
             nat.new_uniques
                 .iter()
-                .all(|&id| crate::unique_notice::is_unique(catalog, id))
+                .all(|&(id, _)| crate::unique_notice::is_unique(catalog, id))
         );
         assert!(!nat.prizes_wait());
         nat.bag = Default::default();

@@ -2337,6 +2337,9 @@ pub(crate) struct Squad {
     /// Chat notices (upgrades, uniques) waiting for the bot's items and Noah to
     /// be saved.
     upgrade_notices: Vec<(String, Vec<u8>)>,
+    /// Anvil attempts and unique finds for the admin tool's log page, written
+    /// with the bots' rows.
+    item_log: Vec<crate::item_log::Entry>,
     /// Lowercase names in use (present, benched or taken by characters).
     names: HashSet<String>,
     rng: Rng,
@@ -3481,6 +3484,7 @@ pub(crate) fn spawn(
         purge: Vec::new(),
         urgent: false,
         upgrade_notices: Vec::new(),
+        item_log: Vec::new(),
         names,
         rng: Rng::new(seed),
         counters: Counters::default(),
@@ -6454,6 +6458,10 @@ pub(crate) fn save(lobby: &Lobby, config: &Config, squad: &mut Squad, natural_on
         tracing::warn!(%error, "hunter roster not saved; trying again later");
         squad.requeue(&rows, deletes);
         return;
+    }
+    // (The attempts of this tick dirtied their bots' rows, saved just now.)
+    if let Err(error) = crate::item_log::write(&db, &std::mem::take(&mut squad.item_log)) {
+        tracing::warn!(%error, "item log not written");
     }
     drop(db);
     squad.upgrade_notices.retain(|(name, packet)| {
