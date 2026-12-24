@@ -286,6 +286,18 @@ struct GearOffer<'a> {
 }
 
 impl Economy {
+    /// Whether a scroll of its own class gives the item a higher plus at some anvil
+    /// (a few shields have no such recipe).
+    fn has_plus_recipe(&self, catalog: &Catalog, id: u32) -> bool {
+        let plus = upgrading::plus_level(catalog, id);
+        self.anvils.values().any(|anvils| {
+            self.upgrades.options(catalog, id, anvils).iter().any(|p| {
+                upgrading::plus_level(catalog, p.upgraded) > plus
+                    && self.upgrades.own_class_scroll(catalog, id, p.scroll)
+            })
+        })
+    }
+
     /// See `NatData::enchants`.
     pub(super) fn enchants(&self) -> std::sync::Arc<HashMap<u32, Vec<(u32, u32)>>> {
         self.alterations.clone()
@@ -637,13 +649,17 @@ const SPARE_PERCENT: i32 = 80;
 const POOR_NOAH: u32 = 500_000;
 const POOR_PIECES: usize = 3;
 
+/// Whether a weapon or piece of armour is of the kind an anvil takes on (extension kind
+/// 5); magic, rare and craft items (1 to 3) have a level in their name only.
+fn takes_plus(catalog: &Catalog, id: u32) -> bool {
+    matches!(id / 100_000_000, 1 | 2)
+        && matches!(catalog.item(id), Some((_, Some(ext))) if integer(ext, 7) == 5)
+}
+
 /// Gear a player upgraded to +7 or higher, of any class: never for an NPC
 /// (owner rule), but for the armour nobody can use (`npc_direct`).
 fn high_plus(catalog: &Catalog, id: u32) -> bool {
-    matches!(id / 100_000_000, 1 | 2)
-        && matches!(catalog.item(id), Some((_, Some(ext))) if integer(ext, 7) == 5)
-        && upgrading::plus_level(catalog, id) >= 7
-        && !npc_direct(catalog, id)
+    takes_plus(catalog, id) && upgrading::plus_level(catalog, id) >= 7 && !npc_direct(catalog, id)
 }
 
 /// Whether a magic, rare or craft item (extension kinds 1 to 3: no anvil gives
@@ -1417,7 +1433,7 @@ impl NatData {
         // (The slot it is for, the kind of weapon, its score at +7 and now.)
         let rank = |id: u32| {
             let plus = upgrading::plus_level(catalog, id);
-            if !matches!(id / 100_000_000, 1 | 2) || !(1..7).contains(&plus) {
+            if !takes_plus(catalog, id) || !(1..7).contains(&plus) {
                 return None;
             }
             let best = id - plus + 7;
@@ -1468,7 +1484,7 @@ impl NatData {
         // (Its kind, and its score at +7 and now.)
         let rank = |id: u32| {
             let plus = upgrading::plus_level(catalog, id);
-            if !matches!(id / 100_000_000, 1 | 2) || !(1..7).contains(&plus) {
+            if !takes_plus(catalog, id) || !(1..7).contains(&plus) {
                 return None;
             }
             let best = id - plus + 7;
@@ -2044,6 +2060,14 @@ impl NatData {
                 .map(|id| self.upgrade_score(catalog, id))
                 .min()
                 .is_none_or(|worn| self.upgrade_score(catalog, item.id) > worn);
+        // The spare it works on goes up step by step, also while it is still weaker
+        // than the worn piece (owner: a bot with the Noah upgrades a similar item
+        // it holds). Its loss costs no strength, so it may be worth as much of the
+        // Noah as a +8 try may risk.
+        let climbs = floor.is_some() && !stock && self.works_on(catalog, item.id);
+        let stakes = climbs
+            && econ.unit_value(catalog, item.id).saturating_mul(100)
+                <= u64::from(self.coins) * HIGH_PLUS_PERCENT;
         econ.upgrades
             .options(catalog, item.id, anvils)
             .into_iter()
@@ -2094,12 +2118,14 @@ impl NatData {
                     // (The +1 of a unique is no stronger, but opens the plus levels.)
                     && (score > self.upgrade_score(catalog, item.id)
                         || upgrading::is_unlock(catalog, item.id, &plan))
-                    // (A sure element or stat on a spare it works on is a step too.)
                     && (floor.is_none_or(|f| !stock && score > f)
-                        || (safe && !stock && self.works_on(catalog, item.id))
+                        || climbs
                         || pays_to_sell(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
                     && (safe
+                        || (stakes
+                            && upgrading::plus_level(catalog, plan.upgraded)
+                                < upgrading::HIGH_PLUS)
                         || self.worth_the_risk(econ, catalog, item.id, &plan, cost)
                         || (floor.is_some_and(|f| !stock && score > f)
                             && dares(catalog, at.name, item.id, &plan))))
@@ -2566,6 +2592,7 @@ impl NatData {
                     && !self.keeps_backup(econ, catalog, character, level, item)
                     && !(self.spares.contains(&item.id)
                         && self.works_on(catalog, item.id)
+                        && econ.has_plus_recipe(catalog, item.id)
                         && spares.insert(item.id))
             })
             .collect();
@@ -2604,6 +2631,7 @@ impl NatData {
                 || self.keeps_backup(econ, catalog, character, level, item)
                 || self.spares.contains(&item.id)
                     && self.works_on(catalog, item.id)
+                    && econ.has_plus_recipe(catalog, item.id)
                     && spares.insert(item.id)
                 || self
                     .better_slot(catalog, item.id, character, level)
@@ -5598,6 +5626,47 @@ mod tests {
             .expect("a step for the spare bow");
         assert_eq!(upgrading::success_chance(step.plan.rate, false), 1.0);
         assert!(bot.upgrade_score(catalog, step.plan.upgraded) > bot.upgrade_score(catalog, horn));
+    }
+
+    #[test]
+    fn a_similar_spare_climbs_past_the_worn_weapon_while_the_noah_lasts() {
+        let Some((lobby, mut econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // The middle class Upgrade Scroll.
+        econ.shops.entry(21).or_default().insert(379205000, 100_000);
+        // Worn Cleaver +5, spare Cleaver +3: +4 alone does not beat the worn one.
+        let (worn, spare) = (111010005, 111010003);
+        let mut bot = NatData {
+            coins: 5_000_000,
+            gear: super::super::builds::GearPref::for_bot(2, 1),
+            inn: vec![sword(spare)],
+            spares: vec![spare],
+            ..NatData::default()
+        };
+        bot.equip[6] = sword(worn);
+        let step = |bot: &NatData| {
+            bot.next_upgrade(
+                &econ,
+                catalog,
+                &at("Rogue", 21),
+                Target::Inn(0),
+                2_000_000,
+                &[],
+            )
+            .map(|s| upgrading::plus_level(catalog, s.plan.upgraded))
+        };
+        assert_eq!(step(&bot), Some(4));
+        // A magic weapon takes no plus: nothing to work on, for the NPC or a stall.
+        bot.inn = vec![sword(111010165)];
+        bot.spares = vec![111010165];
+        assert!(bot.works_on(catalog, 111010005) && !bot.works_on(catalog, 111010165));
+        assert!(econ.has_plus_recipe(catalog, 111010005));
+        assert!(
+            !econ.has_plus_recipe(catalog, 170450004),
+            "a shield without a recipe"
+        );
     }
 
     #[test]

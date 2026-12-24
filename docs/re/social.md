@@ -1006,7 +1006,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     (`NatData::wear_score`), so a plain Chitin +5 is worn over craft Full Plate at once and
     gets its scroll on the body, instead of going to the stall. The best spare of a slot
     that is within 80 % of the worn piece and better at +7 (`NatData::works_on`) is not sold
-    either: the anvil first gives it the sure element or stat, then the plus levels.
+    either: the anvil first gives it the sure element or stat, then the plus levels, one by
+    one even while it is still weaker than the worn piece, as long as it is worth at most half the
+    bot's Noah (`HIGH_PLUS_PERCENT`) or the try pays on average. Magic, rare and craft items and
+    pieces without a recipe are no such spares.
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,
