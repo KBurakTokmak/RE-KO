@@ -38,7 +38,7 @@ players inside closed event zones are moved out on their next tick.
 ## Bot PvP switch
 
 `op pvp off` (owner rule) keeps the natural bots out of PvP until `op pvp on`; the
-state is saved in `server_switches` (`bot_pvp`). Bots in Ardream and Ronark Land go
+state is saved in `server_switches` (`bot_pvp`). Bots in Ardream, Ronark Land and Bifrost go
 home at once and start no other outing (`hunt_fields::shut`, asked for every zone of
 its `FIELDS`), and they leave an open Border Defence War sign-up and join none; rooms
 already formed play on. Players may enter the zones and wars as always. A new PvP

@@ -117,7 +117,7 @@ pub(super) struct Warrior {
     lasting: Vec<(u16, u64, u64, u16)>,
     /// The living fighters of its side, players too (id, metres).
     pub friends: Friends,
-    /// Out in Ardream or Ronark Land, not in the war.
+    /// Out in Ardream, Ronark Land or Bifrost, not in the war.
     pub trip: Option<Trip>,
 }
 
@@ -1246,9 +1246,9 @@ impl Squad {
         });
         for s in players.chain(bots) {
             let nation = s.character.nation();
-            // Ardream and Ronark Land are one open room each.
+            // Ardream, Ronark Land and Bifrost are one open room each.
             let zone = s.position.zone;
-            let open = matches!(zone, 71 | 72);
+            let open = pvp::open_war_zone(zone);
             if s.skills.hp == 0
                 || !matches!(nation, 1 | 2)
                 || !(open || zone == BDW_ZONE && fighting(s.event_room))

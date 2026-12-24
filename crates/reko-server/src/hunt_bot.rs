@@ -70,6 +70,8 @@ pub(crate) use economy::PriceList;
 pub(crate) fn upgrade_attempts() -> u64 {
     economy::UPGRADE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[path = "hunt_bifrost.rs"]
+mod bifrost;
 #[path = "hunt_fields.rs"]
 mod fields;
 #[path = "hunt_gates.rs"]
@@ -898,9 +900,10 @@ impl Config {
             zones
         };
         let mut walked = zones.clone();
-        walked.extend([crate::events::BDW_ZONE, 71, 72]);
+        walked.extend([crate::events::BDW_ZONE, bifrost::ZONE, 71, 72]);
         let mut terrain = Terrain::load(&reko_common::game_dir(), &walked);
         war::open_gaps(&mut terrain);
+        bifrost::open_roads(&mut terrain);
         config.terrain = Arc::new(terrain);
         config.gates = gates::Links::load(db, &zones);
         Ok(Some(config))
@@ -1539,6 +1542,11 @@ impl Config {
             Found::Path(p) => Some(p),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_bifrost_for_test(terrain: &mut Terrain) {
+        bifrost::open_roads(terrain);
     }
 
     /// Whether a search answers `Later` (tests).
@@ -6142,7 +6150,7 @@ pub(crate) fn step(
             );
         }
         // In the war a bot sees the enemies and the monument of its room; in
-        // Ardream and Ronark Land the enemies and the monsters of the zone.
+        // Ardream, Ronark Land and Bifrost the enemies and the monsters there.
         let war_views = std::mem::take(&mut squad.war.views);
         let mut war_views: HashMap<(u16, u8), Vec<&MobView>> = war_views
             .iter()

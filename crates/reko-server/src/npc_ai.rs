@@ -1178,8 +1178,10 @@ impl Brain {
             && !mob.event.summoned
             && !self.exempt.contains(&mob.id)
             && mob.definition.as_ref().is_some_and(|s| {
+                // (Ego and Ashiton of Bifrost are of kind 9, Sloth is of kind 3.)
+                let bifrost = mob.position.zone == 31 && matches!(s.kind, 3 | 9);
                 s.monster
-                    && s.kind == 0
+                    && (s.kind == 0 || bifrost)
                     && s.regen_type == 0
                     && self.rules.get(&s.prototype).is_some_and(|r| r.damage > 0)
             })

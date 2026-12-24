@@ -877,7 +877,8 @@ victory query returns3 only in that mode. Missing/unknown policy fails closed.
 Entry coordinates(78,730)/(245,950) match the primary START_POSITION row and
 supplementary Lua. Asan retains the source's level30 branch: lower levels return
 to their home castle, otherwise to nation-specific Colony Zone center positions.
-No items, coins or quest state are charged. Cross-zone population waits for
+Natural bots use it once a day (see
+[the bots' outing](social.md#natural-bots)). No items, coins or quest state are charged. Cross-zone population waits for
 the existing client loading handshake. Original models, spawn data and loot
 inside Bifrost are unchanged.
 The supplementary Asan dialog959 is absent from the original1453 talk table;

@@ -76,7 +76,7 @@ fn fighting_bot(hub: &Hub, id: u16) -> Option<&Session> {
 
 /// The zones where the nations fight whenever they meet.
 pub(crate) const fn open_war_zone(zone: u8) -> bool {
-    matches!(zone, 71 | 72)
+    matches!(zone, 31 | 71 | 72)
 }
 
 /// Session of a player, or of a bot that can be fought.
@@ -229,7 +229,7 @@ pub(crate) fn tell_kill(hub: &mut Hub, zone: u8, killer: &str, victim: &str) {
 }
 
 /// An opposite-nation kill: scored inside a fighting Border Defence War room,
-/// told to the zone in Ardream and Ronark Land.
+/// told to the zone in Ardream, Ronark Land and Bifrost.
 pub(crate) fn record_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
     if open_war_zone(victim.position.zone)
         && killer.position.zone == victim.position.zone

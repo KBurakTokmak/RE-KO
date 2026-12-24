@@ -6600,6 +6600,64 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
 }
 
 #[test]
+fn a_party_with_a_priest_goes_to_bifrost_even_from_ronark_land() {
+    let Some((mut env, mut squad, ids, now)) = ronark_env() else {
+        return;
+    };
+    let mut terrain = Terrain::load(&reko_common::game_dir(), &[31, 71]);
+    Config::open_bifrost_for_test(&mut terrain);
+    env.config.terrain = std::sync::Arc::new(terrain);
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO world_town_starts VALUES(31,78,730,245,950,10,10,'test')",
+            [],
+        )
+        .unwrap();
+    let there = |squad: &Squad, zone: u8| {
+        ids.iter()
+            .filter(|&&id| squad.war_place_for_test(&env.config, id).0 == zone)
+            .count()
+    };
+    let home: Vec<u8> = ids
+        .iter()
+        .map(|&id| squad.war_place_for_test(&env.config, id).0)
+        .collect();
+    let go = |squad: &mut Squad, zone: u8, now: u64| {
+        squad.fields_soon_for_test(zone, now);
+        squad.field_tick(&env.world, &env.config, &env.lobby, now);
+        squad.field_tick(&env.world, &env.config, &env.lobby, now + 500);
+    };
+    // Six of them are out in Ronark Land.
+    go(&mut squad, 71, now);
+    assert_eq!(there(&squad, 71), 6);
+    // Level 62 and 59: too low.
+    go(&mut squad, 31, now + 40_000);
+    assert_eq!(there(&squad, 31), 0);
+    // One nation's worth of level 66, but nobody heals.
+    for (n, &id) in ids.iter().enumerate() {
+        squad.set_nation_for_test(id, 1);
+        squad.field_job_for_test(id, if n == 1 { 2 } else { 1 });
+        squad.field_raise_for_test(id, 66);
+    }
+    go(&mut squad, 31, now + 80_000);
+    assert_eq!(there(&squad, 31), 0);
+    squad.field_job_for_test(ids[0], 4);
+    go(&mut squad, 31, now + 120_000);
+    assert_eq!(there(&squad, 31), 8, "{:?}", squad.field_report_for_test());
+    assert_eq!(there(&squad, 71), 0);
+    // Home again, to where they came from before Ronark Land.
+    env.lobby.social.lock().unwrap().events.gates.bot_pvp_off = true;
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 121_000);
+    for (n, &id) in ids.iter().enumerate() {
+        let (zone, plan, _, _) = squad.war_place_for_test(&env.config, id);
+        assert_eq!((zone, plan), (home[n], "hunt"), "bot {n}");
+    }
+}
+
+#[test]
 fn switching_pvp_off_brings_the_bots_home_and_on_lets_them_go_again() {
     let Some((env, mut squad, ids, now)) = ronark_env() else {
         return;

@@ -9,7 +9,13 @@
 //! together. Fights land by the player-against-player rules (`hunt_war.rs`,
 //! whose `Warrior` they share), so a death there costs neither experience nor
 //! Noah.
+//!
+//! Bifrost (owner rule) is an outing of its own kind: once a day, at a fixed
+//! hour, parties with a priest hunt there for its fragments, each at a place
+//! that fits its average level (`hunt_bifrost.rs`). Where parties of both
+//! nations share a place they fight for it now and then.
 
+use super::bifrost;
 use super::humans::{Want, spell_for};
 use super::life::PartyInfo;
 use super::support::HP;
@@ -73,6 +79,20 @@ const PARTY: usize = 8;
 const QUIET_MS: u64 = 20 * 60_000;
 const LOOK_MS: u64 = 30_000;
 const SUMMON_M: f32 = 100.0;
+/// Bifrost: fewest of a party, the level from which a priest comes along with a
+/// stronger party, how many of the towers' and monsters' deaths are borne, how
+/// long a party stays at a place without monsters (some return after three
+/// minutes) and how long it may be on its way (ms).
+const CAVE_PARTY: usize = 5;
+const CAVE_PRIEST: u8 = 62;
+const CAVE_DEATHS: u8 = 20;
+const CAVE_BARE_MS: u64 = 200_000;
+const CAVE_WAY_MS: u64 = 25 * 60_000;
+/// A way to town for potions and back takes this long (ms).
+const CAVE_SHOP_MS: u64 = 60_000;
+const MORADON: u8 = 21;
+/// A place is fought for by who is this near to it (metres).
+const CONTEST_M: f32 = 70.0;
 
 struct Field {
     zone: u8,
@@ -91,12 +111,12 @@ struct Field {
     fronts: [&'static [At]; 2],
 }
 
-const FIELDS: [Field; 2] = [
+const FIELDS: [Field; 3] = [
     Field {
         zone: 71,
         level: [60, u8::MAX],
         ahead: 600 * 60_000,
-        most: 60,
+        most: 150,
         minutes: [22, 35],
         gap: [35, 80],
         middle: &[
@@ -116,7 +136,7 @@ const FIELDS: [Field; 2] = [
         zone: 72,
         level: [35, 59],
         ahead: 300 * 60_000,
-        most: 48,
+        most: 60,
         minutes: [20, 32],
         gap: [25, 60],
         middle: &[
@@ -130,6 +150,17 @@ const FIELDS: [Field; 2] = [
             &[(745.0, 300.0), (840.0, 300.0), (640.0, 200.0)],
             &[(235.0, 745.0), (335.0, 880.0), (150.0, 740.0)],
         ],
+    },
+    // (Its hours are in `hunt_bifrost.rs`; anybody of the level may go.)
+    Field {
+        zone: bifrost::ZONE,
+        level: [65, u8::MAX],
+        ahead: 30 * 24 * 3_600_000,
+        most: 70,
+        minutes: [90, 90],
+        gap: [180, 180],
+        middle: &[(238.0, 766.0)],
+        fronts: [&[(95.0, 768.0)], &[(228.0, 920.0)]],
     },
 ];
 /// The level bands of an outing to Ardream: its bots are near in strength.
@@ -172,6 +203,10 @@ pub(super) struct Trip {
     goal: At,
     /// It hunts the monsters around `goal`.
     camp: bool,
+    /// Average level of its group.
+    level: u8,
+    /// Bifrost: its place is fought for now.
+    contest: bool,
     /// The one it follows, and where that is; none: it leads.
     lead: Option<(u16, At)>,
     /// It waits for members that fell behind.
@@ -193,6 +228,8 @@ pub(super) struct Trip {
 struct Group {
     nation: u8,
     camp: bool,
+    /// Average level when it set out.
+    level: u8,
     party: Option<u32>,
     /// Slot and name: the slot may get another bot.
     members: Vec<(usize, String)>,
@@ -231,6 +268,8 @@ struct Outing {
     rallies: [bool; 2],
     /// Since when a nation has no enemy in the zone.
     alone: [Option<u64>; 2],
+    /// Bifrost: until when each place is fought for, and when it may be again.
+    contests: [(u64, u64); bifrost::SLOTS.len()],
 }
 
 /// A pack of monsters: its middle and highest level.
@@ -251,6 +290,9 @@ pub(super) struct Fields {
     homes: HashMap<u8, Vec<(At, u8)>>,
     /// Both towns of a zone (Karus, El Morad).
     starts: HashMap<u8, [At; 2]>,
+    /// The time Bifrost is open for, whatever the clock says.
+    #[cfg(test)]
+    pub(super) cave_ms: Option<u64>,
     /// Kills between bots, deaths, summons and boss attacks (simulations).
     #[cfg(test)]
     pub(super) seen: [usize; 6],
@@ -258,7 +300,14 @@ pub(super) struct Fields {
 
 impl Terrain {
     /// A place to stand near `at`, joined to `from`.
-    fn spot_near(&self, zone: u8, at: At, spread: f32, from: At, rng: &mut Rng) -> Option<At> {
+    pub(super) fn spot_near(
+        &self,
+        zone: u8,
+        at: At,
+        spread: f32,
+        from: At,
+        rng: &mut Rng,
+    ) -> Option<At> {
         (0..24)
             .map(|_| {
                 let mut aside = || (rng.range(0, 2_000) as f32 / 1_000.0 - 1.0) * spread;
@@ -269,7 +318,16 @@ impl Terrain {
 }
 
 impl Brain {
-    /// Its trip to Ardream or Ronark Land.
+    /// Buys potions and arrows as on a visit to Moradon, wherever it is.
+    fn shop_in_town(&mut self, config: &Config, lobby: &Lobby, now: u64) {
+        if let Some(catalog) = lobby.combat.as_ref() {
+            let zone = std::mem::replace(&mut self.zone, MORADON);
+            super::economy::supply_visit(config, catalog, self, now);
+            self.zone = zone;
+        }
+    }
+
+    /// Its trip to Ardream, Ronark Land or Bifrost.
     pub(super) fn trip(&self) -> Option<&Trip> {
         self.war.as_ref().and_then(|w| w.trip.as_ref())
     }
@@ -388,18 +446,26 @@ impl Brain {
         let avoided = self.avoid.filter(|a| now < a.1).map(|a| a.0);
         let angry = now < trip.angry_until;
         let joined = |m: &MobView| config.terrain.connected(trip.zone, me, place(m));
+        // In Bifrost the bots of both nations hunt side by side but for the
+        // times a place is fought for; a player who hits them is hit back.
+        let cave = trip.zone == bifrost::ZONE;
+        let fought =
+            |m: &MobView| !cave || trip.contest || angry && m.id < crate::bots::HUNTER_FIRST;
         let foes: Vec<&&MobView> = view
             .iter()
             .filter(|m| {
                 m.id < WORLD_IDS
                     && m.hp > 0
+                    && fought(m)
                     && Some(m.id) != avoided
                     && apart(place(m), me) <= SIGHT_M
                     && apart(place(m), trip.enemy) > KEEP_OUT_M
                     && joined(m)
             })
             .collect();
-        let willing = angry || !trip.camp && foes.len() <= friends + 1 + ODDS;
+        let looks = !trip.camp || trip.contest;
+        // (For a place in Bifrost they fight whatever the odds.)
+        let willing = angry || looks && (trip.contest || foes.len() <= friends + 1 + ODDS);
         let foe = foes
             .iter()
             .filter(|_| willing)
@@ -513,13 +579,21 @@ impl Brain {
             id == self.id || info.is_some_and(|i| i.members.iter().any(|m| m.id == id && m.alive))
         };
         let s = &config.settings;
+        let cave = trip.zone == bifrost::ZONE;
+        // (Many monsters of Bifrost return later than those elsewhere.)
+        let rare = if cave {
+            BOSS_SECONDS
+        } else {
+            s.max_respawn_seconds
+        };
+        let level = if cave { trip.level } else { self.level };
         let fair = |m: &MobView| {
             m.id >= WORLD_IDS
                 && m.hp > 0
                 && near(m) <= BESIDE_M
                 && Some(m.id) != avoided
-                && m.respawn_seconds <= s.max_respawn_seconds.min(BOSS_SECONDS)
-                && m.level <= self.level.saturating_add(ABOVE + 3)
+                && m.respawn_seconds <= rare.min(BOSS_SECONDS)
+                && fits(trip.zone, level, m)
                 && config.terrain.connected(trip.zone, me, place(m))
         };
         let current = match self.state {
@@ -621,14 +695,16 @@ impl Brain {
 }
 
 impl Squad {
-    /// One look at the bots in Ardream and Ronark Land, before the bots act:
+    /// One look at the bots in Ardream, Ronark Land and Bifrost, before they act:
     /// new outings, where each group goes, summons, and who goes home.
     pub(crate) fn field_tick(&mut self, world: &World, config: &Config, lobby: &Lobby, now: u64) {
         if self.fields.next_look == 0 {
             // (Not together, and never right after the start.)
             self.fields.next_look = now;
             for f in &FIELDS {
-                let wait = QUIET_MS + self.rng.range(0, 25) * 60_000;
+                // (Bifrost waits for its hour anyway.)
+                let more = if f.zone == bifrost::ZONE { 0 } else { 25 };
+                let wait = QUIET_MS + self.rng.range(0, more) * 60_000;
                 self.fields.next.insert(f.zone, now + wait);
             }
         }
@@ -638,7 +714,13 @@ impl Squad {
                 if now >= self.fields.next[&f.zone]
                     && self.fields.outings.iter().all(|o| o.zone != f.zone)
                 {
-                    let gone = self.set_out(world, config, lobby, f, now);
+                    let gone = if f.zone != bifrost::ZONE {
+                        self.set_out(world, config, lobby, f, now)
+                    } else if let Some(left) = self.fields.cave_left() {
+                        self.enter_bifrost(world, config, lobby, f, now, left)
+                    } else {
+                        continue;
+                    };
                     let wait = if gone { 0 } else { 5 * 60_000 };
                     self.fields.next.insert(f.zone, now + wait);
                 }
@@ -683,7 +765,7 @@ impl Squad {
         }
     }
 
-    /// Notes where the bots are that fight in Ardream, Ronark Land or the
+    /// Notes where the bots are that are in Ardream, Ronark Land, Bifrost or the
     /// Border Defence War, for the admin tool: their rows keep the place they
     /// return to.
     pub(crate) fn save_away(&mut self, lobby: &Lobby, now: u64) {
@@ -761,22 +843,8 @@ impl Squad {
         if shut(&gates, f.zone) || gates.bdw.is_some() {
             return false;
         }
-        let known = self.fields.packs.contains_key(&f.zone);
-        if !known {
-            let read = lobby.db.lock().unwrap().query_row(
-                "SELECT karus_x,karus_z,elmo_x,elmo_z FROM world_town_starts WHERE zone=?1",
-                [f.zone],
-                |r| Ok([(r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?)]),
-            );
-            let Ok(starts) = read else {
-                return false;
-            };
-            let starts: [(f64, f64); 2] = starts;
-            let starts = starts.map(|(x, z)| (x as f32, z as f32));
-            self.fields.starts.insert(f.zone, starts);
-            let homes = homes(world, f.zone);
-            self.fields.packs.insert(f.zone, packs(&homes));
-            self.fields.homes.insert(f.zone, homes);
+        if !self.know_field(world, lobby, f.zone) {
+            return false;
         }
         let level = if f.zone == 72 {
             BANDS[self.rng.range(0, BANDS.len() as u64 - 1) as usize]
@@ -826,6 +894,124 @@ impl Squad {
             groups = groups.len(),
             "natural bots go out in their break"
         );
+        self.start_outing(lobby, f, groups, until, rallies, now);
+        true
+    }
+
+    /// Reads the towns and the monsters of a zone once. `false`: it has no towns.
+    fn know_field(&mut self, world: &World, lobby: &Lobby, zone: u8) -> bool {
+        if self.fields.packs.contains_key(&zone) {
+            return true;
+        }
+        let read = lobby.db.lock().unwrap().query_row(
+            "SELECT karus_x,karus_z,elmo_x,elmo_z FROM world_town_starts WHERE zone=?1",
+            [zone],
+            |r| Ok([(r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?)]),
+        );
+        let Ok(starts) = read else {
+            return false;
+        };
+        let starts: [(f64, f64); 2] = starts;
+        let starts = starts.map(|(x, z)| (x as f32, z as f32));
+        self.fields.starts.insert(zone, starts);
+        let homes = homes(world, zone);
+        self.fields.packs.insert(zone, packs(&homes));
+        self.fields.homes.insert(zone, homes);
+        true
+    }
+
+    /// Whether a bot out in Ronark Land may go on to Bifrost: calm and with
+    /// potions.
+    fn may_go_on(&self, config: &Config, slot: usize) -> bool {
+        let b = &self.brains[slot];
+        b.hp > 0
+            && b.plan == Plan::War
+            && b.trip()
+                .is_some_and(|t| t.zone == 71 && t.boss.is_none() && t.deaths < MAX_DEATHS)
+            && !b.on_enemy()
+            && !matches!(b.state, State::Dead { .. } | State::Away)
+            && !b.unsupplied(config)
+    }
+
+    /// The day's parties for Bifrost, each with a priest, the strongest
+    /// together; those out in Ronark Land, where its gate is, come too. A
+    /// nation goes with as many as it has. `left`: how long it stays open.
+    fn enter_bifrost(
+        &mut self,
+        world: &World,
+        config: &Config,
+        lobby: &Lobby,
+        f: &'static Field,
+        now: u64,
+        left: u64,
+    ) -> bool {
+        if !config.terrain.has_zone(f.zone) || config.economy().is_none() {
+            return false;
+        }
+        let gates = lobby.social.lock().unwrap().events.gates.clone();
+        if shut(&gates, f.zone) || !self.know_field(world, lobby, f.zone) {
+            return false;
+        }
+        let mut groups = Vec::new();
+        let mut sides = [0usize; 2];
+        for nation in [1u8, 2] {
+            let mut list: Vec<usize> = (0..self.brains.len())
+                .filter(|&i| self.brains[i].nation == nation)
+                .filter(|&i| {
+                    let least = if self.brains[i].job == 4 {
+                        CAVE_PRIEST
+                    } else {
+                        f.level[0]
+                    };
+                    let level = [least, f.level[1]];
+                    self.may_roam(config, i, f, level, now)
+                        || self.brains[i].level >= least && self.may_go_on(config, i)
+                })
+                .collect();
+            list.sort_by_key(|&i| (std::cmp::Reverse(self.brains[i].level), i));
+            let (priests, fighters): (Vec<usize>, Vec<usize>) =
+                list.into_iter().partition(|&i| self.brains[i].job == 4);
+            for (priest, others) in priests.into_iter().zip(fighters.chunks(PARTY - 1)) {
+                let side = &mut sides[usize::from(nation == 2)];
+                let mut members = vec![priest];
+                members.extend(others.iter().take(f.most.saturating_sub(*side + 1)));
+                let sum: usize = members
+                    .iter()
+                    .map(|&i| usize::from(self.brains[i].level))
+                    .sum();
+                if members.len() < CAVE_PARTY || sum < members.len() * usize::from(f.level[0]) {
+                    break;
+                }
+                *side += members.len();
+                for &i in &members {
+                    self.brains[i].shop_in_town(config, lobby, now);
+                }
+                groups.push(self.send_group(config, f, nation, true, &members, now));
+            }
+        }
+        if groups.is_empty() {
+            return false;
+        }
+        tracing::info!(
+            karus = sides[0],
+            elmorad = sides[1],
+            parties = groups.len(),
+            minutes = left / 60_000,
+            "natural bots enter Bifrost"
+        );
+        self.start_outing(lobby, f, groups, now + left, [false; 2], now);
+        true
+    }
+
+    fn start_outing(
+        &mut self,
+        lobby: &Lobby,
+        f: &'static Field,
+        groups: Vec<Group>,
+        until: u64,
+        rallies: [bool; 2],
+        now: u64,
+    ) {
         self.war.busy = true;
         self.fields.outings.push(Outing {
             zone: f.zone,
@@ -834,6 +1020,8 @@ impl Squad {
             hot: (f.middle[0], 0),
             rallies,
             alone: [None; 2],
+            // (First everybody finds a place.)
+            contests: [(0, now + 4 * 60_000); bifrost::SLOTS.len()],
         });
         let mut hub = lobby.social.lock().unwrap();
         for b in &self.brains {
@@ -841,7 +1029,6 @@ impl Squad {
                 hub.place_hunter(b.id, b.pos(), true);
             }
         }
-        true
     }
 
     /// The parties and the loners of a side; `true`: the party hunts monsters.
@@ -913,8 +1100,11 @@ impl Squad {
         } else {
             ABOVE / 2
         };
+        // (Bifrost has one road, past all of them.)
+        let cave = f.zone == bifrost::ZONE;
         let danger: Arc<[At]> = self.fields.homes[&f.zone]
             .iter()
+            .filter(|_| !cave)
             .filter(|h| usize::from(h.1) > level + usize::from(margin))
             .map(|h| h.0)
             .collect();
@@ -930,11 +1120,14 @@ impl Squad {
                 .terrain
                 .spot_near(f.zone, own, 9.0, own, &mut b.rng)
                 .unwrap_or(own);
-            let home = (b.zone, b.x, b.z);
+            // (From one zone on to the next it keeps the place it came from.)
+            let home = b.war.as_ref().map_or((b.zone, b.x, b.z), |w| w.home);
             let trip = Trip {
                 zone: f.zone,
                 goal: own,
                 camp,
+                level: level as u8,
+                contest: false,
                 lead: None,
                 hold: true,
                 press_until: 0,
@@ -964,6 +1157,7 @@ impl Squad {
         Group {
             nation,
             camp,
+            level: level as u8,
             party: self.brains[members[0]].party,
             members: members
                 .iter()
@@ -1017,7 +1211,22 @@ impl Squad {
     /// Sends home who is through: the time is up, it died too often, has no
     /// potions left, or the zone closed.
     fn go_home(&mut self, config: &Config, lobby: &Lobby, o: &mut Outing, shut: bool, now: u64) {
+        let most = if o.zone == bifrost::ZONE {
+            CAVE_DEATHS
+        } else {
+            MAX_DEATHS
+        };
         let mut leaving = Vec::new();
+        if o.zone == bifrost::ZONE && !shut && now + CAVE_SHOP_MS < o.until {
+            for (slot, _) in o.groups.iter().flat_map(|g| &g.members) {
+                let b = &self.brains[*slot];
+                let there = b.trip().is_some_and(|t| t.zone == o.zone);
+                let busy = matches!(b.state, State::Fight { .. } | State::Dead { .. });
+                if there && !busy && b.hp > 0 && b.unsupplied(config) {
+                    self.shop_from_bifrost(config, lobby, *slot, now);
+                }
+            }
+        }
         for g in &mut o.groups {
             let brains = &self.brains;
             g.members.retain(|(slot, name)| {
@@ -1032,8 +1241,7 @@ impl Squad {
                 let over = shut
                     || now >= o.until + 60_000
                     || !busy && g.through
-                    || !busy
-                        && (now >= o.until || trip.deaths >= MAX_DEATHS || b.unsupplied(config));
+                    || !busy && (now >= o.until || trip.deaths >= most || b.unsupplied(config));
                 if over {
                     leaving.push(*slot);
                 }
@@ -1064,6 +1272,22 @@ impl Squad {
             self.war.parties.remove(&p);
         }
         self.show_home(&mut lobby.social.lock().unwrap(), &leaving);
+    }
+
+    /// Out of potions or arrows in Bifrost: to town for more, by its own Noah,
+    /// and in again by the entrance. (Who cannot pay goes home.)
+    fn shop_from_bifrost(&mut self, config: &Config, lobby: &Lobby, slot: usize, now: u64) {
+        let b = &mut self.brains[slot];
+        b.shop_in_town(config, lobby, now);
+        if b.unsupplied(config) {
+            return;
+        }
+        b.war_respawn(config, now);
+        b.left_claims = true;
+        b.pause_for(now, CAVE_SHOP_MS);
+        if let Some(w) = b.war.as_mut() {
+            w.gather_until = now + CAVE_SHOP_MS;
+        }
     }
 
     /// Decides for every group who leads, where it goes and whom it fights.
@@ -1108,6 +1332,12 @@ impl Squad {
                     .map(|b| (g.nation, b.at(), up.len()))
             })
             .collect();
+        let cave = o.zone == bifrost::ZONE;
+        let contested = if cave {
+            self.contest(&mut o.contests, &about, now)
+        } else {
+            Vec::new()
+        };
         let attacks: HashSet<u16> = bosses
             .iter()
             .filter(|boss| {
@@ -1166,10 +1396,13 @@ impl Squad {
                     .hurt_by
                     .is_some_and(|by| bosses.iter().any(|b| b.id == by))
             }) && g.rally.is_none();
-            let alive = |m: &&MobView| {
-                m.level <= self.brains[lead].level.saturating_add(ABOVE + 3)
-                    && apart(place(m), g.goal) <= PACK_M + 12.0
+            let level = if cave {
+                g.level
+            } else {
+                self.brains[lead].level
             };
+            let alive =
+                |m: &&MobView| fits(o.zone, level, m) && apart(place(m), g.goal) <= PACK_M + 12.0;
             if !g.camp || g.reached.is_none() || monsters.iter().any(|m| alive(&m)) {
                 g.prey_at = now;
             }
@@ -1203,8 +1436,9 @@ impl Squad {
                 && g.rally.is_none()
                 && now >= g.goal_since + TRACK_MS
                 && foe.is_none_or(|p| apart(p, g.goal) > SIGHT_M);
-            let given_up = g.reached.is_none() && now >= g.goal_since + 6 * 60_000;
-            let bare = g.camp && now >= g.prey_at + 60_000;
+            let patience = if cave { CAVE_WAY_MS } else { 6 * 60_000 };
+            let given_up = g.reached.is_none() && now >= g.goal_since + patience;
+            let bare = g.camp && now >= g.prey_at + if cave { CAVE_BARE_MS } else { 60_000 };
             let boss = g.rally.and_then(|r| bosses.iter().find(|b| b.id == r.0));
             let next = if beaten && !g.regroups && g.rally.is_none() && g.goal_since < now {
                 g.regroups = true;
@@ -1232,10 +1466,15 @@ impl Squad {
                     let sum: usize = up.iter().map(|&i| usize::from(self.brains[i].level)).sum();
                     (sum / up.len()) as u8
                 };
-                let pack = g
-                    .camp
-                    .then(|| self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &bosses))
-                    .flatten();
+                let pack = if cave {
+                    Some(self.pick_slot(config, g, own, &camps, &about))
+                } else {
+                    g.camp
+                        .then(|| {
+                            self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &bosses)
+                        })
+                        .flatten()
+                };
                 // (No pack for them: they look for enemies.)
                 g.camp &= pack.is_some();
                 g.tracks = false;
@@ -1270,7 +1509,11 @@ impl Squad {
             } else if g.behind_since.is_none() {
                 g.behind_since = Some(now);
             }
-            if apart(at, g.stands.0) > 20.0 || g.camp || g.reached.is_some() || boss.is_some() {
+            if apart(at, g.stands.0) > 20.0
+                || g.camp && !cave
+                || g.reached.is_some()
+                || boss.is_some()
+            {
                 g.stands = (at, now);
             } else if now >= g.stands.1 + STAND_MS {
                 g.stands.1 = now;
@@ -1298,6 +1541,7 @@ impl Squad {
                 if let Some(t) = b.war.as_mut().and_then(|w| w.trip.as_mut()) {
                     t.goal = g.goal;
                     t.camp = g.camp;
+                    t.contest = contested.iter().any(|&s| apart(s, here) <= CONTEST_M);
                     t.lead = (*slot != lead).then_some((id, at));
                     t.hold = hold && now >= g.press_until;
                     t.press_until = g.press_until;
@@ -1313,6 +1557,79 @@ impl Squad {
                 }
             }
         }
+    }
+
+    /// Bifrost: the places fought for now. Where parties of both nations hunt a
+    /// fight breaks out from time to time; in between they leave each other be.
+    fn contest(
+        &mut self,
+        contests: &mut [(u64, u64)],
+        about: &[(u8, At, usize)],
+        now: u64,
+    ) -> Vec<At> {
+        let mut open = Vec::new();
+        for (slot, (until, next)) in bifrost::SLOTS.iter().zip(contests) {
+            let there = |nation: u8| {
+                about
+                    .iter()
+                    .any(|a| a.0 == nation && apart(a.1, slot.at) <= CONTEST_M * 0.7)
+            };
+            if now >= *next && there(1) && there(2) {
+                *until = now + self.rng.range(90, 180) * 1_000;
+                *next = *until + self.rng.range(8, 15) * 60_000;
+                tracing::info!(
+                    x = slot.at.0,
+                    z = slot.at.1,
+                    "a fight for a place in Bifrost"
+                );
+            }
+            if now < *until {
+                open.push(slot.at);
+            }
+        }
+        open
+    }
+
+    /// Bifrost: the place for a party, of those its level allows the one with
+    /// the fewest parties, mostly the hardest of these.
+    fn pick_slot(
+        &mut self,
+        config: &Config,
+        g: &Group,
+        own: At,
+        camps: &[(u8, At)],
+        about: &[(u8, At, usize)],
+    ) -> Pack {
+        let mut fit: Vec<(usize, &bifrost::Slot)> = bifrost::SLOTS
+            .iter()
+            .filter(|s| s.level <= g.level)
+            .map(|s| {
+                let near = |at: At| apart(at, s.at) <= CONTEST_M / 2.0;
+                let mates = camps
+                    .iter()
+                    .filter(|c| c.0 == g.nation && near(c.1))
+                    .count();
+                let foes = about
+                    .iter()
+                    .filter(|a| a.0 != g.nation && near(a.1))
+                    .count();
+                // (Its own goal is among the camps; one it leaves comes last.)
+                (mates * 2 + foes, s)
+            })
+            .collect();
+        let least = fit.iter().map(|f| f.0).min().unwrap_or(0);
+        fit.retain(|f| f.0 == least);
+        fit.sort_by_key(|f| std::cmp::Reverse(f.1.level));
+        let pick = if self.rng.range(1, 100) <= 70 {
+            0
+        } else {
+            self.rng.range(0, fit.len().max(1) as u64 - 1) as usize
+        };
+        let slot = fit.get(pick).map_or(&bifrost::SLOTS[0], |f| f.1);
+        let spot = config
+            .terrain
+            .spot_near(bifrost::ZONE, slot.at, 12.0, own, &mut self.rng);
+        (spot.unwrap_or(slot.at), slot.level)
     }
 
     /// Two parties of a nation that are near a boss they can beat may go for
@@ -1582,6 +1899,29 @@ fn shut(gates: &crate::events::Gates, zone: u8) -> bool {
             .is_some_and(|w| w.lockout.contains(&zone))
 }
 
+/// Whether bots of this level hunt that monster there.
+fn fits(zone: u8, level: u8, m: &MobView) -> bool {
+    if zone == bifrost::ZONE {
+        bifrost::level_for(m.prototype).is_some_and(|least| least <= level)
+    } else {
+        m.level <= level.saturating_add(ABOVE + 3)
+    }
+}
+
+impl Fields {
+    /// How long Bifrost stays open to bots today; `None`: it is closed.
+    fn cave_left(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.cave_ms.is_some() {
+            return self.cave_ms;
+        }
+        let clock = chrono::Local::now().time();
+        bifrost::time_left(u64::from(chrono::Timelike::num_seconds_from_midnight(
+            &clock,
+        )))
+    }
+}
+
 /// Homes and levels of a zone's monsters; a boss counts as the highest level.
 fn homes(world: &World, zone: u8) -> Vec<(At, u8)> {
     let levels: HashMap<u16, u8> = world
@@ -1625,6 +1965,9 @@ fn packs(homes: &[(At, u8)]) -> Vec<Pack> {
 impl Squad {
     /// Lets the next look send bots out, whatever the clock says.
     pub(crate) fn fields_soon_for_test(&mut self, zone: u8, now: u64) {
+        if zone == bifrost::ZONE {
+            self.fields.cave_ms = Some(90 * 60_000);
+        }
         // A third of the bots are near their break.
         for b in self
             .brains
@@ -1649,6 +1992,14 @@ impl Squad {
         self.set_plan(slot, Plan::Hunt, now);
         self.brains[slot].level = level;
         self.brains[slot].pause_for(now, 0);
+    }
+
+    pub(crate) fn field_raise_for_test(&mut self, id: u16, level: u8) {
+        self.brains[Self::slot(id)].level = level;
+    }
+
+    pub(crate) fn field_job_for_test(&mut self, id: u16, job: u8) {
+        self.brains[Self::slot(id)].job = job;
     }
 
     pub(crate) fn field_leave_for_test(&mut self, nation: u8) {

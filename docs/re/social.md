@@ -1150,8 +1150,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   better and keeps or sells the rest, up to ten bagfuls a visit. A chest or ten
   fragments are a reason for a trip to Moradon (`NatData::prizes_wait`). A castle
   quest that pays a chest (874 and 875, 30 Grell) counts as a gear quest, so
-  parties gather for it. Fragments drop only in Bifrost, which bots do not enter
-  yet. Log line: `natural bot opened a chest or fragment`. The Red chest, the pay of
+  parties gather for it. Fragments drop only in Bifrost (see the daily outing
+  there below). Log line: `natural bot opened a chest or fragment`. The Red chest, the pay of
   the Border Defence War, is the exception: a bot with less than 2,000,000 Noah lists it
   on its stall (`NatData::sells_prize`), and a bot buys one from a bot's or player's
   stall for at most 25% of its Noah and opens it (`buys_chest`).
@@ -1585,7 +1585,7 @@ Migration `059-natural-builds` re-rolls the
     at their side's start and go down in threes, or after six seconds.
   - Damage, misses, spells and lasting damage follow the player-against-player rules
     (`pvp`), for bots against bots as well. A player can hit a bot only in a room of zone 84
-    and in Ardream and Ronark Land (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays
+    and in Ardream, Ronark Land and Bifrost (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays
     NP like a player and scores for the room; a bot has no NP to win or lose. Stuns and
     slows hold a bot, other curses do nothing to it, and bot priests cast no malice there.
   - The two starting terraces are left down a bank nobody climbs, and the gaps between the
@@ -1602,7 +1602,7 @@ Migration `059-natural-builds` re-rolls the
   outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
   each nation leave their ordinary spots together, those nearest to their break first (it
   may be up to five hours off, ten for Ronark Land, so that a fresh server run fills an
-  outing too), at least three and at most 48 (Ardream) or 60 (Ronark Land) a side, stay
+  outing too), at least three and at most 60 (Ardream) or 150 (Ronark Land) a side, stay
   20 to 35 minutes and take their logout after it, so nobody lives there. They
   come home early when out of potions, after ten deaths or when a war closes the zone.
   Nothing starts while the Border Defence War is announced or fought.
@@ -1628,6 +1628,31 @@ Migration `059-natural-builds` re-rolls the
   - Log lines: `natural bots go out in their break`, `natural bots go for a boss together`,
     `a kill in an open war zone`,
     `the natural bots' outing is over`.
+- Bifrost (31) (owner rule, `hunt_fields.rs`, `hunt_bifrost.rs`): once a day, from 17:45 to
+  19:15 local time, when no event runs, natural bots hunt there for fragments; the gate stays
+  open to players all day. Up to 70 of each nation go in, each nation with as many as it
+  has. Bots out in Ronark Land, where the gate is, come along; the others come from their
+  spots. They appear at their nation's entrance. After a server start they go in 20 minutes
+  later, if 20 minutes are left.
+  - Only parties of five to eight with a priest go, the strongest bots together. A
+    fighter needs level 65, a priest 62, and the party an average of 65.
+  - The average decides where a party hunts, since all monsters there are of nominal level
+    110 and more: Ego 65, Glutton and the Ashitons of the east 68, Wratch 70, Sloth and the
+    Ashitons behind the maze 74, Lust and Envy 78, Greed 80 (`SLOTS`, `level_for`). Of the
+    places its level allows it takes the one with the fewest parties, mostly the hardest of
+    these. The guard towers and the chamber bosses are left alone. There is no limit to
+    kills or fragments.
+  - Where parties of both nations hunt at one place they fight for it for one and a half to
+    three minutes, then hunt side by side for eight to fifteen. A party that lost more than half
+    gathers at its entrance and picks a place anew. A player who attacks bots is always
+    fought back.
+  - Everybody stocks up before entering, and who runs out of potions or arrows buys more
+    with its own Noah and is back at the entrance after a minute; without the Noah it goes
+    home, as after twenty deaths or when the time is up.
+  - Roads: the walk map holds the ground alone, so the long bridge between the Egos and the
+    Gluttons and the ramp into the maze are laid over it (`Terrain::raise_way`), and the way
+    through the maze, whose passages are narrower than a cell, is listed point by point.
+  - Log lines: `natural bots enter Bifrost`, `a fight for a place in Bifrost`.
   - A bot's row keeps the place it returns to; `natural_bot_away` holds where the bots on a
     trip or in the Border Defence War are now, for the admin tool (every 5 s, cleared at start).
 

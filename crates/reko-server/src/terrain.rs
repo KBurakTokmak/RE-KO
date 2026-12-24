@@ -43,6 +43,8 @@ struct ZoneMap {
     heights: Vec<f32>,
     /// Ground height at each cell centre.
     ground: Vec<f32>,
+    /// Height of the cells of a bridge or ramp above the ground (`raise_way`).
+    raised: HashMap<usize, f32>,
     flags: Vec<u8>,
     /// Connected-region label of walkable cells (0 = blocked).
     region: Vec<u32>,
@@ -164,6 +166,7 @@ impl ZoneMap {
             tiles,
             heights,
             ground: Vec::new(),
+            raised: HashMap::new(),
             flags: vec![0; cells * cells],
             region: Vec::new(),
             region_size: Vec::new(),
@@ -447,6 +450,48 @@ impl Terrain {
         map.label();
     }
 
+    /// Lays a bridge or ramp of the collision mesh over the ground: a way three
+    /// cells wide along the line (x, z and height in metres). What lies below
+    /// it is no longer part of the walk map.
+    pub(crate) fn raise_way(&mut self, zone: u8, line: &[(f32, f32, f32)]) {
+        let Some(map) = self.zones.get_mut(&zone) else {
+            return;
+        };
+        // (The height of a cell is that of the nearest point of the line.)
+        let mut cells: HashMap<usize, (f32, f32)> = HashMap::new();
+        for leg in line.windows(2) {
+            let (a, b) = (leg[0], leg[1]);
+            let steps = ((b.0 - a.0).hypot(b.1 - a.1) / 0.25).ceil().max(1.0) as usize;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let (x, z) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                for (dx, dz) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (dx, dz))) {
+                    let (px, pz) = (x + dx as f32 * 1.5, z + dz as f32 * 1.5);
+                    let Some(cell) = map.index(px, pz) else {
+                        continue;
+                    };
+                    let centre = (
+                        ((px / CELL).floor() + 0.5) * CELL,
+                        ((pz / CELL).floor() + 0.5) * CELL,
+                    );
+                    let off = (centre.0 - x).hypot(centre.1 - z);
+                    let known = cells.entry(cell).or_insert((off, a.2 + (b.2 - a.2) * t));
+                    if off < known.0 {
+                        *known = (off, a.2 + (b.2 - a.2) * t);
+                    }
+                }
+            }
+        }
+        for (cell, (_, height)) in cells {
+            if height > map.ground[cell] + BODY_LOW {
+                map.ground[cell] = height;
+                map.raised.insert(cell, height);
+            }
+            map.flags[cell] &= !BLOCKED;
+        }
+        map.label();
+    }
+
     /// A flat test zone of `tiles` height tiles per edge with the given
     /// squares (x, z, half-width in metres) blocked.
     #[cfg(test)]
@@ -480,7 +525,9 @@ impl Terrain {
 
     /// Ground height in metres.
     pub(crate) fn height(&self, zone: u8, x: f32, z: f32) -> Option<f32> {
-        Some(self.zones.get(&zone)?.height_at(x, z))
+        let map = self.zones.get(&zone)?;
+        let raised = map.index(x, z).and_then(|cell| map.raised.get(&cell));
+        Some(raised.copied().unwrap_or_else(|| map.height_at(x, z)))
     }
 
     /// Whether a walker can stand there (true for zones without data).
