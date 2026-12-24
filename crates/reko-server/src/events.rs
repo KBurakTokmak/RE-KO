@@ -492,6 +492,9 @@ pub(crate) struct Gates {
     pub invasion: Option<u8>,
     pub siege: Option<SiegeGate>,
     pub bdw: Option<BdwGate>,
+    /// The administrator keeps the bots out of PvP (`op pvp off`). Players
+    /// are never affected.
+    pub bot_pvp_off: bool,
     /// Nation that won the last Lunar War (0 = none yet). Known 1453 server
     /// behavior sends it after the position in character selection and zone
     /// change replies.
@@ -694,6 +697,8 @@ pub(crate) struct Controller {
     siege: Option<Siege>,
     pub bdw_rule: Option<BdwRule>,
     bdw: Option<bdw::Bdw>,
+    /// Bots stay out of PvP (`op pvp off`, saved in `server_switches`).
+    pub bot_pvp_off: bool,
     /// Border Defence War room IDs increase across runs.
     next_room: u16,
     temple_alive: usize,
@@ -710,6 +715,14 @@ impl Controller {
     }
     fn push(&mut self, action: Action) {
         self.actions.push(action);
+    }
+    /// Lets the bots take part in PvP or not. Off also takes them out of an
+    /// open Border Defence War sign-up; rooms already formed play on.
+    pub fn set_bot_pvp(&mut self, on: bool) {
+        self.bot_pvp_off = !on;
+        if !on {
+            self.bdw_set_bots(&[]);
+        }
     }
     pub fn running(&self, kind: Kind) -> bool {
         match kind {
@@ -763,6 +776,7 @@ impl Controller {
                 owner: self.castle_owner.as_ref().map_or(0, |(id, _)| *id),
             }),
             bdw: self.bdw_gate(),
+            bot_pvp_off: self.bot_pvp_off,
             last_victory: self.last_winner,
         }
     }

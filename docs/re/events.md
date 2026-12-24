@@ -35,6 +35,15 @@ event of that kind (any war, for war rows) is already running, and a scheduled
 start that cannot run is logged and sent to online operators. **Events are not resumed after a restart** (owner decision):
 players inside closed event zones are moved out on their next tick.
 
+## Bot PvP switch
+
+`op pvp off` (owner rule) keeps the natural bots out of PvP until `op pvp on`; the
+state is saved in `server_switches` (`bot_pvp`). Bots in Ardream and Ronark Land go
+home at once and start no other outing (`hunt_fields::shut`, asked for every zone of
+its `FIELDS`), and they leave an open Border Defence War sign-up and join none; rooms
+already formed play on. Players may enter the zones and wars as always. A new PvP
+activity of bots must ask `Gates::bot_pvp_off` too.
+
 ## Shared rules
 
 - Zone eviction is a per-session policy (`Gates::exit`): Forgotten Temple

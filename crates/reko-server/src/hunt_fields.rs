@@ -1572,12 +1572,14 @@ impl Squad {
     }
 }
 
-/// Whether a war or an event keeps the zone closed.
+/// Whether a war keeps the zone closed, or `op pvp off` the bots at home. Every
+/// PvP zone bots go to asks here, so the switch covers new ones too.
 fn shut(gates: &crate::events::Gates, zone: u8) -> bool {
-    gates
-        .war
-        .as_ref()
-        .is_some_and(|w| w.lockout.contains(&zone))
+    gates.bot_pvp_off
+        || gates
+            .war
+            .as_ref()
+            .is_some_and(|w| w.lockout.contains(&zone))
 }
 
 /// Homes and levels of a zone's monsters; a boss counts as the highest level.

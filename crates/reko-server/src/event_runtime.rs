@@ -94,7 +94,9 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS war_last_result (
         id INTEGER PRIMARY KEY CHECK(id = 1),
         nation INTEGER NOT NULL CHECK(nation IN (1,2)),
-        killer TEXT NOT NULL, updated TEXT NOT NULL);",
+        killer TEXT NOT NULL, updated TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS server_switches (
+        name TEXT PRIMARY KEY, is_on INTEGER NOT NULL CHECK(is_on IN (0,1)));",
     )
 }
 
@@ -122,6 +124,14 @@ pub(crate) fn load(db: &Connection) -> anyhow::Result<Controller> {
         rows.into_iter()
             .filter_map(|(id, data)| serde_json::from_str(&data).ok().map(|v| (id, v))),
     );
+    controller.bot_pvp_off = db
+        .query_row(
+            "SELECT is_on FROM server_switches WHERE name='bot_pvp'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .is_some_and(|on| !on);
     controller.castle_owner = castle_owner(db)?;
     controller.last_winner = db
         .query_row("SELECT nation FROM war_last_result WHERE id=1", [], |r| {
@@ -151,6 +161,7 @@ pub(crate) fn load(db: &Connection) -> anyhow::Result<Controller> {
         temple_brackets = controller.waves.len(),
         castle_owner = ?controller.castle_owner,
         bdw = controller.bdw_rule.is_some(),
+        bot_pvp = !controller.bot_pvp_off,
         "event controller loaded"
     );
     Ok(controller)
@@ -309,6 +320,41 @@ pub(crate) fn command(lobby: &Lobby, text: &str) -> Vec<String> {
     apply(lobby, &mut c, actions);
     crate::war_gates::sync(lobby, &c, now);
     lines
+}
+
+/// `op pvp [on|off]`: shows or sets whether bots take part in PvP; players are
+/// not affected. It is saved first, so it holds after a restart, and a failed
+/// write changes nothing.
+pub(crate) fn pvp_command(lobby: &Lobby, text: &str) -> String {
+    let mut c = lobby.events.lock().unwrap();
+    let on = match text.trim().to_ascii_lowercase().as_str() {
+        "" | "status" => {
+            let state = if c.bot_pvp_off { "off" } else { "on" };
+            return format!("Bot PvP is {state}. Use op pvp on or op pvp off.");
+        }
+        "on" => true,
+        "off" => false,
+        _ => return "Use op pvp, op pvp on or op pvp off.".into(),
+    };
+    if c.bot_pvp_off != on {
+        return format!("Bot PvP is already {}.", if on { "on" } else { "off" });
+    }
+    let saved = lobby.db.lock().unwrap().execute(
+        "INSERT INTO server_switches(name,is_on) VALUES('bot_pvp',?1)
+         ON CONFLICT(name) DO UPDATE SET is_on=excluded.is_on",
+        [on],
+    );
+    if let Err(error) = saved {
+        tracing::error!(%error, "PvP switch not saved");
+        return "The PvP switch could not be saved; nothing changed.".into();
+    }
+    c.set_bot_pvp(on);
+    publish(lobby, c.gates());
+    if on {
+        "Bot PvP switched on. Bots go to the PvP zones and wars again.".into()
+    } else {
+        "Bot PvP switched off. Bots leave the PvP zones and join no new war; players are not affected.".into()
+    }
 }
 
 /// Publishes zone policy under the database lock, so a temple sign-up (gate

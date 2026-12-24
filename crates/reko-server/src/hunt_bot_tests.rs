@@ -6600,6 +6600,32 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
 }
 
 #[test]
+fn switching_pvp_off_brings_the_bots_home_and_on_lets_them_go_again() {
+    let Some((env, mut squad, ids, now)) = ronark_env() else {
+        return;
+    };
+    let there = |squad: &Squad| {
+        ids.iter()
+            .filter(|&&id| squad.war_place_for_test(&env.config, id).0 == 71)
+            .count()
+    };
+    let switch = |off: bool| env.lobby.social.lock().unwrap().events.gates.bot_pvp_off = off;
+    switch(true);
+    squad.fields_soon_for_test(71, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 90_000);
+    assert_eq!(there(&squad), 0, "nobody goes while it is off");
+    switch(false);
+    squad.fields_soon_for_test(71, now + 100_000);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 100_000);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 190_000);
+    assert_eq!(there(&squad), 6);
+    switch(true);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 191_000);
+    assert_eq!(there(&squad), 0, "all come home at once");
+}
+
+#[test]
 fn bots_leave_ronark_land_when_no_enemy_is_left() {
     let Some((env, mut squad, ids, now)) = ronark_env() else {
         return;

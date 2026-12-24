@@ -468,6 +468,9 @@ impl Controller {
 
     /// The brackets while sign-up is open, and the size of a room.
     pub fn bdw_wanted(&self) -> Option<(usize, Vec<Wanted>)> {
+        if self.bot_pvp_off {
+            return None;
+        }
         let bdw = self.bdw.as_ref().filter(|b| b.signup_until.is_some())?;
         let wanted = bdw.rule.brackets.iter().enumerate().map(|(i, b)| Wanted {
             level: [b.level_min, b.level_max],
@@ -483,6 +486,7 @@ impl Controller {
 
     /// The bots signed up from now on (in place of those before).
     pub fn bdw_set_bots(&mut self, bots: &[BotSignup]) {
+        let bots = if self.bot_pvp_off { &[] } else { bots };
         let Some(bdw) = self.bdw.as_mut().filter(|b| b.signup_until.is_some()) else {
             return;
         };

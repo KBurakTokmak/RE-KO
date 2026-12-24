@@ -79,6 +79,12 @@ pub(crate) fn command(
     if command.eq_ignore_ascii_case(b"invade") {
         return Some(notice(&invade(lobby, args)));
     }
+    if command.eq_ignore_ascii_case(b"pvp") {
+        let text = String::from_utf8_lossy(args);
+        let reply = crate::event_runtime::pvp_command(lobby, &text);
+        tracing::info!(operator=%actor.character.name, command=%text, %reply, "operator bot PvP switch");
+        return Some(notice(reply.as_bytes()));
+    }
     if command.eq_ignore_ascii_case(b"event") {
         let text: String = args.iter().map(|b| char::from(*b)).collect();
         let lines = crate::event_runtime::command(lobby, &text);
@@ -434,7 +440,7 @@ pub(crate) fn bot_counts(lobby: &Lobby, actor: &Session, args: &[u8]) -> Vec<u8>
 }
 
 fn usage() -> Vec<u8> {
-    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter|natural <count>|natural reset], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
+    notice(b"Use op players [page], op rate [exp|np|coin|all <1-10>], op bots [merchant|hunter|natural <count>|natural reset], op kick <character>, op announce <message>, op mute <character> <1-60 minutes>, op unmute <character>, op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, op bans [page], op weather clear|rain|snow <0-100>, op pvp [on|off], op event list|status|start|stop|advance|result, or op king status|start|advance|stop|crown|dethrone|fund.")
 }
 
 const BAN_USAGE: &[u8] = b"Use op ban <character|@account> [30m|12h|7d|perm] [reason], op unban <character|@account>, or op bans [page].";
@@ -728,6 +734,38 @@ mod tests {
         assert_eq!(crate::rates::load(&lobby.db.lock().unwrap()).unwrap(), r);
         assert!(run(&gm, "RateGm", "op rate all 1").contains("all set to 1x"));
         assert_eq!(*lobby.rates.lock().unwrap(), crate::rates::Rates::default());
+    }
+
+    #[test]
+    fn the_pvp_switch_needs_an_administrator_and_holds_after_a_restart() {
+        let lobby = crate::social::tests::lobby();
+        let gm = crate::social::tests::player(&lobby, "PvpGm", 1, 80);
+        let other = crate::social::tests::player(&lobby, "PvpPlayer", 1, 80);
+        lobby
+            .db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO character_privileges VALUES ('PvpGm',0,1)", [])
+            .unwrap();
+        let run = |who: &Session, account: &str, cmd: &str| {
+            text(command(&lobby, account, who, cmd.as_bytes()))
+        };
+        let off = || lobby.social.lock().unwrap().events.gates.bot_pvp_off;
+        let saved = || {
+            crate::event_runtime::load(&lobby.db.lock().unwrap())
+                .unwrap()
+                .bot_pvp_off
+        };
+        assert!(run(&other, "PvpPlayer", "op pvp off").contains("require an administrator"));
+        assert!(!off() && !saved());
+        assert!(run(&gm, "PvpGm", "op pvp").contains("Bot PvP is on"));
+        assert!(run(&gm, "PvpGm", "op pvp maybe").contains("Use op pvp"));
+        assert!(run(&gm, "PvpGm", "op pvp off").contains("switched off"));
+        assert!(off() && saved());
+        assert!(run(&gm, "PvpGm", "op pvp off").contains("already off"));
+        assert!(run(&gm, "PvpGm", "op pvp").contains("Bot PvP is off"));
+        assert!(run(&gm, "PvpGm", "op pvp on").contains("switched on"));
+        assert!(!off() && !saved());
     }
 
     #[test]

@@ -512,6 +512,28 @@ fn operator_start_advance_result_status_and_stop() {
 }
 
 #[test]
+fn switching_bot_pvp_off_keeps_only_the_bots_out_of_the_war() {
+    let mut c = controller();
+    c.start_bdw(at(0)).unwrap();
+    let queue = |c: &Controller| c.bdw.as_ref().unwrap().queue.len();
+    c.bdw_set_bots(&bots("b", 1, 75, 4, 1));
+    c.bdw_toggle("k", "k", 1, 75, false, 21, true);
+    assert_eq!(queue(&c), 5);
+    c.set_bot_pvp(false);
+    assert_eq!(queue(&c), 1, "the player stays signed up");
+    assert!(c.bdw_wanted().is_none());
+    c.bdw_set_bots(&bots("b", 1, 75, 4, 1));
+    assert_eq!(queue(&c), 1);
+    // The war and the open zones are there for players as ever.
+    let gates = c.gates();
+    assert!(gates.bdw.as_ref().unwrap().signup && gates.bot_pvp_off);
+    assert!([71, 72].iter().all(|&z| gates.exit(z, 1, false).is_none()));
+    c.set_bot_pvp(true);
+    c.bdw_set_bots(&bots("b", 1, 75, 4, 1));
+    assert_eq!(queue(&c), 5);
+}
+
+#[test]
 fn a_scheduled_row_opens_sign_up() {
     let mut c = controller();
     c.schedule.push(
