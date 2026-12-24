@@ -6440,15 +6440,13 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
     assert_eq!(nat.coins, before);
 }
 
-#[test]
-fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
-    let Some(mut env) = natural_env_with(0, 16, Some(40)) else {
-        return;
-    };
+/// Three bots of each nation that may go to Ronark Land and one of each that may not.
+fn ronark_env() -> Option<(Env, Squad, Vec<u16>, u64)> {
+    let mut env = natural_env_with(0, 16, Some(40))?;
     with_economy(&mut env);
     env.config.terrain = std::sync::Arc::new(Terrain::load(&reko_common::game_dir(), &[71]));
     if !env.config.terrain.has_zone(71) {
-        return;
+        return None;
     }
     let mut squad = env.spawn();
     squad.wake();
@@ -6477,6 +6475,14 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
         let level = if n < 6 { 62 } else { 59 };
         squad.field_level_for_test(id, 1 + (n % 2) as u8, level, now);
     }
+    Some((env, squad, ids, now))
+}
+
+#[test]
+fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
+    let Some((env, mut squad, ids, mut now)) = ronark_env() else {
+        return;
+    };
     let places = |squad: &Squad| -> Vec<(u8, String, u8)> {
         ids.iter()
             .map(|&id| squad.war_place_for_test(&env.config, id))
@@ -6495,6 +6501,14 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
         let there = (71, "war".to_owned(), home[n].0);
         assert_eq!(p, if n < 6 { &there } else { &home[n] }, "bot {n}");
     }
+    // The save tells where they are until they are back.
+    let away = |squad: &mut Squad, now: u64| -> i64 {
+        squad.save_away(&env.lobby, now);
+        let db = env.lobby.db.lock().unwrap();
+        let sql = "SELECT count(*) FROM natural_bot_away WHERE zone=71 AND x>100";
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(away(&mut squad, now), 6);
     // A player there can fight them, one elsewhere cannot.
     {
         let hub = env.lobby.social.lock().unwrap();
@@ -6524,6 +6538,7 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
     });
     squad.field_tick(&env.world, &env.config, &env.lobby, now);
     assert_eq!(places(&squad), home);
+    assert_eq!(away(&mut squad, now + 60_000), 0);
     for (n, &id) in ids.iter().enumerate() {
         assert_eq!(squad.nat_mut(id).coins, coins[n]);
         let (_, _, party, ends) = squad.field_after_for_test(id);
@@ -6531,6 +6546,27 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
     }
     let hub = env.lobby.social.lock().unwrap();
     assert!(crate::pvp::opponent(&hub, ids[0]).is_none());
+}
+
+#[test]
+fn bots_leave_ronark_land_when_no_enemy_is_left() {
+    let Some((env, mut squad, ids, now)) = ronark_env() else {
+        return;
+    };
+    let zone = |squad: &Squad, n: usize| squad.war_place_for_test(&env.config, ids[n]).0;
+    squad.fields_soon_for_test(71, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 90_000);
+    assert!((0..6).all(|n| zone(&squad, n) == 71));
+    // The second nation goes home; the first waits a minute, then goes too.
+    squad.field_leave_for_test(2);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 100_000);
+    assert!((0..6).all(|n| (zone(&squad, n) == 71) == (n % 2 == 0)));
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 101_000);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 140_000);
+    assert!((0..6).all(|n| (zone(&squad, n) == 71) == (n % 2 == 0)));
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 162_000);
+    assert!((0..6).all(|n| zone(&squad, n) != 71));
 }
 
 #[test]

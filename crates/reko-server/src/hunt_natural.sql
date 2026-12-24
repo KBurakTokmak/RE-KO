@@ -67,4 +67,12 @@ CREATE TABLE IF NOT EXISTS natural_bot_pals (
     b TEXT NOT NULL COLLATE NOCASE,
     seconds INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(a, b)
+);
+-- Where bots on a trip (Ardream, Ronark Land, Border Defence War) are now, in
+-- metres. Their own row keeps the place they return to. Only shown, never read back.
+CREATE TABLE IF NOT EXISTS natural_bot_away (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    zone INTEGER NOT NULL,
+    x REAL NOT NULL,
+    z REAL NOT NULL
 )

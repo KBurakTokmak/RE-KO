@@ -212,6 +212,7 @@ pub(crate) fn quest_kill_counts(
 
 /// Everyone in the zone reads who killed whom (owner rule).
 pub(crate) fn tell_kill(hub: &mut Hub, zone: u8, killer: &str, victim: &str) {
+    tracing::info!(zone, killer, victim, "a kill in an open war zone");
     let text: Vec<u8> = format!("{killer} killed {victim}.")
         .chars()
         .map(|c| c as u8)

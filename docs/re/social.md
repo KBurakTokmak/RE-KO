@@ -1586,15 +1586,20 @@ Migration `059-natural-builds` re-rolls the
   only in the break at the end of their session, those of level 60 and above to Ronark Land,
   those of 35 to 59 to Ardream. Every so often (Ardream 25 to 60 minutes after the last
   outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
-  each nation leave their ordinary spots together, at least three and at most 24 or 32 a
-  side, stay 20 to 35 minutes and take their logout after it, so nobody lives there. They
-  come home early when out of potions, after six deaths or when a war closes the zone.
+  each nation leave their ordinary spots together, those nearest to their break first (it
+  may be up to three hours off, four for Ronark Land, so that a fresh server run fills an
+  outing too), at least three and at most 16 (Ardream) or 12 (Ronark Land) a side, stay
+  20 to 35 minutes and take their logout after it, so nobody lives there. They
+  come home early when out of potions, after ten deaths or when a war closes the zone.
   Nothing starts while the Border Defence War is announced or fought.
   - Each side forms parties around its priests; a few, rogues first, go alone. About a third
     of the full parties hunt a pack of monsters of their level and fight only who attacks
     them; the others look for enemies: in the middle of the zone, before the towns, at the
     enemy's hunting parties and now and then at the edges. The place most of them look at
-    changes every four to eight minutes.
+    changes every four to eight minutes. Mostly, though, a group walks to where the nearest
+    enemies are, and after them when they move on.
+  - When the other nation has nobody left in the zone for a minute, bot or player (an
+    administrator does not count), those who came to fight go home; a party at its monsters stays.
   - Nobody goes within 125 m of the enemy's town and its towers, nor by a pack far above the
     party's level. A party that lost more than half gathers before its own town first.
   - They fight by the rules of the Border Defence War above (targets, buffs, healing, swift,
@@ -1607,7 +1612,10 @@ Migration `059-natural-builds` re-rolls the
     of one nation by the other there, player or bot, is told to the players in the zone:
     `X killed Y.`
   - Log lines: `natural bots go out in their break`, `natural bots go for a boss together`,
+    `a kill in an open war zone`,
     `the natural bots' outing is over`.
+  - A bot's row keeps the place it returns to; `natural_bot_away` holds where the bots on a
+    trip or in the Border Defence War are now, for the admin tool (every 5 s, cleared at start).
 
 ### Hunting bots
 

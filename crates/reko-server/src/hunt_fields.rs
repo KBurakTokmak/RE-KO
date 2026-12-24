@@ -47,7 +47,13 @@ const PRESS_MS: u64 = 15_000;
 /// The buffs at the start take at most this long (ms).
 const BUFFED_MS: u64 = 40_000;
 /// Who died so often goes home.
-const MAX_DEATHS: u8 = 6;
+const MAX_DEATHS: u8 = 10;
+/// With no enemy left in the zone for this long they go home (ms).
+const ALONE_MS: u64 = 60_000;
+/// So often (percent) a group goes to where enemies are, and how long it holds
+/// to one such place on the way (ms).
+const TRACK_PERCENT: u64 = 70;
+const TRACK_MS: u64 = 25_000;
 /// A party hunts monsters up to this many levels above its own.
 const ABOVE: u8 = 10;
 /// Monsters of one pack stand this near to its middle (metres).
@@ -72,7 +78,8 @@ struct Field {
     zone: u8,
     /// Levels of the bots that go there (owner rule: Ronark Land from 60 on).
     level: [u8; 2],
-    /// Those go whose session ends within this (ms): few are above 60.
+    /// Those go whose session ends within this (ms), the nearest to their break
+    /// first. (After a server start most sessions have hours left.)
     ahead: u64,
     most: usize,
     minutes: [u64; 2],
@@ -88,8 +95,8 @@ const FIELDS: [Field; 2] = [
     Field {
         zone: 71,
         level: [60, u8::MAX],
-        ahead: 120 * 60_000,
-        most: 32,
+        ahead: 240 * 60_000,
+        most: 12,
         minutes: [22, 35],
         gap: [35, 80],
         middle: &[
@@ -108,8 +115,8 @@ const FIELDS: [Field; 2] = [
     Field {
         zone: 72,
         level: [35, 59],
-        ahead: 30 * 60_000,
-        most: 24,
+        ahead: 180 * 60_000,
+        most: 16,
         minutes: [20, 32],
         gap: [25, 60],
         middle: &[
@@ -208,6 +215,10 @@ struct Group {
     prey_at: u64,
     /// A boss it goes for: its id, and until when it tries.
     rally: Option<(u16, u64)>,
+    /// Its goal is a place where enemies are.
+    tracks: bool,
+    /// No enemy is left: it goes home.
+    through: bool,
 }
 
 struct Outing {
@@ -218,6 +229,8 @@ struct Outing {
     hot: (At, u64),
     /// Whether the parties of a nation may still go for a boss together.
     rallies: [bool; 2],
+    /// Since when a nation has no enemy in the zone.
+    alone: [Option<u64>; 2],
 }
 
 /// A pack of monsters: its middle and highest level.
@@ -230,6 +243,9 @@ pub(super) struct Fields {
     next_look: u64,
     next_rally: u64,
     next_summon: u64,
+    /// Next write of where the bots on a trip are, and whether there were any.
+    next_away: u64,
+    were_away: bool,
     packs: HashMap<u8, Vec<Pack>>,
     /// Where every ordinary monster of a zone lives, with its level.
     homes: HashMap<u8, Vec<(At, u8)>>,
@@ -641,6 +657,7 @@ impl Squad {
                 let place = self.rng.range(0, f.middle.len() as u64 - 1) as usize;
                 o.hot = (f.middle[place], now + self.rng.range(4, 8) * 60_000);
             }
+            self.look_for_foes(lobby, o, now);
             self.go_home(config, lobby, o, shut, now);
             self.lead_groups(world, config, o, now);
         }
@@ -663,6 +680,38 @@ impl Squad {
         if now >= self.fields.next_summon {
             self.fields.next_summon = now + 2_000;
             self.field_summons(config, lobby, now);
+        }
+    }
+
+    /// Notes where the bots are that fight in Ardream, Ronark Land or the
+    /// Border Defence War, for the admin tool: their rows keep the place they
+    /// return to.
+    pub(crate) fn save_away(&mut self, lobby: &Lobby, now: u64) {
+        if now < self.fields.next_away {
+            return;
+        }
+        self.fields.next_away = now + 5_000;
+        let away: Vec<&Brain> = self
+            .brains
+            .iter()
+            .filter(|b| b.natural() && b.war.is_some())
+            .collect();
+        if away.is_empty() && !self.fields.were_away {
+            return;
+        }
+        self.fields.were_away = !away.is_empty();
+        let write = |db: &rusqlite::Connection| -> rusqlite::Result<()> {
+            let tx = db.unchecked_transaction()?;
+            tx.execute("DELETE FROM natural_bot_away", [])?;
+            for b in &away {
+                let (x, z) = b.at();
+                tx.prepare_cached("INSERT OR REPLACE INTO natural_bot_away VALUES(?1,?2,?3,?4)")?
+                    .execute(rusqlite::params![b.name, b.zone, x, z])?;
+            }
+            tx.commit()
+        };
+        if let Err(error) = write(&lobby.db.lock().unwrap()) {
+            tracing::warn!(%error, "places of the bots on a trip not saved");
         }
     }
 
@@ -784,6 +833,7 @@ impl Squad {
             groups,
             hot: (f.middle[0], 0),
             rallies,
+            alone: [None; 2],
         });
         let mut hub = lobby.social.lock().unwrap();
         for b in &self.brains {
@@ -932,6 +982,35 @@ impl Squad {
             press_until: 0,
             prey_at: now,
             rally: None,
+            tracks: false,
+            through: false,
+        }
+    }
+
+    /// Those who came to fight leave when the other nation has nobody there
+    /// any more, bot or player; a party that hunts monsters stays.
+    fn look_for_foes(&self, lobby: &Lobby, o: &mut Outing, now: u64) {
+        let mut there = [false; 2];
+        for g in &o.groups {
+            there[usize::from(g.nation == 2)] |= !g.members.is_empty();
+        }
+        for p in lobby.social.lock().unwrap().players.values() {
+            let s = &p.s;
+            if s.entered && s.position.zone == o.zone && !s.is_admin {
+                there[usize::from(s.character.nation() == 2)] = true;
+            }
+        }
+        for side in [0, 1] {
+            if there[1 - side] {
+                o.alone[side] = None;
+                continue;
+            }
+            let since = *o.alone[side].get_or_insert(now);
+            if now >= since + ALONE_MS {
+                for g in &mut o.groups {
+                    g.through |= usize::from(g.nation == 2) == side && !g.camp;
+                }
+            }
         }
     }
 
@@ -952,6 +1031,7 @@ impl Squad {
                 let busy = matches!(b.state, State::Fight { .. } | State::Dead { .. });
                 let over = shut
                     || now >= o.until + 60_000
+                    || !busy && g.through
                     || !busy
                         && (now >= o.until || trip.deaths >= MAX_DEATHS || b.unsupplied(config));
                 if over {
@@ -1011,6 +1091,22 @@ impl Squad {
             .iter()
             .filter(|g| g.camp)
             .map(|g| (g.nation, g.goal))
+            .collect();
+        // Where the groups of both nations are, and how many of each stand.
+        let about: Vec<(u8, At, usize)> = o
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let up: Vec<&Brain> = g
+                    .members
+                    .iter()
+                    .map(|m| &self.brains[m.0])
+                    .filter(|b| b.hp > 0)
+                    .collect();
+                up.iter()
+                    .min_by_key(|b| b.trip().is_some_and(|t| t.lead.is_some()))
+                    .map(|b| (g.nation, b.at(), up.len()))
+            })
             .collect();
         let attacks: HashSet<u16> = bosses
             .iter()
@@ -1086,11 +1182,27 @@ impl Squad {
                 g.stay = match (g.regroups, g.camp) {
                     (true, _) => 45_000,
                     (_, true) => u64::MAX / 2,
+                    _ if g.tracks => self.rng.range(3, 8) * 1_000,
                     _ => self.rng.range(12, 50) * 1_000,
                 };
             }
             let stayed = g.reached.is_some_and(|r| now >= r + g.stay)
                 || g.regroups && there && near * 4 >= g.members.len() * 3;
+            // The nearest enemies it could fight: not those at their town, nor
+            // far more than they are.
+            let foe = about
+                .iter()
+                .filter(|a| a.0 != g.nation && a.2 <= up.len() + ODDS)
+                .filter(|a| apart(a.1, enemy) > KEEP_OUT_M + 35.0)
+                .map(|a| a.1)
+                .min_by(|a, b| apart(*a, at).total_cmp(&apart(*b, at)));
+            // They went elsewhere meanwhile.
+            let moved = g.tracks
+                && !g.camp
+                && !g.regroups
+                && g.rally.is_none()
+                && now >= g.goal_since + TRACK_MS
+                && foe.is_none_or(|p| apart(p, g.goal) > SIGHT_M);
             let given_up = g.reached.is_none() && now >= g.goal_since + 6 * 60_000;
             let bare = g.camp && now >= g.prey_at + 60_000;
             let boss = g.rally.and_then(|r| bosses.iter().find(|b| b.id == r.0));
@@ -1113,7 +1225,7 @@ impl Squad {
                             .spot_near(o.zone, short, 14.0, own, &mut self.rng)
                     })
                     .flatten()
-            } else if stayed || given_up || lost || bare || chased {
+            } else if stayed || given_up || lost || bare || chased || moved {
                 g.refused = if lost { g.refused.saturating_add(1) } else { 0 };
                 g.regroups = false;
                 let level = {
@@ -1126,8 +1238,17 @@ impl Squad {
                     .flatten();
                 // (No pack for them: they look for enemies.)
                 g.camp &= pack.is_some();
+                g.tracks = false;
                 pack.map(|p| p.0).or_else(|| {
-                    self.pick_goal(config, f, g.nation, &camps, &bosses, starts, hot, &g.danger)
+                    // (After a way that was refused another place is tried.)
+                    let track = !lost && (moved || self.rng.range(1, 100) <= TRACK_PERCENT);
+                    let found = foe.filter(|_| track).and_then(|p| {
+                        self.near_foe(config, f.zone, p, own, enemy, &bosses, &g.danger)
+                    });
+                    g.tracks = found.is_some();
+                    found.or_else(|| {
+                        self.pick_goal(config, f, g.nation, &camps, &bosses, starts, hot, &g.danger)
+                    })
                 })
             } else {
                 None
@@ -1272,6 +1393,27 @@ impl Squad {
                 }
             }
         }
+    }
+
+    /// A place near enemies that a group may go to.
+    #[allow(clippy::too_many_arguments)]
+    fn near_foe(
+        &mut self,
+        config: &Config,
+        zone: u8,
+        foe: At,
+        own: At,
+        enemy: At,
+        bosses: &[MobView],
+        danger: &[At],
+    ) -> Option<At> {
+        let p = config
+            .terrain
+            .spot_near(zone, foe, 12.0, own, &mut self.rng)?;
+        (apart(p, enemy) > KEEP_OUT_M + 10.0
+            && bosses.iter().all(|b| apart(place(b), p) > BOSS_M)
+            && danger.iter().all(|&d| apart(d, p) > DANGER_M))
+        .then_some(p)
     }
 
     /// Where a group looks for enemies next: mostly the middle of the zone or
@@ -1505,6 +1647,14 @@ impl Squad {
         self.set_plan(slot, Plan::Hunt, now);
         self.brains[slot].level = level;
         self.brains[slot].pause_for(now, 0);
+    }
+
+    pub(crate) fn field_leave_for_test(&mut self, nation: u8) {
+        for b in self.brains.iter_mut().filter(|b| b.nation == nation) {
+            if let Some(t) = b.war.as_mut().and_then(|w| w.trip.as_mut()) {
+                t.deaths = MAX_DEATHS;
+            }
+        }
     }
 
     pub(crate) fn field_kill_for_test(&mut self, id: u16) {

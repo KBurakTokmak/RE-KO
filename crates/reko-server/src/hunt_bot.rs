@@ -3464,6 +3464,7 @@ pub(crate) fn spawn(
             tracing::warn!(%error, table, "saved online flags not cleared");
         }
     }
+    db.execute("DELETE FROM natural_bot_away", [])?;
     for row in &nat_bench {
         names.insert(row.name.to_ascii_lowercase());
         reserve(&row.name);
@@ -6598,6 +6599,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         if natural_due {
             squad.next_nat_save = now + 15_000;
         }
+        squad.save_away(lobby, now);
         if now >= squad.next_save {
             squad.next_save = now + config.settings.save_seconds * 1000;
             save(lobby, config, squad, false);

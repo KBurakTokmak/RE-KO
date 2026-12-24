@@ -98,10 +98,18 @@ fn has(conn: &Connection, name: &str) -> Result<bool> {
 fn roster_sql(conn: &Connection) -> Result<Option<String>> {
     let mut selects = Vec::new();
     if has(conn, "natural_bots")? {
-        selects.push("SELECT 'natural' AS kind,name,nation,class,job,spec,level,xp,coins,zone,area,x,z,online,updated_at FROM natural_bots");
+        // A bot on a trip is shown where it is, not where it will return to.
+        selects.push(if has(conn, "natural_bot_away")? {
+            "SELECT 'natural' AS kind,b.name AS name,nation,class,job,spec,level,xp,coins,
+             ifnull(a.zone,b.zone) AS zone,area,ifnull(a.x,b.x) AS x,ifnull(a.z,b.z) AS z,
+             online,updated_at,a.zone IS NOT NULL AS away
+             FROM natural_bots b LEFT JOIN natural_bot_away a ON a.name=b.name AND b.online<>0"
+        } else {
+            "SELECT 'natural' AS kind,name,nation,class,job,spec,level,xp,coins,zone,area,x,z,online,updated_at,0 AS away FROM natural_bots"
+        });
     }
     if has(conn, "hunt_bots")? {
-        selects.push("SELECT 'hunter' AS kind,name,nation,class,job,spec,level,xp,NULL AS coins,zone,area,x,z,online,updated_at FROM hunt_bots");
+        selects.push("SELECT 'hunter' AS kind,name,nation,class,job,spec,level,xp,NULL AS coins,zone,area,x,z,online,updated_at,0 AS away FROM hunt_bots");
     }
     Ok((!selects.is_empty()).then(|| selects.join(" UNION ALL ")))
 }
@@ -124,8 +132,9 @@ fn bot_json(row: &Row<'_>, status: Status) -> rusqlite::Result<Value> {
         "zone": row.get::<_, u8>("zone")?,
         "zone_name": zone_name(row.get("zone")?),
         "area": row.get::<_, String>("area")?,
-        "x": row.get::<_, f64>("x")? / 10.0,
-        "z": row.get::<_, f64>("z")? / 10.0,
+        "x": row.get::<_, f64>("x")?,
+        "z": row.get::<_, f64>("z")?,
+        "away": row.get::<_, i64>("away")? != 0,
         "online": online,
         "saved_online": saved_online,
         "updated_at": row.get::<_, u64>("updated_at")?,
@@ -594,10 +603,10 @@ mod tests {
             INSERT INTO bot_counts VALUES ('natural',2),('merchant',3);
             CREATE TABLE world_reference_rules(table_name TEXT,rule_id INTEGER,data TEXT);
             INSERT INTO natural_bots(name,nation,race,class,job,face,hair,level,xp,coins,zone,x,z,online,updated_at)
-              VALUES('NightShift',1,2,107,2,0,0,31,125,2000,1,5400,2700,1,1700000000),
-                    ('MoonVeil',2,13,204,4,0,0,12,960,500,21,3000,3500,0,1700000000);
+              VALUES('NightShift',1,2,107,2,0,0,31,125,2000,1,540,270,1,1700000000),
+                    ('MoonVeil',2,13,204,4,0,0,12,960,500,21,300,350,0,1700000000);
             INSERT INTO hunt_bots(name,nation,race,class,job,spec,face,hair,level,xp,seed,zone,x,z)
-              VALUES('StoneWolf',1,1,105,1,'',0,0,40,180,121,1,4200,2600);
+              VALUES('StoneWolf',1,1,105,1,'',0,0,40,180,121,1,420,260);
             INSERT INTO natural_bot_items VALUES('NightShift','equip',6,389014000,1,1,0);
             INSERT INTO natural_bot_items VALUES('NightShift','bag',2,389014000,1,3,0);
             INSERT INTO natural_bot_inn VALUES('NightShift',191,389014000,1,7,0);
@@ -607,6 +616,33 @@ mod tests {
             INSERT INTO world_reference_rules VALUES('QUEST_HELPER',1000,'{"sEventDataIndex":"101","bEventStatus":"1","bClass":"5","bNation":"3","nExchangeIndex":"12"}');
             INSERT INTO world_reference_rules VALUES('ITEM_EXCHANGE',12,'{"nOriginItemNum1":"900005000","nOriginItemCount1":"101","nOriginItemNum2":"389014000","nOriginItemCount2":"5"}');"#).unwrap();
         db
+    }
+
+    #[test]
+    fn a_bot_on_a_trip_is_shown_where_it_is() {
+        let db = fixture();
+        db.execute_batch(
+            "INSERT INTO natural_bot_away VALUES('NightShift',71,1000,1050),('MoonVeil',72,500,520)",
+        )
+        .unwrap();
+        let there = |zone| Filters {
+            zone: Some(zone),
+            ..Default::default()
+        };
+        let result = search(&db, &there(71), Status::Running).unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["bots"][0]["name"], "NightShift");
+        assert_eq!(result["bots"][0]["x"], 1000.0);
+        assert_eq!(result["bots"][0]["away"], true);
+        // One that logged out is at its own place.
+        assert_eq!(
+            search(&db, &there(72), Status::Running).unwrap()["total"],
+            0
+        );
+        assert_eq!(
+            search(&db, &there(21), Status::Running).unwrap()["total"],
+            1
+        );
     }
 
     #[test]
