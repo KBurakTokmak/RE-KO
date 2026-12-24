@@ -1595,7 +1595,7 @@ Migration `059-natural-builds` re-rolls the
   outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
   each nation leave their ordinary spots together, those nearest to their break first (it
   may be up to five hours off, ten for Ronark Land, so that a fresh server run fills an
-  outing too), at least three and at most 48 (Ardream) or 36 (Ronark Land) a side, stay
+  outing too), at least three and at most 48 (Ardream) or 60 (Ronark Land) a side, stay
   20 to 35 minutes and take their logout after it, so nobody lives there. They
   come home early when out of potions, after ten deaths or when a war closes the zone.
   Nothing starts while the Border Defence War is announced or fought.
