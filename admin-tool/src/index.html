@@ -83,7 +83,7 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <button id="dbBrowse" title="Choose a .db file with the system file dialog">Browse…</button>
   <button class="primary" id="dbLoad">Load</button>
   <span id="dbInfo" class="dim"></span>
-  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button> <button id="modeFind">Item search</button> <button id="modeLog">Log</button></span>
+  <span style="margin-left:auto"><button class="primary" id="modeChars">Characters</button> <button id="modeBots">Bots</button> <button id="modeDrops">Monster drops</button> <button id="modePrices">Prices</button> <button id="modeFind">Item search</button> <button id="modeLog">Log</button><button id="modePoints">National Points</button></span>
 </header>
 <div id="banner" class="banner" style="display:none"></div>
 <main id="charMain">
@@ -162,6 +162,18 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
   <section style="flex:1;display:flex;flex-direction:column;min-width:0;min-height:0">
     <div id="fiTitle" class="row" style="padding:10px 12px;border-bottom:1px solid var(--line)"><span class="dim">Search an item and pick it to see which monsters drop it.</span></div>
     <div class="tablewrap"><table><thead><tr id="fiHead"></tr></thead><tbody id="fiMonsters"></tbody></table></div>
+  </section>
+</main>
+<main id="pointsMain" style="display:none">
+  <section style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0">
+    <div class="filters">
+      <div class="span"><input id="npWho" placeholder="Character name" style="flex:1"><button id="npGo" class="primary">Search</button><button id="npClear">Clear</button></div>
+      <label>Order by<select id="npSort"><option value="">Total points</option><option value="monthly">Points of this month</option></select></label>
+      <label>Nation<select id="npNation"><option value="">Both</option><option value="1">Karus</option><option value="2">El Morad</option></select></label>
+    </div>
+    <div class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)">Player characters only: bots have no National Points. Ranks are the server's top 100 of each nation, renewed every 15 minutes; admins get none.</div>
+    <div class="tablewrap"><table><thead><tr id="npHead"></tr></thead><tbody id="npRows"></tbody></table></div>
+    <div class="row" style="padding:4px 12px"><button id="npPrev">Previous</button><span id="npCount" class="dim"></span><button id="npNext">Next</button></div>
   </section>
 </main>
 <main id="logMain" style="display:none">
@@ -251,6 +263,7 @@ async function loadDb() {
   if (mode === 'bots') await botSearch();
   if (mode === 'prices') await priceSearch();
   if (mode === 'log') await logSearch();
+  if (mode === 'points') await npSearch();
   findReset(); if (mode === 'find') await findSearch();
 }
 $('#dbLoad').onclick = loadDb;
@@ -731,6 +744,8 @@ function setMode(m) {
   $('#modeFind').classList.toggle('primary', m === 'find');
   $('#logMain').style.display = m === 'log' ? '' : 'none';
   $('#modeLog').classList.toggle('primary', m === 'log');
+  $('#pointsMain').style.display = m === 'points' ? '' : 'none';
+  $('#modePoints').classList.toggle('primary', m === 'points');
   $('#modeChars').classList.toggle('primary', m === 'chars');
   $('#modeDrops').classList.toggle('primary', m === 'drops');
   $('#modeBots').classList.toggle('primary', m === 'bots');
@@ -738,6 +753,7 @@ function setMode(m) {
   if (m === 'bots') botSearch();
   if (m === 'prices') priceSearch();
   if (m === 'log') logSearch();
+  if (m === 'points') npSearch();
   if (m === 'find') { findSearch(); $('#fiQ').focus(); }
 }
 $('#modeChars').onclick = () => setMode('chars'); $('#modeDrops').onclick = () => setMode('drops');
@@ -745,6 +761,7 @@ $('#modeBots').onclick = () => setMode('bots');
 $('#modePrices').onclick = () => setMode('prices');
 $('#modeFind').onclick = () => setMode('find');
 $('#modeLog').onclick = () => setMode('log');
+$('#modePoints').onclick = () => setMode('points');
 $('#dropQ').onkeydown = (e) => { if (e.key === 'Enter') dropSearch(); };
 $('#dropGo').onclick = () => dropSearch();
 async function dropSearch() {
@@ -1340,6 +1357,31 @@ $('#loPrev').onclick = () => { if (logPage > 1) { logPage--; logSearch(); } };
 $('#loNext').onclick = () => { if (logPage < logPages) { logPage++; logSearch(); } };
 // (Only the first page refreshes: a later one would shift under the reader.)
 setInterval(() => { if (mode === 'log' && $('#loAuto').value === 'on' && logPage === 1 && !logLoading) logSearch(); }, 15000);
+
+// --------------------------------------------------------- national points
+let npPage = 1, npPages = 1, npRequest = 0;
+async function npSearch() {
+  const request = ++npRequest;
+  const r = await act(() => api('POST', '/api/points', { who: $('#npWho').value, sort: $('#npSort').value, nation: num($('#npNation').value), page: npPage }));
+  if (request !== npRequest) return;
+  if (!r) { $('#npRows').replaceChildren(); $('#npCount').textContent = ''; return; }
+  npPage = r.page; npPages = r.pages;
+  $('#npHead').replaceChildren(...['#', 'Name', 'Nation', 'Class', 'Level', 'Clan', 'National Points', 'This month', 'Rank', 'Monthly rank'].map(h => el('th', { style: 'cursor:default' }, h)));
+  $('#npRows').replaceChildren(...r.rows.map((x, i) => el('tr', { title: 'Open this character', onclick: () => { setMode('chars'); select(x.account, x.slot); } },
+    el('td', { class: 'dim' }, (r.page - 1) * r.size + i + 1),
+    el('td', {}, el('strong', {}, x.name), x.admin ? el('span', { class: 'badge on', style: 'margin-left:6px' }, 'admin') : null),
+    el('td', {}, x.nation === 1 ? 'Karus' : 'El Morad'), el('td', { class: 'dim' }, x.class), el('td', {}, x.level), el('td', { class: 'dim' }, x.clan || ''),
+    el('td', {}, el('strong', {}, fmt(x.np))), el('td', {}, fmt(x.monthly)), el('td', {}, x.rank || ''), el('td', {}, x.monthly_rank || ''))));
+  $('#npCount').textContent = r.total ? `${fmt(r.total)} characters · Page ${r.page} of ${r.pages}` : 'Nothing found.';
+  $('#npPrev').disabled = npPage <= 1; $('#npNext').disabled = npPage >= npPages;
+}
+const npStart = () => { npPage = 1; npSearch(); };
+$('#npGo').onclick = npStart;
+$('#npWho').onkeydown = e => { if (e.key === 'Enter') npStart(); };
+for (const id of ['npSort', 'npNation']) $('#' + id).onchange = npStart;
+$('#npClear').onclick = () => { for (const id of ['npWho', 'npNation']) $('#' + id).value = ''; npStart(); };
+$('#npPrev').onclick = () => { if (npPage > 1) { npPage--; npSearch(); } };
+$('#npNext').onclick = () => { if (npPage < npPages) { npPage++; npSearch(); } };
 
 // -------------------------------------------------------------------- init
 (async () => {

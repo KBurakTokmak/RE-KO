@@ -87,6 +87,11 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   server writes the entries to the runtime table `item_log` with the bots' rows, within
   about 15 seconds.
 
+- **National Points** (header button): every player character by its total or monthly
+  National Points, with its nation, level, clan and the ranks the server gave it (top 100
+  of each nation, renewed every 15 minutes; admins get none). Click a row to open the
+  character and edit its points. Bots have no National Points.
+
 - **Monster drops** (header button): search monsters by name or id, see coins, drop table and which
   other monsters share it, and edit the base coins (with the resulting 70-100% range, capped at 32,000)
   and the five loot slots. Slots 0-1 are a generated item (grade code) or an item group; slots 2-4 hold one

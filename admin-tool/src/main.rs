@@ -12,6 +12,7 @@ mod icons;
 mod log;
 mod ops;
 mod picker;
+mod points;
 mod prices;
 
 use std::{

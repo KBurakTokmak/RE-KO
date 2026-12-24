@@ -512,6 +512,10 @@ impl App {
                 }
                 crate::prices::search(prices.as_deref().unwrap_or_default(), &filters)
             }
+            ("POST", "/api/points") => {
+                let filters: crate::points::Filters = parse(json_body()?)?;
+                self.with_save(|s| crate::points::search(&s.conn, &filters))?
+            }
             ("POST", "/api/log") => {
                 let filters: crate::log::Filters = parse(json_body()?)?;
                 let catalog = catalog.lock().unwrap();
