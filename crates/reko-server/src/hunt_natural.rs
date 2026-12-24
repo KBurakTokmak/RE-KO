@@ -155,7 +155,7 @@ fn jobs_by_shortfall(counts: [usize; 4], jitter: u64) -> [u8; 4] {
 /// Largest wallet (as for players).
 /// The least a plain piece of armour is worth, in percent of the worn one's score, to
 /// be worn for the stat scroll it can still take.
-const PLAIN_PERCENT: i32 = 80;
+const PLAIN_PERCENT: i32 = 70;
 /// Armour is changed for a piece this much better (percent). Shell and Complete
 /// armour is only a little stronger than the Chitin and Crimson of the same plus.
 const ARMOUR_PERCENT: i64 = 3;
@@ -865,6 +865,17 @@ impl NatData {
             > i64::from(self.wear_score(catalog, worn)) * (100 + ARMOUR_PERCENT)
             && self.gear.item_score(catalog, id) * 100
                 >= self.gear.item_score(catalog, worn) * PLAIN_PERCENT
+    }
+
+    /// What a piece is worth beside another of its kind: armour with the stat scroll
+    /// that cannot fail, as the worn one mostly has read it already.
+    pub(super) fn spare_score(&self, catalog: &Catalog, id: u32) -> i32 {
+        let (attack, armour) = power(catalog, id);
+        if self.gear.job == 0 || attack > 0 || armour == 0 {
+            self.upgrade_score(catalog, id)
+        } else {
+            self.wear_score(catalog, id)
+        }
     }
 
     /// Whether it would change the worn item for this one of the same slot, by the

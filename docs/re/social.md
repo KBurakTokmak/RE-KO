@@ -948,7 +948,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     paid within the visit's budget, to a piece it would wear or to +4 (`leads_on`,
     `ROAD_PLUS`): no lone +2. The spare it works on is risked until it takes the worn
     piece's place (`takes_over`; armour is changed for 3 % more, `ARMOUR_PERCENT`), so
-    Shell and Complete armour goes on to the +3 or +4 that beats a Chitin +5. The cheap
+    Shell and Complete armour goes on to the +4 or +5 that beats a Chitin +5 (both
+    counted with their sure stat scroll, `spare_score`). The cheap
     scroll is not used under a 50 % chance while a better one does the same step.
     Owner rule: a tradable unique is never sold to an NPC (`stall_unique`); one a
     bot does not wear waits in the inn and is listed first on its stall. The
@@ -1011,7 +1012,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     Armour is compared with what a stat scroll that cannot fail still adds to it
     (`NatData::wear_score`), so a plain Chitin +5 is worn over craft Full Plate at once and
     gets its scroll on the body, instead of going to the stall. The best spare of a slot
-    that is within 80 % of the worn piece and better at +7 (`NatData::works_on`) is not sold
+    that is within 80 % of the worn piece (armour 60 %) and better at +7 (`NatData::works_on`) is not sold
     either: the anvil first gives it the sure element or stat, then the plus levels, one by
     one even while it is still weaker than the worn piece, as long as it is worth at most half the
     bot's Noah (`HIGH_PLUS_PERCENT`) or the try pays on average. Magic, rare and craft items and

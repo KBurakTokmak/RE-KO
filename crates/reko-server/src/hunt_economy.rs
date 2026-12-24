@@ -647,6 +647,8 @@ const DEAR_MAGIC: u64 = 500_000;
 const CHEAP_SPARES: usize = 2;
 /// See `NatData::works_on`.
 const SPARE_PERCENT: i32 = 80;
+/// The same for armour: a +1 piece of a better kind beside a worn +5.
+const SPARE_ARMOUR_PERCENT: i32 = 60;
 /// Owner rule: a piece it does not wear is upgraded only when the road leads to one it
 /// would wear, or to this plus: +2 alone wastes the scroll.
 const ROAD_PLUS: u32 = 4;
@@ -1471,8 +1473,8 @@ impl NatData {
                 (
                     (slot, weapon.then(|| super::natural::family(catalog, id))),
                     (
-                        self.upgrade_score(catalog, best),
-                        self.upgrade_score(catalog, id),
+                        self.spare_score(catalog, best),
+                        self.spare_score(catalog, id),
                         id,
                     ),
                 )
@@ -1488,9 +1490,14 @@ impl NatData {
         {
             return false;
         }
-        let worn = self.upgrade_score(catalog, worn);
+        let worn = self.spare_score(catalog, worn);
+        let close = if family.is_some() {
+            SPARE_PERCENT
+        } else {
+            SPARE_ARMOUR_PERCENT
+        };
         own.0 > worn
-            && (own.1 * 100 >= worn * SPARE_PERCENT || stall_unique(catalog, id))
+            && (own.1 * 100 >= worn * close || stall_unique(catalog, id))
             && self
                 .bag
                 .iter()
@@ -1550,8 +1557,8 @@ impl NatData {
                 (
                     catalog.item(id).map_or(0, |(row, _)| integer(row, 10)),
                     (
-                        self.upgrade_score(catalog, best),
-                        self.upgrade_score(catalog, id),
+                        self.spare_score(catalog, best),
+                        self.spare_score(catalog, id),
                     ),
                 )
             })
@@ -1563,7 +1570,7 @@ impl NatData {
             .filter(|&s| catalog.equip_slot(item.id, s))
             .map(|s| match self.held_at(catalog, s) {
                 0 => i32::MIN,
-                id => self.upgrade_score(catalog, id),
+                id => self.spare_score(catalog, id),
             })
             .min();
         worn.is_some_and(|worn| own.0 > worn)
@@ -5830,21 +5837,28 @@ mod tests {
         let shop = econ.shops.entry(21).or_default();
         shop.insert(scroll, 204_000);
         shop.insert(blessed, 2_400_000);
+        // Also beside a worn piece that has read its stat scroll already.
+        let enchants = econ.enchants();
         for (job, chitin, shell) in [
             (1, 205001005, 206001000),
+            (1, 205004015, 206004000),
             (2, 245001005, 246001000),
+            (2, 245004515, 246004000),
             (3, 265001005, 266001000),
+            (3, 265004505, 266004000),
             (4, 285001005, 286001000),
         ] {
             let holds = |coins, plus| {
                 let mut bot = NatData {
                     coins,
+                    enchants: enchants.clone(),
                     gear: super::super::builds::GearPref::for_bot(job, 1),
                     inn: vec![sword(shell + plus)],
                     spares: vec![shell + plus],
                     ..NatData::default()
                 };
-                bot.equip[4] = sword(chitin);
+                let slot = if chitin / 1000 % 10 == 4 { 12 } else { 4 };
+                bot.equip[slot] = sword(chitin);
                 bot
             };
             let step = |coins, plus| {
@@ -5858,7 +5872,7 @@ mod tests {
             let worn = (1..8)
                 .find(|plus| bot.takes_over(catalog, shell + plus, chitin))
                 .unwrap();
-            assert!((3..=4).contains(&worn), "job {job}: +{worn}");
+            assert!((3..=5).contains(&worn), "job {job}: +{worn}");
             for plus in 1..worn {
                 let next = step(15_000_000, plus).map(|s| s.0);
                 assert_eq!(next, Some(plus + 1), "job {job}");
