@@ -647,6 +647,11 @@ const DEAR_MAGIC: u64 = 500_000;
 const CHEAP_SPARES: usize = 2;
 /// See `NatData::works_on`.
 const SPARE_PERCENT: i32 = 80;
+/// Owner rule: a piece it does not wear is upgraded only when the road leads to one it
+/// would wear, or to this plus: +2 alone wastes the scroll.
+const ROAD_PLUS: u32 = 4;
+/// A cheap scroll with less than this chance is left alone while a better one exists.
+const FAIR_CHANCE: f64 = 0.5;
 /// Owner rule: a bot with less Noah than this still sells low class gear to
 /// players, its `POOR_PIECES` dearest pieces; a richer one does not bother.
 const POOR_NOAH: u32 = 500_000;
@@ -840,6 +845,25 @@ fn dares(catalog: &Catalog, name: &str, item: u32, plan: &upgrading::Plan) -> bo
     upgrading::plus_level(catalog, plan.upgraded) == upgrading::HIGH_PLUS
         && upgrading::success_chance(plan.rate, false) >= DARE_CHANCE
         && Rng::new(seed).range(0, DARE_ONE_IN - 1) == 0
+}
+
+/// What `NatData::leads_on` follows a piece with.
+struct Road<'a> {
+    econ: &'a Economy,
+    catalog: &'a Catalog,
+    zone: u8,
+    /// A piece it has no use for itself.
+    stock: bool,
+    /// The spare it works on (`NatData::works_on`).
+    climbs: bool,
+}
+
+/// Whether the scroll rarely works while another one does the same step better.
+fn poor_odds(options: &[upgrading::Plan], plan: &upgrading::Plan) -> bool {
+    upgrading::success_chance(plan.rate, false) < FAIR_CHANCE
+        && options
+            .iter()
+            .any(|o| o.upgraded == plan.upgraded && o.rate > plan.rate)
 }
 
 /// Whether a try at the next plus pays on average at market prices: a bot also
@@ -2089,9 +2113,8 @@ impl NatData {
                 .filter(|&s| catalog.equip_slot(item.id, s))
                 .map(|s| self.held_at(catalog, s))
                 .filter(|&id| id != 0)
-                .map(|id| self.upgrade_score(catalog, id))
-                .min()
-                .is_none_or(|worn| self.upgrade_score(catalog, item.id) > worn);
+                .min_by_key(|&id| self.upgrade_score(catalog, id))
+                .is_none_or(|worn| self.takes_over(catalog, item.id, worn));
         // The spare it works on goes up step by step, also while it is still weaker
         // than the worn piece (owner: a bot with the Noah upgrades a similar item
         // it holds). Its loss costs no strength, so it may be worth as much of the
@@ -2100,9 +2123,12 @@ impl NatData {
         let stakes = climbs
             && econ.unit_value(catalog, item.id).saturating_mul(100)
                 <= u64::from(self.coins) * HIGH_PLUS_PERCENT;
-        econ.upgrades
-            .options(catalog, item.id, anvils)
-            .into_iter()
+        let options = econ.upgrades.options(catalog, item.id, anvils);
+        // The cheap scroll is no substitute for the one it cannot pay yet.
+        let poor_odds = |plan: &upgrading::Plan| poor_odds(&options, plan);
+        let mut steps: Vec<Step> = options
+            .iter()
+            .copied()
             .filter(|plan| !stat_bonus_on_weapon(catalog, item.id, plan.upgraded))
             .filter(|plan| {
                 econ.upgrades
@@ -2157,6 +2183,7 @@ impl NatData {
                     && cost <= budget
                     && (safe
                         || (stakes
+                            && !poor_odds(&plan)
                             && upgrading::plus_level(catalog, plan.upgraded)
                                 < upgrading::HIGH_PLUS)
                         || self.worth_the_risk(econ, catalog, item.id, &plan, cost)
@@ -2169,17 +2196,96 @@ impl NatData {
                     source,
                 })
             })
-            .max_by_key(|s| {
-                (
-                    s.plan.rate,
-                    // The plus levels first, elements and stats afterwards.
-                    basic(&s.plan),
-                    self.upgrade_score(catalog, s.plan.upgraded),
-                    // Its own scroll before one it would have to buy.
-                    matches!(s.source, Source::Carried),
-                    std::cmp::Reverse(s.plan.scroll),
+            .collect();
+        steps.sort_by_key(|s| {
+            std::cmp::Reverse((
+                s.plan.rate,
+                // The plus levels first, elements and stats afterwards.
+                basic(&s.plan),
+                self.upgrade_score(catalog, s.plan.upgraded),
+                // Its own scroll before one it would have to buy.
+                matches!(s.source, Source::Carried),
+                std::cmp::Reverse(s.plan.scroll),
+            ))
+        });
+        let road = Road {
+            econ,
+            catalog,
+            zone,
+            stock,
+            climbs,
+        };
+        steps.into_iter().find(|s| {
+            matches!(target, Target::Worn(_))
+                || !takes_plus(catalog, item.id)
+                || upgrading::is_unlock(catalog, item.id, &s.plan)
+                // (An element on the spare weapon is a gain of its own.)
+                || item.id / 100_000_000 == 1
+                    && upgrading::plus_level(catalog, s.plan.upgraded) <= plus
+                || self.leads_on(&road, s.plan.upgraded, budget - s.cost, &[s.plan.scroll])
+        })
+    }
+
+    /// Whether an upgrade of a piece it does not wear goes on to one it would wear or to
+    /// `ROAD_PLUS`, by steps it would take and pay with `left` Noah if each succeeds (`used`: the scrolls the steps before took).
+    fn leads_on(&self, road: &Road, id: u32, left: u64, used: &[u32]) -> bool {
+        let Road {
+            econ,
+            catalog,
+            zone,
+            stock,
+            climbs,
+        } = *road;
+        let plus = upgrading::plus_level(catalog, id);
+        if plus >= ROAD_PLUS
+            || !stock
+                && (0..14)
+                    .filter(|&s| catalog.equip_slot(id, s))
+                    .map(|s| self.held_at(catalog, s))
+                    .min_by_key(|&worn| match worn {
+                        0 => i32::MIN,
+                        worn => self.upgrade_score(catalog, worn),
+                    })
+                    .is_some_and(|worn| worn == 0 || self.takes_over(catalog, id, worn))
+        {
+            return true;
+        }
+        let Some(anvils) = econ.anvils.get(&zone) else {
+            return false;
+        };
+        let stakes = climbs
+            && econ.unit_value(catalog, id).saturating_mul(100)
+                <= u64::from(self.coins) * HIGH_PLUS_PERCENT;
+        let options = econ.upgrades.options(catalog, id, anvils);
+        options.iter().any(|plan| {
+            if upgrading::plus_level(catalog, plan.upgraded) != plus + 1
+                || !econ.upgrades.own_class_scroll(catalog, id, plan.scroll)
+            {
+                return false;
+            }
+            let scroll = if self.held_units(plan.scroll) as usize
+                > used.iter().filter(|&&u| u == plan.scroll).count()
+            {
+                Some(0)
+            } else {
+                econ.quote(catalog, zone, plan.scroll).map(|q| q.0)
+            };
+            let Some(cost) = scroll.map(|s| s + u64::from(plan.coins)) else {
+                return false;
+            };
+            let safe = upgrading::success_chance(plan.rate, false) >= 1.0;
+            cost <= left
+                && (climbs || pays_to_sell(econ, catalog, id, plan, cost))
+                && (safe
+                    || stakes && !poor_odds(&options, plan)
+                    || self.worth_the_risk(econ, catalog, id, plan, cost))
+                && self.leads_on(
+                    road,
+                    plan.upgraded,
+                    left - cost,
+                    &[used, &[plan.scroll]].concat(),
                 )
-            })
+        })
     }
 
     /// The item that fills a worn slot: a two-handed weapon fills both hands.
@@ -2201,7 +2307,7 @@ impl NatData {
     /// element damage, defence and stat bonuses, so an accessory enchanted with
     /// the job's stat counts and one with another stat does not), or plain
     /// attack plus defence for a build without a job.
-    fn upgrade_score(&self, catalog: &Catalog, id: u32) -> i32 {
+    pub(super) fn upgrade_score(&self, catalog: &Catalog, id: u32) -> i32 {
         if self.gear.job == 0 {
             power_of(catalog, id)
         } else {
@@ -5711,6 +5817,78 @@ mod tests {
             !econ.has_plus_recipe(catalog, 170450004),
             "a shield without a recipe"
         );
+    }
+
+    #[test]
+    fn shell_armour_is_raised_until_it_is_worn_and_never_left_at_plus_two() {
+        let Some((lobby, mut econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // Upgrade Scroll (High Class) and Blessed Upgrade Scroll.
+        let (scroll, blessed) = (379016000, 379021000);
+        let shop = econ.shops.entry(21).or_default();
+        shop.insert(scroll, 204_000);
+        shop.insert(blessed, 2_400_000);
+        for (job, chitin, shell) in [
+            (1, 205001005, 206001000),
+            (2, 245001005, 246001000),
+            (3, 265001005, 266001000),
+            (4, 285001005, 286001000),
+        ] {
+            let holds = |coins, plus| {
+                let mut bot = NatData {
+                    coins,
+                    gear: super::super::builds::GearPref::for_bot(job, 1),
+                    inn: vec![sword(shell + plus)],
+                    spares: vec![shell + plus],
+                    ..NatData::default()
+                };
+                bot.equip[4] = sword(chitin);
+                bot
+            };
+            let step = |coins, plus| {
+                let bot = holds(coins, plus);
+                let budget = bot.upgrade_budget(100_000);
+                bot.next_upgrade(&econ, catalog, &at("Bot", 21), Target::Inn(0), budget, &[])
+                    .map(|s| (s.plan.upgraded - shell, s.plan.scroll))
+            };
+            // With the Noah it goes on, +3 a sure step for a rich bot, until it is worn.
+            let bot = holds(0, 0);
+            let worn = (1..8)
+                .find(|plus| bot.takes_over(catalog, shell + plus, chitin))
+                .unwrap();
+            assert!((3..=4).contains(&worn), "job {job}: +{worn}");
+            for plus in 1..worn {
+                let next = step(15_000_000, plus).map(|s| s.0);
+                assert_eq!(next, Some(plus + 1), "job {job}");
+            }
+            assert_eq!(step(15_000_000, 2).unwrap().1, blessed);
+            // One that beats what it wears is not risked any more.
+            assert_eq!(step(15_000_000, worn), None, "job {job}");
+            // Without the Noah for the whole road not even the sure +2 is made.
+            assert_eq!(step(500_000, 1), None, "job {job}");
+        }
+        // A piece for the stall: no +2 either when the road to +4 does not pay.
+        let mut bot = NatData {
+            coins: 15_000_000,
+            gear: super::super::builds::GearPref::for_bot(1, 1),
+            ..NatData::default()
+        };
+        bot.bag[0] = sword(246001001);
+        let step = bot.next_upgrade(
+            &econ,
+            catalog,
+            &at("Bot", 21),
+            Target::Bag(0),
+            6_000_000,
+            &[],
+        );
+        println!(
+            "stock {:?}",
+            step.as_ref().map(|s| (s.plan.upgraded, s.cost))
+        );
+        assert!(step.is_none());
     }
 
     #[test]

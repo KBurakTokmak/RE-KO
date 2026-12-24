@@ -944,6 +944,12 @@ It shares the movement, combat, party and support code of the seeded hunters
     or High (`own_class_scroll`; uniques take the High Class ones). Putting on another
     weapon or piece of armour outside the anvil ends the back-off and makes the
     gear check due (`fit`).
+    Owner rule: a piece it does not wear is upgraded only when the whole road can be
+    paid within the visit's budget, to a piece it would wear or to +4 (`leads_on`,
+    `ROAD_PLUS`): no lone +2. The spare it works on is risked until it takes the worn
+    piece's place (`takes_over`; armour is changed for 3 % more, `ARMOUR_PERCENT`), so
+    Shell and Complete armour goes on to the +3 or +4 that beats a Chitin +5. The cheap
+    scroll is not used under a 50 % chance while a better one does the same step.
     Owner rule: a tradable unique is never sold to an NPC (`stall_unique`); one a
     bot does not wear waits in the inn and is listed first on its stall. The
     price of a unique weapon or shield (merchant bots too, `Market::unique_price`)

@@ -156,6 +156,9 @@ fn jobs_by_shortfall(counts: [usize; 4], jitter: u64) -> [u8; 4] {
 /// The least a plain piece of armour is worth, in percent of the worn one's score, to
 /// be worn for the stat scroll it can still take.
 const PLAIN_PERCENT: i32 = 80;
+/// Armour is changed for a piece this much better (percent). Shell and Complete
+/// armour is only a little stronger than the Chitin and Crimson of the same plus.
+const ARMOUR_PERCENT: i64 = 3;
 
 pub(super) const MAX_COINS: u32 = 2_100_000_000;
 
@@ -856,6 +859,30 @@ impl NatData {
             .fold(self.gear.item_score(catalog, id), i32::max)
     }
 
+    /// Whether a piece of armour takes the place of the worn one.
+    fn armour_beats(&self, catalog: &Catalog, id: u32, worn: u32) -> bool {
+        i64::from(self.wear_score(catalog, id)) * 100
+            > i64::from(self.wear_score(catalog, worn)) * (100 + ARMOUR_PERCENT)
+            && self.gear.item_score(catalog, id) * 100
+                >= self.gear.item_score(catalog, worn) * PLAIN_PERCENT
+    }
+
+    /// Whether it would change the worn item for this one of the same slot, by the
+    /// margins of `better_slot`.
+    pub(super) fn takes_over(&self, catalog: &Catalog, id: u32, worn: u32) -> bool {
+        let (attack, armour) = power(catalog, id);
+        if self.gear.job == 0 || attack > 0 || armour == 0 {
+            self.upgrade_score(catalog, id) > self.upgrade_score(catalog, worn)
+        } else if catalog.equip_slot(id, 8) {
+            builds::significantly_better(
+                self.gear.item_score(catalog, id),
+                self.gear.item_score(catalog, worn),
+            )
+        } else {
+            self.armour_beats(catalog, id, worn)
+        }
+    }
+
     /// The worn slot an item would take: one it may wear and that beats what
     /// is there (armour and shields by defence plus the job's stat bonuses, a
     /// weapon of the same family by attack plus element damage, a mage's
@@ -1021,14 +1048,7 @@ impl NatData {
                     // scroll still adds too (owner: a plain Chitin +5 is worn, not
                     // sold), and the new piece must beat the worn one by the
                     // margin and not be much weaker until that scroll is read.
-                    _ => {
-                        worn.id == 0
-                            || (builds::significantly_better(
-                                self.wear_score(catalog, id),
-                                self.wear_score(catalog, worn.id),
-                            ) && pref.item_score(catalog, id) * 100
-                                >= pref.item_score(catalog, worn.id) * PLAIN_PERCENT)
-                    }
+                    _ => worn.id == 0 || self.armour_beats(catalog, id, worn.id),
                 }
             })
     }
