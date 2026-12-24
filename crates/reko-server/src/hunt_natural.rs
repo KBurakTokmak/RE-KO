@@ -2715,6 +2715,7 @@ impl Squad {
             "natural_bot_inn",
             "natural_bot_quests",
             "natural_bot_pals",
+            "natural_bot_points",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
@@ -2768,6 +2769,7 @@ impl Squad {
         // Sales and coins queued for stalls that are gone.
         hub.nat_sales.clear();
         hub.nat_coins.clear();
+        hub.bot_points.clear();
         Ok(names.len().max(saved))
     }
 

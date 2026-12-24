@@ -2869,6 +2869,7 @@ pub(super) fn town_visit(
     if let Some(econ) = econ {
         nat.enchants = econ.enchants();
     }
+    brain.clerk_due = brain.zone == brain.nation;
     let level = brain.level;
     let archer = brain.job == 2 && brain.spec == "archer";
     nat.equip_better(catalog, character, level, archer);

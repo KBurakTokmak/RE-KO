@@ -75,4 +75,14 @@ CREATE TABLE IF NOT EXISTS natural_bot_away (
     zone INTEGER NOT NULL,
     x REAL NOT NULL,
     z REAL NOT NULL
+);
+-- National points of natural bots (a bot without a row has the 300 of a new character).
+CREATE TABLE IF NOT EXISTS natural_bot_points (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    total INTEGER NOT NULL DEFAULT 300 CHECK(total>=0),
+    monthly INTEGER NOT NULL DEFAULT 0 CHECK(monthly>=0),
+    overall_rank INTEGER CHECK(overall_rank BETWEEN 1 AND 100),
+    monthly_rank INTEGER CHECK(monthly_rank BETWEEN 1 AND 100),
+    overall_claim INTEGER NOT NULL DEFAULT 0,
+    monthly_claim INTEGER NOT NULL DEFAULT 0
 )

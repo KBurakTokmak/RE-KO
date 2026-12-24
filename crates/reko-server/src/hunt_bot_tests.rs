@@ -6416,6 +6416,28 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
         assert_eq!((plan, in_party), ("war", true), "the bots stay in it");
     }
 
+    // Kills pay national points: 16 alone, a share each in a party of three
+    // (two bots and the player).
+    let total = |id: u16| {
+        let hub = env.lobby.social.lock().unwrap();
+        let name = &hub.hunters[&id].session.character.name;
+        (
+            hub.bot_points.total(name),
+            hub.players[&env.player].s.rewards.loyalty,
+        )
+    };
+    let own = 300; // (What its save has.)
+    let share = crate::pvp::party_share(16, 3);
+    assert_eq!(share, 14);
+    for (n, killer) in [(1, ids[0]), (2, env.player)] {
+        let kill = crate::bot_points::Kill { killer, gain: 16 };
+        env.lobby.social.lock().unwrap().bot_points.kills.push(kill);
+        squad.share_points(&env.lobby);
+        for &id in &ids[..2] {
+            assert_eq!(total(id), (300 + n * share, own + n * share));
+        }
+    }
+
     // The room pays and closes.
     let before = squad.nat_mut(ids[0]).coins;
     {
@@ -6437,8 +6459,36 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
     let nat = squad.nat_mut(ids[0]);
     let held: Vec<u32> = nat.bag.iter().map(|i| i.id).collect();
     assert_eq!(held.iter().filter(|&&id| id == 379_154_000).count(), 1);
-    assert!(!held.contains(&900_002_000), "bots have no national points");
     assert_eq!(nat.coins, before);
+    assert!(!held.contains(&900_002_000), "points are no item");
+    let name = names[0].clone();
+    let won = 300 + 2 * share + 250;
+    assert_eq!(
+        env.lobby.social.lock().unwrap().bot_points.total(&name),
+        won
+    );
+
+    // Alone it wins all; the points, the rank and the symbol are saved.
+    let kill = crate::bot_points::Kill {
+        killer: ids[0],
+        gain: 32,
+    };
+    env.lobby.social.lock().unwrap().bot_points.kills.push(kill);
+    squad.share_points(&env.lobby);
+    crate::hunt_bot::save(&env.lobby, &env.config, &mut squad, false);
+    let clock = chrono::Local::now().naive_local();
+    crate::np_ranks::tick(&env.lobby, clock, true).unwrap();
+    let mut book = crate::bot_points::Book::default();
+    book.load(&env.lobby.db.lock().unwrap()).unwrap();
+    let points = book.get(&name).unwrap().clone();
+    assert_eq!((points.total, points.monthly), (won + 32, won + 32 - 300));
+    assert!(points.ranks.0.is_some() && points.ranks.1.is_some());
+    assert_eq!(
+        env.lobby.social.lock().unwrap().hunters[&ids[0]]
+            .session
+            .np_rank,
+        crate::np_ranks::symbol_bytes(points.ranks)
+    );
 }
 
 /// Three bots of each nation that may go to Ronark Land and one of each that may not.
@@ -11736,6 +11786,7 @@ fn a_natural_reset_removes_every_natural_bot_and_their_clans_and_nothing_else() 
         "natural_bot_quests",
         "natural_bot_clans",
         "natural_bot_pals",
+        "natural_bot_points",
     ] {
         assert_eq!(db(&format!("SELECT count(*) FROM {table}")), 0, "{table}");
     }

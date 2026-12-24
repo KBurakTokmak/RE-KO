@@ -3,7 +3,7 @@
 //! Known 1453 server behavior (`UPDATE_KNIGHTS_RATING`): a clan's points are
 //! the sum of its members' total NP (RE-KO adds the clan fund, owner rule, so
 //! donating never lowers a clan; clans of natural bots compete for the same
-//! symbols, each bot member counting 300), and the best five clans get the ranking
+//! symbols with their members' own points), and the best five clans get the ranking
 //! symbol 1..5 (0 = none). The known server ranks both nations in one list;
 //! RE-KO ranks each nation separately (owner requirement). The ranking byte
 //! travels in MYINFO and player IN after the clan grade, and changes are
@@ -42,7 +42,7 @@ pub(crate) fn positions(clans: &[(u16, u8, u64)]) -> HashMap<u16, u8> {
 /// Rewrites `clan_ranks` and returns the clans whose grade or ranking changed
 /// (new clans count as changed). Call inside the caller's transaction.
 pub(crate) fn refresh(db: &Connection) -> rusqlite::Result<Vec<Standing>> {
-    // Natural bots in a clan count like players without a loyalty row (300 each).
+    // Natural bots in a clan count like players (300 without a row).
     let bots = db
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='natural_bot_clans'",
@@ -58,7 +58,8 @@ pub(crate) fn refresh(db: &Connection) -> rusqlite::Result<Vec<Standing>> {
              LEFT JOIN character_quest_rewards r ON r.account=m.account AND r.slot=m.slot
              GROUP BY c.id",
             if bots {
-                "+300*(SELECT count(*) FROM natural_bot_clans WHERE clan_id=c.id)"
+                "+COALESCE((SELECT SUM(COALESCE(p.total,300)) FROM natural_bot_clans b
+                 LEFT JOIN natural_bot_points p ON p.name=b.name WHERE b.clan_id=c.id),0)"
             } else {
                 ""
             }

@@ -2050,6 +2050,8 @@ struct Brain {
     sell_requested: bool,
     /// A natural bot on its way out has sold what it carried in town.
     sold_at_exit: bool,
+    /// It is at its castle town, where a Knight Clerk pays a ranked bot.
+    clerk_due: bool,
     /// Natural bots: open the stall in the hub (just began standing).
     stall_open: bool,
     /// ... and its row has been written first (the stall opens the tick after).
@@ -2259,6 +2261,7 @@ impl Brain {
             refit: false,
             sell_requested: false,
             sold_at_exit: false,
+            clerk_due: false,
             stall_open: false,
             stall_flushed: false,
             stall_pick: false,
@@ -3355,6 +3358,7 @@ fn realize(
         refit: false,
         sell_requested: false,
         sold_at_exit: false,
+        clerk_due: false,
         stall_open: false,
         stall_flushed: false,
         stall_pick: false,
@@ -3470,6 +3474,7 @@ pub(crate) fn spawn(
         names.insert(row.name.to_ascii_lowercase());
         reserve(&row.name);
     }
+    hub.bot_points.load(db)?;
     let mut squad = Squad {
         brains: (0..HUNTER_MAX + bots::NATURAL_MAX)
             .map(|i| Brain::vacant(HUNTER_FIRST + i as u16))
@@ -3523,7 +3528,8 @@ pub(crate) fn spawn(
         coin_percent: 100,
         starters: None,
     };
-    for (id, session) in squad.fill(config, &deps, now) {
+    for (id, mut session) in squad.fill(config, &deps, now) {
+        hub.bot_points.mark(&mut session);
         hub.hunters.insert(id, Hunter { session });
     }
     squad.counters.logins = 0;
@@ -5875,7 +5881,8 @@ pub(crate) fn step(
                 b.supplies.pickup = Some(hint);
             }
         }
-        for (id, session) in added {
+        for (id, mut session) in added {
+            hub.bot_points.mark(&mut session);
             let position = session.position;
             hub.hunters.insert(id, Hunter { session });
             hub.place_hunter(id, position, true);
@@ -6577,6 +6584,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         squad.war_tick(config, lobby, now);
         step(world, &lobby.social, config, &deps, squad, now);
         squad.war_strikes(config, lobby, now);
+        squad.share_points(lobby);
         mark = std::time::Instant::now();
         squad.clan_tick(config, lobby, now);
         squad.human_tick(config, lobby, now);
@@ -6601,6 +6609,11 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
             squad.next_nat_save = now + 15_000;
         }
         squad.save_away(lobby, now);
+        if natural_due
+            && let Err(error) = crate::bot_points::flush(lobby, &lobby.db.lock().unwrap())
+        {
+            tracing::warn!(%error, "national points of the bots not written");
+        }
         if now >= squad.next_save {
             squad.next_save = now + config.settings.save_seconds * 1000;
             save(lobby, config, squad, false);

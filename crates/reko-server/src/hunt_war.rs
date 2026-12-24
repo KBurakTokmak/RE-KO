@@ -963,14 +963,13 @@ impl Squad {
             let mut hub = lobby.social.lock().unwrap();
             for (bot, by) in kills {
                 let b = &self.brains[Self::slot(bot)];
-                let killer = by.and_then(|id| {
-                    let s = hub
-                        .hunters
-                        .get(&id)
-                        .map(|h| &h.session)
-                        .or_else(|| hub.players.get(&id).map(|p| &p.s))?;
-                    Some(s.character.name.clone())
-                });
+                let killer = by.and_then(|id| pvp::opponent(&hub, id).cloned());
+                if let Some(killer) = &killer
+                    && let Some(victim) = pvp::opponent(&hub, bot).cloned()
+                {
+                    pvp::bot_fell(&mut hub, killer, &victim);
+                }
+                let killer = killer.map(|s| s.character.name);
                 let nation = 3 - b.nation;
                 let killer = killer
                     .unwrap_or_else(|| ["Karus", "El Morad"][usize::from(nation == 2)].into());
@@ -984,6 +983,94 @@ impl Squad {
                         victim: b.name.clone(),
                     });
                 }
+            }
+        }
+    }
+
+    /// Shares out the national points of the kills since the last tick, as a
+    /// player's party does (`pvp::party_share`): among the bots and players of
+    /// the killer's party in its zone. Pays the clerk's stipends too.
+    pub(crate) fn share_points(&mut self, lobby: &Lobby) {
+        let clerks: Vec<String> = self
+            .brains
+            .iter_mut()
+            .filter_map(|b| std::mem::take(&mut b.clerk_due).then(|| b.name.clone()))
+            .collect();
+        if clerks.is_empty() && lobby.social.lock().unwrap().bot_points.kills.is_empty() {
+            return;
+        }
+        // Lock order: database, then social hub.
+        let db = lobby.db.lock().unwrap();
+        let mut hub = lobby.social.lock().unwrap();
+        for name in clerks {
+            let pay = hub
+                .bot_points
+                .stipend(&name, chrono::Utc::now().timestamp());
+            if pay > 0 {
+                tracing::info!(bot = name, pay, "natural bot took the knight's stipend");
+                hub.nat_coins.push((name, pay));
+            }
+        }
+        let zone_of = |hub: &Hub, id: u16| {
+            let bot = hub.hunters.get(&id).map(|h| h.session.position.zone);
+            bot.or_else(|| hub.players.get(&id).map(|p| p.s.position.zone))
+        };
+        for kill in std::mem::take(&mut hub.bot_points.kills) {
+            let brain = (kill.killer >= HUNTER_FIRST)
+                .then(|| self.brains.get(Self::slot(kill.killer)))
+                .flatten()
+                .filter(|b| b.id == kill.killer);
+            let party = match brain {
+                Some(b) => b.party,
+                None => hub.bot_link.party_of(kill.killer),
+            };
+            let Some(zone) = zone_of(&hub, kill.killer) else {
+                continue;
+            };
+            let mut near: Vec<u16> = party
+                .and_then(|p| self.parties.get(&p).map(|squad| (p, squad)))
+                .map(|(p, squad)| {
+                    let mut ids = squad.members.clone();
+                    ids.extend(hub.bot_link.humans_of(p));
+                    ids
+                })
+                .unwrap_or_default();
+            near.retain(|&id| zone_of(&hub, id) == Some(zone));
+            let amount = if party.is_some() && near.contains(&kill.killer) {
+                pvp::party_share(kill.gain, near.len())
+            } else {
+                near = vec![kill.killer];
+                kill.gain
+            };
+            if amount == 0 {
+                continue;
+            }
+            let mut players = Vec::new();
+            for id in near {
+                if let Some(p) = hub.players.get(&id) {
+                    if id == kill.killer || p.s.skills.hp > 0 {
+                        players.push((id, p.account.clone(), p.s.character.slot));
+                    }
+                } else if id == kill.killer || self.brains[Self::slot(id)].hp > 0 {
+                    let name = self.brains[Self::slot(id)].name.clone();
+                    hub.bot_points.earn(&name, amount);
+                }
+            }
+            if players.is_empty() {
+                continue;
+            }
+            let paid = (|| -> anyhow::Result<pvp::KillCredit> {
+                let tx = db.unchecked_transaction()?;
+                let mut credit = pvp::KillCredit::default();
+                for (id, account, slot) in players {
+                    credit.pay(&tx, id, &account, slot, amount)?;
+                }
+                tx.commit()?;
+                Ok(credit)
+            })();
+            match paid {
+                Ok(credit) => pvp::apply_kill_credit(&mut hub, kill.killer, credit),
+                Err(error) => tracing::error!(%error, "PvP kill credit could not be saved"),
             }
         }
     }
@@ -1013,8 +1100,12 @@ impl Squad {
                     continue;
                 };
                 for (id, count) in items {
-                    // (National points: bots have none.)
-                    if id == crate::events::NATIONAL_POINTS || catalog.item(id).is_none() {
+                    if id == crate::events::NATIONAL_POINTS {
+                        let mut hub = lobby.social.lock().unwrap();
+                        hub.bot_points.earn(&b.name, count);
+                        continue;
+                    }
+                    if catalog.item(id).is_none() {
                         continue;
                     }
                     let item = Item {
@@ -1392,6 +1483,7 @@ impl Squad {
         let mut hub = lobby.social.lock().unwrap();
         if dead {
             pvp::record_kill(&mut hub, caster, victim);
+            pvp::bot_fell(&mut hub, caster, victim);
         }
         mirror_hp(&mut hub, strike.target, v.hp);
         Some((damage, dead))

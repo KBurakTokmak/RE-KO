@@ -1,5 +1,4 @@
-//! The National Points page: every player character by its points.
-//! Natural bots have no National Points.
+//! The National Points page: player characters and natural bots by their points.
 
 use crate::ops::{class_label, nation_of};
 use anyhow::Result;
@@ -18,6 +17,8 @@ pub struct Filters {
     who: String,
     /// 1 Karus, 2 El Morad.
     nation: Option<u8>,
+    /// `bot`, `player` or empty for both.
+    by: String,
     /// `monthly` or, by default, the total points.
     sort: String,
     page: usize,
@@ -42,7 +43,109 @@ struct Row {
     json: Value,
 }
 
+/// The natural bots (one that never fought has a new character's points).
+fn bots(db: &Connection) -> Result<Vec<Row>> {
+    if !has(db, "natural_bots")? {
+        return Ok(Vec::new());
+    }
+    let (points, join) = if has(db, "natural_bot_points")? {
+        (
+            "p.total,p.monthly,p.overall_rank,p.monthly_rank",
+            " LEFT JOIN natural_bot_points p ON p.name=b.name",
+        )
+    } else {
+        ("NULL,NULL,NULL,NULL", "")
+    };
+    let (clan, clans) = if has(db, "natural_bot_clans")? && has(db, "clans")? {
+        (
+            "k.name",
+            " LEFT JOIN natural_bot_clans m ON m.name=b.name LEFT JOIN clans k ON k.id=m.clan_id",
+        )
+    } else {
+        ("NULL", "")
+    };
+    let mut query = db.prepare(&format!(
+        "SELECT b.name,b.nation,b.class,b.level,{points},{clan} FROM natural_bots b{join}{clans}"
+    ))?;
+    let rows = query.query_map([], |r| {
+        let (name, nation): (String, u8) = (r.get(0)?, r.get(1)?);
+        let total = r.get::<_, Option<u32>>(4)?.unwrap_or(START);
+        let monthly = r.get::<_, Option<u32>>(5)?.unwrap_or(0);
+        Ok(Row {
+            monthly,
+            total,
+            nation,
+            json: json!({
+                "bot": true, "name": name, "nation": nation, "class": class_label(r.get(2)?),
+                "level": r.get::<_, u8>(3)?, "np": total, "monthly": monthly, "admin": false,
+                "rank": r.get::<_, Option<u8>>(6)?,
+                "monthly_rank": r.get::<_, Option<u8>>(7)?,
+                "clan": r.get::<_, Option<String>>(8)?,
+            }),
+            name,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One bot's points and ranks, for its own page.
+pub fn of_bot(db: &Connection, name: &str) -> Result<Value> {
+    let found = if has(db, "natural_bot_points")? {
+        db.query_row(
+            "SELECT total,monthly,overall_rank,monthly_rank FROM natural_bot_points
+             WHERE name=?1 COLLATE NOCASE",
+            [name],
+            |r| {
+                Ok(json!({
+                    "total": r.get::<_, u32>(0)?, "monthly": r.get::<_, u32>(1)?,
+                    "rank": r.get::<_, Option<u8>>(2)?, "monthly_rank": r.get::<_, Option<u8>>(3)?,
+                }))
+            },
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok(found.unwrap_or_else(|| json!({"total": START, "monthly": 0})))
+}
+
 pub fn search(db: &Connection, f: &Filters) -> Result<Value> {
+    let mut rows = Vec::new();
+    if f.by != "bot" {
+        rows = players(db)?;
+    }
+    if f.by != "player" {
+        rows.extend(bots(db)?);
+    }
+    let who = f.who.trim().to_lowercase();
+    rows.retain(|r| {
+        (who.is_empty() || r.name.to_lowercase().contains(&who))
+            && f.nation.is_none_or(|n| n == r.nation)
+    });
+    rows.sort_by(|a, b| {
+        let key = |r: &Row| {
+            if f.sort == "monthly" {
+                (r.monthly, r.total)
+            } else {
+                (r.total, r.monthly)
+            }
+        };
+        key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name))
+    });
+    let pages = rows.len().div_ceil(PAGE).max(1);
+    let page = f.page.clamp(1, pages);
+    let shown: Vec<&Value> = rows
+        .iter()
+        .skip((page - 1) * PAGE)
+        .take(PAGE)
+        .map(|r| &r.json)
+        .collect();
+    Ok(json!({
+        "total": rows.len(), "page": page, "pages": pages, "size": PAGE, "rows": shown,
+    }))
+}
+
+fn players(db: &Connection) -> Result<Vec<Row>> {
     // An older save may lack some of the tables.
     let mut columns = String::new();
     let mut joins = String::new();
@@ -77,7 +180,7 @@ pub fn search(db: &Connection, f: &Filters) -> Result<Value> {
     let mut query = db.prepare(&format!(
         "SELECT c.account,c.slot,c.name,c.race,c.class{columns} FROM lobby_characters c{joins}"
     ))?;
-    let mut rows = query
+    let rows = query
         .query_map([], |r| {
             let (name, race): (String, u8) = (r.get(2)?, r.get(3)?);
             let total = r.get::<_, Option<u32>>(6)?.unwrap_or(START);
@@ -101,32 +204,7 @@ pub fn search(db: &Connection, f: &Filters) -> Result<Value> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let who = f.who.trim().to_lowercase();
-    rows.retain(|r| {
-        (who.is_empty() || r.name.to_lowercase().contains(&who))
-            && f.nation.is_none_or(|n| n == r.nation)
-    });
-    rows.sort_by(|a, b| {
-        let key = |r: &Row| {
-            if f.sort == "monthly" {
-                (r.monthly, r.total)
-            } else {
-                (r.total, r.monthly)
-            }
-        };
-        key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name))
-    });
-    let pages = rows.len().div_ceil(PAGE).max(1);
-    let page = f.page.clamp(1, pages);
-    let shown: Vec<&Value> = rows
-        .iter()
-        .skip((page - 1) * PAGE)
-        .take(PAGE)
-        .map(|r| &r.json)
-        .collect();
-    Ok(json!({
-        "total": rows.len(), "page": page, "pages": pages, "size": PAGE, "rows": shown,
-    }))
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -193,5 +271,27 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(names(&karus), ["Alp"]);
+        // The bots, from the server's own tables.
+        db.execute_batch(
+            "CREATE TABLE natural_bots(name,nation,class,level);
+             INSERT INTO natural_bots VALUES('Rook',1,105,61),('Zed',2,205,62);
+             CREATE TABLE natural_bot_points(name,total,monthly,overall_rank,monthly_rank);
+             INSERT INTO natural_bot_points VALUES('Rook',700,400,2,1);",
+        )
+        .unwrap();
+        let all = find(Filters::default());
+        assert_eq!(names(&all), ["Bora", "Rook", "Alp", "Cem", "Zed"]);
+        assert_eq!(
+            (&all["rows"][1]["bot"], &all["rows"][1]["rank"]),
+            (&json!(true), &json!(2))
+        );
+        let only = |by: &str| {
+            find(Filters {
+                by: by.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(names(&only("bot")), ["Rook", "Zed"]);
+        assert_eq!(names(&only("player")), ["Bora", "Alp", "Cem"]);
     }
 }

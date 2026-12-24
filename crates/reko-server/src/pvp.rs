@@ -303,6 +303,44 @@ pub(crate) struct KillCredit {
     quest_packets: Vec<Vec<u8>>,
 }
 
+impl KillCredit {
+    /// A player's part of what a kill is worth.
+    pub(crate) fn pay(
+        &mut self,
+        tx: &rusqlite::Connection,
+        id: u16,
+        account: &str,
+        slot: u8,
+        amount: u32,
+    ) -> anyhow::Result<()> {
+        let mut totals = quest_rewards::load(tx, account, slot)?;
+        // Known 1453 behavior: Knights clan members hand part of each gain to the fund.
+        let given = crate::clan_fund::contribute(tx, account, slot, amount)?;
+        totals.loyalty = totals
+            .loyalty
+            .saturating_add(amount - given)
+            .min(2_100_000_000);
+        totals.monthly = totals.monthly.saturating_add(amount).min(2_100_000_000);
+        save_totals(tx, account, slot, &totals)?;
+        self.loyalty.push((id, totals.loyalty, totals.monthly));
+        Ok(())
+    }
+}
+
+/// The points of a bot killed by a bot, or by lasting damage: it loses its
+/// part now, the squad shares out what the killer won (`Squad::share_points`).
+pub(crate) fn bot_fell(hub: &mut Hub, killer: &Session, victim: &Session) {
+    if killer.character.nation() != victim.character.nation()
+        && let Some((gain, loss)) = kill_np(&hub.events.gates, killer, victim)
+        && hub.bot_points.lose(&victim.character.name, loss)
+    {
+        hub.bot_points.kills.push(crate::bot_points::Kill {
+            killer: killer.player_id,
+            gain,
+        });
+    }
+}
+
 fn save_totals(
     tx: &rusqlite::Connection,
     account: &str,
@@ -341,9 +379,10 @@ pub(crate) fn credit_kill_in(
     }
     record_kill(hub, killer, victim);
     if enemy && let Some((gain, loss)) = kill_np(&hub.events.gates, killer, victim) {
-        // Bots have no account and no NP: a player gets the full value for one,
-        // and loses as much to one as to a player.
-        let mut victim_totals = if is_bot(hub, victim.player_id) {
+        // A bot's points are in the hub (`bot_points`), a player's in the save.
+        let bot = is_bot(hub, victim.player_id);
+        let worth = bot && hub.bot_points.lose(&victim.character.name, loss);
+        let mut victim_totals = if bot {
             None
         } else {
             Some(quest_rewards::load(
@@ -353,9 +392,16 @@ pub(crate) fn credit_kill_in(
             )?)
         };
         // A victim without NP gives none (known 1453 rule).
-        if victim_totals.as_ref().is_none_or(|t| t.loyalty > 0) {
+        if victim_totals.as_ref().map_or(worth, |t| t.loyalty > 0) {
             let recipients: Vec<(u16, String, u8, u32)> = match hub.party(killer.player_id) {
-                _ if is_bot(hub, killer.player_id) => Vec::new(),
+                // The squad shares it out: it knows the bots' parties.
+                _ if is_bot(hub, killer.player_id) || hub.bot_link.in_party(killer.player_id) => {
+                    hub.bot_points.kills.push(crate::bot_points::Kill {
+                        killer: killer.player_id,
+                        gain,
+                    });
+                    Vec::new()
+                }
                 Some(key) => {
                     let online: Vec<&crate::social::Player> = hub.parties[&key]
                         .iter()
@@ -390,16 +436,7 @@ pub(crate) fn credit_kill_in(
                 if amount == 0 {
                     continue;
                 }
-                let mut totals = quest_rewards::load(tx, &account, slot)?;
-                // Known 1453 behavior: Knights clan members hand part of each gain to the fund.
-                let given = crate::clan_fund::contribute(tx, &account, slot, amount)?;
-                totals.loyalty = totals
-                    .loyalty
-                    .saturating_add(amount - given)
-                    .min(2_100_000_000);
-                totals.monthly = totals.monthly.saturating_add(amount).min(2_100_000_000);
-                save_totals(tx, &account, slot, &totals)?;
-                credit.loyalty.push((id, totals.loyalty, totals.monthly));
+                credit.pay(tx, id, &account, slot, amount)?;
             }
             if let Some(totals) = victim_totals.as_mut() {
                 totals.loyalty = totals.loyalty.saturating_sub(loss);
@@ -2446,6 +2483,10 @@ mod tests {
         }
         // National points for a bot as for a player.
         assert_eq!(loyalty(&lobby, "wk"), 316);
+        assert_eq!(
+            lobby.social.lock().unwrap().bot_points.total("Bot8600"),
+            288
+        );
         assert!(
             hit_player(
                 &lobby,
@@ -2478,8 +2519,8 @@ mod tests {
         let held = lobby.social.lock().unwrap().events.bot_blows.pop().unwrap();
         assert!(held.stunned_until >= now + 3_000 && held.damage == 0);
 
-        // A bot kills a player: the room scores, the player pays, nobody is
-        // credited in the save.
+        // A bot kills a player: the room scores, the player pays, the bots'
+        // squad gets the points to share out.
         let accounts = |lobby: &Lobby| -> i64 {
             let db = lobby.db.lock().unwrap();
             db.query_row("SELECT count(*) FROM character_quest_rewards", [], |r| {
@@ -2507,15 +2548,30 @@ mod tests {
             }
         }
         assert!(dead);
-        let _ = friend;
         {
             let hub = lobby.social.lock().unwrap();
             let kills = &hub.events.bdw_kills;
             assert_eq!(kills.len(), 1);
             assert_eq!((kills[0].room, kills[0].nation), (3, 2));
+            let won = crate::bot_points::Kill {
+                killer: 8600,
+                gain: 16,
+            };
+            assert_eq!(hub.bot_points.kills, [won]);
         }
         assert_eq!(loyalty(&lobby, "wk"), 316 - 12);
         assert_eq!(accounts(&lobby), before);
+
+        // Between bots; one without points left gives none.
+        let mut hub = lobby.social.lock().unwrap();
+        hub.bot_points.kills.clear();
+        for _ in 0..26 {
+            bot_fell(&mut hub, &friend, &live);
+        }
+        assert_eq!(hub.bot_points.total("Bot8600"), 0);
+        assert_eq!(hub.bot_points.kills.len(), 24, "288 points, 12 a death");
+        bot_fell(&mut hub, &k, &friend);
+        assert_eq!(hub.bot_points.total("Bot8602"), 300, "the same nation");
     }
 
     fn poke(position: Position) -> monsters::Attack {

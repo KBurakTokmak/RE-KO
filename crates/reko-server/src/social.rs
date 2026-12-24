@@ -39,6 +39,8 @@ pub(crate) struct Hub {
     /// Coins a party box paid to natural bots, by name (applied by the squad
     /// like `nat_sales`, also to a bot that logged out meanwhile).
     pub nat_coins: Vec<(String, u32)>,
+    /// The natural bots' national points.
+    pub bot_points: crate::bot_points::Book,
     pub merchant_views: HashMap<u16, u16>,
     /// Server-only merchant bots (no socket, never in `players`, so they are
     /// not online players for counts, parties, trades, whispers or combat).

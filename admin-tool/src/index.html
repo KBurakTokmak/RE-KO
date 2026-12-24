@@ -170,8 +170,9 @@ tbody tr { cursor:pointer; } tbody tr:hover { background:var(--panel2); } tr.sel
       <div class="span"><input id="npWho" placeholder="Character name" style="flex:1"><button id="npGo" class="primary">Search</button><button id="npClear">Clear</button></div>
       <label>Order by<select id="npSort"><option value="">Total points</option><option value="monthly">Points of this month</option></select></label>
       <label>Nation<select id="npNation"><option value="">Both</option><option value="1">Karus</option><option value="2">El Morad</option></select></label>
+      <label>Who<select id="npBy"><option value="">Bots and players</option><option value="bot">Bots</option><option value="player">Players</option></select></label>
     </div>
-    <div class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)">Player characters only: bots have no National Points. Ranks are the server's top 100 of each nation, renewed every 15 minutes; admins get none.</div>
+    <div class="dim" style="padding:6px 12px;border-bottom:1px solid var(--line)">Everybody starts with 300. Ranks are the server's top 100 of each nation, renewed every 5 minutes; admins get none, and a bot is ranked by its total only above 300.</div>
     <div class="tablewrap"><table><thead><tr id="npHead"></tr></thead><tbody id="npRows"></tbody></table></div>
     <div class="row" style="padding:4px 12px"><button id="npPrev">Previous</button><span id="npCount" class="dim"></span><button id="npNext">Next</button></div>
   </section>
@@ -1155,6 +1156,7 @@ function renderBotDetail() {
   if (botTab === 'overview') {
     const fields = [['Population',botKindName(d.kind)],['Nation',NATION[d.nation]],['Class',d.class_label],['Specialisation',d.spec||'—'],
       ['Level',d.level],['Experience',fmt(d.xp)],['Noah',d.coins===null?'Not saved':fmt(d.coins)],['Zone',d.zone_name],
+      ['National Points',d.np?fmt(d.np.total):null],['Points this month',d.np?fmt(d.np.monthly):null],['Rank',d.np&&(d.np.rank||'—')],['Monthly rank',d.np&&(d.np.monthly_rank||'—')],
       [d.away?'Returns to':'Hunting area',d.area||'—'],['Position',d.x.toFixed(1)+', '+d.z.toFixed(1)]];
     ed.append(section('Overview',el('div',{class:'grid'},fields.map(([label,value])=>
       el('div',{},el('div',{class:'dim'},label),el('strong',{},value??'—'))))));
@@ -1362,14 +1364,14 @@ setInterval(() => { if (mode === 'log' && $('#loAuto').value === 'on' && logPage
 let npPage = 1, npPages = 1, npRequest = 0;
 async function npSearch() {
   const request = ++npRequest;
-  const r = await act(() => api('POST', '/api/points', { who: $('#npWho').value, sort: $('#npSort').value, nation: num($('#npNation').value), page: npPage }));
+  const r = await act(() => api('POST', '/api/points', { who: $('#npWho').value, sort: $('#npSort').value, nation: num($('#npNation').value), by: $('#npBy').value, page: npPage }));
   if (request !== npRequest) return;
   if (!r) { $('#npRows').replaceChildren(); $('#npCount').textContent = ''; return; }
   npPage = r.page; npPages = r.pages;
   $('#npHead').replaceChildren(...['#', 'Name', 'Nation', 'Class', 'Level', 'Clan', 'National Points', 'This month', 'Rank', 'Monthly rank'].map(h => el('th', { style: 'cursor:default' }, h)));
-  $('#npRows').replaceChildren(...r.rows.map((x, i) => el('tr', { title: 'Open this character', onclick: () => { setMode('chars'); select(x.account, x.slot); } },
+  $('#npRows').replaceChildren(...r.rows.map((x, i) => el('tr', { title: 'Open this character', onclick: () => { if (x.bot) { setMode('bots'); openBot('natural', x.name); } else { setMode('chars'); select(x.account, x.slot); } } },
     el('td', { class: 'dim' }, (r.page - 1) * r.size + i + 1),
-    el('td', {}, el('strong', {}, x.name), x.admin ? el('span', { class: 'badge on', style: 'margin-left:6px' }, 'admin') : null),
+    el('td', {}, el('strong', {}, x.name), x.bot ? null : el('span', { class: 'badge on', style: 'margin-left:6px' }, x.admin ? 'admin' : 'player')),
     el('td', {}, x.nation === 1 ? 'Karus' : 'El Morad'), el('td', { class: 'dim' }, x.class), el('td', {}, x.level), el('td', { class: 'dim' }, x.clan || ''),
     el('td', {}, el('strong', {}, fmt(x.np))), el('td', {}, fmt(x.monthly)), el('td', {}, x.rank || ''), el('td', {}, x.monthly_rank || ''))));
   $('#npCount').textContent = r.total ? `${fmt(r.total)} characters · Page ${r.page} of ${r.pages}` : 'Nothing found.';
@@ -1378,8 +1380,8 @@ async function npSearch() {
 const npStart = () => { npPage = 1; npSearch(); };
 $('#npGo').onclick = npStart;
 $('#npWho').onkeydown = e => { if (e.key === 'Enter') npStart(); };
-for (const id of ['npSort', 'npNation']) $('#' + id).onchange = npStart;
-$('#npClear').onclick = () => { for (const id of ['npWho', 'npNation']) $('#' + id).value = ''; npStart(); };
+for (const id of ['npSort', 'npNation', 'npBy']) $('#' + id).onchange = npStart;
+$('#npClear').onclick = () => { for (const id of ['npWho', 'npNation', 'npBy']) $('#' + id).value = ''; npStart(); };
 $('#npPrev').onclick = () => { if (npPage > 1) { npPage--; npSearch(); } };
 $('#npNext').onclick = () => { if (npPage < npPages) { npPage++; npSearch(); } };
 

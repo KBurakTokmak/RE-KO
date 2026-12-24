@@ -198,3 +198,51 @@ fn login_and_region_packets_carry_the_rank_bytes() {
     let tail = 1 + 8 * 7 + 2 * 7;
     assert_eq!(&p[p.len() - tail - 4..p.len() - tail], &[0, 0, 5, UNRANKED]);
 }
+
+#[test]
+fn bots_are_ranked_with_the_players_once_they_have_won_points() {
+    let db = db();
+    character(&db, "karus", 1, 500, 50);
+    character(&db, "fresh", 1, 300, 0);
+    for (name, total, monthly) in [("Aaa", 300, 0), ("Best", 900, 40), ("Loser", 200, 60)] {
+        db.execute(
+            "INSERT INTO natural_bots(name,nation,race,class,job,face,hair,level,zone,x,z)
+             VALUES(?1,1,1,101,1,0,0,60,1,0,0)",
+            [name],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO natural_bot_points(name,total,monthly) VALUES(?1,?2,?3)",
+            params![name, total, monthly],
+        )
+        .unwrap();
+    }
+    refresh(&db).unwrap();
+    let ranks = |name: &str| -> Ranks {
+        db.query_row(
+            "SELECT overall_rank,monthly_rank FROM natural_bot_points WHERE name=?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(ranks("best"), (Some(1), Some(3)));
+    assert_eq!(load(&db, "karus", 0).unwrap(), (Some(2), Some(2)));
+    assert_eq!(load(&db, "fresh", 0).unwrap(), (Some(3), None));
+    assert_eq!(ranks("Aaa"), (None, None));
+    assert_eq!(ranks("Loser"), (None, Some(1)));
+
+    // The clerk pays both kinds, each once a day.
+    let mut book = crate::bot_points::Book::default();
+    book.load(&db).unwrap();
+    let now = 1_800_000_000;
+    assert_eq!(book.stipend("BEST", now), 1_000_000 + 700_000);
+    assert_eq!(book.stipend("Best", now + 1440 * 60), 0);
+    assert_eq!(book.stipend("Best", now + 1441 * 60), 1_700_000);
+    assert_eq!(book.stipend("Aaa", now), 0);
+
+    reset_monthly_if_due(&db, "2026-11").unwrap();
+    reset_monthly_if_due(&db, "2026-12").unwrap();
+    refresh(&db).unwrap();
+    assert_eq!(ranks("Best"), (Some(1), None));
+}

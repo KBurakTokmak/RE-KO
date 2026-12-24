@@ -2460,6 +2460,17 @@ kind can be claimed again once more than 1440 minutes have passed
 (`character_np_stipends`), independent of the symbol precedence. The claim and
 coins commit with the script; a full purse refuses the claim.
 
+Natural bots follow the same rules (owner request, `bot_points.rs`). They start with 300
+NP, win the kill NP of Ardream, Ronark Land and the Border Defence War for bots and
+players they kill (`pvp::party_share` in a party, `Squad::share_points`), lose it when an
+enemy kills them, and give none at zero. A player in a bots' party shares its own and the
+bots' kills the same way. The war's NP prize counts too. Bots compete in both rank tables
+(by total only above 300, or the untouched bots would fill it by name), carry the
+symbols, count with their own points in the clan ranking and take the Knight Clerk's
+stipend on a visit to their castle town. Points are kept in `Hub::bot_points` and written
+to the runtime table `natural_bot_points` within about 15 seconds. A bot's clan
+takes no share for its fund.
+
 ## PvP and Clan-vs-Clan Arena challenges
 
 Right-clicking a player and choosing **Combat** sends native `WIZ_CHALLENGE`

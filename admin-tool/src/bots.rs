@@ -581,6 +581,7 @@ pub(crate) fn detail(
         let class = bot["class"].as_u64().unwrap_or_default() as u16;
         let nation = bot["nation"].as_u64().unwrap_or_default() as u8;
         bot["build"] = build(&tx, rules, name)?;
+        bot["np"] = crate::points::of_bot(&tx, name)?;
         bot["quests"] = quests(&tx, titles, catalog, name, class, nation)?;
     }
     tx.commit()?;

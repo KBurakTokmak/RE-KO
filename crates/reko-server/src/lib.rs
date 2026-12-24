@@ -19,6 +19,7 @@ mod bans;
 mod bifrost;
 mod bind;
 mod bosses;
+mod bot_points;
 mod bots;
 mod castle_tax;
 #[cfg(test)]
