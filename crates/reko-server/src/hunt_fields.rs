@@ -95,8 +95,8 @@ const FIELDS: [Field; 2] = [
     Field {
         zone: 71,
         level: [60, u8::MAX],
-        ahead: 240 * 60_000,
-        most: 12,
+        ahead: 600 * 60_000,
+        most: 36,
         minutes: [22, 35],
         gap: [35, 80],
         middle: &[
@@ -115,8 +115,8 @@ const FIELDS: [Field; 2] = [
     Field {
         zone: 72,
         level: [35, 59],
-        ahead: 180 * 60_000,
-        most: 16,
+        ahead: 300 * 60_000,
+        most: 48,
         minutes: [20, 32],
         gap: [25, 60],
         middle: &[

@@ -270,11 +270,11 @@ and its name is free again. Hunters scale every zone's head count down to the
 setting (`Config::targets`, largest remainders); extra hunters walk to town and
 log out without retiring (`parked`), stay on the bench and log in again first
 when the count rises; new ones log in at most three per 5 s manage tick. Bots live in `Hub.bots`, never in `Hub.players`.
-Ids 8140 to 9999 are reserved for server-only bots (`bots.rs`: merchants
-8140 to 8249, seeded hunters 8250 to 8499, natural bots 8500 to 9999;
+Ids 5940 to 9999 are reserved for server-only bots (`bots.rs`: merchants
+5940 to 6049, seeded hunters 6050 to 6299, natural bots 6300 to 9999;
 `Session::new` refuses them). Each population has its own range, count and
 names (a removed bot's name is released), so resizing one never moves another.
-Player IDs are handed out below 8140. A restart resets the connection ID
+Player IDs are handed out below 5940. A restart resets the connection ID
 counter. If a crowd reaches 1,000 IDs in one view, the server uses individual
 user-in and user-out packets in place of the region list. Region detail replies
 are split before they exceed the client's signed frame length.
@@ -365,8 +365,8 @@ and character creation and renaming refuse it while the server runs.
 
 ### Natural bots
 
-A third population, `op bots natural <n>` (0 on a new save, at most 1,000 playing, ids 8500
-to 9999 (1,500: the rest hold bots resting at stalls), runtime table `bot_counts` kind `natural`). A natural bot is a server-only
+A third population, `op bots natural <n>` (0 on a new save, at most 3,000 playing, ids 6300
+to 9999 (3,700: the rest hold at most 700 bots resting at stalls), runtime table `bot_counts` kind `natural`). A natural bot is a server-only
 character that lives like a new player instead of wearing invented gear: it
 starts at level 1 in Moradon with only the ordinary starter kit and Noah
 (`starter::Catalog::kit`, `starter::STARTER_COINS`) and has only what it earns.
@@ -399,7 +399,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   of bots online, the accounts (table rows) may outnumber it, and every manage
   tick (5 s) a director keeps the online levels in a stable shape so every level
   range has life. Ids belong to a login slot, not to an account, so only the
-  online count is limited to the 1,500 ids (at most 1,000 grind; resting bots may hold only the ids the grinders leave free, see the play budget). There is no cap on the table: a natural
+  online count is limited to the 3,700 ids (at most 3,000 grind; resting bots may hold only the ids the grinders leave free, see the play budget). There is no cap on the table: a natural
   bot is one `natural_bots` row (no lobby account), and a new level-1 character
   is made whenever the Moradon band is short and no rested or due account fits,
   so the shape holds however long the server runs (a bot plays only about 16 hours
@@ -667,8 +667,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   breaks do not eat into it). A bot that goes back to hunting or shelter
   drops the rest flags (`set_plan`). With `op bots natural 0` the natural
   stalls close. Resting bots do not
-  count as grinding, but hold ids: they may be at most 1,500 minus the wanted
-  count, and a bot beyond that logs out instead of standing (a stall that is
+  count as grinding, but hold ids: they may be at most 3,700 minus the wanted
+  count and never more than 700 (`NATURAL_REST_MAX`: a client draws all of them in Moradon), and a bot beyond that logs out instead of standing (a stall that is
   over the cap closes). Rows from before per-bot days (a budget under 15 h with
   a UTC day number of today) keep the hours already played and get the longer
   budget (a bot whose own day already moved on may lose part of that one day).
@@ -1559,7 +1559,7 @@ Migration `059-natural-builds` re-rolls the
   sign up behind the players, each in the bracket of its level. Only bots hunting at an
   ordinary spot are taken: not on a quest spot, a boss hunt, a mage party, a town trip or
   in a party with a player, and with potions left. Both sides get the same number, at most
-  32 per bracket (four rooms of eight), at least four when no player waits; every room side
+  64 per bracket (eight rooms of eight), at least four when no player waits; every room side
   has a priest, two when there are enough, and warriors, rogues and mages in turn, the
   highest levels first. The list is renewed every five seconds until sign-up closes.
   - In the room the bots of a side form a party of their own, and a player of that side
@@ -1594,8 +1594,8 @@ Migration `059-natural-builds` re-rolls the
   those of 35 to 59 to Ardream. Every so often (Ardream 25 to 60 minutes after the last
   outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
   each nation leave their ordinary spots together, those nearest to their break first (it
-  may be up to three hours off, four for Ronark Land, so that a fresh server run fills an
-  outing too), at least three and at most 16 (Ardream) or 12 (Ronark Land) a side, stay
+  may be up to five hours off, ten for Ronark Land, so that a fresh server run fills an
+  outing too), at least three and at most 48 (Ardream) or 36 (Ronark Land) a side, stay
   20 to 35 minutes and take their logout after it, so nobody lives there. They
   come home early when out of potions, after ten deaths or when a war closes the zone.
   Nothing starts while the Border Defence War is announced or fought.

@@ -32,10 +32,13 @@ pub(crate) const HUNTER_MAX: usize = 250;
 pub(crate) const NATURAL_FIRST: u16 = HUNTER_FIRST + HUNTER_MAX as u16;
 /// Natural bot ids (and so the most natural bots online at once): the
 /// grinders (`NATURAL_WANTED_MAX`) plus the resting ones standing at stalls.
-pub(crate) const NATURAL_MAX: usize = 1_500;
+pub(crate) const NATURAL_MAX: usize = NATURAL_WANTED_MAX + NATURAL_REST_MAX;
 /// Most natural bots an administrator may ask to play (`op bots natural`);
 /// the rest of the ids hold bots resting at a stall.
-pub(crate) const NATURAL_WANTED_MAX: usize = 1_000;
+pub(crate) const NATURAL_WANTED_MAX: usize = 3_000;
+/// Most natural bots resting at a stall: they all stand in Moradon, where a
+/// player's client draws every one of them.
+pub(crate) const NATURAL_REST_MAX: usize = 700;
 
 const _: () = assert!(MAX_BOTS < NPC_FIRST as usize);
 

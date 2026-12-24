@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Rooms of one level bracket the bots fill up at most.
-const MAX_ROOMS: usize = 4;
+const MAX_ROOMS: usize = 8;
 /// Fewest of a side when no player waits.
 const LEAST_SIDE: usize = 4;
 /// Priests of a full side when there are enough.
@@ -1531,8 +1531,8 @@ mod tests {
 
     #[test]
     fn every_side_is_as_strong_as_the_other_and_has_its_priests() {
-        // Four full rooms at most, two priests each.
-        assert_eq!(sides(8, [0, 0], [[20, 90], [30, 80]]), [[8, 24], [8, 24]]);
+        // Eight full rooms at most, two priests each.
+        assert_eq!(sides(8, [0, 0], [[20, 90], [30, 80]]), [[16, 48], [16, 48]]);
         // One priest per room when there are few, and no room without one.
         assert_eq!(sides(8, [0, 0], [[2, 90], [30, 80]]), [[2, 14], [4, 12]]);
         assert_eq!(sides(8, [0, 0], [[0, 90], [30, 80]]), [[0, 0], [0, 0]]);

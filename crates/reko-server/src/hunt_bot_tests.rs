@@ -3768,14 +3768,15 @@ fn every_bot_has_its_own_stable_day_spread_over_the_24_hours() {
 
 #[test]
 fn the_stall_cap_leaves_the_grinders_their_ids() {
-    for wanted in [0usize, 1, 500, 800, 1_000] {
+    for wanted in [0usize, 1, 500, 1_000, 3_000] {
         let cap = hunt_bot::rest_cap(wanted);
         assert!(wanted + cap <= crate::bots::NATURAL_MAX, "{wanted} {cap}");
     }
-    assert_eq!(hunt_bot::rest_cap(1_000), 500);
+    assert_eq!(hunt_bot::rest_cap(3_000), 700);
+    // Never more stalls than that in Moradon, however few play.
     assert_eq!(hunt_bot::rest_cap(800), 700);
-    // The admin count never exceeds 1,000 whatever the id capacity is.
-    assert_eq!(crate::bots::NATURAL_WANTED_MAX, 1_000);
+    // The admin count never exceeds 3,000 whatever the id capacity is.
+    assert_eq!(crate::bots::NATURAL_WANTED_MAX, 3_000);
 }
 
 #[test]
@@ -4065,7 +4066,7 @@ fn op_bots_sets_the_three_populations_apart_and_shows_all_of_them() {
     };
     let shown = ask(b"");
     assert!(
-        shown.contains("natural 0 online, set 0 of 1000") && shown.contains("hunter 0 online, set"),
+        shown.contains("natural 0 online, set 0 of 3000") && shown.contains("hunter 0 online, set"),
         "{shown}"
     );
     let reply = ask(b"natural 7");
@@ -4079,15 +4080,15 @@ fn op_bots_sets_the_three_populations_apart_and_shows_all_of_them() {
     let config = lobby.hunt_bots.as_ref().unwrap();
     assert_eq!(config.natural_wanted(), 7);
     let seeded = config.wanted();
-    assert!(ask(b"players 100000").starts_with("Natural bots set to 1000"));
-    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 1_000);
+    assert!(ask(b"players 100000").starts_with("Natural bots set to 3000"));
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 3_000);
     assert_eq!(
         lobby.hunt_bots.as_ref().unwrap().wanted(),
         seeded,
         "the seeded count is untouched"
     );
     assert!(ask(b"hunter 1").starts_with("Hunting bots set to 1"));
-    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 1_000);
+    assert_eq!(lobby.hunt_bots.as_ref().unwrap().natural_wanted(), 3_000);
     assert!(ask(b"natural 0").starts_with("Natural bots set to 0"));
     assert_eq!(lobby.hunt_bots.as_ref().unwrap().wanted(), 1);
     assert!(!lobby.hunt_bots.as_ref().unwrap().take_natural_reset());

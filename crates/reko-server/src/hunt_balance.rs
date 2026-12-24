@@ -125,7 +125,9 @@ pub(crate) fn targets(count: usize, have: &[usize; BANDS]) -> [usize; BANDS] {
 
 /// The ids left for bots that do not grind when `wanted` natural bots grind.
 pub(crate) fn rest_cap(wanted: usize) -> usize {
-    bots::NATURAL_MAX.saturating_sub(wanted)
+    bots::NATURAL_MAX
+        .saturating_sub(wanted)
+        .min(bots::NATURAL_REST_MAX)
 }
 
 impl Squad {
