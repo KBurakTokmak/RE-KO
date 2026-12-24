@@ -1009,7 +1009,11 @@ It shares the movement, combat, party and support code of the seeded hunters
     either: the anvil first gives it the sure element or stat, then the plus levels, one by
     one even while it is still weaker than the worn piece, as long as it is worth at most half the
     bot's Noah (`HIGH_PLUS_PERCENT`) or the try pays on average. Magic, rare and craft items and
-    pieces without a recipe are no such spares.
+    pieces without a recipe are no such spares. A spare +0 unique that is weaker than the worn
+    piece but beats it at +3 (an Erenion beside a Wood Staff +8), where no step can fail, is
+    opened with its Elemental Scroll and raised too (`NatData::opens_unique`), not sold.
+    A magic weapon with an element and a market price of 500,000 or more (`DEAR_MAGIC`) goes
+    on a stall instead of to the NPC.
     "... of Destruction" and "Talia skin" pieces cannot be upgraded, so a bot counts
     40 % of their defence, wears upgradeable armour instead and sells them to an
     NPC, never on a stall (`builds::dead_end_armour`); white +0 weapons and armour,

@@ -323,7 +323,8 @@ impl Economy {
             return false;
         }
         if id < 300_000_000 && matches!(integer(ext, 7), 1..=3) {
-            return !wanted_bonus(ext);
+            let element = id < 200_000_000 && (21..=24).any(|c| integer(ext, c) > 0);
+            return !wanted_bonus(ext) && !(element && self.unit_value(catalog, id) >= DEAR_MAGIC);
         }
         self.unit_value(catalog, id) < CHEAP_GEAR
     }
@@ -639,6 +640,8 @@ const NPC_DIRECT_MIN: u64 = 4_000;
 /// Owner rule: weapons, armour and accessories with a market price under this (a
 /// Middle Class Elemental Scroll) go to an NPC, never on a stall or in the inn.
 const CHEAP_GEAR: u64 = 150_000;
+/// Owner rule: a magic weapon with an element goes on a stall from this market price up.
+const DEAR_MAGIC: u64 = 500_000;
 /// Copies of each kind of gear it could upgrade past the worn piece that a bot
 /// keeps although they are that cheap.
 const CHEAP_SPARES: usize = 2;
@@ -1433,7 +1436,8 @@ impl NatData {
         // (The slot it is for, the kind of weapon, its score at +7 and now.)
         let rank = |id: u32| {
             let plus = upgrading::plus_level(catalog, id);
-            if !takes_plus(catalog, id) || !(1..7).contains(&plus) {
+            // (A unique takes the plus levels once it is +1, see `opens_unique`.)
+            if !(takes_plus(catalog, id) || stall_unique(catalog, id)) || !(1..7).contains(&plus) {
                 return None;
             }
             let best = id - plus + 7;
@@ -1462,7 +1466,7 @@ impl NatData {
         }
         let worn = self.upgrade_score(catalog, worn);
         own.0 > worn
-            && own.1 * 100 >= worn * SPARE_PERCENT
+            && (own.1 * 100 >= worn * SPARE_PERCENT || stall_unique(catalog, id))
             && self
                 .bag
                 .iter()
@@ -1470,6 +1474,34 @@ impl NatData {
                 .filter(|i| i.id != 0 && !i.sealed() && self.spares.contains(&i.id))
                 .filter_map(|i| rank(i.id))
                 .all(|(k, other)| k != (slot, family) || other <= own)
+    }
+
+    /// Whether the scroll of this plan is worth reading on a spare +0 unique: its +1
+    /// is no stronger, but the steps up to `SAFE_PLUS` cannot fail either (a Blessed
+    /// Upgrade Scroll), and there it beats the worn piece of its kind.
+    fn opens_unique(&self, catalog: &Catalog, id: u32, plan: &upgrading::Plan) -> bool {
+        let safe = plan.upgraded + SAFE_PLUS - 1;
+        let Some(slot) = (0..14).find(|&s| catalog.equip_slot(id, s)) else {
+            return false;
+        };
+        let worn = self.held_at(catalog, slot);
+        worn != 0
+            && upgrading::is_unlock(catalog, id, plan)
+            && upgrading::plus_level(catalog, safe) == SAFE_PLUS
+            && super::natural::family(catalog, worn) == super::natural::family(catalog, id)
+            && self.upgrade_score(catalog, safe) > self.upgrade_score(catalog, worn)
+    }
+
+    /// Whether a stall leaves one copy of this spare: the bot makes it its next piece.
+    fn keeps_to_raise(&self, econ: &Economy, catalog: &Catalog, id: u32) -> bool {
+        self.spares.contains(&id)
+            && (self.works_on(catalog, id) && econ.has_plus_recipe(catalog, id)
+                || econ.anvils.values().any(|anvils| {
+                    econ.upgrades
+                        .unlocks(catalog, id, anvils)
+                        .iter()
+                        .any(|p| self.opens_unique(catalog, id, p))
+                }))
     }
 
     /// Whether it keeps a piece to upgrade for itself: one it can wear that at +7
@@ -2120,6 +2152,7 @@ impl NatData {
                         || upgrading::is_unlock(catalog, item.id, &plan))
                     && (floor.is_none_or(|f| !stock && score > f)
                         || climbs
+                        || (!stock && self.opens_unique(catalog, item.id, &plan))
                         || pays_to_sell(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
                     && (safe
@@ -2269,6 +2302,7 @@ impl NatData {
                     .into_iter()
                     .filter(move |p| {
                         floor.is_none_or(|f| self.upgrade_score(catalog, p.upgraded) > f)
+                            || self.opens_unique(catalog, id, p)
                     })
             })
             .collect()
@@ -2590,10 +2624,7 @@ impl NatData {
                     && !own.contains(&item.id)
                     && (!prizes::is_prize(item.id) || self.sells_prize(item.id))
                     && !self.keeps_backup(econ, catalog, character, level, item)
-                    && !(self.spares.contains(&item.id)
-                        && self.works_on(catalog, item.id)
-                        && econ.has_plus_recipe(catalog, item.id)
-                        && spares.insert(item.id))
+                    && !(self.keeps_to_raise(econ, catalog, item.id) && spares.insert(item.id))
             })
             .collect();
         // Uniques first, then the dearest.
@@ -2629,10 +2660,7 @@ impl NatData {
                 || crate::trade::tradable(catalog, item.id).is_err()
                 || self.needed_soon(catalog, character, level, item)
                 || self.keeps_backup(econ, catalog, character, level, item)
-                || self.spares.contains(&item.id)
-                    && self.works_on(catalog, item.id)
-                    && econ.has_plus_recipe(catalog, item.id)
-                    && spares.insert(item.id)
+                || self.keeps_to_raise(econ, catalog, item.id) && spares.insert(item.id)
                 || self
                     .better_slot(catalog, item.id, character, level)
                     .is_some()
@@ -5667,6 +5695,72 @@ mod tests {
             !econ.has_plus_recipe(catalog, 170450004),
             "a shield without a recipe"
         );
+    }
+
+    #[test]
+    fn a_mage_raises_an_erenion_until_it_beats_its_staff() {
+        let Some((lobby, mut econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // Elemental Scroll (High Class) and Blessed Upgrade Scroll.
+        let shop = econ.shops.entry(21).or_default();
+        shop.insert(379020000, 240_000);
+        shop.insert(379021000, 2_400_000);
+        let ch = Character {
+            race: 1,
+            class: 110,
+            stats: [255; 5],
+            slot: 0,
+            name: "Mage".into(),
+            face: 0,
+            hair: 0,
+        };
+        let (wreath, staff) = (189101106, 180110508);
+        let mut bot = NatData {
+            coins: 20_000_000,
+            gear: super::super::builds::GearPref::for_bot(3, 1).with_spec("fire"),
+            ..NatData::default()
+        };
+        bot.equip[6] = sword(staff);
+        bot.bag[0] = sword(wreath);
+        bot.equip_better(catalog, &ch, 60, false);
+        assert_eq!(bot.equip[6].id, staff, "a +0 Wreath of Erenion is weaker");
+        // It is not for sale.
+        let stall = bot
+            .clone()
+            .plan_stall(&econ, catalog, &ch, 60, 0, &mut Rng::new(7));
+        assert!(stall.is_none_or(|s| s.prices.iter().all(|p| p.1 != wreath)));
+        // Every step to +3 is a sure one; there it is stronger, and worn.
+        for plus in 1..=3 {
+            let step = bot
+                .next_upgrade(
+                    &econ,
+                    catalog,
+                    &at("Mage", 21),
+                    Target::Bag(0),
+                    9_000_000,
+                    &[],
+                )
+                .unwrap_or_else(|| panic!("a step to +{plus}"));
+            assert_eq!(upgrading::success_chance(step.plan.rate, false), 1.0);
+            assert_eq!(upgrading::plus_level(catalog, step.plan.upgraded), plus);
+            bot.bag[0].id = step.plan.upgraded;
+            bot.spares = vec![step.plan.upgraded];
+        }
+        bot.equip_better(catalog, &ch, 60, false);
+        assert_eq!(bot.equip[6].id, 189101303);
+    }
+
+    #[test]
+    fn a_dear_magic_weapon_with_an_element_is_for_a_stall() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        // Cleaver with fire (millions); Crossbow with fire (cheap).
+        assert!(!econ.npc_gear(catalog, 111010165));
+        assert!(econ.npc_gear(catalog, 168110165));
     }
 
     #[test]
