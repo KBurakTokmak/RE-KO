@@ -6441,6 +6441,99 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
 }
 
 #[test]
+fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
+    let Some(mut env) = natural_env_with(0, 16, Some(40)) else {
+        return;
+    };
+    with_economy(&mut env);
+    env.config.terrain = std::sync::Arc::new(Terrain::load(&reko_common::game_dir(), &[71]));
+    if !env.config.terrain.has_zone(71) {
+        return;
+    }
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    for _ in 0..12 {
+        run(&env, &mut squad, &mut now, 24);
+        now += 11 * 60_000;
+        if squad.natural_ids().len() >= 8 {
+            break;
+        }
+    }
+    let mut ids = squad.natural_ids();
+    assert!(ids.len() >= 8, "{} natural bots logged in", ids.len());
+    ids.truncate(8);
+    env.lobby
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO world_town_starts VALUES(71,1380,1090,630,920,10,10,'test')",
+            [],
+        )
+        .unwrap();
+    // Three of each nation above level 60, one bot of each below it.
+    for (n, &id) in ids.iter().enumerate() {
+        let level = if n < 6 { 62 } else { 59 };
+        squad.field_level_for_test(id, 1 + (n % 2) as u8, level, now);
+    }
+    let places = |squad: &Squad| -> Vec<(u8, String, u8)> {
+        ids.iter()
+            .map(|&id| squad.war_place_for_test(&env.config, id))
+            .map(|(zone, plan, _, saved)| (zone, plan.to_owned(), saved))
+            .collect()
+    };
+    let home = places(&squad);
+    let coins: Vec<u32> = ids.iter().map(|&id| squad.nat_mut(id).coins).collect();
+    // Nobody goes before the time has come.
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    assert_eq!(places(&squad), home);
+    squad.fields_soon_for_test(71, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    let out = places(&squad);
+    for (n, p) in out.iter().enumerate() {
+        let there = (71, "war".to_owned(), home[n].0);
+        assert_eq!(p, if n < 6 { &there } else { &home[n] }, "bot {n}");
+    }
+    // A player there can fight them, one elsewhere cannot.
+    {
+        let hub = env.lobby.social.lock().unwrap();
+        assert!(crate::pvp::opponent(&hub, ids[0]).is_some());
+        assert!(crate::pvp::opponent(&hub, ids[6]).is_none());
+    }
+    // One dies there and returns at its nation's town.
+    let xp = squad.field_bots_for_test().2;
+    squad.field_kill_for_test(ids[0]);
+    run(&env, &mut squad, &mut now, 2);
+    assert_eq!(
+        squad.field_bots_for_test().2,
+        xp,
+        "a death there costs nothing"
+    );
+    // The zone closes for a war: home, whole, and the break they were due.
+    env.lobby.social.lock().unwrap().events.gates.war = Some(crate::events::WarGate {
+        zone: 61,
+        entry_open: false,
+        loser: None,
+        level_min: 1,
+        level_max: 80,
+        nation_cap: 10,
+        np_kill: 0,
+        np_death: 0,
+        lockout: vec![71],
+    });
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    assert_eq!(places(&squad), home);
+    for (n, &id) in ids.iter().enumerate() {
+        assert_eq!(squad.nat_mut(id).coins, coins[n]);
+        let (_, _, party, ends) = squad.field_after_for_test(id);
+        assert!(!party && (n >= 6 || ends <= now));
+    }
+    let hub = env.lobby.social.lock().unwrap();
+    assert!(crate::pvp::opponent(&hub, ids[0]).is_none());
+}
+
+#[test]
 fn a_bot_with_plenty_of_noah_buys_a_red_chest_from_a_poor_ones_stall() {
     let Some(mut env) = natural_env(0, 2) else {
         return;
@@ -13099,6 +13192,7 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     world
         .load_ai(&lobby.db.lock().unwrap(), Some(&spells))
         .unwrap();
+    lobby.skills = Some(spells);
     config.warm_routes();
     lobby.hunt_bots = Some(config);
     lobby.monsters = Some(std::sync::Arc::new(world));
@@ -13260,6 +13354,9 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
     let mut trips: std::collections::HashMap<u16, (&'static str, u32, String, String)> =
         Default::default();
     let mut stuck_max = 0usize;
+    let mut field_worth: std::collections::HashMap<u16, (u64, u64, u8)> = Default::default();
+    let mut field_near = 0usize;
+    let mut field_names: std::collections::HashMap<u16, String> = Default::default();
     let conc: Option<u64> = std::env::var("SIM_CONCURRENT")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -13334,6 +13431,53 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                     for line in lines.into_iter().chain(squad.war_report_for_test()) {
                         println!("WAR   {line}");
                     }
+                }
+            }
+            if let Some(zone) = std::env::var("SIM_FIELD")
+                .ok()
+                .and_then(|z| z.parse::<u8>().ok())
+            {
+                // An outing to Ardream or Ronark Land once the bots are in.
+                if tick == 300 {
+                    squad.fields_soon_for_test(zone, now);
+                }
+                let (out, near, worth) = squad.field_bots_for_test();
+                for (id, coins, xp, level) in worth {
+                    field_names
+                        .entry(id)
+                        .or_insert_with(|| squad.field_name_for_test(id).to_owned());
+                    let first = field_worth.entry(id).or_insert((coins, xp, level));
+                    if level < first.2 || level == first.2 && xp < first.1 {
+                        println!("FIELD LOST XP {id} {first:?} -> {coins} {xp} {level}");
+                        *first = (coins, xp, level);
+                    }
+                    if coins < first.0 {
+                        println!("FIELD COINS {id} {} -> {coins}", first.0);
+                        first.0 = coins;
+                    }
+                }
+                field_near += near;
+                if tick % 60 == 0 {
+                    println!(
+                        "FIELD {:.1} min [{:?}] out {out} near the enemy's town {field_near}",
+                        tick as f64 / 120.0,
+                        wall.elapsed()
+                    );
+                    for line in squad.field_report_for_test() {
+                        println!("FIELD   {line}");
+                    }
+                }
+                if out == 0 && !field_worth.is_empty() && tick % 60 == 0 {
+                    let mut after: std::collections::BTreeMap<String, usize> = Default::default();
+                    for &id in field_worth.keys() {
+                        if squad.field_name_for_test(id) != field_names[&id] {
+                            *after.entry("gone for its break".into()).or_default() += 1;
+                            continue;
+                        }
+                        let (zone, plan, party, _) = squad.field_after_for_test(id);
+                        *after.entry(format!("{zone} {plan} {party}")).or_default() += 1;
+                    }
+                    println!("FIELD AFTER {after:?}");
                 }
             }
             if std::env::var("SIM_ESCORT").is_ok() {

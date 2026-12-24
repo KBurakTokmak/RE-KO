@@ -70,6 +70,8 @@ pub(crate) use economy::PriceList;
 pub(crate) fn upgrade_attempts() -> u64 {
     economy::UPGRADE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[path = "hunt_fields.rs"]
+mod fields;
 #[path = "hunt_gates.rs"]
 mod gates;
 #[path = "hunt_humans.rs"]
@@ -896,7 +898,7 @@ impl Config {
             zones
         };
         let mut walked = zones.clone();
-        walked.push(crate::events::BDW_ZONE);
+        walked.extend([crate::events::BDW_ZONE, 71, 72]);
         let mut terrain = Terrain::load(&reko_common::game_dir(), &walked);
         war::open_gaps(&mut terrain);
         config.terrain = Arc::new(terrain);
@@ -2360,6 +2362,7 @@ pub(crate) struct Squad {
     /// The daily boss hunts.
     raids: raids::Raids,
     war: war::War,
+    fields: fields::Fields,
     mages: mages::MageParties,
     /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
     pick: std::sync::atomic::AtomicU64,
@@ -3496,6 +3499,7 @@ pub(crate) fn spawn(
         boss_areas: Vec::new(),
         raids: raids::Raids::default(),
         war: war::War::default(),
+        fields: fields::Fields::default(),
         mages: mages::MageParties::default(),
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         regroups: Vec::new(),
@@ -4468,6 +4472,9 @@ impl Brain {
             packet: crate::social::death_packet(self.id).to_vec(),
         });
         forgotten.push(self.id);
+        if let Some(trip) = self.war.as_mut().and_then(|w| w.trip.as_mut()) {
+            trip.deaths = trip.deaths.saturating_add(1);
+        }
         if self.nat.is_some() && self.war.is_none() {
             // The player's death experience loss (nothing is lost to a seeded hunter).
             self.lose_on_death(config);
@@ -4819,7 +4826,11 @@ impl Brain {
                 self.flush_motion(s, was_moving, now, acts.out);
                 return;
             }
-            self.war_pick(config, view, claims, now, info);
+            if self.trip().is_some() {
+                self.roam_pick(config, view, claims, now, info);
+            } else {
+                self.war_pick(config, view, claims, now, info);
+            }
         }
         match self.state {
             State::Idle { until } => {
@@ -5203,7 +5214,7 @@ impl Brain {
                 return;
             }
             acts.strikes.push(BotStrike {
-                raid: self.raid.is_some(),
+                raid: self.strikes_bosses(),
                 area: false,
                 slow: None,
                 bot: self.id,
@@ -5250,7 +5261,7 @@ impl Brain {
             });
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
-                raid: self.raid.is_some(),
+                raid: self.strikes_bosses(),
                 area: false,
                 slow: None,
                 bot: self.id,
@@ -5303,6 +5314,7 @@ impl Brain {
 
     /// Shows the flight and impact stages of a cast as they fall due.
     fn advance_cast(&mut self, target: &MobView, now: u64, acts: &mut Acts) {
+        let raid = self.strikes_bosses();
         let Some(cast) = self.cast.as_mut() else {
             return;
         };
@@ -5368,7 +5380,7 @@ impl Brain {
             }
             acts.skill_hits.insert(self.id);
             acts.strikes.push(BotStrike {
-                raid: self.raid.is_some(),
+                raid,
                 area: false,
                 slow: None,
                 bot: self.id,
@@ -6120,12 +6132,24 @@ pub(crate) fn step(
                 config.settings.heal_range_m,
             );
         }
-        // In the war a bot sees the enemies and the monument of its room.
+        // In the war a bot sees the enemies and the monument of its room; in
+        // Ardream and Ronark Land the enemies and the monsters of the zone.
         let war_views = std::mem::take(&mut squad.war.views);
-        let war_views: HashMap<(u16, u8), Vec<&MobView>> = war_views
+        let mut war_views: HashMap<(u16, u8), Vec<&MobView>> = war_views
             .iter()
             .map(|(&side, view)| (side, view.iter().collect()))
             .collect();
+        for &index in &active {
+            let b = &squad.brains[index];
+            if let Some(zone) = b.trip().map(|t| t.zone) {
+                let seen = war_views.entry((fields::key(zone), b.nation)).or_default();
+                if !seen.iter().any(|m| m.id >= war::WORLD_IDS) {
+                    // (`boss_zone` holds the ordinary ones too.)
+                    let mobs = boss_zone.get(&zone).or_else(|| by_zone.get(&zone));
+                    seen.extend(mobs.into_iter().flatten());
+                }
+            }
+        }
         for &index in &active {
             let info = squad.brains[index]
                 .party
@@ -6180,9 +6204,12 @@ pub(crate) fn step(
             .map(|b| b.id)
             .collect();
         if !fighters.is_empty() {
-            let (war, rest) = strikes
-                .into_iter()
-                .partition(|s: &BotStrike| fighters.contains(&s.bot));
+            let (war, rest) = strikes.into_iter().partition(|s: &BotStrike| {
+                // (In the open a bot also hunts monsters, as elsewhere.)
+                fighters.contains(&s.bot)
+                    && (s.target < war::WORLD_IDS
+                        || squad.brains[Squad::slot(s.bot)].trip().is_none())
+            });
             strikes = rest;
             let war: Vec<BotStrike> = war;
             squad.war.strikes = war
@@ -6294,6 +6321,25 @@ pub(crate) fn step(
             let Some((by, area)) = squad.brains[index].died_to.take() else {
                 continue;
             };
+            #[cfg(test)]
+            {
+                let b = &squad.brains[index];
+                if let Some(zone) = b.trip().map(|t| t.zone) {
+                    let mob = by.and_then(|id| {
+                        let all = boss_zone.get(&zone).or_else(|| by_zone.get(&zone))?;
+                        all.iter().find(|m| m.id == id)
+                    });
+                    squad.fields.seen[1] += usize::from(mob.is_some());
+                    println!(
+                        "FIELD DIED zone {zone} n{} job {} lv {} at {:.0?} by {:?}",
+                        b.nation,
+                        b.job,
+                        b.level,
+                        b.at(),
+                        mob.map(|m| (m.prototype, m.level, m.max_hp, m.respawn_seconds))
+                    );
+                }
+            }
             let kind = match by {
                 Some(npc) if world.is_boss(npc) => load::KILLED_BY_BOSS,
                 Some(npc) if view.iter().any(|m| m.id == npc) => load::KILLED_BY_MONSTER,
@@ -6525,6 +6571,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
             ),
         );
         squad.load.lap(load::PRE, &mut mark);
+        squad.field_tick(world, config, lobby, now);
         squad.war_tick(config, lobby, now);
         step(world, &lobby.social, config, &deps, squad, now);
         squad.war_strikes(config, lobby, now);

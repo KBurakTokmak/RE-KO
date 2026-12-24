@@ -1571,7 +1571,7 @@ Migration `059-natural-builds` re-rolls the
     at their side's start and go down in threes, or after six seconds.
   - Damage, misses, spells and lasting damage follow the player-against-player rules
     (`pvp`), for bots against bots as well. A player can hit a bot only in a room of zone 84
-    (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays
+    and in Ardream and Ronark Land (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays
     NP like a player and scores for the room; a bot has no NP to win or lose. Stuns and
     slows hold a bot, other curses do nothing to it, and bot priests cast no malice there.
   - The two starting terraces are left down a bank nobody climbs, and the gaps between the
@@ -1582,6 +1582,32 @@ Migration `059-natural-builds` re-rolls the
     a restart during it brings the bot back where it was called from.
   - Log lines: `natural bots sign up for the Border Defence War`, `natural bots enter the
     Border Defence War`, `natural bot rewarded for the Border Defence War`.
+- Ardream (72) and Ronark Land (71) (owner rule, `hunt_fields.rs`): natural bots go there
+  only in the break at the end of their session, those of level 60 and above to Ronark Land,
+  those of 35 to 59 to Ardream. Every so often (Ardream 25 to 60 minutes after the last
+  outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
+  each nation leave their ordinary spots together, at least three and at most 24 or 32 a
+  side, stay 20 to 35 minutes and take their logout after it, so nobody lives there. They
+  come home early when out of potions, after six deaths or when a war closes the zone.
+  Nothing starts while the Border Defence War is announced or fought.
+  - Each side forms parties around its priests; a few, rogues first, go alone. About a third
+    of the full parties hunt a pack of monsters of their level and fight only who attacks
+    them; the others look for enemies: in the middle of the zone, before the towns, at the
+    enemy's hunting parties and now and then at the edges. The place most of them look at
+    changes every four to eight minutes.
+  - Nobody goes within 125 m of the enemy's town and its towers, nor by a pack far above the
+    party's level. A party that lost more than half gathers before its own town first.
+  - They fight by the rules of the Border Defence War above (targets, buffs, healing, swift,
+    area spells). They take on two enemies more than they are themselves at most, unless
+    attacked. The dead return at their nation's town; a mage of the party summons them when
+    no enemy is near. A death costs neither experience nor Noah.
+  - Bosses are left alone, but two parties of a nation near one they can beat may go for it
+    together, once in an outing at most.
+  - Players and these bots can fight each other, with the zone's NP for the player. Every kill
+    of one nation by the other there, player or bot, is told to the players in the zone:
+    `X killed Y.`
+  - Log lines: `natural bots go out in their break`, `natural bots go for a boss together`,
+    `the natural bots' outing is over`.
 
 ### Hunting bots
 

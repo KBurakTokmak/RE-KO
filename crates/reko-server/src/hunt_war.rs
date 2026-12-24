@@ -10,6 +10,7 @@
 //! shown to it as `MobView`s, and `war_strikes` turns its strikes into hits by
 //! the player-against-player rules (`pvp`).
 
+use super::fields::{self, Trip};
 use super::life::{Party, PartyInfo};
 use super::support::HP;
 use super::{
@@ -91,15 +92,16 @@ const BANKS: [[(f32, f32); 2]; 2] = [
 const FIELD: (f32, f32) = (128.0, 132.0);
 const SURE_STARTS: [(f32, f32); 2] = [(41.0, 63.0), (218.0, 205.0)];
 /// Ids from here on are the world's: monuments, not players or bots.
-const WORLD_IDS: u16 = 10_000;
+pub(super) const WORLD_IDS: u16 = 10_000;
 
 /// Fighters by id and place (metres).
 type Fighters = Vec<(u16, (f32, f32))>;
 type Friends = Arc<Fighters>;
 
-/// A bot in a room (`Brain::war`).
+/// A bot in a room, or in Ardream or Ronark Land (`Brain::war`).
 #[derive(Clone, Debug)]
 pub(super) struct Warrior {
+    /// Its room; for a trip a number of its zone (`fields::key`).
     pub room: u16,
     /// Its side's start (decimetres), where it also comes back to life.
     start: (f32, f32),
@@ -108,30 +110,59 @@ pub(super) struct Warrior {
     stunned_until: u64,
     slowed_until: u64,
     /// Back from the dead, it waits for others until then.
-    gather_until: u64,
+    pub gather_until: u64,
     /// The last points of its path that lie on the bank (`war_descend`).
     bank: usize,
     /// Lasting damage: amount, next tick, end, and who cast it.
     lasting: Vec<(u16, u64, u64, u16)>,
     /// The living fighters of its side, players too (id, metres).
-    friends: Friends,
+    pub friends: Friends,
+    /// Out in Ardream or Ronark Land, not in the war.
+    pub trip: Option<Trip>,
+}
+
+impl Warrior {
+    pub(super) fn new(
+        room: u16,
+        start: (f32, f32),
+        home: (u8, f32, f32),
+        trip: Option<Trip>,
+    ) -> Self {
+        Self {
+            room,
+            start,
+            home,
+            stunned_until: 0,
+            slowed_until: 0,
+            gather_until: 0,
+            bank: 0,
+            lasting: Vec::new(),
+            friends: Friends::default(),
+            trip,
+        }
+    }
+
+    /// Its side's start in metres.
+    pub(super) fn home_start(&self) -> (f32, f32) {
+        (self.start.0 / 10.0, self.start.1 / 10.0)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct War {
     /// Bots signed up: id and name.
-    queued: HashMap<u16, String>,
+    pub queued: HashMap<u16, String>,
     queued_until: u64,
     next: u64,
     /// The bots' parties, one per room and nation.
-    parties: HashSet<u32>,
+    pub parties: HashSet<u32>,
     /// Players that were given a place in the party of their side (room, id).
     joined: HashSet<(u16, u16)>,
     /// What a side of a room sees: its enemies and their monument.
     pub views: HashMap<(u16, u8), Vec<MobView>>,
     /// The strikes of this tick, and whether each is a skill's.
     pub strikes: Vec<(BotStrike, bool)>,
-    busy: bool,
+    pub busy: bool,
     /// Hits and damage per room and nation on players and bots, and the
     /// health of the monument a side attacks (simulations).
     #[cfg(test)]
@@ -278,7 +309,10 @@ impl Brain {
 
     /// Its room in the war.
     pub(super) fn war_room(&self) -> Option<u16> {
-        self.war.as_ref().map(|w| w.room)
+        self.war
+            .as_ref()
+            .filter(|w| w.trip.is_none())
+            .map(|w| w.room)
     }
 
     /// A mage's area spells on enemies that stand together.
@@ -292,6 +326,11 @@ impl Brain {
         if self.job != 3 || self.war_descends() {
             return false;
         }
+        let trip = self.trip().map(|t| t.zone);
+        // (Out in the open it does not start a fight with one.)
+        if trip.is_some() && self.area_cast.is_none() && !self.on_enemy() {
+            return false;
+        }
         let me = self.at();
         let foes: Vec<(u16, (f32, f32))> = view
             .iter()
@@ -299,7 +338,10 @@ impl Brain {
             .map(|m| (m.id, (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)))
             .filter(|&(_, at)| {
                 (at.0 - me.0).hypot(at.1 - me.1) <= ENEMY_M
-                    && way_down(&config.terrain, me, at).is_some()
+                    && match trip {
+                        Some(zone) => config.terrain.connected(zone, me, at),
+                        None => way_down(&config.terrain, me, at).is_some(),
+                    }
             })
             .collect();
         self.war_area(view, &foes, now, acts)
@@ -320,10 +362,13 @@ impl Brain {
 
     /// Back to life at its side's start.
     pub(super) fn war_respawn(&mut self, config: &Config, now: u64) -> bool {
-        let Some((x, z)) = self.war.as_ref().map(|w| w.start) else {
+        let Some((x, z, zone)) = self.war.as_ref().map(|w| {
+            let zone = w.trip.as_ref().map_or(BDW_ZONE, |t| t.zone);
+            (w.start.0, w.start.1, zone)
+        }) else {
             return false;
         };
-        self.zone = BDW_ZONE;
+        self.zone = zone;
         self.put(config, x, z);
         self.hp = self.max_hp;
         self.power_until = 0;
@@ -350,7 +395,7 @@ impl Brain {
     /// Sends a bot whose `goal` (metres) lies below its terrace down the bank.
     /// `false`: no bank is in the way, or none leads there.
     pub(super) fn war_descend(&mut self, config: &Config, goal: (f32, f32)) -> bool {
-        let Some(w) = self.war.as_mut() else {
+        let Some(w) = self.war.as_mut().filter(|w| w.trip.is_none()) else {
             return false;
         };
         w.bank = 0;
@@ -691,7 +736,7 @@ impl Squad {
             .chain(
                 self.brains
                     .iter()
-                    .filter(|b| b.war.is_some())
+                    .filter(|b| b.war_room().is_some())
                     .map(|b| &b.name),
             )
             .map(|n| n.to_ascii_lowercase())
@@ -752,17 +797,7 @@ impl Squad {
             b.after = None;
             b.avoid = None;
             b.supplies.pickup = None;
-            b.war = Some(Warrior {
-                room,
-                start,
-                home: (b.zone, b.x, b.z),
-                stunned_until: 0,
-                slowed_until: 0,
-                gather_until: 0,
-                bank: 0,
-                lasting: Vec::new(),
-                friends: Friends::default(),
-            });
+            b.war = Some(Warrior::new(room, start, (b.zone, b.x, b.z), None));
             b.left_claims = true;
             b.war_respawn(config, now);
             if let Some(w) = b.war.as_mut() {
@@ -785,10 +820,10 @@ impl Squad {
         }
         let mut hub = lobby.social.lock().unwrap();
         for b in &self.brains {
-            if let Some(w) = &b.war
+            if let Some(room) = b.war_room()
                 && let Some(h) = hub.hunters.get_mut(&b.id)
             {
-                h.session.event_room = w.room;
+                h.session.event_room = room;
                 h.session.position = b.pos();
             }
         }
@@ -796,7 +831,7 @@ impl Squad {
 
     /// One party of a side's bots. (`make_party` would also give them all one
     /// hunting spot.)
-    fn seat_side(&mut self, slots: &[usize], now: u64) {
+    pub(super) fn seat_side(&mut self, slots: &[usize], now: u64) {
         if slots.len() < 2 {
             return;
         }
@@ -878,6 +913,9 @@ impl Squad {
             let Some(w) = b.war.as_mut().filter(|_| b.hp > 0) else {
                 continue;
             };
+            if let Some(t) = w.trip.as_mut() {
+                t.angry_until = now + fields::ANGRY_MS;
+            }
             w.stunned_until = w.stunned_until.max(blow.stunned_until);
             w.slowed_until = w.slowed_until.max(blow.slowed_until);
             if let Some(l) = blow.lasting {
@@ -925,9 +963,6 @@ impl Squad {
             let mut hub = lobby.social.lock().unwrap();
             for (bot, by) in kills {
                 let b = &self.brains[Self::slot(bot)];
-                let Some(room) = b.war_room() else {
-                    continue;
-                };
                 let killer = by.and_then(|id| {
                     let s = hub
                         .hunters
@@ -937,13 +972,18 @@ impl Squad {
                     Some(s.character.name.clone())
                 });
                 let nation = 3 - b.nation;
-                hub.events.bdw_kills.push(BdwKill {
-                    room,
-                    nation,
-                    killer: killer
-                        .unwrap_or_else(|| ["Karus", "El Morad"][usize::from(nation == 2)].into()),
-                    victim: b.name.clone(),
-                });
+                let killer = killer
+                    .unwrap_or_else(|| ["Karus", "El Morad"][usize::from(nation == 2)].into());
+                if let Some(trip) = b.trip() {
+                    pvp::tell_kill(&mut hub, trip.zone, &killer, &b.name);
+                } else if let Some(room) = b.war_room() {
+                    hub.events.bdw_kills.push(BdwKill {
+                        room,
+                        nation,
+                        killer,
+                        victim: b.name.clone(),
+                    });
+                }
             }
         }
     }
@@ -956,8 +996,8 @@ impl Squad {
             let out: Vec<usize> = (0..self.brains.len())
                 .filter(|&i| {
                     let b = &self.brains[i];
-                    b.war.as_ref().is_some_and(|w| {
-                        hub.events.bdw_rooms.get(&b.name.to_ascii_lowercase()) != Some(&w.room)
+                    b.war_room().is_some_and(|room| {
+                        hub.events.bdw_rooms.get(&b.name.to_ascii_lowercase()) != Some(&room)
                     })
                 })
                 .collect();
@@ -998,7 +1038,23 @@ impl Squad {
                 }
             }
         }
+        self.end_war(config, &out, now);
+        let mut hub = lobby.social.lock().unwrap();
         for &slot in &out {
+            self.war.queued.remove(&self.brains[slot].id);
+        }
+        self.show_home(&mut hub, &out);
+        self.name_warriors(&mut hub);
+        if self.war.parties.is_empty() {
+            self.war.joined.clear();
+        }
+        self.war.busy = !self.war.queued.is_empty() || self.brains.iter().any(|b| b.war.is_some());
+    }
+
+    /// Takes bots out of the war, or home from a trip: whole again, at the
+    /// town of their hunting spot.
+    pub(super) fn end_war(&mut self, config: &Config, out: &[usize], now: u64) {
+        for &slot in out {
             if let Some(party) = self.brains[slot].party
                 && self.war.parties.remove(&party)
                 && let Some(p) = self.parties.remove(&party)
@@ -1035,21 +1091,18 @@ impl Squad {
             b.refit = true;
             b.row_dirty = true;
         }
-        let mut hub = lobby.social.lock().unwrap();
-        for slot in out {
+    }
+
+    /// Shows them to the players there.
+    pub(super) fn show_home(&self, hub: &mut Hub, out: &[usize]) {
+        for &slot in out {
             let b = &self.brains[slot];
-            self.war.queued.remove(&b.id);
             if let Some(h) = hub.hunters.get_mut(&b.id) {
                 h.session.event_room = 0;
                 h.session.skills.hp = b.hp;
             }
             hub.place_hunter(b.id, b.pos(), true);
         }
-        self.name_warriors(&mut hub);
-        if self.war.parties.is_empty() {
-            self.war.joined.clear();
-        }
-        self.war.busy = !self.war.queued.is_empty() || self.brains.iter().any(|b| b.war.is_some());
     }
 
     /// What each side of a fighting room sees.
@@ -1102,13 +1155,20 @@ impl Squad {
         });
         for s in players.chain(bots) {
             let nation = s.character.nation();
-            if s.position.zone != BDW_ZONE
-                || s.skills.hp == 0
+            // Ardream and Ronark Land are one open room each.
+            let zone = s.position.zone;
+            let open = matches!(zone, 71 | 72);
+            if s.skills.hp == 0
                 || !matches!(nation, 1 | 2)
-                || !fighting(s.event_room)
+                || !(open || zone == BDW_ZONE && fighting(s.event_room))
             {
                 continue;
             }
+            let room = if open {
+                fields::key(zone)
+            } else {
+                s.event_room
+            };
             let at = s
                 .movement
                 .current_position(s.position, std::time::Instant::now());
@@ -1118,18 +1178,18 @@ impl Squad {
                 at
             };
             if !matches!(s.character.class % 100, 4 | 11 | 12) {
-                friends.entry((s.event_room, nation)).or_default().push((
+                friends.entry((room, nation)).or_default().push((
                     s.player_id,
                     (f32::from(at.x) / 10.0, f32::from(at.z) / 10.0),
                 ));
             }
             self.war
                 .views
-                .entry((s.event_room, 3 - nation))
+                .entry((room, 3 - nation))
                 .or_default()
                 .push(MobView {
                     id: s.player_id,
-                    zone: BDW_ZONE,
+                    zone,
                     x: at.x,
                     z: at.z,
                     hp: u32::from(s.skills.hp),
@@ -1177,13 +1237,14 @@ impl Squad {
             let slot = Self::slot(strike.bot);
             let b = &self.brains[slot];
             let nation = b.nation;
-            let Some(room) = b.war.as_ref().filter(|_| b.hp > 0).map(|w| w.room) else {
+            let Some(war) = b.war.as_ref().filter(|_| b.hp > 0) else {
                 continue;
             };
+            let (room, trip) = (war.room, war.trip.is_some());
             let (Some(power), Some(own)) = (strike.power, sessions.get(&strike.bot)) else {
                 continue;
             };
-            if !gates.bdw_fighting(room) {
+            if !trip && !gates.bdw_fighting(room) {
                 continue;
             }
             let target = strike.target;
@@ -1243,8 +1304,11 @@ impl Squad {
                 continue;
             };
             b.supplies.progress = now;
+            if trip {
+                b.supplies.pursuit = Some((target, now));
+            }
             #[cfg(test)]
-            {
+            if !trip {
                 let seen = self.war.seen.entry((room, nation)).or_default();
                 let on = if target >= WORLD_IDS { 3 } else { 1 };
                 seen[0] += 1;
@@ -1300,6 +1364,13 @@ impl Squad {
         let damage = (raw * v.received_percent() / 100).min(u32::from(v.hp));
         v.hurt(damage);
         let dead = v.hp == 0;
+        if let Some(t) = v.war.as_mut().and_then(|w| w.trip.as_mut()) {
+            t.angry_until = now + fields::ANGRY_MS;
+        }
+        #[cfg(test)]
+        {
+            self.fields.seen[0] += usize::from(dead && v.trip().is_some());
+        }
         if let Some((_, ms)) = strike.slow
             && let Some(w) = v.war.as_mut()
         {
@@ -1320,7 +1391,7 @@ impl Squad {
         }
         let mut hub = lobby.social.lock().unwrap();
         if dead {
-            pvp::record_bdw_kill(&mut hub, caster, victim);
+            pvp::record_kill(&mut hub, caster, victim);
         }
         mirror_hp(&mut hub, strike.target, v.hp);
         Some((damage, dead))
@@ -1331,8 +1402,8 @@ impl Squad {
     pub(crate) fn war_report_for_test(&self) -> Vec<String> {
         let mut rooms: std::collections::BTreeMap<(u16, u8), Vec<&Brain>> = Default::default();
         for b in &self.brains {
-            if let Some(w) = &b.war {
-                rooms.entry((w.room, b.nation)).or_default().push(b);
+            if let Some(room) = b.war_room() {
+                rooms.entry((room, b.nation)).or_default().push(b);
             }
         }
         rooms
@@ -1446,7 +1517,10 @@ impl Squad {
     pub(crate) fn war_counts_for_test(&self) -> (usize, usize) {
         (
             self.war.queued.len(),
-            self.brains.iter().filter(|b| b.war.is_some()).count(),
+            self.brains
+                .iter()
+                .filter(|b| b.war_room().is_some())
+                .count(),
         )
     }
 }

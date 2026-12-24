@@ -1,0 +1,1628 @@
+//! Natural bots in Ardream and Ronark Land (owner rule). A bot goes there in
+//! the break at the end of its session, never otherwise: every so often those
+//! whose break is due leave together, as many of each nation, spend half an
+//! hour there and then take their logout as always.
+//!
+//! Some go as a party after the enemy, some alone, and some parties hunt a
+//! pack of monsters and fight only who attacks them. Nobody goes near the
+//! other nation's town and its towers. Two parties near a boss may take it on
+//! together. Fights land by the player-against-player rules (`hunt_war.rs`,
+//! whose `Warrior` they share), so a death there costs neither experience nor
+//! Noah.
+
+use super::humans::{Want, spell_for};
+use super::life::PartyInfo;
+use super::support::HP;
+use super::war::{WORLD_IDS, Warrior};
+use super::{Brain, Config, Found, LONG_SEARCH, Plan, Rng, Squad, State, Terrain, metres, release};
+use crate::lobby::Lobby;
+use crate::monsters::{MobView, World};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+type At = (f32, f32);
+
+/// The rooms of the Border Defence War have small numbers; a zone's fighters
+/// are told apart by this plus the zone.
+const KEYS: u16 = 1_000;
+/// Nobody comes nearer to the other nation's town than this (metres); its
+/// towers hit up to 30 m from a ring of 80 m.
+const KEEP_OUT_M: f32 = 125.0;
+/// A bot takes on enemies it sees this near (metres).
+const SIGHT_M: f32 = 35.0;
+/// Friends this near count when it weighs up a fight.
+const BESIDE_M: f32 = 40.0;
+/// So many more enemies than friends are still fought.
+const ODDS: usize = 2;
+/// A party that was hit fights back this long (ms).
+pub(super) const ANGRY_MS: u64 = 20_000;
+/// A member this far behind is waited for, one farther off is on its own way
+/// back (metres), and the wait at most (ms).
+const BEHIND_M: [f32; 2] = [22.0, 150.0];
+const HOLD_MS: u64 = 25_000;
+/// A party on its way fights monsters at one place this long, then walks on
+/// past them (ms).
+const STAND_MS: u64 = 45_000;
+const PRESS_MS: u64 = 15_000;
+/// The buffs at the start take at most this long (ms).
+const BUFFED_MS: u64 = 40_000;
+/// Who died so often goes home.
+const MAX_DEATHS: u8 = 6;
+/// A party hunts monsters up to this many levels above its own.
+const ABOVE: u8 = 10;
+/// Monsters of one pack stand this near to its middle (metres).
+const PACK_M: f32 = 38.0;
+const PACK_LEAST: usize = 4;
+/// Of a boss they were not sent against they stay this far (metres).
+const BOSS_M: f32 = 60.0;
+/// And from monsters far above their level.
+const DANGER_M: f32 = 20.0;
+const RALLY_MS: u64 = 8 * 60_000;
+/// A monster that returns later than this is a boss (seconds).
+const BOSS_SECONDS: u64 = 1_200;
+/// Fewest and most of a side.
+const LEAST_SIDE: usize = 3;
+const PARTY: usize = 8;
+/// After the server started nobody goes for this long (ms).
+const QUIET_MS: u64 = 20 * 60_000;
+const LOOK_MS: u64 = 30_000;
+const SUMMON_M: f32 = 100.0;
+
+struct Field {
+    zone: u8,
+    /// Levels of the bots that go there (owner rule: Ronark Land from 60 on).
+    level: [u8; 2],
+    /// Those go whose session ends within this (ms): few are above 60.
+    ahead: u64,
+    most: usize,
+    minutes: [u64; 2],
+    /// Minutes between two outings.
+    gap: [u64; 2],
+    /// Where most fights are, and the ground before each nation's town
+    /// (Karus, El Morad).
+    middle: &'static [At],
+    fronts: [&'static [At]; 2],
+}
+
+const FIELDS: [Field; 2] = [
+    Field {
+        zone: 71,
+        level: [60, u8::MAX],
+        ahead: 120 * 60_000,
+        most: 32,
+        minutes: [22, 35],
+        gap: [35, 80],
+        middle: &[
+            (1000.0, 1050.0),
+            (905.0, 1130.0),
+            (1070.0, 1175.0),
+            (1110.0, 1010.0),
+            (930.0, 930.0),
+            (1000.0, 1180.0),
+        ],
+        fronts: [
+            &[(1200.0, 1095.0), (1190.0, 1000.0), (1230.0, 1200.0)],
+            &[(790.0, 1040.0), (800.0, 900.0), (690.0, 1075.0)],
+        ],
+    },
+    Field {
+        zone: 72,
+        level: [35, 59],
+        ahead: 30 * 60_000,
+        most: 24,
+        minutes: [20, 32],
+        gap: [25, 60],
+        middle: &[
+            (530.0, 620.0),
+            (430.0, 590.0),
+            (700.0, 470.0),
+            (500.0, 520.0),
+            (330.0, 625.0),
+        ],
+        fronts: [
+            &[(745.0, 300.0), (840.0, 300.0), (640.0, 200.0)],
+            &[(235.0, 745.0), (335.0, 880.0), (150.0, 740.0)],
+        ],
+    },
+];
+/// The level bands of an outing to Ardream: its bots are near in strength.
+const BANDS: [[u8; 2]; 4] = [[35, 49], [45, 59], [50, 59], [50, 59]];
+
+fn field(zone: u8) -> &'static Field {
+    FIELDS.iter().find(|f| f.zone == zone).expect("a field")
+}
+
+pub(super) fn key(zone: u8) -> u16 {
+    KEYS + u16::from(zone)
+}
+
+fn apart(a: At, b: At) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn place(m: &MobView) -> At {
+    (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)
+}
+
+/// Whether the way from `a` to `b` comes within `reach` of `from`.
+fn passes(a: At, b: At, from: At, reach: f32) -> bool {
+    let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+    let long = dx * dx + dz * dz;
+    let t = if long == 0.0 {
+        0.0
+    } else {
+        (((from.0 - a.0) * dx + (from.1 - a.1) * dz) / long).clamp(0.0, 1.0)
+    };
+    apart((a.0 + t * dx, a.1 + t * dz), from) < reach
+}
+
+/// What a bot out there is about (`Warrior::trip`); its group writes it anew
+/// every tick.
+#[derive(Clone, Debug)]
+pub(super) struct Trip {
+    pub zone: u8,
+    /// Where its group goes (metres).
+    goal: At,
+    /// It hunts the monsters around `goal`.
+    camp: bool,
+    /// The one it follows, and where that is; none: it leads.
+    lead: Option<(u16, At)>,
+    /// It waits for members that fell behind.
+    hold: bool,
+    /// Until then it walks on, whatever monsters bite.
+    press_until: u64,
+    pub angry_until: u64,
+    /// The boss its parties attack now.
+    pub boss: Option<u16>,
+    pub deaths: u8,
+    /// The other nation's town.
+    enemy: At,
+    /// No way led to `goal`.
+    lost: bool,
+    /// Monsters far too strong for them; the way to a goal keeps off.
+    danger: Arc<[At]>,
+}
+
+struct Group {
+    nation: u8,
+    camp: bool,
+    party: Option<u32>,
+    /// Slot and name: the slot may get another bot.
+    members: Vec<(usize, String)>,
+    lead: Option<usize>,
+    goal: At,
+    goal_since: u64,
+    /// There since, and how long it stays.
+    reached: Option<u64>,
+    stay: u64,
+    /// Goals given up one after the other for the danger on the way.
+    refused: u8,
+    danger: Arc<[At]>,
+    /// Back to its own front to gather after losses.
+    regroups: bool,
+    behind_since: Option<u64>,
+    /// Where it stands about, and since when.
+    stands: (At, u64),
+    press_until: u64,
+    /// The monsters of its pack were last seen alive.
+    prey_at: u64,
+    /// A boss it goes for: its id, and until when it tries.
+    rally: Option<(u16, u64)>,
+}
+
+struct Outing {
+    zone: u8,
+    until: u64,
+    groups: Vec<Group>,
+    /// Where most of them look for each other now, and until when.
+    hot: (At, u64),
+    /// Whether the parties of a nation may still go for a boss together.
+    rallies: [bool; 2],
+}
+
+/// A pack of monsters: its middle and highest level.
+type Pack = (At, u8);
+
+#[derive(Default)]
+pub(super) struct Fields {
+    outings: Vec<Outing>,
+    next: HashMap<u8, u64>,
+    next_look: u64,
+    next_rally: u64,
+    next_summon: u64,
+    packs: HashMap<u8, Vec<Pack>>,
+    /// Where every ordinary monster of a zone lives, with its level.
+    homes: HashMap<u8, Vec<(At, u8)>>,
+    /// Both towns of a zone (Karus, El Morad).
+    starts: HashMap<u8, [At; 2]>,
+    /// Kills between bots, deaths, summons and boss attacks (simulations).
+    #[cfg(test)]
+    pub(super) seen: [usize; 6],
+}
+
+impl Terrain {
+    /// A place to stand near `at`, joined to `from`.
+    fn spot_near(&self, zone: u8, at: At, spread: f32, from: At, rng: &mut Rng) -> Option<At> {
+        (0..24)
+            .map(|_| {
+                let mut aside = || (rng.range(0, 2_000) as f32 / 1_000.0 - 1.0) * spread;
+                (at.0 + aside(), at.1 + aside())
+            })
+            .find(|&p| self.walkable(zone, p.0, p.1) && self.connected(zone, from, p))
+    }
+}
+
+impl Brain {
+    /// Its trip to Ardream or Ronark Land.
+    pub(super) fn trip(&self) -> Option<&Trip> {
+        self.war.as_ref().and_then(|w| w.trip.as_ref())
+    }
+
+    /// Whether it hits enemies now, not monsters.
+    pub(super) fn on_enemy(&self) -> bool {
+        matches!(self.state, State::Fight { mob } if mob < WORLD_IDS)
+    }
+
+    /// Goes to `goal` (metres), up to `near` of it. `false`: no way leads there.
+    fn roam_to(&mut self, config: &Config, goal: At, near: f32, now: u64) -> bool {
+        let Some((zone, enemy)) = self.trip().map(|t| (t.zone, t.enemy)) else {
+            return false;
+        };
+        let me = self.at();
+        let walking = matches!(self.state, State::Walk) && !self.path.is_empty();
+        let far = apart(me, goal);
+        if far <= near {
+            if walking {
+                self.pause_for(now, 0);
+                self.packet_due = true;
+            }
+            return true;
+        }
+        // (A goal that moves is followed the closer the nearer it is.)
+        let kept = self.follow_at.is_some_and(|at| {
+            apart((at.0 / 10.0, at.1 / 10.0), goal) <= (far * 0.15).clamp(2.0, 12.0)
+        });
+        if walking && kept {
+            return true;
+        }
+        let nodes = if far <= 60.0 { 4_000 } else { LONG_SEARCH };
+        let found = config.find_path(zone, me, goal, nodes);
+        let leg = match found {
+            Found::Path(leg) => leg,
+            Found::Later => {
+                // (The answer is for this very place: it waits here.)
+                if walking && nodes > 4_000 {
+                    self.pause_for(now, 0);
+                    self.packet_due = true;
+                }
+                return true;
+            }
+            Found::Missing => return false,
+        };
+        // Never past the enemy's towers.
+        let mut from = me;
+        for &p in &leg {
+            if apart(from, enemy) >= KEEP_OUT_M && passes(from, p, enemy, KEEP_OUT_M) {
+                return false;
+            }
+            from = p;
+        }
+        // (Those around it now it cannot help.)
+        let mut from = me;
+        // (Who follows goes where the others got through.)
+        let danger = self
+            .trip()
+            .filter(|t| t.lead.is_none())
+            .map(|t| t.danger.clone())
+            .unwrap_or_default();
+        if far > 60.0 {
+            for &p in &leg {
+                let met = danger
+                    .iter()
+                    .any(|&d| apart(d, me) > DANGER_M + 15.0 && passes(from, p, d, DANGER_M));
+                if met {
+                    return false;
+                }
+                from = p;
+            }
+        }
+        self.set_path(&leg);
+        self.state = State::Walk;
+        self.follow_at = Some((goal.0 * 10.0, goal.1 * 10.0));
+        self.chase_at = None;
+        self.packet_due = true;
+        true
+    }
+
+    /// Chooses what it does out there: a priest keeps to the fighters, the
+    /// others fight an enemy, a boss their parties take on, what bites them or
+    /// the monsters of their pack, or go on with their group.
+    pub(super) fn roam_pick(
+        &mut self,
+        config: &Config,
+        view: &[&MobView],
+        claims: &mut HashMap<u16, u8>,
+        now: u64,
+        info: Option<&PartyInfo>,
+    ) {
+        if self.cast.is_some() || self.heal.is_some() || self.supplies.occupied() {
+            return;
+        }
+        let Some(war) = self.war.as_ref() else {
+            return;
+        };
+        let Some(trip) = war.trip.clone() else {
+            return;
+        };
+        let (start, gathers) = (war.home_start(), now < war.gather_until);
+        let friends = war
+            .friends
+            .iter()
+            .filter(|f| f.0 != self.id && apart(f.1, self.at()) <= BESIDE_M)
+            .count();
+        let me = self.at();
+        if self.support_priest(info) {
+            self.keep_by(config, info, &trip, now);
+            return;
+        }
+        let current = match self.state {
+            State::Fight { mob } => Some(mob),
+            _ => None,
+        };
+        let avoided = self.avoid.filter(|a| now < a.1).map(|a| a.0);
+        let angry = now < trip.angry_until;
+        let joined = |m: &MobView| config.terrain.connected(trip.zone, me, place(m));
+        let foes: Vec<&&MobView> = view
+            .iter()
+            .filter(|m| {
+                m.id < WORLD_IDS
+                    && m.hp > 0
+                    && Some(m.id) != avoided
+                    && apart(place(m), me) <= SIGHT_M
+                    && apart(place(m), trip.enemy) > KEEP_OUT_M
+                    && joined(m)
+            })
+            .collect();
+        let willing = angry || !trip.camp && foes.len() <= friends + 1 + ODDS;
+        let foe = foes
+            .iter()
+            .filter(|_| willing)
+            .map(|m| {
+                // The near and the weak first, and together.
+                let health = m.hp as f32 / m.max_hp.max(1) as f32;
+                let mates = claims.get(&m.id).copied().unwrap_or(0).min(4);
+                let kept = if current == Some(m.id) { 6.0 } else { 0.0 };
+                let score = apart(place(m), me) + 15.0 * health - 3.0 * f32::from(mates) - kept;
+                (score, m.id)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id);
+        let target = foe.or_else(|| self.roam_monster(config, view, &trip, info, avoided, now));
+        if let Some(target) = target {
+            if current != Some(target) {
+                if let Some(old) = current {
+                    release(claims, old);
+                }
+                *claims.entry(target).or_default() += 1;
+                self.path.clear();
+                self.supplies.pursuit = None;
+                self.engage(&config.settings, target, now);
+            }
+            return;
+        }
+        if let Some(old) = current {
+            // It ran out of sight, or into its town.
+            release(claims, old);
+            self.supplies.pursuit = None;
+            self.pause_for(now, 0);
+        }
+        if matches!(self.state, State::Rest) {
+            return;
+        }
+        let s = &config.settings;
+        if foes.is_empty()
+            && u32::from(self.hp) * 100 < u32::from(self.max_hp) * s.rest_below_percent
+        {
+            self.pause_for(now, 0);
+            self.packet_due = true;
+            self.state = State::Rest;
+            return;
+        }
+        if matches!(self.state, State::Idle { until } if now < until) {
+            return;
+        }
+        if !foes.is_empty() && !trip.camp && trip.lead.is_none() && friends == 0 {
+            // Alone before a crowd: back towards its own town.
+            self.roam_to(config, start, 20.0, now);
+            return;
+        }
+        if gathers && self.lacks_buffs(info) {
+            return;
+        }
+        let idle = !matches!(self.state, State::Walk);
+        match trip.lead {
+            None if trip.hold => {
+                if !idle {
+                    self.pause_for(now, 0);
+                    self.packet_due = true;
+                }
+            }
+            None => {
+                let near = if trip.camp { 12.0 } else { 6.0 };
+                let ways = self.roam_to(config, trip.goal, near, now);
+                if let Some(t) = self.war.as_mut().and_then(|w| w.trip.as_mut()) {
+                    t.lost |= !ways;
+                }
+            }
+            Some((_, lead)) => {
+                let far = apart(lead, me);
+                if far > 60.0 {
+                    // Back from the dead: after them, by a goal that stays put.
+                    if !self.roam_to(config, trip.goal, 8.0, now) {
+                        self.roam_to(config, lead, 8.0, now);
+                    }
+                } else if !idle || far > 9.0 {
+                    let angle = f32::from(self.id % 16) * 0.39;
+                    let beside = (lead.0 + 3.0 * angle.cos(), lead.1 + 3.0 * angle.sin());
+                    let open = config.terrain.walkable(trip.zone, beside.0, beside.1)
+                        && config.terrain.clear(trip.zone, lead, beside);
+                    self.roam_to(config, if open { beside } else { lead }, 3.0, now);
+                }
+            }
+        }
+    }
+
+    /// The monster it fights when no enemy is there.
+    fn roam_monster(
+        &self,
+        config: &Config,
+        view: &[&MobView],
+        trip: &Trip,
+        info: Option<&PartyInfo>,
+        avoided: Option<u16>,
+        now: u64,
+    ) -> Option<u16> {
+        let me = self.at();
+        let near = |m: &MobView| apart(place(m), me);
+        if let Some(boss) = trip.boss {
+            return view
+                .iter()
+                .find(|m| m.id == boss && m.hp > 0 && near(m) <= BOSS_M * 1.5)
+                .map(|m| m.id);
+        }
+        if now < trip.press_until {
+            return None;
+        }
+        let mine = |id: u16| {
+            id == self.id || info.is_some_and(|i| i.members.iter().any(|m| m.id == id && m.alive))
+        };
+        let s = &config.settings;
+        let fair = |m: &MobView| {
+            m.id >= WORLD_IDS
+                && m.hp > 0
+                && near(m) <= BESIDE_M
+                && Some(m.id) != avoided
+                && m.respawn_seconds <= s.max_respawn_seconds.min(BOSS_SECONDS)
+                && m.level <= self.level.saturating_add(ABOVE + 3)
+                && config.terrain.connected(trip.zone, me, place(m))
+        };
+        let current = match self.state {
+            State::Fight { mob } if mob >= WORLD_IDS => Some(mob),
+            _ => None,
+        };
+        let fought = |id: u16| {
+            info.is_some_and(|i| {
+                i.focus == Some(id) || i.members.iter().any(|m| m.alive && m.fighting == Some(id))
+            })
+        };
+        let focus = info.and_then(|i| i.focus);
+        let healthy = u32::from(self.hp) * 100 >= u32::from(self.max_hp) * s.rest_below_percent;
+        // A pack is started only with the party around.
+        let together = info.is_none_or(|i| {
+            let there = i
+                .members
+                .iter()
+                .filter(|m| m.alive && m.zone == self.zone)
+                .filter(|m| (m.x - self.x).hypot(m.z - self.z) <= metres(BESIDE_M))
+                .count();
+            there * 3 >= i.members.len() * 2
+        });
+        view.iter()
+            .filter(|m| fair(m))
+            .filter_map(|m| {
+                let far = near(m);
+                let bites = m.chasing.is_some_and(mine) && far <= 15.0;
+                let prey = trip.camp
+                    && far <= BESIDE_M
+                    && apart(place(m), trip.goal) <= PACK_M + 12.0
+                    && (fought(m.id) || together && healthy);
+                let kept = current == Some(m.id) && far <= BESIDE_M;
+                (bites || prey || kept).then(|| {
+                    let mut score = far;
+                    if focus == Some(m.id) {
+                        score -= 60.0;
+                    } else if fought(m.id) {
+                        score -= 20.0;
+                    }
+                    if kept {
+                        score -= 10.0;
+                    }
+                    if bites {
+                        score -= 8.0;
+                    }
+                    (score, m.id)
+                })
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id)
+    }
+
+    /// Someone of its party here still waits for the priest's health buff.
+    fn lacks_buffs(&self, info: Option<&PartyInfo>) -> bool {
+        let near = || {
+            info.into_iter().flat_map(|i| &i.members).filter(|m| {
+                m.alive
+                    && m.zone == self.zone
+                    && (m.x - self.x).hypot(m.z - self.z) <= metres(BESIDE_M / 2.0)
+            })
+        };
+        near().any(|m| m.job == 4) && near().any(|m| m.covered & (1 << HP) == 0)
+    }
+
+    /// Keeps a priest near most of its party's fighters.
+    fn keep_by(&mut self, config: &Config, info: Option<&PartyInfo>, trip: &Trip, now: u64) {
+        let me = self.at();
+        let mates: Vec<At> = info
+            .into_iter()
+            .flat_map(|i| &i.members)
+            .filter(|m| m.id != self.id && m.job != 4 && m.alive && m.zone == self.zone)
+            .map(|m| (m.x / 10.0, m.z / 10.0))
+            .collect();
+        let worth = |at: At| {
+            let crowd = mates.iter().filter(|&&m| apart(m, at) <= 15.0).count();
+            crowd as f32 * 25.0 - apart(at, me)
+        };
+        let Some(goal) = mates
+            .iter()
+            .copied()
+            .max_by(|&a, &b| worth(a).total_cmp(&worth(b)))
+        else {
+            // Nobody left standing: out of the enemy's way.
+            let start = self.war.as_ref().map_or(me, Warrior::home_start);
+            self.roam_to(config, start, 20.0, now);
+            return;
+        };
+        let far = apart(goal, me);
+        let walking = matches!(self.state, State::Walk);
+        if far > 60.0 {
+            if !self.roam_to(config, trip.goal, 8.0, now) {
+                self.roam_to(config, goal, 8.0, now);
+            }
+        } else if walking || far > 8.0 {
+            self.roam_to(config, goal, 4.0, now);
+        }
+    }
+}
+
+impl Squad {
+    /// One look at the bots in Ardream and Ronark Land, before the bots act:
+    /// new outings, where each group goes, summons, and who goes home.
+    pub(crate) fn field_tick(&mut self, world: &World, config: &Config, lobby: &Lobby, now: u64) {
+        if self.fields.next_look == 0 {
+            // (Not together, and never right after the start.)
+            self.fields.next_look = now;
+            for f in &FIELDS {
+                let wait = QUIET_MS + self.rng.range(0, 25) * 60_000;
+                self.fields.next.insert(f.zone, now + wait);
+            }
+        }
+        if now >= self.fields.next_look {
+            self.fields.next_look = now + LOOK_MS;
+            for f in &FIELDS {
+                if now >= self.fields.next[&f.zone]
+                    && self.fields.outings.iter().all(|o| o.zone != f.zone)
+                {
+                    let gone = self.set_out(world, config, lobby, f, now);
+                    let wait = if gone { 0 } else { 5 * 60_000 };
+                    self.fields.next.insert(f.zone, now + wait);
+                }
+            }
+        }
+        if self.fields.outings.is_empty() {
+            return;
+        }
+        let gates = lobby.social.lock().unwrap().events.gates.clone();
+        let mut outings = std::mem::take(&mut self.fields.outings);
+        for o in &mut outings {
+            let shut = shut(&gates, o.zone);
+            if now >= o.hot.1 {
+                // (Fights move about; so do the places they start at.)
+                let f = field(o.zone);
+                let place = self.rng.range(0, f.middle.len() as u64 - 1) as usize;
+                o.hot = (f.middle[place], now + self.rng.range(4, 8) * 60_000);
+            }
+            self.go_home(config, lobby, o, shut, now);
+            self.lead_groups(world, config, o, now);
+        }
+        self.war.parties.retain(|p| self.parties.contains_key(p));
+        outings.retain(|o| {
+            let over = o.groups.is_empty();
+            if over {
+                let [lo, hi] = field(o.zone).gap;
+                let wait = self.rng.range(lo, hi) * 60_000;
+                self.fields.next.insert(o.zone, now + wait);
+                tracing::info!(zone = o.zone, "the natural bots' outing is over");
+            }
+            !over
+        });
+        self.fields.outings = outings;
+        if self.fields.outings.is_empty() {
+            self.war.busy =
+                !self.war.queued.is_empty() || self.brains.iter().any(|b| b.war.is_some());
+        }
+        if now >= self.fields.next_summon {
+            self.fields.next_summon = now + 2_000;
+            self.field_summons(config, lobby, now);
+        }
+    }
+
+    /// Whether the bot may go now: its break is due, it hunts at an ordinary
+    /// spot alone or with bots, on no errand and with potions.
+    fn may_roam(&self, config: &Config, slot: usize, f: &Field, level: [u8; 2], now: u64) -> bool {
+        let b = &self.brains[slot];
+        b.natural()
+            && (level[0]..=level[1]).contains(&b.level)
+            && b.plan == Plan::Hunt
+            && b.hp > 0
+            && b.war.is_none()
+            && b.raid.is_none()
+            && b.anchor.is_none()
+            && b.room_until == 0
+            && !b.trip_member
+            && !b.quest_stay
+            && b.session_end <= now + f.ahead
+            && !config.areas[b.area].mages
+            && b.nat
+                .as_ref()
+                .is_some_and(|n| n.stall.is_none() && !n.spent(now))
+            && matches!(
+                b.state,
+                State::Idle { .. } | State::Walk | State::Rest | State::Fight { .. }
+            )
+            && !b.unsupplied(config)
+            && !self.regrouping(slot)
+            && b.party
+                .is_none_or(|p| !self.held_party(Some(p)) && self.humans_in(p) == 0)
+    }
+
+    /// Sends the bots whose break is due to a zone, as many of each nation.
+    fn set_out(
+        &mut self,
+        world: &World,
+        config: &Config,
+        lobby: &Lobby,
+        f: &'static Field,
+        now: u64,
+    ) -> bool {
+        if !config.terrain.has_zone(f.zone) || config.economy().is_none() {
+            return false;
+        }
+        let gates = lobby.social.lock().unwrap().events.gates.clone();
+        // (Nor while the Border Defence War calls its own.)
+        if shut(&gates, f.zone) || gates.bdw.is_some() {
+            return false;
+        }
+        let known = self.fields.packs.contains_key(&f.zone);
+        if !known {
+            let read = lobby.db.lock().unwrap().query_row(
+                "SELECT karus_x,karus_z,elmo_x,elmo_z FROM world_town_starts WHERE zone=?1",
+                [f.zone],
+                |r| Ok([(r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?)]),
+            );
+            let Ok(starts) = read else {
+                return false;
+            };
+            let starts: [(f64, f64); 2] = starts;
+            let starts = starts.map(|(x, z)| (x as f32, z as f32));
+            self.fields.starts.insert(f.zone, starts);
+            let homes = homes(world, f.zone);
+            self.fields.packs.insert(f.zone, packs(&homes));
+            self.fields.homes.insert(f.zone, homes);
+        }
+        let level = if f.zone == 72 {
+            BANDS[self.rng.range(0, BANDS.len() as u64 - 1) as usize]
+        } else {
+            f.level
+        };
+        let mut sides = [1u8, 2].map(|nation| {
+            let mut list: Vec<usize> = (0..self.brains.len())
+                .filter(|&i| self.brains[i].nation == nation)
+                .filter(|&i| self.may_roam(config, i, f, level, now))
+                .collect();
+            list.sort_by_key(|&i| (self.brains[i].session_end, i));
+            list
+        });
+        let each = sides[0].len().min(sides[1].len()).min(f.most);
+        if each < LEAST_SIDE {
+            return false;
+        }
+        for side in &mut sides {
+            // Every party needs a priest, so those go first.
+            let (mut priests, others): (Vec<usize>, Vec<usize>) =
+                side.drain(..).partition(|&i| self.brains[i].job == 4);
+            priests.truncate(each.div_ceil(PARTY - 1).min(each / 3).max(1));
+            side.extend(&priests);
+            // (More than those would have to go alone.)
+            let seats = priests.len() * (PARTY - 1) + 4.max(priests.len() * 2);
+            side.extend(others.into_iter().take((each - priests.len()).min(seats)));
+        }
+        // (Without enough fighters a side may be short.)
+        let each = sides[0].len().min(sides[1].len());
+        if each < LEAST_SIDE {
+            return false;
+        }
+        let [lo, hi] = f.minutes;
+        let until = now + self.rng.range(lo, hi) * 60_000;
+        let mut groups = Vec::new();
+        for (side, nation) in sides.iter_mut().zip([1u8, 2]) {
+            side.truncate(each);
+            for (camp, members) in self.split(side) {
+                groups.push(self.send_group(config, f, nation, camp, &members, now));
+            }
+        }
+        let rallies = [0, 1].map(|_| self.rng.range(1, 100) <= 50);
+        tracing::info!(
+            zone = f.zone,
+            each,
+            groups = groups.len(),
+            "natural bots go out in their break"
+        );
+        self.war.busy = true;
+        self.fields.outings.push(Outing {
+            zone: f.zone,
+            until,
+            groups,
+            hot: (f.middle[0], 0),
+            rallies,
+        });
+        let mut hub = lobby.social.lock().unwrap();
+        for b in &self.brains {
+            if b.trip().is_some_and(|t| t.zone == f.zone) {
+                hub.place_hunter(b.id, b.pos(), true);
+            }
+        }
+        true
+    }
+
+    /// The parties and the loners of a side; `true`: the party hunts monsters.
+    fn split(&mut self, side: &[usize]) -> Vec<(bool, Vec<usize>)> {
+        let (priests, mut others): (Vec<usize>, Vec<usize>) =
+            side.iter().partition(|&&i| self.brains[i].job == 4);
+        // Rogues go alone sooner than the rest, up to a fifth of them.
+        others.sort_by_key(|&i| (self.brains[i].job == 2, i));
+        let mut out = Vec::new();
+        let alone = if priests.is_empty() {
+            // Half of them keep together without one.
+            if others.len() < 4 {
+                others.len()
+            } else {
+                others.len() / 2
+            }
+        } else {
+            let seats = priests.len() * (PARTY - 1);
+            (others.len() / 5).max(others.len().saturating_sub(seats))
+        };
+        for i in others.split_off(others.len() - alone) {
+            out.push((false, vec![i]));
+        }
+        // Every party gets its share of each class.
+        others.sort_by_key(|&i| (self.brains[i].job, i));
+        let mut parties: Vec<Vec<usize>> = priests.into_iter().map(|p| vec![p]).collect();
+        if parties.is_empty() && !others.is_empty() {
+            parties.push(Vec::new());
+        }
+        let healed = parties.iter().any(|p| !p.is_empty());
+        let count = parties.len();
+        for (n, i) in others.into_iter().enumerate() {
+            parties[n % count].push(i);
+        }
+        // (At most every second party of a side hunts monsters.)
+        let most = (count / 2).max(1);
+        let mut camps = 0;
+        for p in parties {
+            let camp = healed && camps < most && p.len() >= 5 && self.rng.range(1, 100) <= 35;
+            camps += usize::from(camp);
+            out.push((camp, p));
+        }
+        out
+    }
+
+    fn send_group(
+        &mut self,
+        config: &Config,
+        f: &Field,
+        nation: u8,
+        camp: bool,
+        members: &[usize],
+        now: u64,
+    ) -> Group {
+        let starts = self.fields.starts[&f.zone];
+        let own = starts[usize::from(nation == 2)];
+        let enemy = starts[usize::from(nation == 1)];
+        // (They come one group after the other.)
+        let late = self.rng.range(1_000, 45_000);
+        let level = {
+            let sum: usize = members
+                .iter()
+                .map(|&i| usize::from(self.brains[i].level))
+                .sum();
+            sum / members.len()
+        };
+        let margin = if members.len() >= 5 {
+            ABOVE + 3
+        } else {
+            ABOVE / 2
+        };
+        let danger: Arc<[At]> = self.fields.homes[&f.zone]
+            .iter()
+            .filter(|h| usize::from(h.1) > level + usize::from(margin))
+            .map(|h| h.0)
+            .collect();
+        for &slot in members {
+            self.leave_party(slot, now, false);
+            self.set_plan(slot, Plan::War, now);
+            let b = &mut self.brains[slot];
+            b.back = None;
+            b.after = None;
+            b.avoid = None;
+            b.supplies.pickup = None;
+            let start = config
+                .terrain
+                .spot_near(f.zone, own, 9.0, own, &mut b.rng)
+                .unwrap_or(own);
+            let home = (b.zone, b.x, b.z);
+            let trip = Trip {
+                zone: f.zone,
+                goal: own,
+                camp,
+                lead: None,
+                hold: true,
+                press_until: 0,
+                angry_until: 0,
+                boss: None,
+                deaths: 0,
+                enemy,
+                lost: false,
+                danger: Arc::new([]),
+            };
+            b.war = Some(Warrior::new(
+                key(f.zone),
+                (metres(start.0), metres(start.1)),
+                home,
+                Some(trip),
+            ));
+            b.left_claims = true;
+            b.war_respawn(config, now);
+            if let Some(w) = b.war.as_mut() {
+                w.gather_until = now + late + BUFFED_MS;
+            }
+            b.supplies.next_buff = now + b.rng.range(1_500, 5_000);
+            let wait = late + b.rng.range(0, 2_500);
+            b.pause_for(now, wait);
+        }
+        self.seat_side(members, now);
+        Group {
+            nation,
+            camp,
+            party: self.brains[members[0]].party,
+            members: members
+                .iter()
+                .map(|&i| (i, self.brains[i].name.clone()))
+                .collect(),
+            lead: None,
+            goal: own,
+            goal_since: now,
+            reached: Some(now),
+            stay: late,
+            refused: 0,
+            danger,
+            regroups: false,
+            behind_since: None,
+            stands: (own, now),
+            press_until: 0,
+            prey_at: now,
+            rally: None,
+        }
+    }
+
+    /// Sends home who is through: the time is up, it died too often, has no
+    /// potions left, or the zone closed.
+    fn go_home(&mut self, config: &Config, lobby: &Lobby, o: &mut Outing, shut: bool, now: u64) {
+        let mut leaving = Vec::new();
+        for g in &mut o.groups {
+            let brains = &self.brains;
+            g.members.retain(|(slot, name)| {
+                let b = &brains[*slot];
+                let Some(trip) = b
+                    .trip()
+                    .filter(|t| t.zone == o.zone && b.name == *name && b.plan == Plan::War)
+                else {
+                    return false;
+                };
+                let busy = matches!(b.state, State::Fight { .. } | State::Dead { .. });
+                let over = shut
+                    || now >= o.until + 60_000
+                    || !busy
+                        && (now >= o.until || trip.deaths >= MAX_DEATHS || b.unsupplied(config));
+                if over {
+                    leaving.push(*slot);
+                }
+                !over
+            });
+        }
+        o.groups.retain(|g| !g.members.is_empty());
+        if leaving.is_empty() {
+            return;
+        }
+        for &slot in &leaving {
+            self.leave_party(slot, now, false);
+            self.brains[slot].back = None;
+            // The break it was due: its session ends here.
+            let b = &mut self.brains[slot];
+            b.session_end = b.session_end.min(now);
+        }
+        self.end_war(config, &leaving, now);
+        let empty: Vec<u32> = self
+            .war
+            .parties
+            .iter()
+            .copied()
+            .filter(|p| self.parties.get(p).is_some_and(|p| p.members.is_empty()))
+            .collect();
+        for p in empty {
+            self.parties.remove(&p);
+            self.war.parties.remove(&p);
+        }
+        self.show_home(&mut lobby.social.lock().unwrap(), &leaving);
+    }
+
+    /// Decides for every group who leads, where it goes and whom it fights.
+    fn lead_groups(&mut self, world: &World, config: &Config, o: &mut Outing, now: u64) {
+        let f = field(o.zone);
+        // The fewer they are, the more they keep to one place.
+        let out: usize = o.groups.iter().map(|g| g.members.len()).sum();
+        let hot = (o.hot.0, if out <= 20 { 60 } else { 35 });
+        let starts = self.fields.starts[&o.zone];
+        let monsters = world.hunt_view(&[o.zone]);
+        // (The rare ones, and those that return late.)
+        let bosses: Vec<MobView> = world
+            .boss_view(&[o.zone])
+            .into_iter()
+            .chain(
+                monsters
+                    .iter()
+                    .filter(|m| m.respawn_seconds >= BOSS_SECONDS)
+                    .cloned(),
+            )
+            .collect();
+        self.rally(config, o, &bosses, starts, now);
+        let camps: Vec<(u8, At)> = o
+            .groups
+            .iter()
+            .filter(|g| g.camp)
+            .map(|g| (g.nation, g.goal))
+            .collect();
+        let attacks: HashSet<u16> = bosses
+            .iter()
+            .filter(|boss| {
+                let there = |nation: u8| {
+                    o.groups
+                        .iter()
+                        .filter(|g| g.nation == nation)
+                        .filter(|g| g.rally.is_some_and(|r| r.0 == boss.id))
+                        .filter(|g| {
+                            let near = |i: usize| {
+                                let b = &self.brains[i];
+                                b.hp > 0 && apart(b.at(), place(boss)) <= BOSS_M
+                            };
+                            g.members.iter().filter(|m| near(m.0)).count() * 2 > g.members.len()
+                        })
+                        .count()
+                };
+                // Together or not at all; once begun they go on.
+                let begun = self
+                    .brains
+                    .iter()
+                    .any(|b| b.hp > 0 && b.trip().is_some_and(|t| t.boss == Some(boss.id)));
+                begun || there(1) >= 2 || there(2) >= 2
+            })
+            .map(|b| b.id)
+            .collect();
+        for g in &mut o.groups {
+            let own = starts[usize::from(g.nation == 2)];
+            let enemy = starts[usize::from(g.nation == 1)];
+            let up: Vec<usize> = g
+                .members
+                .iter()
+                .map(|m| m.0)
+                .filter(|&i| self.brains[i].hp > 0)
+                .collect();
+            if g.lead.is_none_or(|l| !up.contains(&l)) {
+                // One where most of them are, a warrior before the others.
+                g.lead = up.iter().copied().min_by_key(|&i| {
+                    let b = &self.brains[i];
+                    let around = up
+                        .iter()
+                        .filter(|&&j| apart(self.brains[j].at(), b.at()) <= BESIDE_M)
+                        .count();
+                    (b.job == 4, usize::MAX - around, b.job, i)
+                });
+            }
+            let Some(lead) = g.lead else {
+                continue;
+            };
+            let at = self.brains[lead].at();
+            let off: Vec<f32> = up.iter().map(|&i| apart(self.brains[i].at(), at)).collect();
+            let near = off.iter().filter(|&&o| o <= BESIDE_M).count();
+            // Hit by a boss they were not sent against: away from it.
+            let chased = up.iter().any(|&i| {
+                self.brains[i]
+                    .hurt_by
+                    .is_some_and(|by| bosses.iter().any(|b| b.id == by))
+            }) && g.rally.is_none();
+            let alive = |m: &&MobView| {
+                m.level <= self.brains[lead].level.saturating_add(ABOVE + 3)
+                    && apart(place(m), g.goal) <= PACK_M + 12.0
+            };
+            if !g.camp || g.reached.is_none() || monsters.iter().any(|m| alive(&m)) {
+                g.prey_at = now;
+            }
+            let lost = self.brains[lead].trip().is_some_and(|t| t.lost);
+            let beaten = g.members.len() >= 4 && near * 2 < g.members.len();
+            let there = apart(at, g.goal) <= 14.0;
+            if there && g.reached.is_none() {
+                g.refused = 0;
+                g.reached = Some(now);
+                g.stay = match (g.regroups, g.camp) {
+                    (true, _) => 45_000,
+                    (_, true) => u64::MAX / 2,
+                    _ => self.rng.range(12, 50) * 1_000,
+                };
+            }
+            let stayed = g.reached.is_some_and(|r| now >= r + g.stay)
+                || g.regroups && there && near * 4 >= g.members.len() * 3;
+            let given_up = g.reached.is_none() && now >= g.goal_since + 6 * 60_000;
+            let bare = g.camp && now >= g.prey_at + 60_000;
+            let boss = g.rally.and_then(|r| bosses.iter().find(|b| b.id == r.0));
+            let next = if beaten && !g.regroups && g.rally.is_none() && g.goal_since < now {
+                g.regroups = true;
+                let front = f.fronts[usize::from(g.nation == 2)];
+                let to = front[self.rng.range(0, front.len() as u64 - 1) as usize];
+                config
+                    .terrain
+                    .spot_near(o.zone, to, 15.0, own, &mut self.rng)
+            } else if let Some(boss) = boss {
+                // Short of it, all of them on their own town's side.
+                let b = place(boss);
+                let k = 34.0 / apart(b, own).max(34.0);
+                let short = (b.0 + (own.0 - b.0) * k, b.1 + (own.1 - b.1) * k);
+                (apart(short, g.goal) > 25.0 || lost)
+                    .then(|| {
+                        config
+                            .terrain
+                            .spot_near(o.zone, short, 14.0, own, &mut self.rng)
+                    })
+                    .flatten()
+            } else if stayed || given_up || lost || bare || chased {
+                g.refused = if lost { g.refused.saturating_add(1) } else { 0 };
+                g.regroups = false;
+                let level = {
+                    let sum: usize = up.iter().map(|&i| usize::from(self.brains[i].level)).sum();
+                    (sum / up.len()) as u8
+                };
+                let pack = g
+                    .camp
+                    .then(|| self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &bosses))
+                    .flatten();
+                // (No pack for them: they look for enemies.)
+                g.camp &= pack.is_some();
+                pack.map(|p| p.0).or_else(|| {
+                    self.pick_goal(config, f, g.nation, &camps, &bosses, starts, hot, &g.danger)
+                })
+            } else {
+                None
+            };
+            if let Some(to) = next {
+                g.goal = to;
+                g.goal_since = now;
+                g.reached = None;
+                g.prey_at = now;
+            }
+            let hurt: Vec<(usize, u64)> = up
+                .iter()
+                .filter_map(|&i| Some((i, self.brains[i].trip()?.angry_until)))
+                .filter(|h| h.1 > now)
+                .collect();
+            let behind = off.iter().any(|o| (BEHIND_M[0]..BEHIND_M[1]).contains(o));
+            if !behind {
+                g.behind_since = None;
+            } else if g.behind_since.is_none() {
+                g.behind_since = Some(now);
+            }
+            if apart(at, g.stands.0) > 20.0 || g.camp || g.reached.is_some() || boss.is_some() {
+                g.stands = (at, now);
+            } else if now >= g.stands.1 + STAND_MS {
+                g.stands.1 = now;
+                g.press_until = now + PRESS_MS;
+            }
+            // (A wait that was in vain does not start over at once.)
+            let hold = g.behind_since.is_some_and(|t| now < t + HOLD_MS);
+            let boss = boss.map(|b| b.id).filter(|b| attacks.contains(b));
+            #[cfg(test)]
+            {
+                self.fields.seen[3] += usize::from(boss.is_some());
+            }
+            for (slot, _) in &g.members {
+                let here = self.brains[*slot].at();
+                let angry = hurt
+                    .iter()
+                    .filter(|(i, _)| apart(self.brains[*i].at(), here) <= BESIDE_M * 2.0)
+                    .map(|h| h.1)
+                    .max();
+                let id = self.brains[lead].id;
+                let b = &mut self.brains[*slot];
+                if chased {
+                    b.hurt_by = None;
+                }
+                if let Some(t) = b.war.as_mut().and_then(|w| w.trip.as_mut()) {
+                    t.goal = g.goal;
+                    t.camp = g.camp;
+                    t.lead = (*slot != lead).then_some((id, at));
+                    t.hold = hold && now >= g.press_until;
+                    t.press_until = g.press_until;
+                    t.boss = boss;
+                    t.lost = false;
+                    // (Rather a dangerous way than none at all.)
+                    t.danger = if g.refused < 6 {
+                        g.danger.clone()
+                    } else {
+                        Arc::new([])
+                    };
+                    t.angry_until = t.angry_until.max(angry.unwrap_or(0));
+                }
+            }
+        }
+    }
+
+    /// Two parties of a nation that are near a boss they can beat may go for
+    /// it together, once in an outing.
+    fn rally(
+        &mut self,
+        config: &Config,
+        o: &mut Outing,
+        bosses: &[MobView],
+        starts: [At; 2],
+        now: u64,
+    ) {
+        for g in &mut o.groups {
+            let standing = g.members.iter().filter(|m| self.brains[m.0].hp > 0).count();
+            if let Some((boss, until)) = g.rally
+                && (now >= until
+                    || standing * 2 < g.members.len()
+                    || !bosses.iter().any(|b| b.id == boss && b.hp > 0))
+            {
+                g.rally = None;
+                g.goal_since = now;
+                g.reached = Some(now);
+                g.stay = 5_000;
+            }
+        }
+        if now < self.fields.next_rally {
+            return;
+        }
+        self.fields.next_rally = now + 10_000;
+        for nation in [1u8, 2] {
+            let side = usize::from(nation == 2);
+            if !o.rallies[side] || now + RALLY_MS > o.until {
+                continue;
+            }
+            let ready: Vec<(usize, At, usize, usize)> = o
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.nation == nation && !g.camp && !g.regroups)
+                .filter_map(|(n, g)| {
+                    let up: Vec<&Brain> = g
+                        .members
+                        .iter()
+                        .map(|m| &self.brains[m.0])
+                        .filter(|b| b.hp > 0)
+                        .collect();
+                    let levels = up.iter().map(|b| usize::from(b.level)).sum();
+                    let healer = up.iter().any(|b| b.job == 4);
+                    let calm = up.iter().all(|b| !b.on_enemy());
+                    let at = self.brains[g.lead?].at();
+                    (up.len() >= 5 && healer && calm).then_some((n, at, up.len(), levels))
+                })
+                .collect();
+            let enemy = starts[1 - side];
+            let found = bosses.iter().filter(|b| b.hp > 0).find_map(|boss| {
+                let at = place(boss);
+                let near: Vec<_> = ready.iter().filter(|r| apart(r.1, at) <= 350.0).collect();
+                let count: usize = near.iter().map(|r| r.2).sum();
+                let level = near.iter().map(|r| r.3).sum::<usize>() / count.max(1);
+                (near.len() >= 2
+                    && usize::from(boss.level) <= level + 20
+                    && boss.hp <= 4_500 * count as u32
+                    && apart(at, enemy) > KEEP_OUT_M + 60.0
+                    && config.terrain.connected(o.zone, starts[side], at))
+                .then(|| (boss.id, near.iter().map(|r| r.0).collect::<Vec<_>>()))
+            });
+            if let Some((boss, groups)) = found {
+                o.rallies[side] = false;
+                tracing::info!(
+                    zone = o.zone,
+                    nation,
+                    boss,
+                    parties = groups.len(),
+                    "natural bots go for a boss together"
+                );
+                for n in groups {
+                    o.groups[n].rally = Some((boss, now + RALLY_MS));
+                }
+            }
+        }
+    }
+
+    /// Where a group looks for enemies next: mostly the middle of the zone or
+    /// before one of the towns, sometimes the packs at its edges.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_goal(
+        &mut self,
+        config: &Config,
+        f: &Field,
+        nation: u8,
+        camps: &[(u8, At)],
+        bosses: &[MobView],
+        starts: [At; 2],
+        (hot, often): (At, u64),
+        danger: &[At],
+    ) -> Option<At> {
+        let side = usize::from(nation == 2);
+        let (own, enemy) = (starts[side], starts[1 - side]);
+        let prey: Vec<At> = camps
+            .iter()
+            .filter(|c| c.0 != nation)
+            .map(|c| c.1)
+            .collect();
+        for _ in 0..12 {
+            let roll = self.rng.range(1, 100);
+            let list: Vec<At> = match roll {
+                _ if self.rng.range(1, 100) <= often => vec![hot],
+                1..=50 => f.middle.to_vec(),
+                51..=62 => f.fronts[side].to_vec(),
+                63..=76 => f.fronts[1 - side].to_vec(),
+                77..=88 if !prey.is_empty() => prey.clone(),
+                _ => self.fields.packs[&f.zone].iter().map(|p| p.0).collect(),
+            };
+            if list.is_empty() {
+                continue;
+            }
+            let base = list[self.rng.range(0, list.len() as u64 - 1) as usize];
+            let spot = config
+                .terrain
+                .spot_near(f.zone, base, 22.0, own, &mut self.rng);
+            if let Some(p) = spot
+                && apart(p, enemy) > KEEP_OUT_M + 10.0
+                && bosses.iter().all(|b| apart(place(b), p) > BOSS_M)
+                && danger.iter().all(|&d| apart(d, p) > SIGHT_M)
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A pack for a party of this level that none of its nation has.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_pack(
+        &mut self,
+        zone: u8,
+        level: u8,
+        own: At,
+        enemy: At,
+        camps: &[(u8, At)],
+        nation: u8,
+        bosses: &[MobView],
+    ) -> Option<Pack> {
+        let mut fit: Vec<Pack> = self.fields.packs[&zone]
+            .iter()
+            .copied()
+            .filter(|&(at, top)| {
+                top <= level.saturating_add(ABOVE)
+                    && top.saturating_add(15) >= level
+                    && apart(at, enemy) > KEEP_OUT_M + 40.0
+                    && !camps.iter().any(|c| c.0 == nation && apart(c.1, at) < 60.0)
+                    && bosses.iter().all(|b| apart(place(b), at) > BOSS_M)
+            })
+            .collect();
+        // One of the nearest, not always the same.
+        fit.sort_by(|a, b| apart(a.0, own).total_cmp(&apart(b.0, own)));
+        fit.truncate(6);
+        (!fit.is_empty()).then(|| fit[self.rng.range(0, fit.len() as u64 - 1) as usize])
+    }
+
+    /// A mage in the field calls members of its party that are far off, back
+    /// from the dead at their town, once no enemy is near.
+    fn field_summons(&mut self, config: &Config, lobby: &Lobby, now: u64) {
+        let Some(catalog) = lobby.skills.as_ref() else {
+            return;
+        };
+        let mut calls = Vec::new();
+        for o in &self.fields.outings {
+            for g in o.groups.iter().filter(|g| g.party.is_some()) {
+                let up = |i: usize| {
+                    let b = &self.brains[i];
+                    b.hp > 0 && !matches!(b.state, State::Dead { .. } | State::Away)
+                };
+                let Some(mage) = g.members.iter().map(|m| m.0).find(|&i| {
+                    let b = &self.brains[i];
+                    // (One among the others, not one that is back at the town.)
+                    b.job == 3
+                        && up(i)
+                        && g.lead
+                            .is_some_and(|l| apart(self.brains[l].at(), b.at()) <= BESIDE_M)
+                        && g.members
+                            .iter()
+                            .filter(|m| up(m.0) && apart(self.brains[m.0].at(), b.at()) <= BESIDE_M)
+                            .count()
+                            * 2
+                            >= g.members.len()
+                        && !b.on_enemy()
+                        && b.cast.is_none()
+                        && b.area_cast.is_none()
+                        && !b.supplies.occupied()
+                        && b.trip().is_some_and(|t| now >= t.angry_until)
+                }) else {
+                    continue;
+                };
+                let at = self.brains[mage].at();
+                let far = g.members.iter().map(|m| m.0).find(|&i| {
+                    let b = &self.brains[i];
+                    up(i)
+                        && i != mage
+                        && now >= b.summon_cd
+                        && !matches!(b.state, State::Fight { .. })
+                        && apart(b.at(), at) > SUMMON_M
+                });
+                calls.extend(far.map(|i| (mage, i)));
+            }
+        }
+        let mut hub = lobby.social.lock().unwrap();
+        for (mage, member) in calls {
+            let spell = spell_for(catalog, &self.brains[mage], Want::Summon)
+                .filter(|s| s.mana <= self.brains[mage].supplies.mana);
+            #[cfg(test)]
+            {
+                self.fields.seen[4] += usize::from(spell.is_none());
+                if spell.is_none() && self.fields.seen[4] < 4 {
+                    let b = &self.brains[mage];
+                    println!(
+                        "FIELD no summon: level {} mana {} of {:?}",
+                        b.level,
+                        b.supplies.mana,
+                        spell_for(catalog, b, Want::Summon).map(|s| (s.id, s.mana))
+                    );
+                }
+            }
+            if let Some(spell) = spell {
+                if matches!(self.brains[mage].state, State::Walk) {
+                    self.brains[mage].pause_for(now, 1_500);
+                    self.brains[mage].packet_due = true;
+                }
+                self.summon_member(config, &mut hub, (mage, member), &spell, now);
+                #[cfg(test)]
+                {
+                    self.fields.seen[2] += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a war or an event keeps the zone closed.
+fn shut(gates: &crate::events::Gates, zone: u8) -> bool {
+    gates
+        .war
+        .as_ref()
+        .is_some_and(|w| w.lockout.contains(&zone))
+}
+
+/// Homes and levels of a zone's monsters; a boss counts as the highest level.
+fn homes(world: &World, zone: u8) -> Vec<(At, u8)> {
+    let levels: HashMap<u16, u8> = world
+        .spawn_view(&[zone])
+        .into_iter()
+        .map(|m| {
+            let boss = m.respawn_seconds >= BOSS_SECONDS;
+            (m.prototype, if boss { u8::MAX } else { m.level })
+        })
+        .collect();
+    let kinds: Vec<u16> = levels.keys().copied().collect();
+    world
+        .homes_of(&kinds)
+        .into_iter()
+        .filter(|h| h.zone == zone)
+        .map(|h| (h.at, levels[&h.prototype]))
+        .collect()
+}
+
+/// The packs they form.
+fn packs(homes: &[(At, u8)]) -> Vec<Pack> {
+    let mut left: Vec<(At, u8)> = homes.iter().copied().filter(|h| h.1 != u8::MAX).collect();
+    let mut packs = Vec::new();
+    while let Some(&(first, _)) = left.first() {
+        let (pack, rest): (Vec<_>, Vec<_>) = left.iter().partition(|m| apart(m.0, first) <= PACK_M);
+        left = rest;
+        if pack.len() < PACK_LEAST {
+            continue;
+        }
+        let n = pack.len() as f32;
+        let sum = pack
+            .iter()
+            .fold((0.0, 0.0), |s, m| (s.0 + m.0.0, s.1 + m.0.1));
+        let top = pack.iter().map(|m| m.1).max().unwrap_or(0);
+        packs.push(((sum.0 / n, sum.1 / n), top));
+    }
+    packs
+}
+
+#[cfg(test)]
+impl Squad {
+    /// Lets the next look send bots out, whatever the clock says.
+    pub(crate) fn fields_soon_for_test(&mut self, zone: u8, now: u64) {
+        // A third of the bots are near their break.
+        for b in self
+            .brains
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, b)| i % 3 == 0 || b.level >= 60)
+            .map(|(_, b)| b)
+        {
+            b.session_end = now + 60_000;
+        }
+        for f in &FIELDS {
+            let at = if f.zone == zone { 1 } else { u64::MAX };
+            self.fields.next.insert(f.zone, at);
+        }
+        self.fields.next_look = 1;
+    }
+
+    pub(crate) fn field_level_for_test(&mut self, id: u16, nation: u8, level: u8, now: u64) {
+        self.set_nation_for_test(id, nation);
+        let slot = Self::slot(id);
+        self.leave_party(slot, now, false);
+        self.set_plan(slot, Plan::Hunt, now);
+        self.brains[slot].level = level;
+        self.brains[slot].pause_for(now, 0);
+    }
+
+    pub(crate) fn field_kill_for_test(&mut self, id: u16) {
+        self.brains[Self::slot(id)].hp = 0;
+    }
+
+    /// One line per group (simulations).
+    pub(crate) fn field_report_for_test(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "kills {:?} by monsters {} summons {} boss ticks {} bad {}",
+            &self.fields.seen[..1],
+            self.fields.seen[1],
+            self.fields.seen[2],
+            self.fields.seen[3],
+            self.fields.seen[4],
+        )];
+        for o in &self.fields.outings {
+            for g in &o.groups {
+                let of = |f: &dyn Fn(&Brain) -> bool| {
+                    g.members.iter().filter(|m| f(&self.brains[m.0])).count()
+                };
+                let at = g.lead.map(|l| self.brains[l].at());
+                let far: Vec<i32> = g
+                    .members
+                    .iter()
+                    .map(|m| apart(self.brains[m.0].at(), at.unwrap_or_default()) as i32)
+                    .collect();
+                lines.push(format!(
+                    "zone {} n{} {} jobs {:?} up {} lead {at:.0?} goal {:.0?} {} apart {far:?} on foes {} on mobs {} walk {} rest {} buffed {} deaths {}{}",
+                    o.zone,
+                    g.nation,
+                    if g.camp { "camp" } else { "hunt" },
+                    [1, 2, 3, 4].map(|j| of(&|b| b.job == j)),
+                    of(&|b| b.hp > 0),
+                    g.goal,
+                    if g.regroups { "regroup" } else if g.reached.is_some() { "there" } else { "going" },
+                    of(&|b| b.on_enemy()),
+                    of(&|b| matches!(b.state, State::Fight { mob } if mob >= WORLD_IDS)),
+                    of(&|b| matches!(b.state, State::Walk)),
+                    of(&|b| matches!(b.state, State::Rest)),
+                    of(&|b| b.supplies.buffs[0].0 != 0),
+                    g.members
+                        .iter()
+                        .filter_map(|m| self.brains[m.0].trip())
+                        .map(|t| usize::from(t.deaths))
+                        .sum::<usize>(),
+                    g.rally.map_or(String::new(), |r| format!(" boss {}", r.0)),
+                ));
+            }
+        }
+        lines
+    }
+
+    /// Bots out there, how many of them stand near the enemy's town, and the
+    /// coins and experience of all who are out (id, coins, experience, level).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn field_bots_for_test(&self) -> (usize, usize, Vec<(u16, u64, u64, u8)>) {
+        let out: Vec<&Brain> = self.brains.iter().filter(|b| b.trip().is_some()).collect();
+        let near = out
+            .iter()
+            .filter(|b| {
+                b.trip()
+                    .is_some_and(|t| apart(b.at(), t.enemy) < KEEP_OUT_M - 3.0)
+            })
+            .count();
+        let worth = out
+            .iter()
+            .map(|b| {
+                let coins = b.nat.as_ref().map_or(0, |n| u64::from(n.coins));
+                (b.id, coins, b.xp, b.level)
+            })
+            .collect();
+        (out.len(), near, worth)
+    }
+
+    /// Zone, plan, party and session end of a bot.
+    pub(crate) fn field_name_for_test(&self, id: u16) -> &str {
+        &self.brains[Self::slot(id)].name
+    }
+
+    pub(crate) fn field_after_for_test(&self, id: u16) -> (u8, &str, bool, u64) {
+        let b = &self.brains[Self::slot(id)];
+        (b.zone, self.plan_of(id), b.party.is_some(), b.session_end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_way_past_the_towers_is_seen() {
+        assert!(passes((0.0, 0.0), (100.0, 0.0), (50.0, 10.0), 20.0));
+        assert!(!passes((0.0, 0.0), (100.0, 0.0), (50.0, 30.0), 20.0));
+        assert!(!passes((0.0, 0.0), (100.0, 0.0), (150.0, 0.0), 20.0));
+    }
+
+    #[test]
+    fn every_place_of_the_fields_is_open_and_off_the_enemys_town() {
+        let game = reko_common::game_dir();
+        if !game.join("Data/Zones.tbl").exists() {
+            return;
+        }
+        let t = Terrain::load(&game, &[71, 72]);
+        let towns = [
+            [(1380.0, 1090.0), (630.0, 920.0)],
+            [(843.0, 140.0), (190.0, 897.0)],
+        ];
+        let mut rng = Rng::new(3);
+        for (f, towns) in FIELDS.iter().zip(towns) {
+            for (n, town) in towns.into_iter().enumerate() {
+                let theirs = f.fronts[n].iter().chain(f.middle);
+                for &p in theirs {
+                    assert!(apart(p, town) > KEEP_OUT_M + 10.0, "{} {p:?}", f.zone);
+                    let spot = t.spot_near(f.zone, p, 22.0, town, &mut rng);
+                    assert!(spot.is_some(), "{} {p:?}", f.zone);
+                }
+            }
+        }
+    }
+}

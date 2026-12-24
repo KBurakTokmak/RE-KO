@@ -64,13 +64,19 @@ impl BotBlow {
     }
 }
 
-/// A bot a player can fight: one in a room of the Border Defence War. Bots
-/// everywhere else are out of reach, whatever the zone's rules.
+/// A bot a player can fight: one in a room of the Border Defence War, or out
+/// in Ardream or Ronark Land. Bots everywhere else are out of reach, whatever
+/// the zone's rules.
 fn fighting_bot(hub: &Hub, id: u16) -> Option<&Session> {
-    hub.hunters
-        .get(&id)
-        .map(|h| &h.session)
-        .filter(|s| s.position.zone == crate::events::BDW_ZONE && s.event_room != 0)
+    hub.hunters.get(&id).map(|h| &h.session).filter(|s| {
+        s.position.zone == crate::events::BDW_ZONE && s.event_room != 0
+            || open_war_zone(s.position.zone)
+    })
+}
+
+/// The zones where the nations fight whenever they meet.
+pub(crate) const fn open_war_zone(zone: u8) -> bool {
+    matches!(zone, 71 | 72)
 }
 
 /// Session of a player, or of a bot that can be fought.
@@ -204,8 +210,38 @@ pub(crate) fn quest_kill_counts(
         && !(zone == crate::events::DELOS && gates.siege_battle())
 }
 
-/// Scores an opposite-nation kill inside a fighting Border Defence War room.
-pub(crate) fn record_bdw_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
+/// Everyone in the zone reads who killed whom (owner rule).
+pub(crate) fn tell_kill(hub: &mut Hub, zone: u8, killer: &str, victim: &str) {
+    let text: Vec<u8> = format!("{killer} killed {victim}.")
+        .chars()
+        .map(|c| c as u8)
+        .collect();
+    let ids: Vec<u16> = hub
+        .players
+        .iter()
+        .filter(|(_, p)| p.s.entered && p.s.position.zone == zone)
+        .map(|(&id, _)| id)
+        .collect();
+    if !ids.is_empty() {
+        hub.send_many(&ids, &crate::operator_chat::notice(&text));
+    }
+}
+
+/// An opposite-nation kill: scored inside a fighting Border Defence War room,
+/// told to the zone in Ardream and Ronark Land.
+pub(crate) fn record_kill(hub: &mut Hub, killer: &Session, victim: &Session) {
+    if open_war_zone(victim.position.zone)
+        && killer.position.zone == victim.position.zone
+        && killer.character.nation() != victim.character.nation()
+    {
+        let (killer, victim, zone) = (
+            killer.character.name.clone(),
+            victim.character.name.clone(),
+            victim.position.zone,
+        );
+        tell_kill(hub, zone, &killer, &victim);
+        return;
+    }
     if killer.position.zone == crate::events::BDW_ZONE
         && victim.position.zone == crate::events::BDW_ZONE
         && killer.event_room != 0
@@ -302,7 +338,7 @@ pub(crate) fn credit_kill_in(
         // War casualty count for status notices and kill-based results.
         *count += 1;
     }
-    record_bdw_kill(hub, killer, victim);
+    record_kill(hub, killer, victim);
     if enemy && let Some((gain, loss)) = kill_np(&hub.events.gates, killer, victim) {
         // Bots have no account and no NP: a player gets the full value for one,
         // and loses as much to one as to a player.
@@ -2305,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    fn players_fight_bots_only_in_their_room_of_the_border_defence_war() {
+    fn players_fight_bots_in_their_room_of_the_war_and_in_the_open_war_zones() {
         let lobby = test_lobby();
         let mut k = spawn(&lobby, "wk", "WarKarus", 1, 84, 1000, 1000);
         let mut e = spawn(&lobby, "we", "WarElmo", 2, 84, 1010, 1000);
@@ -2355,11 +2391,24 @@ mod tests {
             let hub = lobby.social.lock().unwrap();
             assert!(hub.can_see(k.player_id, 8600) && !hub.can_see(k.player_id, 8601));
         }
-        // Bots away from the war stay out of reach in the war zones as well.
+        // Bots are fought in Ardream and Ronark Land, and nowhere else.
         let mut away = k.clone();
-        away.position.zone = 71;
         away.event_room = 0;
-        assert!(!can_target(&lobby, &away, 8603));
+        for (zone, fought) in [(71, true), (72, true), (1, false), (2, false), (21, false)] {
+            away.position.zone = zone;
+            let mut hub = lobby.social.lock().unwrap();
+            let bot = &mut hub.hunters.get_mut(&8603).unwrap().session;
+            bot.position.zone = zone;
+            bot.event_room = 0;
+            let bot = bot.clone();
+            if fought {
+                // A kill there is no score of the war.
+                record_kill(&mut hub, &away, &bot);
+                assert!(hub.events.bdw_kills.is_empty());
+            }
+            drop(hub);
+            assert_eq!(can_target(&lobby, &away, 8603), fought, "zone {zone}");
+        }
 
         // The player's hits lower the bot's shown health and reach its squad.
         let mut damage = 0;

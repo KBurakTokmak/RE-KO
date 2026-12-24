@@ -300,7 +300,7 @@ pub(super) struct Favours {
 }
 
 #[derive(Clone, Copy)]
-enum Want {
+pub(super) enum Want {
     Swift,
     Summon,
     Hp,
@@ -310,7 +310,7 @@ enum Want {
 }
 
 /// The best spell of a bot's class for a favour, by the skill points it needs.
-fn spell_for(catalog: &skills::Catalog, b: &Brain, want: Want) -> Option<skills::Spell> {
+pub(super) fn spell_for(catalog: &skills::Catalog, b: &Brain, want: Want) -> Option<skills::Spell> {
     let class = u32::from(class_for(b.nation, b.job, b.level));
     catalog
         .spells
@@ -472,31 +472,43 @@ impl Squad {
                 let Some((g, spell)) = mage else {
                     continue;
                 };
-                let (caster, target) = (self.brains[g].id, self.brains[m].id);
-                let mage = &mut self.brains[g];
-                mage.supplies.mana -= spell.mana;
-                mage.serial = mage.serial.wrapping_add(1).max(1);
-                let serial = mage.serial;
-                let (mx, mz) = (mage.x, mage.z);
-                let start = skill_packet(1, spell.id, caster, target, 4, serial);
-                hub.broadcast_visual(caster, Some(target), None, &start);
-                let effect = skill_packet(3, spell.id, caster, target, 4, serial);
-                hub.broadcast_visual(caster, Some(target), None, &effect);
-                let b = &mut self.brains[m];
-                b.interrupt(now);
-                let offset = f32::from(u8::try_from(m % 5).unwrap_or(0)) * 6.0 - 12.0;
-                b.put(config, mx + offset, mz + 10.0);
-                b.seg_from = (b.x, b.z, f32::from(b.y));
-                b.trip_member = false;
-                b.summon_cd = now + 60_000;
-                b.state = State::Idle { until: now + 1_000 };
-                b.dirty = true;
-                b.row_dirty = true;
-                let position = b.pos();
-                hub.place_hunter(target, position, true);
-                self.counters.party_summons += 1;
+                self.summon_member(config, hub, (g, m), &spell, now);
             }
         }
+    }
+
+    /// The mage `g` calls the party member `m` to its side.
+    pub(super) fn summon_member(
+        &mut self,
+        config: &Config,
+        hub: &mut Hub,
+        (g, m): (usize, usize),
+        spell: &skills::Spell,
+        now: u64,
+    ) {
+        let (caster, target) = (self.brains[g].id, self.brains[m].id);
+        let mage = &mut self.brains[g];
+        mage.supplies.mana -= spell.mana;
+        mage.serial = mage.serial.wrapping_add(1).max(1);
+        let serial = mage.serial;
+        let (mx, mz) = (mage.x, mage.z);
+        let start = skill_packet(1, spell.id, caster, target, 4, serial);
+        hub.broadcast_visual(caster, Some(target), None, &start);
+        let effect = skill_packet(3, spell.id, caster, target, 4, serial);
+        hub.broadcast_visual(caster, Some(target), None, &effect);
+        let b = &mut self.brains[m];
+        b.interrupt(now);
+        let offset = f32::from(u8::try_from(m % 5).unwrap_or(0)) * 6.0 - 12.0;
+        b.put(config, mx + offset, mz + 10.0);
+        b.seg_from = (b.x, b.z, f32::from(b.y));
+        b.trip_member = false;
+        b.summon_cd = now + 60_000;
+        b.state = State::Idle { until: now + 1_000 };
+        b.dirty = true;
+        b.row_dirty = true;
+        let position = b.pos();
+        hub.place_hunter(target, position, true);
+        self.counters.party_summons += 1;
     }
 
     /// Puts a level-60 mage at its spot and another member walking 300 m

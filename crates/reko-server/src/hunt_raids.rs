@@ -230,7 +230,15 @@ fn beaten(party: impl Iterator<Item = u16>, fallen: &HashSet<u16>) -> bool {
 impl super::Brain {
     /// The boss it was sent against, once its raid goes in.
     pub(super) fn raid_boss(&self) -> Option<u16> {
-        self.raid.filter(|r| r.attacks).map(|r| r.boss)
+        self.raid
+            .filter(|r| r.attacks)
+            .map(|r| r.boss)
+            .or_else(|| self.trip().and_then(|t| t.boss))
+    }
+
+    /// Whether its strikes may land on a rare boss.
+    pub(super) fn strikes_bosses(&self) -> bool {
+        self.raid.is_some() || self.trip().is_some_and(|t| t.boss.is_some())
     }
 }
 
@@ -311,6 +319,7 @@ impl Squad {
             && b.plan == Plan::Hunt
             && b.hp > 0
             && b.raid.is_none()
+            && b.war.is_none()
             && b.anchor.is_none()
             && b.room_until == 0
             && !b.trip_member
