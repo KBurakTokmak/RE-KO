@@ -3387,6 +3387,20 @@ fn master_mages_double_a_spell_and_master_priests_heal_the_party() {
     env.spawn().check_group_heals(&env.config);
 }
 
+#[test]
+fn a_mage_party_forms_among_more_equal_mages_than_it_has_places() {
+    let Some(mut env) = natural_env_with(0, 10, Some(10)) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    let mut now = skills::now_ms();
+    for _ in 0..40 {
+        now += 60_000;
+        run(&env, &mut squad, &mut now, 24);
+    }
+    squad.check_mage_party_of_many_equals(&mut env.config, now);
+}
+
 // ---- Natural bots --------------------------------------------------------
 
 /// An area that only natural bots use, around the fixture monster, and
@@ -13651,6 +13665,9 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 world.tick(now);
             }
             hunt_bot::tick_once(&lobby, &mut squad, now);
+            if tick % 120 == 0 {
+                squad.log_spot_minutes_for_test(config);
+            }
             if std::env::var("SIM_WAR").is_ok() {
                 // A whole Border Defence War: sign-up after half a minute,
                 // closed half a minute later, then as the rule says.
@@ -13860,6 +13877,12 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 v[3] as f64 / hours
             );
         }
+    }
+    for ((name, level), [deaths, lost, won, minutes]) in hunt_bot::SPOT_LOG.lock().unwrap().iter() {
+        println!(
+            "SPOTLOG '{name}' level {level} bot_hours {:.1} deaths {deaths} xp_won {won:.0} xp_lost {lost:.0}",
+            minutes / 60.0
+        );
     }
     for line in squad.load_lines() {
         println!("LOAD {line}");

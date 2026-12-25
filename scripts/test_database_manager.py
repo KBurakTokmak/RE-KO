@@ -1231,6 +1231,27 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(rows[manager.BURNING_SKELETON_NEW_SPOT]["protos"], [3651])
         self.assertEqual(len(rows), 3)
 
+    def test_eslant_spots_open_later_once_and_keep_edits(self):
+        shipped = {rule: json.loads(data).get("level") for rule, data in manager.hunt_bot_rows()}
+        with manager.connect(self.save) as db:
+            def level(rule):
+                return json.loads(db.execute(
+                    "SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                    (rule,)).fetchone()[0])["level"]
+
+            def put(rule, band):
+                db.execute("INSERT OR REPLACE INTO world_reference_rules VALUES('HUNT_BOT',?,?)",
+                           (rule, json.dumps({"kind": "area", "level": band})))
+
+            for rule, old in manager.ESLANT_SPOT_LEVELS.items():
+                self.assertNotEqual(shipped[rule], old)
+                put(rule, old)
+            put(1572, [61, 69])
+            for _ in range(2):
+                manager.eslant_spot_levels(db, None)
+            for rule in manager.ESLANT_SPOT_LEVELS:
+                self.assertEqual(level(rule), [61, 69] if rule == 1572 else shipped[rule])
+
     def test_lard_orc_spots_widen_once_and_keep_edits(self):
         first, second = manager.LARD_ORC_SPOTS
         with manager.connect(self.save) as db:
@@ -1279,7 +1300,8 @@ class DatabaseTests(unittest.TestCase):
                           "068-keilan-hp", "069-merchant-adverts-varied",
                           "070-quest-spots", "071-kecoon-ring-owner-rates", "072-burning-skeleton-group",
                           "073-burning-skeleton-spots", "074-lard-orc-spots",
-                          "075-scorpion-side-upgrades", "076-high-class-drops"])
+                          "075-scorpion-side-upgrades", "076-high-class-drops",
+                          "077-eslant-spot-levels"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
@@ -1378,7 +1400,9 @@ class DatabaseTests(unittest.TestCase):
                 new = areas[child - base]
                 # (Migration 066 later removes some small spots and asks a party of four from
                 # level 40: those rows differ from the parent in that one way.)
-                for key in ("zone", "nation", "level", "protos"):
+                # Migration 077 later raises the level band of some Eslant spots.
+                self.assertEqual(manager.ESLANT_SPOT_LEVELS.get(child, new["level"]), old["level"], new["name"])
+                for key in ("zone", "nation", "protos"):
                     self.assertEqual(new.get(key), old.get(key), (new["name"], key))
                 self.assertIn(new.get("min_party", 1), (old.get("min_party", 1), 4))
                 self.assertGreaterEqual(new["radius"], 10)

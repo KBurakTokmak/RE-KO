@@ -538,6 +538,13 @@ pub(crate) type SearchKey = (u8, i32, i32, i32, i32, usize, bool);
 pub(crate) static SEARCH_LOG: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<SearchKey, (u64, u64)>>,
 > = std::sync::LazyLock::new(Default::default);
+/// By spot and bot level: deaths of natural bots, experience lost by them, experience gained
+/// and bot minutes spent hunting there (tests).
+#[cfg(test)]
+type SpotLog = std::collections::BTreeMap<(String, u8), [f64; 4]>;
+#[cfg(test)]
+pub(crate) static SPOT_LOG: std::sync::LazyLock<std::sync::Mutex<SpotLog>> =
+    std::sync::LazyLock::new(Default::default);
 /// A search allowed this many nodes is a long one (area changes, walks to town).
 const LONG_SEARCH: usize = 80_000;
 const LONG_QUIET_TICKS: usize = 4;

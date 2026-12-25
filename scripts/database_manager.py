@@ -1427,6 +1427,25 @@ def high_class_drops(db, template):
                    (new, drop_id, slot, item, old))
 
 
+# 077: Eslant spots whose bots lost more experience to deaths than they won, measured level by
+# level in simulations of whole parties (docs/re/social.md, "Eslant"). They open at the level
+# parties live there: (rule, old band). A row still at the shipped band changes; edited ones stay.
+ESLANT_SPOT_LEVELS = {**{rule: [62, 73] for rule in (1566, 1567)},
+                      **{rule: [65, 80] for rule in (1568, 1569, 1581, 1582)},
+                      **{rule: [60, 70] for rule in (1572, 1573, 1574, 1585, 1586, 1587)}}
+
+
+def eslant_spot_levels(db, template):
+    rows = dict(hunt_bot_rows())
+    for rule_id, old in ESLANT_SPOT_LEVELS.items():
+        row = db.execute("SELECT data FROM world_reference_rules WHERE table_name='HUNT_BOT' AND rule_id=?",
+                         (rule_id,)).fetchone()
+        if row and json.loads(row[0]).get("level") == old:
+            data = {**json.loads(row[0]), "level": json.loads(rows[rule_id])["level"]}
+            db.execute("UPDATE world_reference_rules SET data=? WHERE table_name='HUNT_BOT' AND rule_id=?",
+                       (json.dumps(data, sort_keys=True), rule_id))
+
+
 def scorpion_side_upgrades(db, template):
     db.execute("UPDATE world_upgrade_item_types SET item_class=3 WHERE item_id=? AND item_class=0",
                (SCORPION_SIDE,))
@@ -1719,7 +1738,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('073-burning-skeleton-spots', burning_skeleton_spots),
               ('074-lard-orc-spots', lard_orc_spots),
               ('075-scorpion-side-upgrades', scorpion_side_upgrades),
-              ('076-high-class-drops', high_class_drops))
+              ('076-high-class-drops', high_class_drops),
+              ('077-eslant-spot-levels', eslant_spot_levels))
 
 
 def migrate_content(db, template=None):

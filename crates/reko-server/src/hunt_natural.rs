@@ -1668,6 +1668,15 @@ impl Brain {
         // A death that costs nothing still counts toward a ban: the spot
         // reopens after a share of the level's experience is earned.
         self.note_death(config, total, lost);
+        #[cfg(test)]
+        {
+            let mut log = super::SPOT_LOG.lock().unwrap();
+            let row = log
+                .entry((config.areas[self.area].name.clone(), self.level))
+                .or_default();
+            row[0] += 1.0;
+            row[1] += f64::from(lost);
+        }
         if lost == 0 {
             return;
         }
@@ -4579,6 +4588,19 @@ impl Squad {
 
     /// For every online natural bot (party leader or solo) of `min_level` or
     /// more: where it hunts and the suitable spots of its zone (diagnostics).
+    /// Counts a minute of every natural bot hunting at its spot (tests).
+    pub(crate) fn log_spot_minutes_for_test(&self, config: &Config) {
+        let mut log = super::SPOT_LOG.lock().unwrap();
+        for b in self
+            .brains
+            .iter()
+            .filter(|b| b.natural() && b.plan == Plan::Hunt && !matches!(b.state, State::Away))
+        {
+            log.entry((config.areas[b.area].name.clone(), b.level))
+                .or_default()[3] += 1.0;
+        }
+    }
+
     pub(crate) fn spot_report_for_test(&self, config: &Config, min_level: u8) -> Vec<String> {
         let mut out = Vec::new();
         let occ = self.occupancy_of(config, true);

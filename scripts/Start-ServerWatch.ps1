@@ -1,4 +1,4 @@
-param([string]$AdvertiseIp, [switch]$SkipBuild, [string]$RustLog = 'info', [string]$ClientDir)
+param([string]$AdvertiseIp, [switch]$SkipBuild, [switch]$DevBuild, [string]$RustLog = 'info', [string]$ClientDir)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -24,8 +24,13 @@ Push-Location $projectRoot
 $previousRustLog = $env:RUST_LOG
 $previousLogFile = $env:REKO_LOG_FILE
 $previousAdvertiseIp = $env:REKO_ADVERTISE_IP
+$previousOptLevel = $env:CARGO_PROFILE_DEV_OPT_LEVEL
 try {
     if (-not $SkipBuild) {
+        # The server's own crates are optimized too (thousands of bots step twice a
+        # second); -DevBuild compiles faster but the server runs several times slower.
+        # Only this build is: tests and other tools keep the plain dev profile.
+        if (-not $DevBuild) { $env:CARGO_PROFILE_DEV_OPT_LEVEL = '2' }
         cargo build -p reko-serverd
         if ($LASTEXITCODE -ne 0) { throw 'Server build failed.' }
     }
@@ -61,6 +66,7 @@ try {
     $startupWatcher.Id | Set-Content (Join-Path $logDir 'client-startup-watcher.pid')
 }
 finally {
+    $env:CARGO_PROFILE_DEV_OPT_LEVEL = $previousOptLevel
     $env:RUST_LOG = $previousRustLog
     $env:REKO_LOG_FILE = $previousLogFile
     $env:REKO_ADVERTISE_IP = $previousAdvertiseIp

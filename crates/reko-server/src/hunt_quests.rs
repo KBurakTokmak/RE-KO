@@ -44,6 +44,10 @@ const MAX_ACTIVE_GEAR: usize = 8;
 /// the quest monsters there that stand alone (each as strong as a boss).
 pub(super) const ESLANT_PARTY: usize = 6;
 pub(super) const ESLANT_RARE_PARTY: usize = 8;
+/// Eslant monsters whose quest is open earlier than a party can live there:
+/// the level their quest spots begin at (simulated level by level: below it
+/// the deaths cost more experience than the kills pay).
+const ESLANT_FLOOR: [(u16, u8); 2] = [(7017, 65), (2253, 72)];
 /// How long a party called to Eslant stays together (ms): its quests want
 /// hundreds of monsters.
 pub(super) const ESLANT_TOGETHER_MS: u64 = 150 * 60_000;
@@ -284,7 +288,11 @@ pub(super) fn quest_areas(book: &Book, db: &Connection, areas: &[Area]) -> Vec<A
         // Eslant's monsters are all far above those who hunt them: there the
         // quest's own level counts, up to the highest.
         let (low, high) = if eslant {
-            (quest_level.clamp(1, 80), 80)
+            let floor = ESLANT_FLOOR
+                .iter()
+                .find(|f| f.0 == proto)
+                .map_or(0, |f| f.1);
+            (quest_level.max(floor).clamp(1, 80), 80)
         } else {
             let low = quest_level
                 .max(monster.saturating_sub(QUEST_SPOT_BELOW))

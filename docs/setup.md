@@ -101,6 +101,8 @@ first when content migrations are pending.
 ```powershell
 # Background daemon, capture and client-startup observer
 .\scripts\Start-ServerWatch.ps1
+# The same with a faster compile, for quick edits: the server itself is several times slower
+.\scripts\Start-ServerWatch.ps1 -DevBuild
 # Follow the current capture; Ctrl+C stops this viewer only
 .\scripts\Watch-Server.ps1
 ```

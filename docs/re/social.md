@@ -1258,8 +1258,13 @@ It shares the movement, combat, party and support code of the seeded hunters
     it has not (`eslant_due`: first within 45 minutes of its login, then every
     1.5 to 3 hours) and back; the visit there handles quests only. They are
     treated like gear quests (their own spots, kept at any level). Their spots
-    are open from the quest's level to 80 and want six members, eight at a
-    `[Quest]` monster, which is a spot only while it lives.
+    are open from the quest's level to 80 (Chipotera from 65, Crimson Wing from
+    72, `ESLANT_FLOOR`) and want six members, eight at a `[Quest]` monster,
+    which is a spot only while it lives. Level bands of Eslant spots come from
+    simulated parties, level by level: where deaths cost more experience than
+    the kills pay, a spot opens later. For the ordinary spots migration
+    `077-eslant-spot-levels` does that: Karus Brahman 65 to 73 (El Morad stays
+    62 to 73), Paramun 73 to 80 and Stone golem 72 to 80.
     `gather_quest_parties` calls the party together outside Eslant, always with
     a priest, and it goes there as one (`regroup_to`) and stays together for
     2.5 hours; when too few arrive they choose another spot at once. An Eslant

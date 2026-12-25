@@ -536,6 +536,13 @@ impl Brain {
         if !config.levelling() || amount <= 0.0 {
             return false;
         }
+        #[cfg(test)]
+        if self.nat.is_some()
+            && let Some(area) = config.areas.get(self.area)
+        {
+            let mut log = super::SPOT_LOG.lock().unwrap();
+            log.entry((area.name.clone(), self.level)).or_default()[2] += amount;
+        }
         self.xp_frac += amount;
         let whole = self.xp_frac.floor();
         self.xp_frac -= whole;
