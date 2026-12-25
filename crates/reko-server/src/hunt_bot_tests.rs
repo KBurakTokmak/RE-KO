@@ -13737,6 +13737,26 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                     }
                 }
                 field_near += near;
+                if tick % 10 == 0 && std::env::var("SIM_PLACES").is_ok() {
+                    let places: Vec<String> = squad
+                        .field_places_for_test()
+                        .iter()
+                        .map(|p| format!("{},{},{:.1},{:.1},{}", p.1, p.2, p.3, p.4, u8::from(p.5)))
+                        .collect();
+                    println!("PLACES {tick} {}", places.join(" "));
+                    if tick == 300 {
+                        for x in 0..512 {
+                            let open: String = (0..512)
+                                .map(|z| {
+                                    let (x, z) = (x as f32 * 4.0 + 2.0, z as f32 * 4.0 + 2.0);
+                                    let open = config.terrain.walkable(zone, x, z);
+                                    if open { '1' } else { '0' }
+                                })
+                                .collect();
+                            println!("GROUND {open}");
+                        }
+                    }
+                }
                 if tick % 60 == 0 {
                     println!(
                         "FIELD {:.1} min [{:?}] out {out} near the enemy's town {field_near}",

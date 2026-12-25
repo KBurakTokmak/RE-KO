@@ -1644,10 +1644,18 @@ Migration `059-natural-builds` re-rolls the
     enemy's hunting parties and now and then at the edges. The place most of them look at
     changes every four to eight minutes. Mostly, though, a group walks to where the nearest
     enemies are, and after them when they move on.
+  - Owner rule: they do not crowd or walk one line. Every group of its own nation at a
+    place or on its way there makes that place 90 m farther off, and two keep others away
+    unless they are already near (`crowd_at`); a goal more than 130 m off is reached past
+    a place aside of the straight line, the emptiest of some (`pick_way`); the corners of a
+    long way stand 7 m off the walls (`off_the_walls`); the members walk in rings of 4.5
+    to 9.5 m around their leader. Ronark Land's sides set out over 100 seconds.
   - When the other nation has nobody left in the zone for a minute, bot or player (an
     administrator does not count), those who came to fight go home; a party at its monsters stays.
   - Nobody goes within 125 m of the enemy's town and its towers, nor by a pack far above the
-    party's level. A party that lost more than half gathers before its own town first.
+    party's level, nor stops within 20 m of a living boss or passes one within 12 m (the bowl
+    in the middle of Ronark Land is the home of nearly all of them: they stand between them
+    there). A party that lost more than half gathers before its own town first.
   - They fight by the rules of the Border Defence War above (targets, buffs, healing, swift,
     area spells). They take on two enemies more than they are themselves at most, unless
     attacked. The dead return at their nation's town; a mage of the party summons them when

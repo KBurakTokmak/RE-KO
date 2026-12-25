@@ -62,15 +62,35 @@ const MAX_DEATHS: u8 = 10;
 const ALONE_MS: u64 = 60_000;
 /// So often (percent) a group goes to where enemies are, and how long it holds
 /// to one such place on the way (ms).
-const TRACK_PERCENT: u64 = 70;
+const TRACK_PERCENT: u64 = 55;
 const TRACK_MS: u64 = 25_000;
+/// Groups of one nation keep apart (owner rule): a goal with others of them
+/// this near counts as so much farther off for each, and with so many of them
+/// it is no goal (metres).
+const CROWD_M: f32 = 70.0;
+const CROWD_COST_M: f32 = 90.0;
+const CROWD_MOST: usize = 2;
+/// A goal farther off than this is reached by a way of its own: past a place
+/// aside of the straight line, up to this share of the distance (metres).
+const ASIDE_FROM_M: f32 = 130.0;
+const ASIDE: [f32; 2] = [0.1, 0.45];
+/// The corners of a long way stand off the walls (metres).
+const WALL_M: f32 = 7.0;
+/// Those who follow walk in open order around their leader: the first ring and
+/// the distance between rings, and how far off its place one may be (metres).
+const RING_M: [f32; 2] = [4.5, 2.5];
+const PLACE_OFF_M: f32 = 4.0;
 /// A party hunts monsters up to this many levels above its own.
 const ABOVE: u8 = 10;
 /// Monsters of one pack stand this near to its middle (metres).
 const PACK_M: f32 = 38.0;
 const PACK_LEAST: usize = 4;
-/// Of a boss they were not sent against they stay this far (metres).
+/// Those fight a boss who are this near to it (metres).
 const BOSS_M: f32 = 60.0;
+/// Of a living boss they were not sent against they choose places this far
+/// off, and ways this far (it sees 5 to 15 m).
+const BOSS_OFF_M: f32 = 20.0;
+const BOSS_PASS_M: f32 = 12.0;
 /// And from monsters far above their level.
 const DANGER_M: f32 = 20.0;
 const RALLY_MS: u64 = 8 * 60_000;
@@ -151,6 +171,10 @@ const FIELDS: [Field; 3] = [
             (1110.0, 1010.0),
             (930.0, 930.0),
             (1000.0, 1180.0),
+            // (In the bowl, between its bosses.)
+            (1030.0, 945.0),
+            (965.0, 1000.0),
+            (1055.0, 1000.0),
         ],
         fronts: [
             &[(1200.0, 1095.0), (1190.0, 1000.0), (1230.0, 1200.0)],
@@ -208,6 +232,14 @@ fn place(m: &MobView) -> At {
     (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)
 }
 
+/// How many of these groups are at a place, or on their way to or past it.
+fn crowd_at(groups: &[[At; 3]], p: At) -> usize {
+    groups
+        .iter()
+        .filter(|g| g.iter().any(|&at| apart(at, p) <= CROWD_M))
+        .count()
+}
+
 /// Whether the way from `a` to `b` comes within `reach` of `from`.
 fn passes(a: At, b: At, from: At, reach: f32) -> bool {
     let (dx, dz) = (b.0 - a.0, b.1 - a.1);
@@ -241,6 +273,8 @@ pub(super) struct Trip {
     pub fallen: u8,
     /// The one it follows, and where that is; none: it leads.
     lead: Option<(u16, At)>,
+    /// Its place in the order around the leader.
+    rank: usize,
     /// It waits for members that fell behind.
     hold: bool,
     /// Until then it walks on, whatever monsters bite.
@@ -255,6 +289,8 @@ pub(super) struct Trip {
     lost: bool,
     /// Monsters far too strong for them; the way to a goal keeps off.
     danger: Arc<[At]>,
+    /// The living bosses about, none in Bifrost.
+    bosses: Arc<[At]>,
 }
 
 struct Group {
@@ -271,6 +307,8 @@ struct Group {
     members: Vec<(usize, String)>,
     lead: Option<usize>,
     goal: At,
+    /// The place it goes past on its way there.
+    via: Option<At>,
     goal_since: u64,
     /// There since, and how long it stays.
     reached: Option<u64>,
@@ -349,6 +387,32 @@ impl Terrain {
             })
             .find(|&p| self.walkable(zone, p.0, p.1) && self.connected(zone, from, p))
     }
+
+    /// The same way with its corners off the walls, where there is room: the
+    /// shortest one runs along them, and everybody would walk the same line.
+    fn off_the_walls(&self, zone: u8, from: At, mut way: Vec<At>, rng: &mut Rng) -> Vec<At> {
+        let mut before = from;
+        for i in 0..way.len().saturating_sub(1) {
+            let (p, after) = (way[i], way[i + 1]);
+            if !self.open_around(zone, p.0, p.1, WALL_M) {
+                let turn = rng.range(0, 15) as f32;
+                let aside = [WALL_M + 5.0, WALL_M]
+                    .into_iter()
+                    .flat_map(|far| {
+                        (0..16).map(move |k| (far, (k as f32 + turn) * std::f32::consts::FRAC_PI_8))
+                    })
+                    .map(|(far, a)| (p.0 + far * a.cos(), p.1 + far * a.sin()))
+                    .find(|&q| {
+                        self.open_around(zone, q.0, q.1, WALL_M - 1.0)
+                            && self.clear(zone, before, q)
+                            && self.clear(zone, q, after)
+                    });
+                way[i] = aside.unwrap_or(p);
+            }
+            before = way[i];
+        }
+        way
+    }
 }
 
 impl Brain {
@@ -419,6 +483,11 @@ impl Brain {
             }
             Found::Missing => return false,
         };
+        let leg = if far > 60.0 && zone != bifrost::ZONE {
+            config.terrain.off_the_walls(zone, me, leg, &mut self.rng)
+        } else {
+            leg
+        };
         // Never past the enemy's towers.
         let mut from = me;
         for &p in &leg {
@@ -435,12 +504,18 @@ impl Brain {
             .filter(|t| t.lead.is_none())
             .map(|t| t.danger.clone())
             .unwrap_or_default();
+        let bosses = self
+            .trip()
+            .filter(|t| t.lead.is_none())
+            .map(|t| t.bosses.clone())
+            .unwrap_or_default();
         if far > 60.0 {
             for &p in &leg {
-                let met = danger
-                    .iter()
-                    .any(|&d| apart(d, me) > DANGER_M + 15.0 && passes(from, p, d, DANGER_M));
-                if met {
+                let meets = |list: &[At], off: f32| {
+                    list.iter()
+                        .any(|&d| apart(d, me) > off + 15.0 && passes(from, p, d, off))
+                };
+                if meets(&danger, DANGER_M) || meets(&bosses, BOSS_PASS_M) {
                     return false;
                 }
                 from = p;
@@ -596,12 +671,21 @@ impl Brain {
                     if !self.roam_to(config, trip.goal, 8.0, now) {
                         self.roam_to(config, lead, 8.0, now);
                     }
-                } else if !idle || far > 9.0 {
-                    let angle = f32::from(self.id % 16) * 0.39;
-                    let beside = (lead.0 + 3.0 * angle.cos(), lead.1 + 3.0 * angle.sin());
-                    let open = config.terrain.walkable(trip.zone, beside.0, beside.1)
-                        && config.terrain.clear(trip.zone, lead, beside);
-                    self.roam_to(config, if open { beside } else { lead }, 3.0, now);
+                } else {
+                    let angle = trip.rank as f32 * 2.4;
+                    let ring = RING_M[0] + RING_M[1] * (trip.rank % 3) as f32;
+                    let mine = [ring, 3.0]
+                        .map(|r| (lead.0 + r * angle.cos(), lead.1 + r * angle.sin()))
+                        .into_iter()
+                        .find(|p| {
+                            config.terrain.walkable(trip.zone, p.0, p.1)
+                                && config.terrain.clear(trip.zone, lead, *p)
+                        });
+                    let near = if mine.is_some() { 1.5 } else { 3.0 };
+                    let to = mine.unwrap_or(lead);
+                    if !idle || apart(to, me) > near + PLACE_OFF_M {
+                        self.roam_to(config, to, near, now);
+                    }
                 }
             }
         }
@@ -1137,8 +1221,10 @@ impl Squad {
         let starts = self.fields.starts[&f.zone];
         let own = starts[usize::from(nation == 2)];
         let enemy = starts[usize::from(nation == 1)];
-        // (They come one group after the other.)
-        let late = self.rng.range(1_000, 45_000);
+        // (They come one group after the other, the more of them the longer.)
+        let late = self
+            .rng
+            .range(1_000, if f.most > 100 { 100_000 } else { 45_000 });
         let level = {
             let sum: usize = members
                 .iter()
@@ -1162,7 +1248,9 @@ impl Squad {
         let danger: Arc<[At]> = self.fields.homes[&f.zone]
             .iter()
             .filter(|_| !cave)
-            .filter(|h| usize::from(h.1) > level + usize::from(margin))
+            // (A boss is a danger only while it lives, see `lead_groups`: the
+            // homes of all of them fill the middle of Ronark Land.)
+            .filter(|h| h.1 != u8::MAX && usize::from(h.1) > level + usize::from(margin))
             .map(|h| h.0)
             .collect();
         for &slot in members {
@@ -1189,6 +1277,7 @@ impl Squad {
                 waits: false,
                 fallen: 0,
                 lead: None,
+                rank: 0,
                 hold: true,
                 press_until: 0,
                 angry_until: 0,
@@ -1197,6 +1286,7 @@ impl Squad {
                 enemy,
                 lost: false,
                 danger: Arc::new([]),
+                bosses: Arc::new([]),
             };
             b.war = Some(Warrior::new(
                 key(f.zone),
@@ -1230,6 +1320,7 @@ impl Squad {
                 .collect(),
             lead: None,
             goal: own,
+            via: None,
             goal_since: now,
             reached: Some(now),
             stay: late,
@@ -1361,8 +1452,14 @@ impl Squad {
         let f = field(o.zone);
         // The fewer they are, the more they keep to one place.
         let out: usize = o.groups.iter().map(|g| g.members.len()).sum();
-        let hot = (o.hot.0, if out <= 20 { 60 } else { 35 });
+        let often = match out {
+            0..=20 => 60,
+            21..=60 => 30,
+            _ => 8,
+        };
+        let hot = (o.hot.0, often);
         let starts = self.fields.starts[&o.zone];
+        let cave_zone = o.zone == bifrost::ZONE;
         let monsters = world.hunt_view(&[o.zone]);
         // (The rare ones, and those that return late.)
         let bosses: Vec<MobView> = world
@@ -1382,6 +1479,7 @@ impl Squad {
             .filter(|b| !self.boss_fought(o, b.id, 1) && !self.boss_fought(o, b.id, 2))
             .cloned()
             .collect();
+        let calm_at: Arc<[At]> = calm.iter().filter(|_| !cave_zone).map(place).collect();
         let camps: Vec<(u8, At)> = o
             .groups
             .iter()
@@ -1447,7 +1545,16 @@ impl Squad {
             })
             .map(|b| b.id)
             .collect();
-        for g in &mut o.groups {
+        // Where each group is and goes to: its own nation's others keep off.
+        let mut taken: Vec<(u8, [At; 3])> = o
+            .groups
+            .iter()
+            .map(|g| {
+                let at = g.lead.map_or(g.goal, |l| self.brains[l].at());
+                (g.nation, [at, g.goal, g.via.unwrap_or(g.goal)])
+            })
+            .collect();
+        for (n, g) in o.groups.iter_mut().enumerate() {
             let own = starts[usize::from(g.nation == 2)];
             let enemy = starts[usize::from(g.nation == 1)];
             let up: Vec<usize> = g
@@ -1522,7 +1629,23 @@ impl Squad {
                     "a place in Bifrost is too hard for a party"
                 );
             }
-            let lost = self.brains[lead].trip().is_some_and(|t| t.lost);
+            // (A place on the way that is not reached is left out.)
+            let lost = self.brains[lead].trip().is_some_and(|t| t.lost) && g.via.take().is_none();
+            if g.via.is_some_and(|v| {
+                apart(at, v) <= 20.0
+                    || apart(at, g.goal) <= SIGHT_M
+                    || now >= g.goal_since + 180_000
+            }) {
+                g.via = None;
+            }
+            let others: Vec<[At; 3]> = taken
+                .iter()
+                .enumerate()
+                .filter(|&(i, t)| i != n && t.0 == g.nation && !cave)
+                .map(|(_, t)| t.1)
+                .collect();
+            let crowd = |p: At| crowd_at(&others, p);
+            let danger = g.danger.clone();
             let beaten = g.members.len() >= 4 && near * 2 < g.members.len();
             let there = apart(at, g.goal) <= 14.0;
             if there && g.reached.is_none() {
@@ -1549,8 +1672,12 @@ impl Squad {
                 .iter()
                 .filter(|a| a.0 != g.nation && a.2 <= up.len() + ODDS)
                 .filter(|a| apart(a.1, enemy) > KEEP_OUT_M + 35.0)
-                .map(|a| a.1)
-                .min_by(|a, b| apart(*a, at).total_cmp(&apart(*b, at)));
+                .map(|a| (a.1, crowd(a.1)))
+                // (Whom it is already near it fights, others there or not.)
+                .filter(|a| a.1 < CROWD_MOST || apart(a.0, at) <= CROWD_M)
+                .map(|a| (apart(a.0, at) + CROWD_COST_M * a.1 as f32, a.0))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|a| a.1);
             // They went elsewhere meanwhile.
             let moved = g.tracks
                 && !g.camp
@@ -1601,12 +1728,14 @@ impl Squad {
                 pack.map(|p| p.0).or_else(|| {
                     // (After a way that was refused another place is tried.)
                     let track = !lost && (moved || self.rng.range(1, 100) <= TRACK_PERCENT);
-                    let found = foe.filter(|_| track).and_then(|p| {
-                        self.near_foe(config, f.zone, p, own, enemy, &calm, &g.danger)
-                    });
+                    let found = foe
+                        .filter(|_| track)
+                        .and_then(|p| self.near_foe(config, f.zone, p, own, enemy, &calm, &danger));
                     g.tracks = found.is_some();
                     found.or_else(|| {
-                        self.pick_goal(config, f, g.nation, &camps, &bosses, starts, hot, &g.danger)
+                        self.pick_goal(
+                            config, f, g.nation, &camps, &bosses, starts, hot, &danger, &others,
+                        )
                     })
                 })
             } else {
@@ -1614,6 +1743,21 @@ impl Squad {
             };
             if let Some(to) = next {
                 g.goal = to;
+                g.via = if cave || boss.is_some() {
+                    None
+                } else {
+                    self.pick_way(
+                        config,
+                        o.zone,
+                        at,
+                        to,
+                        [own, enemy],
+                        &others,
+                        &danger,
+                        &calm_at,
+                    )
+                };
+                taken[n].1 = [at, to, g.via.unwrap_or(to)];
                 g.goal_since = now;
                 g.reached = None;
                 g.prey_at = now;
@@ -1658,7 +1802,7 @@ impl Squad {
                 .iter()
                 .any(|&i| self.brains[i].job == 3 && apart(self.brains[i].at(), at) <= BESIDE_M);
             let company = back.len() >= CAVE_TOGETHER && !caller;
-            for (slot, _) in &g.members {
+            for (rank, (slot, _)) in g.members.iter().enumerate() {
                 let here = self.brains[*slot].at();
                 let returned = back.contains(slot);
                 let angry = hurt
@@ -1672,7 +1816,8 @@ impl Squad {
                     b.hurt_by = None;
                 }
                 if let Some(t) = b.war.as_mut().and_then(|w| w.trip.as_mut()) {
-                    t.goal = g.goal;
+                    t.goal = g.via.unwrap_or(g.goal);
+                    t.rank = rank;
                     t.camp = g.camp;
                     t.level = g.level;
                     t.holds = cave
@@ -1687,9 +1832,14 @@ impl Squad {
                     t.press_until = g.press_until;
                     t.boss = boss;
                     t.lost = false;
+                    t.bosses = if g.refused < 6 {
+                        calm_at.clone()
+                    } else {
+                        Arc::new([])
+                    };
                     // (Rather a dangerous way than none at all.)
                     t.danger = if g.refused < 6 {
-                        g.danger.clone()
+                        danger.clone()
                     } else {
                         Arc::new([])
                     };
@@ -1859,9 +2009,53 @@ impl Squad {
             .terrain
             .spot_near(zone, foe, 12.0, own, &mut self.rng)?;
         (apart(p, enemy) > KEEP_OUT_M + 10.0
-            && bosses.iter().all(|b| apart(place(b), p) > BOSS_M)
+            && bosses.iter().all(|b| apart(place(b), p) > BOSS_OFF_M)
             && danger.iter().all(|&d| apart(d, p) > DANGER_M))
         .then_some(p)
+    }
+
+    /// A place aside of the straight way to a far goal, so that groups come by
+    /// different ways: of some on open ground the one with the fewest others.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_way(
+        &mut self,
+        config: &Config,
+        zone: u8,
+        from: At,
+        to: At,
+        [own, enemy]: [At; 2],
+        others: &[[At; 3]],
+        danger: &[At],
+        bosses: &[At],
+    ) -> Option<At> {
+        let far = apart(from, to);
+        if far < ASIDE_FROM_M {
+            return None;
+        }
+        let ahead = ((to.0 - from.0) / far, (to.1 - from.1) / far);
+        let mut best: Option<(usize, At)> = None;
+        for _ in 0..10 {
+            let mut share =
+                |lo: f32, hi: f32| lo + (hi - lo) * self.rng.range(0, 1_000) as f32 / 1_000.0;
+            let along = far * share(0.3, 0.7);
+            let aside = far * share(ASIDE[0], ASIDE[1]) * share(-1.0, 1.0).signum();
+            let p = (
+                from.0 + ahead.0 * along - ahead.1 * aside,
+                from.1 + ahead.1 * along + ahead.0 * aside,
+            );
+            if config.terrain.open_around(zone, p.0, p.1, WALL_M + 3.0)
+                && config.terrain.connected(zone, own, p)
+                && apart(p, enemy) > KEEP_OUT_M + 20.0
+                && danger.iter().all(|&d| apart(d, p) > SIGHT_M)
+                && bosses.iter().all(|&b| apart(b, p) > BOSS_OFF_M)
+            {
+                let crowd = crowd_at(others, p);
+                if best.is_none_or(|b| crowd < b.0) {
+                    best = Some((crowd, p));
+                }
+            }
+        }
+        best.map(|b| b.1)
     }
 
     /// Where a group looks for enemies next: mostly the middle of the zone or
@@ -1877,6 +2071,7 @@ impl Squad {
         starts: [At; 2],
         (hot, often): (At, u64),
         danger: &[At],
+        others: &[[At; 3]],
     ) -> Option<At> {
         let side = usize::from(nation == 2);
         let (own, enemy) = (starts[side], starts[1 - side]);
@@ -1885,7 +2080,9 @@ impl Squad {
             .filter(|c| c.0 != nation)
             .map(|c| c.1)
             .collect();
-        for _ in 0..12 {
+        // (The place with the fewest others of its nation, of three.)
+        let mut found: Vec<(usize, At)> = Vec::new();
+        for _ in 0..18 {
             let roll = self.rng.range(1, 100);
             let list: Vec<At> = match roll {
                 _ if self.rng.range(1, 100) <= often => vec![hot],
@@ -1899,18 +2096,25 @@ impl Squad {
                 continue;
             }
             let base = list[self.rng.range(0, list.len() as u64 - 1) as usize];
-            let spot = config
-                .terrain
-                .spot_near(f.zone, base, 22.0, own, &mut self.rng);
+            // (Between bosses not every spot will do.)
+            let spot = (0..8)
+                .filter_map(|_| {
+                    config
+                        .terrain
+                        .spot_near(f.zone, base, 22.0, own, &mut self.rng)
+                })
+                .find(|&p| bosses.iter().all(|b| apart(place(b), p) > BOSS_OFF_M));
             if let Some(p) = spot
                 && apart(p, enemy) > KEEP_OUT_M + 10.0
-                && bosses.iter().all(|b| apart(place(b), p) > BOSS_M)
                 && danger.iter().all(|&d| apart(d, p) > SIGHT_M)
             {
-                return Some(p);
+                found.push((crowd_at(others, p), p));
+                if found.len() == 3 || found.last().is_some_and(|f| f.0 == 0) {
+                    break;
+                }
             }
         }
-        None
+        found.into_iter().min_by_key(|f| f.0).map(|f| f.1)
     }
 
     /// A pack for a party of this level that none of its nation has. One the
@@ -1934,7 +2138,7 @@ impl Squad {
                     && top.saturating_add(15) >= level
                     && apart(at, enemy) > KEEP_OUT_M + 40.0
                     && !camps.iter().any(|c| c.0 == nation && apart(c.1, at) < 60.0)
-                    && bosses.iter().all(|b| apart(place(b), at) > BOSS_M)
+                    && bosses.iter().all(|b| apart(place(b), at) > BOSS_OFF_M)
             })
             .collect();
         let theirs = |p: &Pack| {
@@ -2223,6 +2427,20 @@ impl Squad {
         (out.len(), near, worth)
     }
 
+    /// Zone, nation, party (0: alone) and place of everybody out there, and
+    /// whether they fight a bot (simulations).
+    pub(crate) fn field_places_for_test(&self) -> Vec<(u8, u8, u32, f32, f32, bool)> {
+        self.brains
+            .iter()
+            .filter(|b| b.hp > 0)
+            .filter_map(|b| {
+                let (x, z) = b.at();
+                let party = b.party.unwrap_or(0);
+                Some((b.trip()?.zone, b.nation, party, x, z, b.on_enemy()))
+            })
+            .collect()
+    }
+
     /// Zone, plan, party and session end of a bot.
     /// One party of each nation beside a boss that the first fights: whether each
     /// party goes for it, now and once nobody fights it any more.
@@ -2334,6 +2552,48 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Owner rule: they do not all walk the same line along a wall.
+    #[test]
+    fn a_long_way_keeps_off_the_walls_and_stays_open() {
+        // (A wall from the edge to the middle.)
+        let wall: Vec<At> = (0..60).map(|i| (100.0, i as f32 * 2.0)).collect();
+        let blocked: Vec<(f32, f32, f32)> = wall.iter().map(|w| (w.0, w.1, 2.0)).collect();
+        let t = Terrain::flat(71, 65, &blocked);
+        let (from, to) = ((60.0, 40.0), (140.0, 40.0));
+        let short = t.path(71, from, to, 100_000).expect("a way around it");
+        let near = |way: &[At]| {
+            way[..way.len() - 1]
+                .iter()
+                .flat_map(|&p| wall.iter().map(move |&w| apart(p, w)))
+                .fold(f32::MAX, f32::min)
+        };
+        let mut rng = Rng::new(5);
+        let way = t.off_the_walls(71, from, short.clone(), &mut rng);
+        assert_eq!(way.last(), short.last());
+        assert!(near(&short) < WALL_M, "{short:?}");
+        assert!(near(&way) >= WALL_M - 1.0, "{way:?}");
+        let mut before = from;
+        for &p in &way {
+            assert!(t.clear(71, before, p), "{before:?} to {p:?}");
+            before = p;
+        }
+    }
+
+    #[test]
+    fn a_group_counts_where_it_is_and_where_it_goes() {
+        let one = [(0.0, 0.0), (500.0, 0.0), (250.0, 200.0)];
+        let two = [(900.0, 0.0); 3];
+        for (p, n) in [
+            ((10.0, 10.0), 1),
+            ((490.0, 0.0), 1),
+            ((250.0, 190.0), 1),
+            ((250.0, 0.0), 0),
+            ((890.0, 0.0), 1),
+        ] {
+            assert_eq!(crowd_at(&[one, two], p), n, "{p:?}");
+        }
+    }
 
     #[test]
     fn a_way_past_the_towers_is_seen() {
