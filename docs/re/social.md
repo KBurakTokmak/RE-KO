@@ -1381,16 +1381,23 @@ It shares the movement, combat, party and support code of the seeded hunters
     whole party (heal 57 and 60) when three members or more need it. A mage takes its
     second element to 45 at 62, before the master tree goes on (master 2 at 63).
   - Mage parties (`hunt_mages.rs`, owner rule): now and then five or six mages with an
-    ice area spell and one or two priests of a level meet at a spot of slow monsters
+    ice area spell and a priest of a level (in the homelands with one more of the party: a
+    second priest, a warrior or a rogue, by chance; the last two stay behind the mages and
+    do not fight; in Eslant with one or two priests) meet at a spot of slow monsters
     that stand in packs, for 35 to 60 minutes: Uruk Hai (levels 55-64), Uruk Blade,
     Harpy and Stone golem (55-74), Uruk Tron and Raven Harpy (55-80), Giant golem
     (62-80), in the homelands and in Eslant (from 60). For Harpies one member at least is 60 or
-    more. These levels are
+    more. Crimson Wing (72-80) and Falcon (75-80) only in disguise: every member uses a
+    Transformation Scroll at the spot (Skeleton knight or Burning skeleton; it gives up its
+    buffs for it, `Brain::wear_form`), so that no monster wakes that they did not strike.
+    Mages and priests from level 72 carry two of them, for at most a tenth of their Noah. The disguise
+    ends after an hour, at a death or with the party. These levels are
     the mage parties' own (`PREY`), below the spots' bands for ordinary parties. Packs
     that no hunting spot of the data covers become spots at the start (`mage_areas`,
     `Area::mages`), used by mage parties only. The monster a nation's mage party
-    hunted longest ago comes first. A
-    nation has one such party at a time, the next one is made two to four hours after
+    hunted longest ago comes first, and of its spots the one visited longest ago. A
+    nation has up to three such parties at a time, each at a spot of its own; the next
+    one is made 8 to 20 minutes after
     the last (the first 10 to 40 minutes after the server start), and a bot is called
     again after three hours at the earliest. Only bots with 35 minutes
     of play left are called, and the balance of the online levels sends none of them

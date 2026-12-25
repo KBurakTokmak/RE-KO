@@ -258,6 +258,8 @@ pub(crate) struct GuardStrike {
 #[derive(Clone)]
 pub(crate) struct BotView {
     pub nation: u8,
+    /// Under a Transformation Scroll: no monster wakes for it by itself.
+    pub disguised: bool,
     pub position: Position,
     pub hp: u16,
     pub stats: combat::Stats,
@@ -1165,7 +1167,7 @@ impl Brain {
                 position: view.position,
                 hp: view.hp,
                 invisible: false,
-                disguised: false,
+                disguised: view.disguised,
                 is_admin: false,
                 stats: view.stats,
                 at: now,

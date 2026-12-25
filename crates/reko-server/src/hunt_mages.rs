@@ -1,6 +1,6 @@
 //! Mage parties of the natural bots (owner rule). Now and then five or six
-//! mages and one or two priests meet for the Uruks and Harpies of the
-//! homelands. They stand off from the pack, open together from afar with an ice
+//! mages and a priest meet for the Uruks and Harpies, in the homelands with a
+//! second priest, a warrior or a rogue who only keeps them company. They stand off from the pack, open together from afar with an ice
 //! area spell among the first ones, and then strike with area spells only,
 //! stepping back before a monster is in reach: a slowed monster is slower than
 //! they are. One of them renews the slow before it runs out; whoever has no
@@ -12,7 +12,7 @@ use crate::monsters::{Home, MobView};
 /// The monsters they hunt and the levels of a party for them (owner rule: from
 /// 55): slow ones that stand together and only hit from near. Fighting from
 /// afar, a mage party may be below the levels of an ordinary one.
-const PREY: [(u16, [u8; 2]); 9] = [
+const PREY: [(u16, [u8; 2]); 11] = [
     (2251, [55, 74]), // Harpy
     (2201, [55, 74]),
     (1692, [55, 64]), // Uruk Hai
@@ -22,7 +22,17 @@ const PREY: [(u16, [u8; 2]); 9] = [
     (2252, [55, 80]), // Raven Harpy
     (2202, [55, 80]),
     (2452, [62, 80]), // Giant golem (it killed mages of 57)
+    (2253, [72, 80]), // Crimson Wing
+    (2254, [75, 80]), // Falcon
 ];
+/// Their packs take long, and the way back leads past other monsters: there
+/// everybody looks like a monster (Transformation Scroll, owner rule), and only
+/// what they strike wakes.
+const DISGUISED: [u16; 2] = [2253, 2254];
+/// The monsters they turn into (owner rule: Skeleton knight and Burning
+/// skeleton only), and for how long (ms).
+const FORMS: [u32; 2] = [472110, 472202];
+const FORM_MS: u64 = 3_600_000;
 /// Harpies want one of this level at least in the party (owner rule).
 const LED: [u16; 4] = [2251, 2201, 2252, 2202];
 const LED_BY: u8 = 60;
@@ -31,9 +41,11 @@ const PACK_MOBS: usize = 4;
 /// Mages of a party made for this, and the fewest it goes on with.
 const MAGES: [usize; 2] = [5, 6];
 const MAGES_LEAST: usize = 4;
-/// A nation has one such party at a time, and the next one this long after the
-/// last was made (ms); the first this long after the server start.
-const PAUSE_MS: [u64; 2] = [2 * 60 * 60_000, 4 * 60 * 60_000];
+/// Such parties a nation has at a time, each at a spot of its own, and the next
+/// one this long after the last was made (ms); the first this long after the
+/// server start.
+const PARTIES: usize = 3;
+const PAUSE_MS: [u64; 2] = [8 * 60_000, 20 * 60_000];
 const FIRST_MS: [u64; 2] = [10 * 60_000, 40 * 60_000];
 /// Parties are looked for this often (ms), and a bot is called again after.
 const GATHER_EVERY_MS: u64 = 3 * 60_000;
@@ -130,6 +142,8 @@ pub(super) struct Order {
     others: Vec<(f32, f32)>,
     /// The attack is on.
     go: bool,
+    /// Everybody goes as a monster.
+    disguised: bool,
     stand: (f32, f32),
     /// The middle of its mages.
     crowd: (f32, f32),
@@ -181,8 +195,9 @@ pub(super) struct MageParties {
     next: u64,
     /// When the next one may be made, by nation (0: not drawn yet).
     due: [u64; 2],
-    /// When a nation's last party for each monster was made.
+    /// When a nation's last party for each monster was made, and for each spot.
     hunted: HashMap<(u8, u16), u64>,
+    been: HashMap<(u8, usize), u64>,
 }
 
 /// Simulation: only spots whose name holds one of `SIM_MAGE_SPOT` (`|` between).
@@ -193,6 +208,12 @@ fn sim_spot(name: &str) -> bool {
 #[cfg(not(test))]
 fn sim_spot(_: &str) -> bool {
     true
+}
+
+/// Whether a bot may be in a mage party that goes in disguise.
+pub(super) fn disguises(job: u8, level: u8) -> bool {
+    let least = PREY.iter().filter(|p| DISGUISED.contains(&p.0));
+    matches!(job, 3 | 4) && least.map(|p| p.1[0]).min().is_some_and(|l| level >= l)
 }
 
 /// What a mage party hunts at a spot of these monsters, and its levels for it.
@@ -470,6 +491,9 @@ impl Brain {
             self.area_cast = None;
             return false;
         }
+        if order.disguised && self.wear_form(now, acts.out) {
+            return true;
+        }
         if let Some(cast) = self.area_cast {
             self.path.clear();
             // (The tick may come a little early.)
@@ -511,7 +535,7 @@ impl Brain {
         // Monsters it can outrun are not let into reach. (Before one that is
         // not slowed running is no use: it casts on, the slow is coming.)
         let run = f32::from(self.speed(&config.settings)) / 10.0;
-        let more = if self.job == 4 { 4.0 } else { 0.0 };
+        let more = if self.job == 3 { 0.0 } else { 4.0 };
         let back = if self.steps_back { BACK_M } else { 0.0 };
         self.steps_back = awake()
             .filter(|f| f.speed < run * 0.9)
@@ -521,8 +545,8 @@ impl Brain {
             self.walk(config, step);
             return true;
         }
-        if self.job == 4 {
-            // Behind the mages.
+        if self.job != 3 {
+            // Behind the mages; a warrior or rogue does not fight (owner rule).
             let from = middle(order.foes.iter().map(|f| f.at)).unwrap_or(order.site);
             let away = towards(from, order.crowd);
             let goal = (order.crowd.0 + away.0 * 4.0, order.crowd.1 + away.1 * 4.0);
@@ -570,6 +594,61 @@ impl Brain {
             self.walk(config, step);
         }
         true
+    }
+
+    /// Uses a Transformation Scroll, like a player: not while it casts, and it
+    /// gives up the buffs it has. `true`: it did.
+    fn wear_form(&mut self, now: u64, out: &mut Vec<Out>) -> bool {
+        if self.disguise.is_some()
+            || self.hp == 0
+            || self.area_cast.is_some()
+            || self.cast.is_some()
+            || !crate::transformation::permitted_zone(self.zone)
+            || !self
+                .nat
+                .as_mut()
+                .is_some_and(|n| n.take_item(economy::DISGUISE, 1))
+        {
+            return false;
+        }
+        let form = FORMS[self.rng.range(0, FORMS.len() as u64 - 1) as usize];
+        self.disguise = Some((form, now + FORM_MS));
+        for buff in &mut self.supplies.buffs {
+            buff.1 = buff.1.min(now);
+        }
+        self.path.clear();
+        self.next_swing = self.next_swing.max(now + 1_000);
+        out.push(self.form_packet());
+        true
+    }
+
+    /// What it looks like now, for everybody near.
+    fn form_packet(&self) -> Out {
+        let mut packet = vec![0x29];
+        packet.extend(self.id.to_le_bytes());
+        packet.push(3);
+        packet.extend(self.disguise.map_or(1, |d| d.0).to_le_bytes());
+        Out {
+            actor: self.id,
+            target: None,
+            packet,
+        }
+    }
+
+    /// Who comes near later sees the disguise too.
+    pub(super) fn show_disguise(&self, session: &mut Session) {
+        let buffs = &mut session.skills.buffs;
+        match self.disguise {
+            Some((skill, until)) => {
+                buffs.insert(
+                    crate::transformation::CATEGORY,
+                    crate::skills::Buff { skill, until },
+                );
+            }
+            None => {
+                buffs.remove(&crate::transformation::CATEGORY);
+            }
+        }
     }
 
     /// In the Border Defence War: an area spell on enemies that stand together
@@ -847,9 +926,33 @@ impl Squad {
         party.is_some_and(|p| self.mages.list.contains_key(&p))
     }
 
+    /// Ends the disguises that ran out, and those of the dead and of bots no
+    /// longer in a party that needs them.
+    pub(super) fn end_disguises(
+        &mut self,
+        views: &HashMap<u32, life::PartyInfo>,
+        now: u64,
+        out: &mut Vec<Out>,
+    ) {
+        for b in &mut self.brains {
+            let Some((_, until)) = b.disguise else {
+                continue;
+            };
+            let needed = b
+                .party
+                .and_then(|p| views.get(&p)?.mages.as_deref())
+                .is_some_and(|o| o.disguised && b.area == o.area);
+            if now >= until || b.hp == 0 || !needed {
+                b.disguise = None;
+                out.push(b.form_packet());
+            }
+        }
+    }
+
     /// Whether the party may fight as one: natural bots only, mages and
-    /// priests, enough mages, and an ice area spell among them.
-    fn all_mages(&self, party: &life::Party, least: usize) -> bool {
+    /// priests (and `guests` others), enough mages, and an ice area spell among
+    /// them.
+    fn all_mages(&self, party: &life::Party, least: usize, guests: usize) -> bool {
         let of = |job: u8| {
             party
                 .members
@@ -863,7 +966,7 @@ impl Squad {
         };
         of(3) >= least
             && of(4) >= 1
-            && of(3) + of(4) == party.members.len()
+            && of(3) + of(4) + guests >= party.members.len()
             && party.members.iter().all(natural)
             && party
                 .members
@@ -886,7 +989,7 @@ impl Squad {
                     || self
                         .parties
                         .get(id)
-                        .is_none_or(|party| !self.all_mages(party, MAGES_LEAST))
+                        .is_none_or(|party| !self.all_mages(party, MAGES_LEAST, 1))
             })
             .map(|(&id, _)| id)
             .collect();
@@ -916,7 +1019,7 @@ impl Squad {
             .filter(|(id, p)| {
                 !self.mages.list.contains_key(id)
                     && !self.held_party(Some(**id))
-                    && self.all_mages(p, MAGES_LEAST)
+                    && self.all_mages(p, MAGES_LEAST, 0)
             })
             .map(|(&id, p)| (id, self.brains[Self::slot(p.leader)].area))
             .filter(|&(_, area)| fits(area) && !self.claims.claimed(area))
@@ -929,29 +1032,34 @@ impl Squad {
             if self.mages.due[n] == 0 {
                 self.mages.due[n] = now + self.rng.range(FIRST_MS[0], FIRST_MS[1]);
             }
-            let has = self.mages.list.keys().any(|id| {
+            let of_nation = |id: &&u32| {
                 self.parties
                     .get(id)
                     .is_some_and(|p| self.brains[Self::slot(p.leader)].nation == nation)
-            });
-            if has || now < self.mages.due[n] {
+            };
+            if self.mages.list.keys().filter(of_nation).count() >= PARTIES
+                || now < self.mages.due[n]
+            {
                 continue;
             }
-            // The monster hunted longest ago first, at another spot each time.
+            // The monster hunted longest ago first, and of its spots the one
+            // where they were longest ago, the new ones in any order: every spot
+            // has its turn.
             let mut spots: Vec<usize> = (0..config.areas.len())
                 .filter(|&i| {
                     fits(i)
                         && !self.claims.claimed(i)
+                        && !self.mages.list.values().any(|p| p.area == i)
                         && !self.boss_areas.iter().any(|&(a, _)| a == i)
                 })
                 .collect();
-            if !spots.is_empty() {
-                let shift = self.rng.range(0, spots.len() as u64 - 1) as usize;
-                spots.rotate_left(shift);
+            for i in (1..spots.len()).rev() {
+                spots.swap(i, self.rng.range(0, i as u64) as usize);
             }
             spots.sort_by_key(|&i| {
-                prey(&config.areas[i].protos)
-                    .and_then(|(proto, _)| self.mages.hunted.get(&(nation, proto)).copied())
+                let last = prey(&config.areas[i].protos)
+                    .and_then(|(proto, _)| self.mages.hunted.get(&(nation, proto)).copied());
+                (last, self.mages.been.get(&(nation, i)).copied())
             });
             if spots
                 .into_iter()
@@ -1012,14 +1120,21 @@ impl Squad {
         {
             return false;
         }
+        // (Owner rule: company of another job only in the homelands.)
+        let home = matches!(area.zone, 1 | 2);
+        let disguised = DISGUISED.contains(&proto);
         let free: Vec<usize> = (0..self.brains.len())
             .filter(|&i| {
                 let b = &self.brains[i];
-                matches!(b.job, 3 | 4)
+                (matches!(b.job, 3 | 4) || home)
                     && b.nation == nation
                     && b.zone == area.zone
                     && (levels[0]..=levels[1]).contains(&b.level)
-                    && (b.job == 4 || b.slows())
+                    && (b.job != 3 || b.slows())
+                    && (!disguised
+                        || b.nat
+                            .as_ref()
+                            .is_some_and(|n| n.count_of(economy::DISGUISE) > 0))
                     && !b.banned_from(config, &area.name)
                     && !b.unsupplied(config)
                     && !self.mages.called.contains_key(&b.name)
@@ -1028,8 +1143,10 @@ impl Squad {
                     && self.may_be_called(i, now)
             })
             .collect();
-        let (mut mages, mut priests): (Vec<usize>, Vec<usize>) =
+        let (mut mages, others): (Vec<usize>, Vec<usize>) =
             free.into_iter().partition(|&i| self.brains[i].job == 3);
+        let (mut priests, mut guests): (Vec<usize>, Vec<usize>) =
+            others.into_iter().partition(|&i| self.brains[i].job == 4);
         // The mage with the most mages near its level, then the nearest.
         let near =
             |a: usize, b: usize| self.brains[a].level.abs_diff(self.brains[b].level) <= spread;
@@ -1049,6 +1166,19 @@ impl Squad {
         let led = mages.iter().find(|&&i| strong(&self.brains[i])).copied();
         mages.truncate(MAGES[1]);
         priests.truncate(natural::BIG_PARTY[1] - MAGES[1]);
+        if home {
+            // One priest, and beside it a second one, a warrior or a rogue.
+            guests.retain(|&i| near(first, i));
+            guests.sort_by_key(order);
+            let mut company: Vec<usize> = priests.drain(1.min(priests.len())..).collect();
+            for job in [1, 2] {
+                company.extend(guests.iter().find(|&&i| self.brains[i].job == job));
+            }
+            if !priests.is_empty() && !company.is_empty() {
+                let pick = self.rng.range(0, company.len() as u64 - 1) as usize;
+                priests.push(company[pick]);
+            }
+        }
         if LED.contains(&proto)
             && !mages
                 .iter()
@@ -1078,6 +1208,7 @@ impl Squad {
         let id = self.brains[mages[0]].party.expect("a party");
         self.lead_mages(config, id, at, now);
         self.mages.hunted.insert((nation, proto), now);
+        self.mages.been.insert((nation, at), now);
         tracing::info!(
             spot = area.name,
             members = mages.len(),
@@ -1131,6 +1262,7 @@ impl Squad {
             .unwrap_or((area.x, area.z));
         let mut order = Order {
             area: state.area,
+            disguised: prey(&area.protos).is_some_and(|(p, _)| DISGUISED.contains(&p)),
             site,
             homes: homes.clone(),
             mid: site,
@@ -1526,6 +1658,90 @@ impl Squad {
         assert_eq!(led.len(), 1);
         assert_eq!(self.parties[&led[0]].members.len(), MAGES[1] + 1);
         self.check_waiting_for_a_pack(config, led[0], now);
+        self.check_guests_and_disguise(led[0], now);
+
+        // One priest, a warrior and a rogue about: one of the two comes along
+        // in the homelands, neither in Eslant; the spot is not given twice.
+        for (zone, size) in [(1u8, MAGES[1] + 2), (11, MAGES[1] + 1)] {
+            config.areas[0].zone = zone;
+            self.parties.clear();
+            self.mages = MageParties::default();
+            for (n, &id) in ids.iter().enumerate() {
+                let b = &mut self.brains[Self::slot(id)];
+                b.job = [4, 1, 2].get(n).copied().unwrap_or(3);
+                b.zone = zone;
+                (b.party, b.gather_cd, b.hp) = (None, 0, b.max_hp);
+                b.plan = Plan::Hunt;
+            }
+            assert!(self.make_mage_party(config, 0, 1, now), "zone {zone}");
+            let party = self.parties.values().next().unwrap();
+            let of = |job| {
+                let jobs = party
+                    .members
+                    .iter()
+                    .map(|&m| self.brains[Self::slot(m)].job);
+                jobs.filter(|&j| j == job).count()
+            };
+            assert_eq!(party.members.len(), size, "zone {zone}");
+            assert_eq!((of(3), of(4)), (MAGES[1], 1));
+            assert_eq!(self.mages.been.get(&(1, 0)), Some(&now));
+        }
+    }
+
+    /// One guest of another job may come along, two not; a disguise costs a
+    /// scroll and the buffs, and ends with the party, a death or its hour.
+    fn check_guests_and_disguise(&mut self, party: u32, now: u64) {
+        let members = self.parties[&party].members.clone();
+        let of = |s: &Self, guests: usize| s.all_mages(&s.parties[&party], MAGES_LEAST, guests);
+        assert!(of(self, 0) && of(self, 1));
+        self.brains[Self::slot(members[0])].job = 1;
+        assert!(!of(self, 0) && of(self, 1), "one warrior");
+        self.brains[Self::slot(members[1])].job = 2;
+        assert!(!of(self, 1), "no second one");
+        for &m in &members[..2] {
+            self.brains[Self::slot(m)].job = 3;
+        }
+
+        let order = |disguised| {
+            let mut views = self.party_views();
+            for info in views.values_mut() {
+                info.mages = Some(std::sync::Arc::new(Order {
+                    disguised,
+                    ..Order::default()
+                }));
+            }
+            views
+        };
+        let (with, without) = (order(true), order(false));
+        let slot = Self::slot(members[0]);
+        for (views, at, hp) in [
+            (&without, now, 50),
+            (&with, now + FORM_MS, 50),
+            (&with, now, 0),
+        ] {
+            let b = &mut self.brains[slot];
+            b.hp = 50;
+            b.nat.as_mut().unwrap().bag[0] = crate::starter::Item {
+                id: economy::DISGUISE,
+                durability: 1,
+                count: 1,
+                flag: 0,
+            };
+            b.supplies.buffs[1] = (100, now + 60_000);
+            let mut out = Vec::new();
+            assert!(b.wear_form(now, &mut out));
+            assert!(FORMS.contains(&b.disguise.unwrap().0));
+            assert_eq!(b.nat.as_ref().unwrap().count_of(economy::DISGUISE), 0);
+            assert!(b.supplies.buffs[1].1 <= now, "its buffs end");
+            assert!(!b.wear_form(now, &mut out), "once");
+            assert_eq!(out[0].packet[3], 3);
+            self.end_disguises(&with, now, &mut out);
+            assert!(self.brains[slot].disguise.is_some() && out.len() == 1);
+            self.brains[slot].hp = hp;
+            self.end_disguises(views, at, &mut out);
+            assert!(self.brains[slot].disguise.is_none());
+            assert_eq!(out[1].packet[4..8], 1u32.to_le_bytes(), "itself again");
+        }
     }
 
     /// A party that waits for its pack to come back does not count as stuck, and
@@ -1596,7 +1812,13 @@ impl Squad {
                             b.at().0,
                             b.at().1,
                             b.path.len(),
-                            if b.job == 3 { "M" } else { "P" },
+                            match (b.job, b.disguise.is_some()) {
+                                (3, false) => "M",
+                                (3, true) => "MF",
+                                (4, false) => "P",
+                                (4, true) => "PF",
+                                _ => "G",
+                            },
                             b.level,
                             d,
                             middle(o.foes.iter().map(|f| f.at)).map_or(0.0, |m| apart(m, b.at())),

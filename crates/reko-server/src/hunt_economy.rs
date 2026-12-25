@@ -138,6 +138,12 @@ pub(super) const MAGE_STONE: u32 = 379_061_000;
 /// Stones kept in the bag: topped up to the target once below the floor.
 const STONE_TARGET: u32 = 40;
 const STONE_FLOOR: u32 = 20;
+/// Transformation Scrolls, and how many a mage or priest of the mage parties
+/// that need them carries (one lasts an hour, a death ends it).
+pub(super) const DISGUISE: u32 = crate::transformation::SCROLL;
+const DISGUISE_TARGET: u32 = 2;
+/// They cost at most this much of its Noah (owner rule: not all of it).
+const DISGUISE_PERCENT: u64 = 10;
 /// First level of the mage's Master 2 skill (see `builds::skill_points`).
 const MASTER_2_LEVEL: u8 = 62;
 
@@ -147,6 +153,16 @@ const MASTER_2_LEVEL: u8 = 62;
 pub(super) fn is_supply(id: u32) -> bool {
     matches!(id / 1_000_000, POTION_FAMILY | ARROW_FAMILY)
         || (379_059_000..=379_066_000).contains(&id)
+}
+
+/// Whether the item is a Transformation Scroll the bot will use itself.
+fn keeps_disguise(character: &Character, level: u8, id: u32) -> bool {
+    let job = match character.class % 100 {
+        3 | 9 | 10 => 3,
+        4 | 11 | 12 => 4,
+        _ => 0,
+    };
+    id == DISGUISE && super::mages::disguises(job, level)
 }
 
 /// A piece of gear an NPC shop sells.
@@ -1327,7 +1343,11 @@ impl NatData {
                 self.store(catalog, index);
                 continue;
             }
-            if item.id == 0 || item.sealed() || is_supply(item.id) {
+            if item.id == 0
+                || item.sealed()
+                || is_supply(item.id)
+                || keeps_disguise(character, level, item.id)
+            {
                 continue;
             }
             if catalog.item(item.id).is_none_or(|(_, ext)| ext.is_none())
@@ -1771,6 +1791,17 @@ impl NatData {
             && econ.sells(zone, MAGE_STONE)
         {
             wants.push((MAGE_STONE, STONE_TARGET, stones));
+        }
+        if super::mages::disguises(pool.job, pool.level)
+            && let Some(unit) = econ.shop_price(zone, DISGUISE)
+        {
+            let have = self.count_of(DISGUISE);
+            let paid = u64::from(self.coins) * DISGUISE_PERCENT / 100 / unit.max(1);
+            let paid = u32::try_from(paid).unwrap_or(u32::MAX);
+            let target = have.saturating_add(paid).min(DISGUISE_TARGET);
+            if target > have {
+                wants.push((DISGUISE, target, have));
+            }
         }
         wants
     }
@@ -2789,6 +2820,7 @@ impl NatData {
                 || own.contains(&item.id)
                 || prizes::is_prize(item.id) && !self.sells_prize(item.id)
                 || is_supply(item.id) && !prizes::is_fragment(item.id)
+                || keeps_disguise(character, level, item.id)
                 || npc_direct(catalog, item.id)
                 || econ.npc_gear(catalog, item.id) && !self.sells_cheap(econ, catalog, item)
                 || econ.plain_shop_gear(catalog, item.id)
@@ -6405,6 +6437,24 @@ mod tests {
         assert_eq!(wants(&bot, &pool(true), &econ), None, "half is enough");
         bot.bag[1].count = 19;
         assert_eq!(wants(&bot, &pool(true), &econ), Some((MAGE_STONE, 40, 19)));
+        // Transformation Scrolls: from the level of the parties that need them,
+        // for a tenth of its Noah at most.
+        econ.shops.entry(21).or_default().insert(DISGUISE, 400_000);
+        for (level, coins, target) in [
+            (71, 100_000_000, None),
+            (72, 3_900_000, None),
+            (72, 4_000_000, Some(1)),
+            (72, 100_000_000, Some(2)),
+        ] {
+            bot.coins = coins;
+            let pool = Pool {
+                level,
+                ..pool(true)
+            };
+            let want = bot.supply_wants(&econ, &book, &pool, 21);
+            let want = want.into_iter().find(|w| w.0 == DISGUISE);
+            assert_eq!(want.map(|w| w.1), target, "{level} {coins}");
+        }
         econ.shops.entry(21).or_default().remove(&MAGE_STONE);
         assert_eq!(
             wants(&bot, &pool(true), &econ),

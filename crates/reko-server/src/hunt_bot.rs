@@ -1993,6 +1993,8 @@ struct Brain {
     area_cast: Option<mages::AreaCast>,
     /// It is stepping back from monsters; when it plans a step again.
     steps_back: bool,
+    /// The monster it looks like under a Transformation Scroll, and until when.
+    disguise: Option<(u32, u64)>,
     step_plan_at: u64,
     /// A mage's opened Instantly Magic, when it is off recast, and until when
     /// its next spell is free of cast and recast time.
@@ -2247,6 +2249,7 @@ impl Brain {
             area_spells: Vec::new(),
             area_cast: None,
             steps_back: false,
+            disguise: None,
             step_plan_at: 0,
             instant: None,
             instant_at: 0,
@@ -3345,6 +3348,7 @@ fn realize(
         area_spells,
         area_cast: None,
         steps_back: false,
+        disguise: None,
         step_plan_at: 0,
         instant,
         instant_at: 0,
@@ -6026,6 +6030,7 @@ pub(crate) fn step(
                     b.id,
                     BotView {
                         nation: b.nation,
+                        disguised: b.disguise.is_some(),
                         position: b.pos(),
                         hp: b.hp,
                         stats: b.defended(),
@@ -6056,6 +6061,7 @@ pub(crate) fn step(
                 info.mages = Some(order);
             }
         }
+        squad.end_disguises(&views, now, &mut out);
         squad.focus_prev = views
             .iter()
             .filter_map(|(&id, i)| i.focus.map(|f| (id, f)))
@@ -6507,6 +6513,7 @@ pub(crate) fn step(
         hunter.session.skills.hp = brain.hp;
         hunter.session.skills.max_hp = brain.max_hp;
         hunter.session.skills.mana = brain.supplies.mana;
+        brain.show_disguise(&mut hunter.session);
         if brain.war.is_some() {
             war::mirror_hp(&mut hub, brain.id, brain.hp);
         }

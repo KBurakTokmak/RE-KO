@@ -5,13 +5,13 @@ use tokio::net::TcpStream;
 
 pub(crate) const CATEGORY: u8 = 96;
 const LIST: u32 = 472001;
-const SCROLL: u32 = 381001000;
+pub(crate) const SCROLL: u32 = 381001000;
 
 #[cfg(test)]
 #[path = "transformation_tests.rs"]
 mod tests;
 
-fn permitted_zone(zone: u8) -> bool {
+pub(crate) fn permitted_zone(zone: u8) -> bool {
     !matches!(zone, 31 | 48 | 51..=69 | 71..=75)
 }
 

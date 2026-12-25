@@ -33,6 +33,7 @@ fn strike(amount: u32) -> BotStrike {
 fn view(offset: i32) -> ai::BotView {
     ai::BotView {
         nation: 1,
+        disguised: false,
         position: Position {
             x: (i32::from(POST.x) + 150 + offset) as u16,
             ..POST
