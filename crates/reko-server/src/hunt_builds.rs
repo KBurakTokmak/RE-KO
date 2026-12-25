@@ -545,8 +545,35 @@ impl GearPref {
             + defence_weight * defence
             + self.stat_score(catalog, id)
             + guard_score(catalog, id)
+            + self.main_stat_first(catalog, id)
+    }
+
+    /// Owner rule: a warrior's STR or a rogue's DEX comes first on an accessory.
+    /// One with `MAIN_STAT_LEAST` of it or more beats every one without; among
+    /// those the whole score decides. (A point or two is no reason to give up
+    /// a belt with STA 6 and HP 50.)
+    fn main_stat_first(&self, catalog: &Catalog, id: u32) -> i32 {
+        let column = match self.job {
+            1 => 30,
+            2 => 32,
+            _ => return 0,
+        };
+        match catalog.item(id) {
+            Some((row, Some(ext)))
+                if (91..=94).contains(&integer(row, 10))
+                    && integer(ext, column) >= MAIN_STAT_LEAST =>
+            {
+                MAIN_STAT_FIRST
+            }
+            _ => 0,
+        }
     }
 }
+
+/// See `GearPref::main_stat_first`: from how many points on, and by how much
+/// (more than any accessory scores without the stat).
+const MAIN_STAT_LEAST: i32 = 3;
+const MAIN_STAT_FIRST: i32 = 2_000;
 
 /// What an accessory's resistances (Item_Ext columns 37 to 42) are worth to
 /// anybody, in the units of `item_score`: little, but more than nothing. (Those
@@ -3104,6 +3131,47 @@ mod tests {
                 pref.item_score(&combat, quest) > pref.item_score(&combat, plain),
                 "job {job}: {quest} over {plain}"
             );
+        }
+    }
+
+    /// Owner rule: the stat of the job first, whatever else another one gives.
+    #[test]
+    fn an_accessory_with_the_main_stat_of_the_job_comes_first() {
+        let Some((combat, _)) = catalogs() else {
+            return;
+        };
+        for (job, first, other) in [
+            (2u8, 310_110_023u32, 310_110_105u32), // DEX 3 over STR 5, STA 5 (Platinum)
+            (2, 310_110_023, 310_150_107),         // DEX 3 over STA 10
+            (2, 910_155_113, 310_110_105),         // the quest earring over Platinum
+            (1, 330_110_003, 330_110_015),         // STR 3 over STA 5
+            (2, 910_160_118, 340_110_022),         // STA 6, HP 50 over a mere DEX 2
+            (4, 310_110_016, 310_110_025),         // a priest: STA 6 over DEX 5
+        ] {
+            let pref = GearPref::for_bot(job, 1);
+            assert!(
+                pref.item_score(&combat, first) > pref.item_score(&combat, other),
+                "job {job}: {first} over {other}"
+            );
+        }
+        // No accessory without the stat reaches those that have it.
+        for job in [1u8, 2] {
+            let pref = GearPref::for_bot(job, 1);
+            let column = if job == 1 { 30 } else { 32 };
+            for base in combat.base_ids() {
+                let Some((row, _)) = combat.item(base) else {
+                    continue;
+                };
+                if !(91..=94).contains(&integer(row, 10)) {
+                    continue;
+                }
+                for ext in combat.extension_rows(integer(row, 1) as u8) {
+                    let id = base + integer(ext, 0) as u32 % 1000;
+                    if integer(ext, column) < MAIN_STAT_LEAST {
+                        assert!(pref.item_score(&combat, id) < MAIN_STAT_FIRST, "{id}");
+                    }
+                }
+            }
         }
     }
 

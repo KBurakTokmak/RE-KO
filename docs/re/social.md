@@ -1506,7 +1506,10 @@ Migration `059-natural-builds` re-rolls the
   HP; rogues DEX, then HP; mages HP and MP with INT only as gear asks;
   priests HP and INT. A priest weighs defence fifteen times its attack
   (`item_score`). An accessory with more of the wanted stats replaces a
-  weaker one.
+  weaker one. The stat of the job comes first (owner rule,
+  `GearPref::main_stat_first`): an accessory with STR 3 or more for a warrior,
+  DEX 3 or more for a rogue, beats every one without it, such as a Platinum
+  Earring (STR 5, STA 5) on a rogue; among those the whole score decides.
 - Weapons: only a mage holds a staff (owner rule; no staff names a
   class, so the equipment rules alone would let a warrior use it). A warrior
   or mage takes a two-hander when it beats both hands
