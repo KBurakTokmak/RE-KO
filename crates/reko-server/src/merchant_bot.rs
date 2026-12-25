@@ -683,6 +683,58 @@ fn accessory_price(catalog: &Catalog, id: u32) -> Option<u32> {
     Some(rounded(raw.max(ACCESSORY_LEAST)))
 }
 
+/// What the owner set for these unique accessories at +0, lowest and highest, in
+/// millions of Noah. Their plus levels follow (`COMPOUND_FACTOR`).
+const ACCESSORY_SET: [(&str, [u32; 2]); 17] = [
+    ("Foverin", [80, 90]),
+    ("Flame Ring", [68, 72]),
+    ("Shio Tears", [48, 52]),
+    ("Imir Ring", [43, 47]),
+    ("Diamond Ring", [80, 90]),
+    ("Platinum Ring", [80, 90]),
+    ("Elf Ring", [80, 90]),
+    ("Crystal Ring", [33, 37]),
+    ("Agate Ring", [33, 37]),
+    ("Lobo Pendant", [30, 40]),
+    ("Lupus Pendant", [30, 40]),
+    ("Lycaon Pendant", [30, 40]),
+    ("Warrior Pendant", [57, 63]),
+    ("Crystal Necklace", [35, 45]),
+    ("Glass Belt", [95, 105]),
+    ("Skeleton Belt", [38, 42]),
+    ("Crystal Belt", [33, 37]),
+];
+
+/// The +0 unique accessories of `ACCESSORY_SET`, on whatever base they are.
+fn set_accessories(catalog: &Catalog) -> HashMap<u32, [u32; 2]> {
+    let mut found = HashMap::new();
+    for base in catalog.base_ids() {
+        let Some((row, _)) = catalog.item(base) else {
+            continue;
+        };
+        if !(91..=94).contains(&combat::integer(row, 10)) {
+            continue;
+        }
+        for ext in catalog.extension_rows(combat::integer(row, 1) as u8) {
+            let number = combat::integer(ext, 0);
+            if !(0..1000).contains(&number) || !row_of(ext, base) {
+                continue;
+            }
+            let id = base + number as u32;
+            let name = crate::accessory::family(crate::accessory::header(ext));
+            if crate::unique_notice::is_unique(catalog, id)
+                && crate::upgrading::plus_level(catalog, id) == 0
+                && let Some((_, range)) = ACCESSORY_SET
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
+            {
+                found.insert(id, *range);
+            }
+        }
+    }
+    found
+}
+
 /// Whether an extension row belongs to a base item (0: to all of its group).
 fn row_of(ext: &[CellValue], base: u32) -> bool {
     let owner = combat::integer(ext, 2);
@@ -781,6 +833,8 @@ pub(crate) struct Market {
     unique_quality: HashMap<u32, (f64, u32)>,
     /// The real unique of a base item number at +7 to +10.
     unique_plus: HashMap<(u32, u32), u32>,
+    /// See `set_accessories`.
+    set_accessories: HashMap<u32, [u32; 2]>,
     /// See `compounds`.
     compounds: HashMap<u32, (u32, u32)>,
     /// What an outside owner asks for a fragment (`link_fragments`).
@@ -812,9 +866,14 @@ fn unlisted_plus(catalog: &Catalog, id: u32) -> Option<f64> {
 
 impl Market {
     /// The market price of a unique weapon or shield (owner rule): by how good it
-    /// is, from 5 million for a +0 one, more with each plus level. `None` for
-    /// anything else.
+    /// is, from 5 million for a +0 one, more with each plus level; and that of an
+    /// accessory the owner set. `None` for anything else.
     fn unique_price(&self, id: u32, rng: &mut Rng) -> Option<u32> {
+        if let Some(&[low, high]) = self.set_accessories.get(&id) {
+            // (In steps of half a million.)
+            let steps = rng.range(u64::from(low) * 2, u64::from(high) * 2);
+            return Some(steps as u32 * 500_000);
+        }
         let &(quality, plus) = self.unique_quality.get(&id)?;
         let [low, high] = UNIQUE_PRICE;
         let mut raw = low + quality.powi(3) * (high - low);
@@ -1042,6 +1101,7 @@ impl Market {
             high_plus,
             unlocked: HashMap::new(),
             unique_plus,
+            set_accessories: set_accessories(catalog),
             compounds: compounds(catalog),
             fragment_values: HashMap::new(),
             unique_quality,

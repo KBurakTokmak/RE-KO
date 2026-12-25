@@ -913,7 +913,9 @@ fn unique_items_are_stocked_with_fixed_bands_and_weighted_picks() {
         let mut found = 0;
         for line in &stock.lines {
             if let Some(p) = market.uniques.iter().find(|p| p.id == line.item.id) {
-                let band = p.fixed.unwrap();
+                // (The owner's own prices go before those of the rules.)
+                let set = market.set_accessories.get(&p.id);
+                let band = set.map_or(p.fixed.unwrap(), |s| s.map(|m| u64::from(m) * 1_000_000));
                 if market.unique_quality.contains_key(&p.id) {
                     // (Weapons and shields: by how good they are.)
                     assert!((5_000_000..50_000_000).contains(&line.price));

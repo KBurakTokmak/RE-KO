@@ -1157,9 +1157,10 @@ It shares the movement, combat, party and support code of the seeded hunters
   its own, and a bot buys them from a bot's or player's stall and opens them at once, a Red
   chest for at most 25% of its Noah, a fragment for at most 10%, one after the other
   (`buys_chest`). A fragment costs 80% of what comes out of it on average at the market's
-  prices (`Prizes::fragment_prices`: 0.9 to 3 million). Unique accessories the market does not
+  prices (`Prizes::fragment_prices`: 1 to 6.6 million). Unique accessories the market does not
   list, such as the four rings out of the fragments, are priced by their bonuses, from
-  5 million (`merchant_bot::accessory_price`). A bot wears the best accessories for its class
+  5 million (`merchant_bot::accessory_price`). For the four rings and
+  thirteen other accessories the owner set the price at +0 (`merchant_bot::ACCESSORY_SET`). A bot wears the best accessories for its class
   (`GearPref::item_score`).
 - Quests (`hunt_quests.rs`, table `natural_bot_quests`, migration
   `057-natural-quests`; natural bots only). A natural bot takes the quests a

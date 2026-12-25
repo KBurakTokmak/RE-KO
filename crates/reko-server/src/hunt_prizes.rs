@@ -392,9 +392,24 @@ mod tests {
         };
         // The Flame, Ice and Lightning rings and the Foverin; the earring that is
         // listed on another base costs what it does there.
-        for id in [330_910_140, 330_920_141, 330_930_142, 330_940_143] {
+        // (What the owner set, and three times that for the +1 one.)
+        for (id, set) in [
+            (330_910_140, [68, 72]),
+            (330_920_141, [48, 52]),
+            (330_930_142, [43, 47]),
+            (330_940_143, [80, 90]),
+            (320_410_011, [30, 40]),
+            (320_110_115, [57, 63]),
+            (330_610_265, [80, 90]),
+            (340_610_106, [33, 37]),
+            (340_410_109, [95, 105]),
+        ] {
             let [low, high] = list.range(catalog, id).expect("a price");
-            assert!(low >= 20_000_000 && high <= 60_000_000, "{id} {low} {high}");
+            let set = set.map(|m| m * 1_000_000);
+            assert!(
+                low >= set[0] && high <= set[1] && low < high,
+                "{id} {low} {high}"
+            );
         }
         let [low, high] = list.range(catalog, 310_150_105).expect("a price");
         assert!(low >= 15_000_000 && high <= 21_000_000, "{low} {high}");
