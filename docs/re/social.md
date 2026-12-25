@@ -1630,7 +1630,7 @@ Migration `059-natural-builds` re-rolls the
     Border Defence War`, `natural bot rewarded for the Border Defence War`.
 - Ardream (72) and Ronark Land (71) (owner rule, `hunt_fields.rs`): natural bots go there
   only in the break at the end of their session, those of level 60 and above to Ronark Land,
-  those of 35 to 59 to Ardream. Every so often (Ardream 25 to 60 minutes after the last
+  those of 50 to 59 to Ardream (weaker ones died at once there). Every so often (Ardream 25 to 60 minutes after the last
   outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
   each nation leave their ordinary spots together, those nearest to their break first (it
   may be up to five hours off, ten for Ronark Land, so that a fresh server run fills an

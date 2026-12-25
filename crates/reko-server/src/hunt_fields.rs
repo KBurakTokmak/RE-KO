@@ -141,7 +141,8 @@ const PLACE_M: f32 = 35.0;
 
 struct Field {
     zone: u8,
-    /// Levels of the bots that go there (owner rule: Ronark Land from 60 on).
+    /// Levels of the bots that go there (owner rule: Ardream 50 to 59, Ronark
+    /// Land from 60 on).
     level: [u8; 2],
     /// Those go whose session ends within this (ms), the nearest to their break
     /// first. (After a server start most sessions have hours left.)
@@ -183,7 +184,7 @@ const FIELDS: [Field; 3] = [
     },
     Field {
         zone: 72,
-        level: [35, 59],
+        level: [50, 59],
         ahead: 300 * 60_000,
         most: 60,
         minutes: [20, 32],
@@ -213,8 +214,6 @@ const FIELDS: [Field; 3] = [
         fronts: [&[(135.0, 770.0)], &[(220.0, 865.0)]],
     },
 ];
-/// The level bands of an outing to Ardream: its bots are near in strength.
-const BANDS: [[u8; 2]; 4] = [[35, 49], [45, 59], [50, 59], [50, 59]];
 
 fn field(zone: u8) -> &'static Field {
     FIELDS.iter().find(|f| f.zone == zone).expect("a field")
@@ -988,15 +987,10 @@ impl Squad {
         if !self.know_field(world, lobby, f.zone) {
             return false;
         }
-        let level = if f.zone == 72 {
-            BANDS[self.rng.range(0, BANDS.len() as u64 - 1) as usize]
-        } else {
-            f.level
-        };
         let mut sides = [1u8, 2].map(|nation| {
             let mut list: Vec<usize> = (0..self.brains.len())
                 .filter(|&i| self.brains[i].nation == nation)
-                .filter(|&i| self.may_roam(config, i, f, level, now))
+                .filter(|&i| self.may_roam(config, i, f, f.level, now))
                 .collect();
             list.sort_by_key(|&i| (self.brains[i].session_end, i));
             list
