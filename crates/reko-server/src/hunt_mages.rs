@@ -1071,7 +1071,8 @@ impl Squad {
             self.brains[m].interrupt(now);
         }
         self.make_party(config, &mages, now);
-        let id = self.brains[first].party.expect("a party");
+        // (Not `first`: with more equal mages than places it may be left out.)
+        let id = self.brains[mages[0]].party.expect("a party");
         self.lead_mages(config, id, at, now);
         self.mages.hunted.insert((nation, proto), now);
         tracing::info!(
@@ -1475,6 +1476,44 @@ fn plan_slows(foes: &[Foe], mages: &[&&Brain], now: u64) -> (SlowPlan, Vec<Circl
 
 #[cfg(test)]
 impl Squad {
+    /// More mages of one level than a party holds: the party is led, and it is
+    /// the new one, whoever of them was left out.
+    pub(crate) fn check_mage_party_of_many_equals(&mut self, config: &mut Config, now: u64) {
+        let skill = self
+            .brains
+            .iter()
+            .find_map(|b| b.skills.first().copied())
+            .expect("a skill");
+        config.areas[0].protos = vec![1693];
+        let ids = self.natural_ids();
+        assert!(ids.len() > MAGES[1] + 1, "more mages than places");
+        for (n, &id) in ids.iter().enumerate() {
+            let b = &mut self.brains[Self::slot(id)];
+            b.job = if n == 0 { 4 } else { 3 };
+            b.level = 60;
+            (b.nation, b.zone) = (1, config.areas[0].zone);
+            b.state = State::Idle { until: now };
+            (b.gather_cd, b.yield_retry, b.room_until) = (0, 0, 0);
+            (b.back, b.raid, b.trip_member) = (None, None, false);
+            b.hp = b.hp.max(1);
+            b.party = None;
+            b.plan = Plan::Hunt;
+            b.session_end = now + 10 * TOGETHER_MS[1];
+            let nat = b.nat.as_mut().unwrap();
+            (nat.played_ms, nat.budget_ms) = (0, 10 * TOGETHER_MS[1]);
+            b.area_spells = vec![AreaSpell {
+                skill,
+                radius: 10.0,
+                slow: Some((50, 1000)),
+            }];
+        }
+        self.parties.clear();
+        assert!(self.make_mage_party(config, 0, 1, now));
+        let led: Vec<u32> = self.mages.list.keys().copied().collect();
+        assert_eq!(led.len(), 1);
+        assert_eq!(self.parties[&led[0]].members.len(), MAGES[1] + 1);
+    }
+
     /// Looks for mage parties at the next tick (simulation).
     pub(crate) fn gather_mages_soon_for_test(&mut self) {
         self.mages.next = 0;
