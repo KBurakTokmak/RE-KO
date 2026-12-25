@@ -2888,6 +2888,20 @@ pub(super) fn town_visit(
     brain.clerk_due = brain.zone == brain.nation;
     let level = brain.level;
     let archer = brain.job == 2 && brain.spec == "archer";
+    if matches!(brain.zone, 11 | 12) {
+        // The entrance of Eslant has a quest NPC and nothing else.
+        let xp = quests::visit(config, catalog, brain, &mut nat, character, now);
+        nat.equip_better(catalog, character, level, archer);
+        // (A quest it could not hand in is tried again later, not at once.)
+        if nat.ready_quest(config, brain.job, brain.nation, brain.zone) {
+            brain.supply_check = now + RESTOCK_MINUTES * 60_000;
+        }
+        brain.nat = Some(nat);
+        if xp > 0.0 {
+            brain.gain(config, xp);
+        }
+        return;
+    }
     nat.equip_better(catalog, character, level, archer);
     nat.retrieve_wearable(catalog, character, level);
     // Quests first: finished ones pay, the items the active ones need are kept.

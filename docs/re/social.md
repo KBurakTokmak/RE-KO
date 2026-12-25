@@ -1173,12 +1173,13 @@ It shares the movement, combat, party and support code of the seeded hunters
   kill counters; a one-time quest is never taken twice.
   - Covered: plain NPC quests with a monster kill count (338 of the 793
     class/nation quest entries of the tables) or items that monsters drop
-    directly (90), whose NPC is in Luferson, El Morad or Moradon. Left out
+    directly (90), whose NPC is in Luferson, El Morad or Moradon, and those of
+    the NPC at the entrance of Eslant (below). Left out
     (counted at load, `Book::skipped`): 219 without an ordinary accept and
     turn-in flow, 31 with a special NPC or quest (job change, suppression
     entry, quest items handed out on acceptance, letter chains, chocolate), 85
-    that ask for an item no monster drops, 29 whose NPC is outside the three
-    towns, 1 whose reward the client lacks. No dialogue choices are made except
+    that ask for an item no monster drops, those whose NPC is in another zone
+    (Colony, Ardream, Lunar), 1 whose reward the client lacks. No dialogue choices are made except
     picking a reward of a choice exchange; player-kill and skill/job markers
     are not covered. Experience-point and national-point rewards: experience
     is paid, national points are not tracked for bots. Distance to the NPC
@@ -1248,6 +1249,22 @@ It shares the movement, combat, party and support code of the seeded hunters
     finished quest sends it, from a party too (it leaves it), to the town of
     its NPC (its homeland town or Moradon, through the gates); a quest whose
     town it may not enter is given up at its next visit.
+  - Eslant (zones 11 and 12): its NPC stands beside the arrival point and gives
+    six quests of 250 kills for 19 to 40 million experience (levels 61 to 69)
+    and, at level 70, one that asks for one kill each of four single monsters
+    marked `[Quest]` (level 160, about 120,000 HP, back after eight hours) and
+    pays a class weapon or shield with the bot's name. A bot of the level that
+    hunts alone in its homeland or Moradon walks there now and then for a quest
+    it has not (`eslant_due`: first within 45 minutes of its login, then every
+    1.5 to 3 hours) and back; the visit there handles quests only. They are
+    treated like gear quests (their own spots, kept at any level). Their spots
+    are open from the quest's level to 80 and want six members, eight at a
+    `[Quest]` monster, which is a spot only while it lives.
+    `gather_quest_parties` calls the party together outside Eslant, always with
+    a priest, and it goes there as one (`regroup_to`) and stays together for
+    2.5 hours; when too few arrive they choose another spot at once. An Eslant
+    quest is not given up while its monster is dead, and takes none of the
+    three (or eight) slots of the other quests.
   - Startup: `natural::load` also requires migration 057 (and 058, below) and fails loudly
     otherwise.
 - Clans (`hunt_clans.rs`, tables `natural_bot_clans` and `natural_bot_pals`,

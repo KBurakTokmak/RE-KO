@@ -515,6 +515,17 @@ pub(super) fn save(
         "INSERT INTO natural_bot_items(name,place,slot,item_id,durability,count,flag)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
     )?;
+    // (Prepared once for all rows: a full bank is up to 192 of them a bot.)
+    let mut clear_inn = tx.prepare("DELETE FROM natural_bot_inn WHERE name=?1")?;
+    let mut put_inn = tx.prepare(
+        "INSERT INTO natural_bot_inn(name,slot,item_id,durability,count,flag)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+    )?;
+    let mut clear_quests = tx.prepare("DELETE FROM natural_bot_quests WHERE name=?1")?;
+    let mut put_quest = tx.prepare(
+        "INSERT INTO natural_bot_quests(name,quest,state,c1,c2,c3,c4)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+    )?;
     let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     for &(i, online) in rows {
         let Some(nat) = i.nat.as_deref() else {
@@ -553,21 +564,30 @@ pub(super) fn save(
                 .unwrap_or_default(),
         ])?;
         if nat.inn_dirty {
-            tx.execute("DELETE FROM natural_bot_inn WHERE name=?1", [&i.name])?;
+            clear_inn.execute([&i.name])?;
             for (slot, item) in nat.inn.iter().enumerate().filter(|(_, it)| it.id != 0) {
-                tx.execute(
-                    "INSERT INTO natural_bot_inn(name,slot,item_id,durability,count,flag) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![i.name, slot, item.id, item.durability, item.count, item.flag],
-                )?;
+                put_inn.execute(params![
+                    i.name,
+                    slot,
+                    item.id,
+                    item.durability,
+                    item.count,
+                    item.flag
+                ])?;
             }
         }
         if nat.quests_dirty {
-            tx.execute("DELETE FROM natural_bot_quests WHERE name=?1", [&i.name])?;
+            clear_quests.execute([&i.name])?;
             for q in &nat.quests {
-                tx.execute(
-                    "INSERT INTO natural_bot_quests(name,quest,state,c1,c2,c3,c4) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    params![i.name, q.flag, q.state, q.counts[0], q.counts[1], q.counts[2], q.counts[3]],
-                )?;
+                put_quest.execute(params![
+                    i.name,
+                    q.flag,
+                    q.state,
+                    q.counts[0],
+                    q.counts[1],
+                    q.counts[2],
+                    q.counts[3]
+                ])?;
             }
         }
         if !nat.items_dirty {
@@ -2333,6 +2353,19 @@ impl Squad {
             }
             return;
         }
+        // A quest of Eslant it has not: it walks to the NPC and back.
+        if alone
+            && !wait
+            && matches!(zone, 1 | 2 | 21)
+            && matches!(self.brains[slot].plan, Plan::Hunt)
+            && self.brains[slot].eslant_due(config, now)
+        {
+            self.set_plan(slot, Plan::Transfer, now);
+            let b = &mut self.brains[slot];
+            b.transfer_to = 10 + b.nation;
+            b.after = Some(zone);
+            return;
+        }
         // A shop sells gear it would wear and it has the Noah: to that town
         // (its homeland's, once it may enter), alone only.
         if let Some(town) = self.brains[slot].gear_due
@@ -3351,6 +3384,10 @@ impl Squad {
         // Monsters that all wandered off for a moment do not empty a spot: its
         // quests would be given up and its parties never called.
         for (area, kinds) in std::mem::take(&mut self.profiles) {
+            // (A single quest monster of Eslant is gone for hours once dead.)
+            if config.areas[area].lone_quest() {
+                continue;
+            }
             profiles.entry(area).or_insert(kinds);
         }
         self.profiles = profiles;
@@ -3370,7 +3407,10 @@ impl Squad {
                 m.zone == a.zone
                     && a.protos.contains(&m.prototype)
                     && (f32::from(m.x) / 10.0 - a.x).hypot(f32::from(m.z) / 10.0 - a.z) <= a.radius
-                    && m.respawn_seconds <= config.settings.max_respawn_seconds
+                    // (A quest monster of Eslant takes hours to come back: its
+                    // spot is one while it lives.)
+                    && (m.respawn_seconds <= config.settings.max_respawn_seconds
+                        || (a.lone_quest() && m.hp > 0))
             }) {
                 if let Some(k) = kinds.iter_mut().find(|k| k.proto == m.prototype) {
                     k.count += 1;
@@ -3887,9 +3927,21 @@ impl Squad {
             }
             let [lo, hi] = config.settings.area_minutes;
             let until = now + self.rng.range(lo, hi) * 60_000;
+            // (Too few came for the spot: they choose another at once.)
+            let short =
+                config.areas[r.area].eslant_quest() && here.len() < config.areas[r.area].min_party;
             for &m in &here {
                 self.brains[m].area = r.area;
-                self.brains[m].area_until = until;
+                self.brains[m].area_until = if short { now } else { until };
+                self.brains[m].quest_stay = config.areas[r.area].quest && !short;
+            }
+            if config.areas[r.area].eslant_quest()
+                && !short
+                && let Some(party) = self.brains[here[0]]
+                    .party
+                    .and_then(|p| self.parties.get_mut(&p))
+            {
+                party.until = party.until.max(now + quests::ESLANT_TOGETHER_MS);
             }
             self.settle(&here, &r.safe, r.area);
         }

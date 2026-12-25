@@ -492,6 +492,18 @@ fn default_min_party() -> usize {
 }
 
 impl Area {
+    /// Whether it is the spot of a quest of Eslant (made by `quests::quest_areas`),
+    /// which only a big party goes to.
+    pub(super) fn eslant_quest(&self) -> bool {
+        self.quest && matches!(self.zone, 11 | 12) && self.min_party >= quests::ESLANT_PARTY
+    }
+
+    /// Whether it is the spot of a single quest monster of Eslant, which takes
+    /// hours to come back.
+    pub(super) fn lone_quest(&self) -> bool {
+        self.eslant_quest() && self.min_party >= quests::ESLANT_RARE_PARTY
+    }
+
     /// Whether a hunter of `nation` may be sent here: a seeded hunter where
     /// the area has a quota for its nation, a natural bot there too and in the
     /// natural-only areas.
@@ -2072,6 +2084,8 @@ struct Brain {
     stall_trip: bool,
     /// Natural bots: when a town visit for quests is next worth it.
     quest_check: u64,
+    /// Natural bots: when a walk to Eslant's quest NPC is next looked at.
+    eslant_check: u64,
     /// Natural bots: when quests were last looked at for a town trip (ms).
     quest_eval: u64,
     /// Natural bots: the monsters (prototypes) some spot of the zones it may
@@ -2276,6 +2290,7 @@ impl Brain {
             stall_restore: false,
             stall_trip: false,
             quest_check: 0,
+            eslant_check: 0,
             quest_eval: 0,
             huntable: None,
             huntable_at: 0,
@@ -3373,6 +3388,7 @@ fn realize(
         stall_restore: false,
         stall_trip: false,
         quest_check: 0,
+        eslant_check: 0,
         quest_eval: 0,
         huntable: None,
         huntable_at: 0,
@@ -4558,7 +4574,7 @@ impl Brain {
         }
         mob.zone == self.zone
             && mob.hp > 0
-            && mob.respawn_seconds <= s.max_respawn_seconds
+            && (mob.respawn_seconds <= s.max_respawn_seconds || area.lone_quest())
             && (self.anchor.is_some() || area.protos.contains(&mob.prototype))
             && if self.anchor.is_some() {
                 // Stay with the player and help on nearby ordinary monsters,

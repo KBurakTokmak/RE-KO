@@ -40,6 +40,15 @@ pub(super) const MAX_ACTIVE: usize = 3;
 /// The same with quests that pay a gear upgrade (owner: those are never left
 /// out for want of a slot).
 const MAX_ACTIVE_GEAR: usize = 8;
+/// The fewest members a party goes to Eslant with for a quest, and those for
+/// the quest monsters there that stand alone (each as strong as a boss).
+pub(super) const ESLANT_PARTY: usize = 6;
+pub(super) const ESLANT_RARE_PARTY: usize = 8;
+/// How long a party called to Eslant stays together (ms): its quests want
+/// hundreds of monsters.
+pub(super) const ESLANT_TOGETHER_MS: u64 = 150 * 60_000;
+/// How long a bot waits before it walks to Eslant's quest NPC again (ms).
+const ESLANT_TRIP_MS: [u64; 2] = [90 * 60_000, 180 * 60_000];
 /// Minutes between two town visits made only to look for quests.
 pub(super) const QUEST_CHECK_MINUTES: u64 = 15;
 /// A quest's experience reward counts for this share of its Noah value
@@ -92,7 +101,8 @@ pub(crate) struct BotQuest {
 pub(crate) struct Def {
     pub flag: u16,
     pub npc: u16,
-    /// The town its NPC stands in (1, 2 or 21).
+    /// The zone its NPC stands in: a town (1, 2 or 21) or the entrance of
+    /// Eslant (11 or 12).
     pub zone: u8,
     pub level: u8,
     pub exp: u32,
@@ -137,14 +147,22 @@ impl Def {
     /// Whether it is a gear quest (owner rule): a castle town's quest (the
     /// Moradon ones pay randomized gear) that pays or offers a choice of items
     /// (not a random roll), or a treasure chest. Whether an item is an upgrade for the bot is
-    /// `NatData::gear_quest`.
+    /// `NatData::gear_quest`. Eslant's quests are handled the same way: they
+    /// pay tens of millions of experience, or a weapon with the bot's name,
+    /// and only a party can do them.
     fn pays_gear(&self) -> bool {
-        self.zone != 21
-            && matches!(self.kind, 0 | 10 | 11 | 12)
-            && self
-                .rewards
-                .iter()
-                .any(|&(id, _)| is_item(id) || prizes::is_chest(id))
+        self.in_eslant()
+            || self.zone != 21
+                && matches!(self.kind, 0 | 10 | 11 | 12)
+                && self
+                    .rewards
+                    .iter()
+                    .any(|&(id, _)| is_item(id) || prizes::is_chest(id))
+    }
+
+    /// Whether its NPC stands at the entrance of Eslant.
+    pub(super) fn in_eslant(&self) -> bool {
+        matches!(self.zone, 11 | 12)
     }
 
     /// The monsters that matter for it: kill targets and item droppers.
@@ -203,11 +221,13 @@ pub(super) fn quest_areas(book: &Book, db: &Connection, areas: &[Area]) -> Vec<A
         z: f32,
         level: u8,
         name: String,
+        rare: bool,
     }
     let spawns: Vec<Spawn> = db
         .prepare(
-            "SELECT prototype,zone,(x0+x1)/20.0,(z0+z1)/20.0,level,name FROM world_spawns
-             WHERE monster=1 AND kind=0 AND regen_type=0 AND respawn_ms<=120000 ORDER BY id",
+            "SELECT prototype,zone,(x0+x1)/20.0,(z0+z1)/20.0,level,name,respawn_ms>120000 FROM world_spawns
+             WHERE monster=1 AND kind=0 AND regen_type=0
+             AND (respawn_ms<=120000 OR (zone IN (11,12) AND name LIKE '[Quest]%')) ORDER BY id",
         )
         .and_then(|mut q| {
             q.query_map([], |r| {
@@ -218,37 +238,65 @@ pub(super) fn quest_areas(book: &Book, db: &Connection, areas: &[Area]) -> Vec<A
                     z: r.get::<_, f64>(3)? as f32,
                     level: r.get(4)?,
                     name: r.get(5)?,
+                    rare: r.get(6)?,
                 })
             })?
             .collect()
         })
         .unwrap_or_default();
-    // The lowest level a gear quest wants each monster at, per nation.
-    let mut wanted: std::collections::BTreeMap<(u8, u16), u8> = Default::default();
+    // The lowest level a gear quest wants each monster at, per nation and apart
+    // for the quests of Eslant.
+    let mut wanted: std::collections::BTreeMap<(u8, u16, bool), u8> = Default::default();
     for def in book.defs.iter().filter(|d| d.pays_gear()) {
         for nation in [1u8, 2] {
             if !matches!(def.nation, 0 | 3) && def.nation != nation {
                 continue;
             }
             for proto in def.protos() {
-                let level = wanted.entry((nation, proto)).or_insert(def.level);
+                let level = wanted
+                    .entry((nation, proto, def.in_eslant()))
+                    .or_insert(def.level);
                 *level = (*level).min(def.level);
             }
         }
     }
     let mut out: Vec<Area> = Vec::new();
-    for ((nation, proto), quest_level) in wanted {
+    let of_eslant: Vec<(u8, u16)> = wanted.keys().filter(|k| k.2).map(|k| (k.0, k.1)).collect();
+    for ((nation, proto, eslant), quest_level) in wanted {
         let near = |s: &Spawn, x: f32, z: f32, r: f32| (s.x - x).hypot(s.z - z) <= r;
         let mut free: Vec<&Spawn> = spawns
             .iter()
             .filter(|s| s.proto == proto && Squad::natural_zones(nation, 80).contains(&s.zone))
+            // (An Eslant quest is done in Eslant, on its own spots.)
+            .filter(|s| {
+                let there = matches!(s.zone, 11 | 12);
+                if eslant {
+                    there
+                } else {
+                    !(there && of_eslant.contains(&(nation, proto)))
+                }
+            })
             .collect();
-        let Some(monster) = free.first().map(|s| s.level) else {
+        let Some(first) = free.first() else {
             continue;
         };
-        let low = quest_level
-            .max(monster.saturating_sub(QUEST_SPOT_BELOW))
-            .clamp(1, 80);
+        let monster = first.level;
+        // Eslant's monsters are all far above those who hunt them: there the
+        // quest's own level counts, up to the highest.
+        let (low, high) = if eslant {
+            (quest_level.clamp(1, 80), 80)
+        } else {
+            let low = quest_level
+                .max(monster.saturating_sub(QUEST_SPOT_BELOW))
+                .clamp(1, 80);
+            let high = low.max(monster).saturating_add(OUTLEVELED_BY).min(80);
+            (low, high)
+        };
+        let min_party = match (eslant, first.rare) {
+            (true, true) => ESLANT_RARE_PARTY,
+            (true, false) => ESLANT_PARTY,
+            _ => QUEST_SPOT_PARTY,
+        };
         free.retain(|s| {
             !areas.iter().any(|a| {
                 a.zone == s.zone
@@ -290,11 +338,11 @@ pub(super) fn quest_areas(book: &Book, db: &Connection, areas: &[Area]) -> Vec<A
                 x,
                 z,
                 radius: QUEST_SPOT_RADIUS,
-                level: [low, low.max(monster).saturating_add(OUTLEVELED_BY).min(80)],
+                level: [low, high],
                 hunters: [0, 0],
                 protos: vec![proto],
                 natural: true,
-                min_party: QUEST_SPOT_PARTY,
+                min_party,
                 removed: false,
                 quest: true,
                 mages: false,
@@ -447,8 +495,8 @@ impl Book {
                 skip("special NPC or quest", &mut book);
                 continue;
             }
-            if !matches!(active.zone, 1 | 2 | 21) {
-                skip("NPC outside the towns", &mut book);
+            if !matches!(active.zone, 1 | 2 | 11 | 12 | 21) {
+                skip("NPC outside the towns and Eslant", &mut book);
                 continue;
             }
             if !npcs.is_empty() && !npcs.contains(&(npc, active.zone)) {
@@ -662,8 +710,18 @@ impl NatData {
         d.protos().iter().any(|p| self.gear_huntable.contains(p))
     }
 
-    pub(crate) fn active_quests(&self) -> usize {
-        self.quests.iter().filter(|q| q.state == 1).count()
+    /// The active quests that take a slot: those of Eslant do not, so they
+    /// never keep a bot from the others.
+    pub(super) fn active_slots(&self, book: &Book, job: u8, nation: u8) -> usize {
+        self.quests
+            .iter()
+            .filter(|q| q.state == 1)
+            .filter(|q| {
+                !book
+                    .find(q.flag, job, nation)
+                    .is_some_and(|d| d.in_eslant())
+            })
+            .count()
     }
 
     /// Gives up as many quests as it takes to have room for `wanted` new ones
@@ -691,7 +749,7 @@ impl NatData {
             })
             .collect();
         idle.sort_unstable();
-        let room = MAX_ACTIVE_GEAR.saturating_sub(self.active_quests());
+        let room = MAX_ACTIVE_GEAR.saturating_sub(self.active_slots(book, who.job, who.nation));
         for (_, flag) in idle.into_iter().take(wanted.saturating_sub(room)) {
             self.abandon_quest(flag);
         }
@@ -799,6 +857,11 @@ impl NatData {
                 if self.quest_ready(d, q) {
                     return false;
                 }
+                // (Eslant's quests wait for a party, and for a monster that is
+                // gone for hours.)
+                if d.in_eslant() {
+                    return false;
+                }
                 let started = self.quest_started(d, q);
                 let unhuntable =
                     huntable.is_some_and(|h| !d.protos().iter().any(|p| h.contains(p)));
@@ -874,6 +937,16 @@ impl NatData {
             && self.coins >= d.noah
     }
 
+    /// Whether a finished quest waits to be handed in in this zone.
+    pub(super) fn ready_quest(&self, config: &Config, job: u8, nation: u8, zone: u8) -> bool {
+        config.quests().is_some_and(|book| {
+            self.quests.iter().any(|q| {
+                book.find(q.flag, job, nation)
+                    .is_some_and(|d| d.zone == zone && self.quest_ready(d, q))
+            })
+        })
+    }
+
     /// The worth of a quest's rewards for this bot: Noah, gear it would wear
     /// (by what shops charge for it) and a tenth of the experience.
     /// Whether a quest's reward is a gear upgrade it would wear: a castle
@@ -903,11 +976,14 @@ impl NatData {
         level: u8,
         d: &Def,
     ) -> bool {
-        d.pays_gear()
-            && d.rewards.iter().any(|&(id, _)| {
-                prizes::is_chest(id)
-                    || (is_item(id) && self.reward_upgrades(econ, catalog, character, level, id))
-            })
+        // (Everybody does Eslant's quests: a party needs all its members to.)
+        d.in_eslant()
+            || d.pays_gear()
+                && d.rewards.iter().any(|&(id, _)| {
+                    prizes::is_chest(id)
+                        || (is_item(id)
+                            && self.reward_upgrades(econ, catalog, character, level, id))
+                })
     }
 
     fn reward_upgrades(
@@ -1228,6 +1304,39 @@ impl Brain {
         }
     }
 
+    /// Whether a walk to the NPC at Eslant's entrance is worth it: a quest there
+    /// it may take and has not. Looked at now and then (`eslant_check`), so the
+    /// bots do not all set out together, and one that comes back without the
+    /// quest does not turn round at once.
+    pub(super) fn eslant_due(&mut self, config: &Config, now: u64) -> bool {
+        if now < self.eslant_check || self.zone == 10 + self.nation {
+            return false;
+        }
+        let first = self.eslant_check == 0;
+        let [lo, hi] = if first {
+            [60_000, ESLANT_TRIP_MS[0] / 2]
+        } else {
+            ESLANT_TRIP_MS
+        };
+        self.eslant_check = now + self.rng.range(lo, hi);
+        if first {
+            return false;
+        }
+        let zone = 10 + self.nation;
+        let (Some(book), Some(nat)) = (config.quests(), self.nat.as_ref()) else {
+            return false;
+        };
+        Squad::natural_zones(self.nation, self.level).contains(&zone)
+            && book.defs.iter().any(|d| {
+                d.zone == zone
+                    && d.fits(self.job, self.nation)
+                    && (d.level < self.level
+                        || (d.level == self.level && u64::from(d.exp) <= self.xp))
+                    && nat.quest(d.flag).is_none_or(|q| matches!(q.state, 0 | 4))
+                    && nat.gear_reaches(d)
+            })
+    }
+
     /// Whether a town visit is worth it for quests it could take here (the
     /// town of its zone, Moradon for a bot in Eslant), at most once an hour.
     pub(super) fn quest_due(&self, config: &Config, now: u64) -> bool {
@@ -1239,7 +1348,7 @@ impl Brain {
         } else {
             self.zone
         };
-        let active = nat.active_quests();
+        let active = nat.active_slots(book, self.job, self.nation);
         now >= self.quest_check
             && active < MAX_ACTIVE_GEAR
             && book.defs.iter().any(|d| {
@@ -1365,14 +1474,22 @@ impl Squad {
                     b.zone == area.zone
                 })
                 .count();
-            if here >= (mobs / MOBS_PER_GATHER).max(1) as usize {
+            // (Parties called for it that are still on their way to its zone.)
+            let coming = self.regroups.iter().filter(|r| r.area == at).count();
+            if here + coming >= (mobs / MOBS_PER_GATHER).max(1) as usize {
                 continue;
             }
+            // Nobody waits in Eslant for a party: it is called together in the
+            // homeland or Moradon and walks there.
+            let eslant = matches!(area.zone, 11 | 12);
             let mut free: Vec<usize> = (0..self.brains.len())
                 .filter(|&i| {
                     let b = &self.brains[i];
                     needs(i)
-                        && b.zone == area.zone
+                        && (b.zone == area.zone
+                            || (eslant
+                                && b.transfer_cd <= now
+                                && Self::natural_zones(b.nation, b.level).contains(&area.zone)))
                         && area.open(b.nation, true)
                         && b.level >= area.level[0]
                         && b.level <= area.level[1].saturating_add(super::natural::GEAR_QUEST_OVER)
@@ -1382,6 +1499,17 @@ impl Squad {
                         && self.may_gather(i, now)
                 })
                 .collect();
+            if eslant {
+                // All of them there already, or all from outside.
+                let there = |i: &usize| self.brains[*i].zone == area.zone;
+                let inside = free.iter().filter(|i| there(i)).count();
+                free.retain(|i| there(i) == (inside >= area.min_party));
+                if config.terrain.has_zone(area.zone)
+                    && config.route_to_area(at, area.nation).is_empty()
+                {
+                    continue;
+                }
+            }
             if free.len() < area.min_party {
                 continue;
             }
@@ -1428,12 +1556,20 @@ impl Squad {
             if members.len() < area.min_party || members.iter().all(|&m| self.brains[m].job == 4) {
                 continue;
             }
+            // (Nobody goes to Eslant without a priest.)
+            if eslant && members.iter().all(|&m| self.brains[m].job != 4) {
+                continue;
+            }
             for &m in &members {
                 self.leave_party(m, now, true);
                 self.brains[m].party_cd = 0;
                 self.brains[m].gather_cd = now + GATHER_CD_MS;
             }
-            self.make_party(config, &members, now);
+            if self.brains[members[0]].zone == area.zone {
+                self.make_party(config, &members, now);
+            } else {
+                self.regroup_to(config, &members, at, protos, now);
+            }
             tracing::info!(
                 spot = area.name,
                 members = members.len(),
@@ -1527,10 +1663,14 @@ pub(super) fn visit(
         .iter()
         .filter(|d| nat.gear_quest(econ, catalog, character, who.level, d))
         .count();
-    nat.make_room(econ, book, catalog, character, &who, gear);
-    let active = nat.active_quests();
-    let gear = gear.min(MAX_ACTIVE_GEAR.saturating_sub(active));
-    let room = gear.max(MAX_ACTIVE.saturating_sub(active));
+    let room = if matches!(brain.zone, 11 | 12) {
+        offers.len()
+    } else {
+        nat.make_room(econ, book, catalog, character, &who, gear);
+        let active = nat.active_slots(book, job, nation);
+        let gear = gear.min(MAX_ACTIVE_GEAR.saturating_sub(active));
+        gear.max(MAX_ACTIVE.saturating_sub(active))
+    };
     if room > 0 {
         let picks: Vec<(u16, u16, u32)> = offers
             .into_iter()
@@ -1832,6 +1972,48 @@ impl Book {
 mod spot_tests {
     use super::*;
 
+    /// A quest of Eslant is kept while its monster is dead (it is gone for
+    /// hours) and takes no slot of the others, which are given up as before.
+    #[test]
+    fn eslant_quests_wait_for_their_monster_and_take_no_slot() {
+        let def = |flag: u16, zone: u8| Def {
+            flag,
+            npc: 1,
+            zone,
+            level: 70,
+            exp: 0,
+            class: 0,
+            nation: 1,
+            exchange: 1,
+            kills: vec![(vec![800 + flag], 2)],
+            items: Vec::new(),
+            noah: 0,
+            kind: 0,
+            rewards: vec![(EXPERIENCE, 1)],
+            repeatable: false,
+        };
+        let book = Book {
+            defs: vec![def(1, 11), def(2, 1)],
+            ..Default::default()
+        };
+        let quest = |flag: u16, done: u8| BotQuest {
+            flag,
+            state: 1,
+            counts: [done, 0, 0, 0],
+        };
+        let nat = NatData {
+            gear_known: true,
+            quests: vec![quest(1, 1), quest(2, 0)],
+            ..Default::default()
+        };
+        // No spot holds a monster of either.
+        assert_eq!(
+            nat.stale_quests(&book, 1, 1, 72, &[1, 11, 21], Some(&[])),
+            [2]
+        );
+        assert_eq!(nat.active_slots(&book, 1, 1), 1);
+    }
+
     #[test]
     fn spawn_groups_without_a_spot_become_quest_spots() {
         let db = Connection::open_in_memory().unwrap();
@@ -1879,6 +2061,36 @@ mod spot_tests {
         // One that pays a quest accessory does too.
         book.defs = vec![def(700, 910_162_272)];
         assert_eq!(quest_areas(&book, &db, &[covering]).len(), 1);
+        // In Eslant any quest makes its spots, from the quest's own level on,
+        // and a quest monster that stands alone is one for a full party.
+        db.execute_batch(
+            "INSERT INTO world_spawns(prototype,zone,x0,z0,x1,z1,level,name,monster,respawn_ms)
+             VALUES (800,11,1000,1000,1000,1000,76,'Doom',1,30000),(800,11,1050,1000,1050,1000,76,'Doom',1,30000),
+                    (800,11,1100,1000,1100,1000,76,'Doom',1,30000),(801,11,5000,5000,5000,5000,160,'[Quest]One',1,28800000),
+                    (802,11,7000,5000,7000,5000,160,'Lord',1,28800000);",
+        )
+        .unwrap();
+        let eslant = |proto: u16, level: u8, reward: u32| Def {
+            zone: 11,
+            level,
+            ..def(proto, reward)
+        };
+        book.defs = vec![
+            eslant(800, 61, EXPERIENCE),
+            eslant(801, 70, 110_110_001),
+            eslant(802, 70, EXPERIENCE),
+        ];
+        let spots: Vec<_> = quest_areas(&book, &db, &[])
+            .iter()
+            .map(|a| (a.protos[0], a.level, a.min_party, a.lone_quest()))
+            .collect();
+        assert_eq!(
+            spots,
+            [
+                (800, [61, 80], ESLANT_PARTY, false),
+                (801, [70, 80], ESLANT_RARE_PARTY, true)
+            ]
+        );
         // A quest that pays no item makes no spot.
         book.defs = vec![def(700, 900_000_000)];
         assert!(quest_areas(&book, &db, &[]).is_empty());

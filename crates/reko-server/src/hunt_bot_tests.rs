@@ -13532,14 +13532,17 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 })
                 .count();
             println!(
-                "AUDIT {i} '{}' zone {} band {:?} r {} min_party {} protos {} boxes_near {} in_radius_now {inside} walkable_now {walkable}",
+                "AUDIT {i} '{}' zone {} band {:?} r {} min_party {} protos {} boxes_near {} in_radius_now {inside} walkable_now {walkable} legs {}",
                 a.name,
                 a.zone,
                 a.level,
                 a.radius,
                 a.min_party,
                 a.protos.len(),
-                boxes.len()
+                boxes.len(),
+                config
+                    .route_to_area(i, if a.nation == 0 { 1 } else { a.nation })
+                    .len()
             );
         }
     }
