@@ -1408,8 +1408,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     last, none that others hunt). They open only on a whole pack (one 10 s overdue is
     not waited for), kill all they began with, then take the pack that is whole and
     reached the soonest, and stand ready there. Who is over 40 m away is not waited
-    for, a slow one near by for two seconds. Every place in their line is within reach
-    of the pack's middle. A party that did nothing for 20 s before a whole pack takes
+    for, a slow one near by for two seconds. Every mage has a place of its own in their line, within reach
+    of the pack's middle. A party that did nothing for 20 s before a whole pack (the wait for its monsters does not count) takes
     another side (logged as "a mage party stood still"), and a monster after them that
     no spell reaches is left alone for a minute. The damage
     over time of the 60 and 70 area spells is not applied, as with every bot spell.

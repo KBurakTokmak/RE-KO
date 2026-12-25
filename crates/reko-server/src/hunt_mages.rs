@@ -133,6 +133,8 @@ pub(super) struct Order {
     stand: (f32, f32),
     /// The middle of its mages.
     crowd: (f32, f32),
+    /// The mages of the party, each with its own place in the line.
+    line: Vec<u16>,
     /// Who casts an ice area spell now: the spell and the place.
     slow: SlowPlan,
 }
@@ -730,7 +732,8 @@ impl Brain {
     /// Its place in the line at the standing point, the pack's middle in reach.
     fn place_in_line(&self, order: &Order) -> (f32, f32) {
         let out = towards(order.site, order.stand);
-        let n = f32::from(self.id % 7) - 3.0;
+        let rank = order.line.iter().position(|&m| m == self.id).unwrap_or(0);
+        let n = rank as f32 - order.line.len().saturating_sub(1) as f32 / 2.0;
         let place = (
             order.stand.0 - out.1 * n * 1.3,
             order.stand.1 + out.0 * n * 1.3,
@@ -1133,6 +1136,12 @@ impl Squad {
             mid: site,
             crowd: site,
             stand: site,
+            line: party
+                .members
+                .iter()
+                .copied()
+                .filter(|&m| self.brains[Self::slot(m)].job == 3)
+                .collect(),
             ..Order::default()
         };
         let here: Vec<&Brain> = party
@@ -1294,7 +1303,11 @@ impl Squad {
             state.waiting = None;
             state.side = None;
         } else {
-            if stuck && whole && !order.foes.is_empty() {
+            if !whole {
+                // Waiting for the rest of the pack is not standing still: else
+                // they left their place each time as it came back.
+                state.acted = now;
+            } else if stuck && !order.foes.is_empty() {
                 tracing::info!(
                     spot = %area.name,
                     foes = order.foes.len(),
@@ -1512,6 +1525,42 @@ impl Squad {
         let led: Vec<u32> = self.mages.list.keys().copied().collect();
         assert_eq!(led.len(), 1);
         assert_eq!(self.parties[&led[0]].members.len(), MAGES[1] + 1);
+        self.check_waiting_for_a_pack(config, led[0], now);
+    }
+
+    /// A party that waits for its pack to come back does not count as stuck, and
+    /// no two of its mages have the same place.
+    fn check_waiting_for_a_pack(&mut self, config: &Config, party: u32, now: u64) {
+        let area = &config.areas[0];
+        self.mages.homes = vec![Home {
+            id: 9,
+            zone: area.zone,
+            prototype: area.protos[0],
+            at: (area.x, area.z),
+            respawn_ms: 60_000,
+        }];
+        for m in self.parties[&party].members.clone() {
+            let b = &mut self.brains[Self::slot(m)];
+            b.area = 0;
+            (b.x, b.z) = ((area.x + 20.0) * 10.0, area.z * 10.0);
+        }
+        let mut last = Vec::new();
+        for t in [now, now + 2 * STUCK_MS, now + 3 * STUCK_MS] {
+            last = self.mage_orders(config, &[], t);
+            assert_eq!(self.mages.list[&party].acted, t, "waiting is not stuck");
+        }
+        let order = &last[0].1;
+        assert_eq!(order.line.len(), MAGES[1]);
+        let places: Vec<(f32, f32)> = order
+            .line
+            .iter()
+            .map(|&m| self.brains[Self::slot(m)].place_in_line(order))
+            .collect();
+        for (i, &a) in places.iter().enumerate() {
+            for &b in &places[i + 1..] {
+                assert!(apart(a, b) > 0.8, "each its own place: {places:?}");
+            }
+        }
     }
 
     /// Looks for mage parties at the next tick (simulation).
@@ -1543,7 +1592,10 @@ impl Squad {
                             .map(|f| apart(f.at, b.at()) - f.reach)
                             .fold(999.0, f32::min);
                         format!(
-                            "{}{}:{:.0}m mid{:.0} st{:.0} hp{} mp{}{}{}",
+                            "@{:.0},{:.0} p{} {}{}:{:.0}m mid{:.0} st{:.0} hp{} mp{}{}{}",
+                            b.at().0,
+                            b.at().1,
+                            b.path.len(),
                             if b.job == 3 { "M" } else { "P" },
                             b.level,
                             d,
