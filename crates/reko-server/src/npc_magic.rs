@@ -96,6 +96,15 @@ impl Spell {
     }
 }
 
+/// Whether a known spell is for the caster's own side (a heal or a buff), which
+/// `Spell::resolve` leaves out on purpose.
+pub(crate) fn helps_friends(catalog: &skills::Catalog, id: u32) -> bool {
+    catalog
+        .spells
+        .get(&id)
+        .is_some_and(|s| !matches!(s.moral, 0 | 7 | 10))
+}
+
 /// Casting mode per prototype from migration 009 (`byMagicAttack`).
 pub(crate) fn modes(db: &Connection) -> rusqlite::Result<HashMap<u16, u8>> {
     let exists: bool = db.query_row(
@@ -188,6 +197,19 @@ mod tests {
         assert_eq!(damage(0, 0, |max| max), 0);
         assert_eq!(damage(-32767, 0, |max| max), 11_555);
         assert!(damage(-1, 500, |_| 0) >= 1);
+    }
+
+    #[test]
+    fn a_priest_guards_heal_is_no_missing_attack() {
+        let Ok(catalog) = skills::Catalog::load(&reko_common::game_dir()) else {
+            return;
+        };
+        // 300116 heals its own side: known, but nothing to cast at an enemy.
+        assert!(Spell::resolve(&catalog, 300_116).is_none());
+        assert!(helps_friends(&catalog, 300_116));
+        // An archer guard's arrow is an attack; an unknown spell is missing.
+        assert!(!helps_friends(&catalog, 300_114));
+        assert!(!helps_friends(&catalog, 399_999_999));
     }
 
     #[test]

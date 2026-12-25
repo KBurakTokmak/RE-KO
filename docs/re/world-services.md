@@ -178,7 +178,7 @@ static. Combat stats come from the imported 1453 NPC table (`OBJECT_NPC`).
   attack living, visible, non-GM players of the other nation, preferring players
   over monsters. The invaded flag is in memory only (lost on restart); a
   Lunar War invasion sets and clears it ([events](events.md)). Guards chase within their14m aggro range and20m leash and
-  strike in melee; towers never move or target monsters and cast their first
+  strike in melee (the heal in the table for priest guards is not cast); towers never move or target monsters and cast their first
   magic slot (1453 fire spells) at players within their attack and spell range
   (≤30m).
   Same-nation players are never attacked; elsewhere guards ignore players.

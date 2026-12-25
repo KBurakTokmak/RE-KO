@@ -750,11 +750,14 @@ impl Brain {
             {
                 self.spells.insert(rule.magic, spell);
             } else {
-                if rule.magic != 0 {
+                // (Priest guards carry a heal: no attack, so nothing is missing.)
+                if rule.magic != 0
+                    && !catalog.is_some_and(|c| npc_magic::helps_friends(c, rule.magic))
+                {
                     tracing::warn!(
                         npc = id,
                         skill = rule.magic,
-                        "guard spell unavailable; tower stays idle"
+                        "guard spell unavailable; a tower without it stays idle"
                     );
                 }
                 rule.magic = 0;
