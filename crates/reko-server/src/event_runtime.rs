@@ -351,7 +351,7 @@ pub(crate) fn pvp_command(lobby: &Lobby, text: &str) -> String {
     c.set_bot_pvp(on);
     publish(lobby, c.gates());
     if on {
-        "Bot PvP switched on. Bots go to the PvP zones and wars again.".into()
+        "Bot PvP switched on. Bots set out for Ardream and Ronark Land now, or within minutes of a Border Defence War, and join wars again.".into()
     } else {
         "Bot PvP switched off. Bots leave the PvP zones and join no new war; players are not affected.".into()
     }

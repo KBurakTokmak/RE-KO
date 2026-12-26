@@ -6700,6 +6700,9 @@ fn switching_pvp_off_brings_the_bots_home_and_on_lets_them_go_again() {
     switch(true);
     squad.field_tick(&env.world, &env.config, &env.lobby, now + 191_000);
     assert_eq!(there(&squad), 0, "all come home at once");
+    switch(false);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 192_000);
+    assert_eq!(there(&squad), 6, "and go again without waiting");
 }
 
 #[test]

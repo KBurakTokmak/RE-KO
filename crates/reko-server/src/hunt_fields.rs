@@ -405,6 +405,8 @@ pub(super) struct Fields {
     outings: Vec<Outing>,
     next: HashMap<u8, u64>,
     next_look: u64,
+    /// `op pvp off` held at the last tick.
+    pvp_off: bool,
     next_rally: u64,
     next_summon: u64,
     /// Next write of where the bots on a trip are, and whether there were any.
@@ -926,6 +928,15 @@ impl Squad {
                 let more = if f.zone == bifrost::ZONE { 0 } else { 25 };
                 let wait = QUIET_MS + self.rng.range(0, more) * 60_000;
                 self.fields.next.insert(f.zone, now + wait);
+            }
+        }
+        let off = lobby.social.lock().unwrap().events.gates.bot_pvp_off;
+        if std::mem::replace(&mut self.fields.pvp_off, off) && !off {
+            // Switched on again: they go now, not after the gap (owner rule).
+            // (Bifrost keeps to its hour, once a day.)
+            self.fields.next_look = now;
+            for f in FIELDS.iter().filter(|f| f.zone != bifrost::ZONE) {
+                self.fields.next.insert(f.zone, now);
             }
         }
         if now >= self.fields.next_look {
