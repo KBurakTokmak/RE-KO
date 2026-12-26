@@ -456,7 +456,10 @@ potions, arrows or rare scrolls); Abyss items and keys, Silver bar, stat enchant
 equipment follow Open-KO. Blessed Upgrade Scroll is at most 3/10000, group 300 included, on
 ordinary werewolves, Cardinal and Haunga, and 3/10000 on Pincers scorpion, Bearded Ruminant,
 Dragon Tooth commander (8011) and the Apostles of Flames and Piercing Cold; Ronark Land's
-Apostle of Piercing Cold (8014) has 5%. Bulcans, Gavolts, Bandicoots and Kecoon bone collectors
+Apostle of Piercing Cold (8014) has 3% (5% before migration `078-blessed-scroll-drops`, owner
+rule, which also gives Doom Soldier and Dark Knight 1% instead of 3.3% and the Meganthereon of
+Ardream 0.5% instead of 1%; groups 30300 and 30301 are group 300 with fewer of that scroll and
+empty places, so the other scrolls stay as frequent). Bulcans, Gavolts, Bandicoots and Kecoon bone collectors
 also drop the 1453 Low Class upgrade scroll. Ardream clones (prototypes 69xx) use the loot of
 the same monster elsewhere, and Ardream Dark eyes uses Loup-garou's. Monsters without loot in
 both sources stay empty ([Quest] monsters, Orc bandit archer 7002, Giant Rock, gates, towers).

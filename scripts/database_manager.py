@@ -1446,6 +1446,36 @@ def eslant_spot_levels(db, template):
                        (json.dumps(data, sort_keys=True), rule_id))
 
 
+# 078, owner rule: how often monsters drop the Blessed Upgrade Scroll. Meganthereon (Ardream) half
+# as often, 0.5 %; Doom Soldier and Dark Knight 1 % instead of 3.3 %; Ronark Land's Apostle of
+# Piercing Cold 3 % instead of 5 %. The first three drop it out of group 300, a third of which it
+# is. They get groups of their own with fewer of it and empty places instead, so their other
+# scrolls stay as frequent. Edited rows stay.
+BLESSED_SCROLL, SCROLL_GROUP = 379021000, 300
+BLESSED_GROUPS = {30300: 5, 30301: 3}  # group -> Blessed Upgrade Scrolls among its 30 places
+# (drop_id, shipped chance, new group)
+BLESSED_GROUP_DROPS = ((611, 300, 30300), (6924, 300, 30300), (8007, 1000, 30301),
+                       (8008, 1000, 30301), (8012, 1000, 30301), (8013, 1000, 30301))
+BLESSED_APOSTLE = (8014, 500, 300)  # drop_id, shipped chance, new one
+
+
+def blessed_scroll_drops(db, template):
+    others = [379025000, 379034000, 379035000, 379022000, 379023000,
+              379024000, 379030000, 379031000, 379032000, 379033000]
+    for group, blessed in BLESSED_GROUPS.items():
+        if not db.execute("SELECT 1 FROM world_drop_groups WHERE group_id=?", (group,)).fetchone():
+            items = others * 2 + [BLESSED_SCROLL] * blessed
+            items += [0] * (30 - len(items))
+            db.executemany("INSERT INTO world_drop_groups VALUES(?,?,?)",
+                           [(group, slot, item) for slot, item in enumerate(items)])
+    for drop_id, chance, group in BLESSED_GROUP_DROPS:
+        db.execute("UPDATE world_drop_rules SET item=? WHERE drop_id=? AND slot=1 AND item=? AND chance=?",
+                   (group, drop_id, SCROLL_GROUP, chance))
+    drop_id, old, new = BLESSED_APOSTLE
+    db.execute("UPDATE world_drop_rules SET chance=? WHERE drop_id=? AND slot=2 AND item=? AND chance=?",
+               (new, drop_id, BLESSED_SCROLL, old))
+
+
 def scorpion_side_upgrades(db, template):
     db.execute("UPDATE world_upgrade_item_types SET item_class=3 WHERE item_id=? AND item_class=0",
                (SCORPION_SIDE,))
@@ -1739,7 +1769,8 @@ MIGRATIONS = ((REVISION, delos), ('002-mage-combat-travel', mage_travel),
               ('074-lard-orc-spots', lard_orc_spots),
               ('075-scorpion-side-upgrades', scorpion_side_upgrades),
               ('076-high-class-drops', high_class_drops),
-              ('077-eslant-spot-levels', eslant_spot_levels))
+              ('077-eslant-spot-levels', eslant_spot_levels),
+              ('078-blessed-scroll-drops', blessed_scroll_drops))
 
 
 def migrate_content(db, template=None):

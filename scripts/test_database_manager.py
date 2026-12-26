@@ -927,6 +927,33 @@ class DatabaseTests(unittest.TestCase):
             self.assertLess(new, old)
             self.assertEqual(shipped[drop_id, slot, item], new)
 
+    def test_blessed_scroll_drops_change_only_that_scroll_and_edits_stay(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE world_drop_rules(drop_id INTEGER,slot INTEGER,item INTEGER,chance INTEGER)")
+        db.execute("CREATE TABLE world_drop_groups(group_id INTEGER,slot INTEGER,item INTEGER,PRIMARY KEY(group_id,slot))")
+        db.executemany("INSERT INTO world_drop_rules VALUES(?,?,?,?)", [
+            (6924, 1, 300, 300), (8007, 1, 300, 1000),
+            (8012, 1, 300, 800),    # owner-edited chance kept
+            (8014, 2, 379021000, 500)])
+        for _ in range(2):
+            manager.blessed_scroll_drops(db, None)
+        self.assertEqual(db.execute("SELECT item,chance FROM world_drop_rules").fetchall(),
+                         [(30300, 300), (30301, 1000), (300, 800), (379021000, 300)])
+        tables = manager.template_data(Path(__file__).resolve().parents[1] / "data" / "world-template.json")["tables"]
+        rules = {tuple(r[:2]): r[2:] for r in tables["world_drop_rules"]["rows"]}
+        groups = {}
+        for group, _, item in tables["world_drop_groups"]["rows"]:
+            groups.setdefault(group, []).append(item)
+        per_myriad = lambda group, chance, item: groups[group].count(item) * chance / 30
+        for drop_id, chance, group in manager.BLESSED_GROUP_DROPS:
+            self.assertEqual(rules[drop_id, 1], [group, chance])
+            self.assertEqual(len(groups[group]), 30)
+            self.assertEqual(per_myriad(group, chance, 379021000), 50 if chance == 300 else 100)
+            for item in set(groups[300]) - {379021000}:
+                self.assertEqual(per_myriad(group, chance, item), per_myriad(300, chance, item))
+        self.assertEqual(rules[8014, 2], [379021000, 300])
+
     def test_bdw_monument_decay_adds_the_default_only_when_missing(self):
         rule = "SELECT data FROM world_reference_rules WHERE table_name='BDW_RULE' AND rule_id=1"
         with manager.connect(self.save) as db:
@@ -1301,7 +1328,7 @@ class DatabaseTests(unittest.TestCase):
                           "070-quest-spots", "071-kecoon-ring-owner-rates", "072-burning-skeleton-group",
                           "073-burning-skeleton-spots", "074-lard-orc-spots",
                           "075-scorpion-side-upgrades", "076-high-class-drops",
-                          "077-eslant-spot-levels"])
+                          "077-eslant-spot-levels", "078-blessed-scroll-drops"])
         rows = manager.hunt_bot_rows()
         ids = [rule_id for rule_id, _ in rows]
         self.assertEqual(len(ids), len(set(ids)), "rule ids are unique")
