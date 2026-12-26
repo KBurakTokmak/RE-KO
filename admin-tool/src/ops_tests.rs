@@ -709,10 +709,16 @@ fn passwords_are_printable_ascii() {
 }
 
 #[test]
-fn the_noah_item_cannot_be_placed() {
+fn noah_and_quest_markers_cannot_be_placed() {
     let Some(catalog) = catalog() else { return };
-    assert!(build_slot(&catalog, spec(900_000_000)).is_err());
+    for id in [900_000_000, 900_001_000, 900_005_000, 900_011_000] {
+        assert!(build_slot(&catalog, spec(id)).is_err(), "{id}");
+    }
     assert!(build_slot(&catalog, spec(110_110_001)).is_ok());
+    // Quest and event accessories have ids above them.
+    for id in [910_155_113, 910_157_137, 910_160_118] {
+        assert!(build_slot(&catalog, spec(id)).is_ok(), "{id}");
+    }
 }
 
 #[test]

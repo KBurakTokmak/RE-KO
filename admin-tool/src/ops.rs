@@ -392,7 +392,7 @@ fn write_slot(
 pub fn build_slot(catalog: &ItemCatalog, spec: ItemSpec) -> Result<Slot> {
     ensure!(
         catalog.exists(spec.id),
-        "Item {} cannot be placed (it does not exist in the item tables or is the Noah item)",
+        "Item {} cannot be placed (it does not exist in the item tables or only stands for Noah, experience or the like)",
         spec.id
     );
     let info = catalog

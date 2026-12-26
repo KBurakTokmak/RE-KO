@@ -52,6 +52,9 @@ pub const FLAG_SEALED: u8 = starter::FLAG_SEALED;
 pub const LEVEL_CAP: u8 = crate::progress::LEVEL_CAP;
 /// Port the game server listens on (probed to tell whether one is running).
 pub const DEFAULT_GAME_PORT: u16 = crate::DEFAULT_GAME_PORT;
+/// Item rows that are no items but stand for Noah, experience, kills and the
+/// like in quests and trades. Real items follow above them.
+const MARKER_ITEMS: std::ops::Range<u32> = 900_000_000..910_000_000;
 /// Longest typed account password whose encoded form the login accepts.
 pub const PASSWORD_MAX: usize = crate::auth::TYPED_MAX;
 
@@ -343,7 +346,7 @@ impl ItemCatalog {
 
     /// Whether an id exists as a placeable item (base row and extension row).
     pub fn exists(&self, id: u32) -> bool {
-        id < 900_000_000 && matches!(self.inner.item(id), Some((_, Some(_))))
+        !MARKER_ITEMS.contains(&id) && matches!(self.inner.item(id), Some((_, Some(_))))
     }
 
     pub fn info(&self, id: u32) -> Option<ItemInfo> {
