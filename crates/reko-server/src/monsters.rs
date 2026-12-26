@@ -2509,7 +2509,9 @@ impl World {
         let hub = self.social.as_ref()?.lock().unwrap();
         let id = hub.named(owner?)?;
         let s = &hub.players[&id].s;
-        let room = if hub.events.gates.bdw_fighting(s.event_room) {
+        let room = if hub.events.gates.bdw_fighting(s.event_room)
+            && !crate::pvp::blinking(s, crate::skills::now_ms())
+        {
             s.event_room
         } else {
             0

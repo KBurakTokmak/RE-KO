@@ -13,9 +13,14 @@ use crate::monsters::PlayerHit;
 use crate::upgrading;
 
 /// Small talk around one player: a line this seldom (ms).
-const GAP_MS: [u64; 2] = [25_000, 70_000];
+const GAP_MS: [u64; 2] = [90_000, 240_000];
 /// One bot speaks up by itself this seldom (ms).
-const QUIET_MS: u64 = 6 * 60_000;
+const QUIET_MS: u64 = 20 * 60_000;
+/// The same words are not heard again in a zone for this long, nor the same
+/// request in other words, nor a call for help (ms).
+const SAME_MS: u64 = 45 * 60_000;
+const TOPIC_MS: u64 = 12 * 60_000;
+const CALL_GAP_MS: u64 = 60_000;
 /// Who talks is this near to a player (metres).
 const NEAR_M: f32 = 45.0;
 /// Typing takes this long (ms).
@@ -23,7 +28,7 @@ const TYPE_MS: [u64; 2] = [1_200, 4_000];
 /// Monsters a player took from a group count this long, and the group
 /// complains this seldom (ms).
 const STEAL_MS: u64 = 60_000;
-const COMPLAIN_MS: [u64; 2] = [14_000, 30_000];
+const COMPLAIN_MS: [u64; 2] = [20_000, 45_000];
 /// A monster is the group's once it has fought it this long (ms).
 const OURS_MS: u64 = 1_500;
 /// Results from this plus on are worth a word.
@@ -68,6 +73,8 @@ pub(super) struct Talk {
     next: HashMap<u16, u64>,
     /// When a bot last spoke up by itself.
     spoke: HashMap<u16, u64>,
+    /// Words and topics (`#...`) of a zone, and until when they rest.
+    said: HashMap<(u8, String), u64>,
     /// By player and group.
     thieves: HashMap<(String, u32), Thief>,
 }
@@ -88,7 +95,51 @@ fn pick<'a>(rng: &mut Rng, lines: &[&'a str]) -> &'a str {
     lines[rng.range(0, lines.len() as u64 - 1) as usize]
 }
 
+/// Something to say: what it is about, and the ways to put it.
+type Lines = (Option<String>, Vec<String>);
+
+fn owned(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|&l| l.to_owned()).collect()
+}
+
+impl Talk {
+    /// Whether this rests in the zone; if not, it does from now on.
+    fn rests(&mut self, zone: u8, what: String, ms: u64, now: u64) -> bool {
+        let until = self.said.entry((zone, what)).or_insert(0);
+        let rests = now < *until;
+        if !rests {
+            *until = now + ms;
+        }
+        rests
+    }
+
+    /// One of the lines not heard in the zone lately. `None`: better silent.
+    fn fresh(&mut self, rng: &mut Rng, zone: u8, lines: Vec<String>, now: u64) -> Option<String> {
+        let mut new: Vec<String> = lines
+            .into_iter()
+            .filter(|l| self.said.get(&(zone, l.clone())).is_none_or(|&t| now >= t))
+            .collect();
+        if new.is_empty() {
+            return None;
+        }
+        let line = new.swap_remove(rng.range(0, new.len() as u64 - 1) as usize);
+        self.said.insert((zone, line.clone()), now + SAME_MS);
+        Some(line)
+    }
+}
+
 impl Squad {
+    /// Says one of these lines, unless all were heard in its zone lately.
+    fn say_fresh(&mut self, bot: u16, lines: Vec<String>, now: u64) -> bool {
+        let zone = self.brains[Self::slot(bot)].zone;
+        let line = self.talk.fresh(&mut self.rng, zone, lines, now);
+        let said = line.is_some();
+        if let Some(line) = line {
+            self.say_soon(bot, line, now);
+        }
+        said
+    }
+
     pub(super) fn say_soon(&mut self, bot: u16, text: String, now: u64) {
         let [lo, hi] = TYPE_MS;
         let at = now + self.rng.range(lo, hi);
@@ -164,6 +215,7 @@ impl Squad {
             }
         }
         self.talk.spoke.retain(|_, at| now < *at + QUIET_MS);
+        self.talk.said.retain(|_, until| now < *until);
         let typing = std::mem::take(&mut self.talk.typing);
         for (at, bot, text) in typing {
             let b = &self.brains[Self::slot(bot)];
@@ -230,7 +282,7 @@ impl Squad {
 
     /// A word to those who took monsters from a group.
     fn complain(&mut self, now: u64) {
-        let mut lines = Vec::new();
+        let mut lines: Vec<(u16, &[&str])> = Vec::new();
         self.talk.thieves.retain(|_, t| {
             t.lives.retain(|l| now < l.2 + STEAL_MS);
             !t.lives.is_empty()
@@ -250,30 +302,66 @@ impl Squad {
             };
             let [lo, hi] = COMPLAIN_MS;
             t.complained = now + self.rng.range(lo, hi);
-            let line = match (taken, b.turkish()) {
-                (1, true) => pick(&mut self.rng, &["ks atma", "bizim o", "slot dolu kardes"]),
-                (1, false) => pick(&mut self.rng, &["no ks pls", "dont ks", "slot taken"]),
-                (2..=3, true) => pick(
-                    &mut self.rng,
-                    &["ks atma lan", "ks atma oc", "git baska slota aq"],
-                ),
-                (2..=3, false) => pick(
-                    &mut self.rng,
-                    &["stop ks noob", "wtf stop ks", "go other slot idiot"],
-                ),
-                (_, true) => pick(
-                    &mut self.rng,
-                    &["ks atma oc", "ksci oc", "yeter lan ks atma"],
-                ),
-                (_, false) => pick(
-                    &mut self.rng,
-                    &["fkn ks noob", "ks noob go away", "stop ks sob"],
-                ),
+            let line: &[&str] = match (taken, b.turkish()) {
+                (1, true) => &[
+                    "ks atma",
+                    "bizim o",
+                    "slot dolu kardes",
+                    "kardes o bizim",
+                    "burda biz variz",
+                    "ks yapma pls",
+                    "hop o bizimdi",
+                ],
+                (1, false) => &[
+                    "no ks pls",
+                    "dont ks",
+                    "slot taken",
+                    "thats ours",
+                    "hey we are here",
+                    "pls no ks",
+                    "that was our mob",
+                ],
+                (2..=3, true) => &[
+                    "ks atma lan",
+                    "ks atma oc",
+                    "git baska slota aq",
+                    "hala ks atiyo ya",
+                    "olm baska yer mi yok",
+                    "adam ks atiyo resmen",
+                    "bi git ya",
+                ],
+                (2..=3, false) => &[
+                    "stop ks noob",
+                    "wtf stop ks",
+                    "go other slot idiot",
+                    "again ks omg",
+                    "find ur own slot",
+                    "really dude",
+                    "stop it man",
+                ],
+                (_, true) => &[
+                    "ksci oc",
+                    "yeter lan ks atma",
+                    "ismini yazdim ksci",
+                    "bikmadin mi lan",
+                    "sg baska yere",
+                    "noob ksci",
+                    "yuh artik",
+                ],
+                (_, false) => &[
+                    "fkn ks noob",
+                    "ks noob go away",
+                    "stop ks sob",
+                    "ur on my list ks noob",
+                    "get lost",
+                    "pathetic ks",
+                    "enough noob",
+                ],
             };
             lines.push((b.id, line));
         }
-        for (bot, line) in lines {
-            self.say_soon(bot, line.to_owned(), now);
+        for (bot, lines) in lines {
+            self.say_fresh(bot, owned(lines), now);
         }
     }
 
@@ -292,31 +380,41 @@ impl Squad {
             return;
         }
         let slot = near[self.rng.range(0, near.len() as u64 - 1) as usize];
-        let Some(line) = self.own_line(config, catalog, slot) else {
+        let Some((topic, lines)) = self.own_lines(config, catalog, slot) else {
             return;
         };
-        let id = self.brains[slot].id;
-        self.talk.spoke.insert(id, now);
-        self.say_soon(id, line, now);
+        let (id, zone) = (self.brains[slot].id, at.zone);
+        if let Some(topic) = topic
+            && self.talk.rests(zone, format!("#{topic}"), TOPIC_MS, now)
+        {
+            return;
+        }
+        if self.say_fresh(id, lines, now) {
+            self.talk.spoke.insert(id, now);
+        }
     }
 
-    fn own_line(
-        &mut self,
-        config: &Config,
-        catalog: Option<&Catalog>,
-        slot: usize,
-    ) -> Option<String> {
+    fn own_lines(&self, config: &Config, catalog: Option<&Catalog>, slot: usize) -> Option<Lines> {
         let b = &self.brains[slot];
         let tr = b.turkish();
         if let Some(nat) = b.nat.as_ref().filter(|n| n.stall.is_some()) {
             let lines = nat.stall_lines();
             let (_, item, _) = lines.first()?;
             let name = upgrading::item_name(catalog?, item.id, "")?;
-            return Some(if tr {
-                format!("satilik {name} pazarimda")
+            let lines = if tr {
+                vec![
+                    format!("satilik {name} pazarimda"),
+                    format!("{name} satiyorum bakin"),
+                    format!("{name} pazarda uygun"),
+                ]
             } else {
-                format!("selling {name} check my stall")
-            });
+                vec![
+                    format!("selling {name} check my stall"),
+                    format!("s> {name}"),
+                    format!("{name} in my stall"),
+                ]
+            };
+            return Some((Some(format!("stall {name}")), lines));
         }
         if b.war.is_some() {
             return None;
@@ -324,11 +422,41 @@ impl Squad {
         let spot = spot_name(&config.areas[b.area].name);
         if b.plan != Plan::Hunt || self.held_party(b.party) {
             let talk: &[&str] = if tr {
-                &["slm", "cok lag var", "kim ronarka geliyo", "npc nerde ya"]
+                &[
+                    "slm",
+                    "cok lag var",
+                    "kim ronarka geliyo",
+                    "npc nerde ya",
+                    "para bitti yine",
+                    "canta doldu",
+                    "pazarda bisey yok",
+                    "aksam bdw var mi",
+                    "bi pot alip geliyom",
+                    "shard almak isteyen var mi",
+                    "bugun cok kalabalik",
+                    "geldim",
+                    "5 dk afk",
+                    "tamir pahali ya",
+                ]
             } else {
-                &["hi all", "brb", "anyone ronark later", "need noah lol"]
+                &[
+                    "hi all",
+                    "brb",
+                    "anyone ronark later",
+                    "need noah lol",
+                    "bag full again",
+                    "back",
+                    "afk 5 min",
+                    "so crowded today",
+                    "bdw tonight?",
+                    "repair costs omg",
+                    "nothing good in stalls",
+                    "getting pots",
+                    "lag",
+                    "whats up",
+                ]
             };
-            return Some(pick(&mut self.rng, talk).to_owned());
+            return Some((None, owned(talk)));
         }
         let party = b.party.and_then(|p| self.parties.get(&p));
         match party {
@@ -339,36 +467,88 @@ impl Squad {
                     .map(|&m| self.brains[Self::slot(m)].job)
                     .collect();
                 if !jobs.contains(&4) {
-                    return Some(if tr {
-                        format!("priest lazim {spot}")
+                    let lines = if tr {
+                        vec![
+                            format!("priest lazim {spot}"),
+                            format!("{spot} priest ariyoz"),
+                            format!("priest var mi {spot}"),
+                        ]
                     } else {
-                        format!("need priest {spot}")
-                    });
+                        vec![
+                            format!("need priest {spot}"),
+                            format!("lf priest {spot}"),
+                            format!("any priest? {spot}"),
+                        ]
+                    };
+                    return Some((Some(format!("priest {spot}")), lines));
                 }
                 if jobs.len() < humans::FULL {
                     let free = humans::FULL - jobs.len();
-                    return Some(if tr {
-                        format!("{spot} {free} kisi lazim add pls yazin")
+                    let lines = if tr {
+                        vec![
+                            format!("{spot} {free} kisi lazim add pls yazin"),
+                            format!("{free} kisilik yer var add pls yazin"),
+                            format!("{spot} pt ye gelen add pls yazsin"),
+                        ]
                     } else {
-                        format!("{spot} need {free} more say add pls")
-                    });
+                        vec![
+                            format!("{spot} need {free} more say add pls"),
+                            format!("{free} free slots say add pls"),
+                            format!("{spot} pt has room, say add pls"),
+                        ]
+                    };
+                    return Some((Some(format!("room {spot}")), lines));
                 }
                 let talk: &[&str] = if tr {
-                    &["guzel slot", "drop yok ya", "exp iyi burda", "pot bitiyo"]
+                    &[
+                        "guzel slot",
+                        "drop yok ya",
+                        "exp iyi burda",
+                        "pot bitiyo",
+                        "az kaldi level",
+                        "biraz daha kasalim",
+                        "bufflar bitiyo",
+                        "saat kac",
+                        "hizli kesiyoz",
+                        "bugun hic bisey dusmedi",
+                        "yavas gelin",
+                        "canta doluyo",
+                        "bi level daha sonra cikcam",
+                        "burasi sakin iyi",
+                    ]
                 } else {
-                    &["nice exp", "no drop today", "low on pots", "good slot"]
+                    &[
+                        "nice exp",
+                        "no drop today",
+                        "low on pots",
+                        "good slot",
+                        "almost level up",
+                        "one more hour",
+                        "bag almost full",
+                        "good pt",
+                        "slow down a bit",
+                        "nice and quiet here",
+                        "my luck sucks",
+                        "keep going",
+                        "one more lvl then i go",
+                        "gj",
+                    ]
                 };
-                Some(pick(&mut self.rng, talk).to_owned())
+                Some((None, owned(talk)))
             }
-            None => Some(
-                match (b.job, tr) {
-                    (4, true) => pick(&mut self.rng, &["priest pt ariyor", "pt var mi priestim"]),
-                    (4, false) => pick(&mut self.rng, &["priest lfp", "priest looking for pt"]),
-                    (_, true) => pick(&mut self.rng, &["pt var mi", "pt ariyorum", "drop yok ya"]),
-                    (_, false) => pick(&mut self.rng, &["any pt", "lfp", "no drop today"]),
-                }
-                .to_owned(),
-            ),
+            None => {
+                let lines: &[&str] = match (b.job, tr) {
+                    (4, true) => &[
+                        "priest pt ariyor",
+                        "pt var mi priestim",
+                        "priest lazim olan",
+                    ],
+                    (4, false) => &["priest lfp", "priest looking for pt", "anyone need priest"],
+                    (_, true) => &["pt var mi", "pt ariyorum", "pt ye alan var mi"],
+                    (_, false) => &["any pt", "lfp", "room in any pt?"],
+                };
+                Some((Some("alone".to_owned()), owned(lines)))
+            }
         }
     }
 
@@ -377,18 +557,40 @@ impl Squad {
         if plus < PLUS_TOLD || self.rng.range(1, 100) > 60 {
             return;
         }
-        let line = match (ok, self.brains[Self::slot(bot)].turkish()) {
-            (true, true) => format!("+{plus} geldi"),
-            (true, false) => format!("yes +{plus}"),
-            (false, true) => pick(&mut self.rng, &["yandi ya", "yandi gitti", "of yandi"]).into(),
-            (false, false) => pick(&mut self.rng, &["burned", "rip item", "burned again"]).into(),
+        let lines = match (ok, self.brains[Self::slot(bot)].turkish()) {
+            (true, true) => vec![
+                format!("+{plus} geldi"),
+                format!("+{plus} oldu sonunda"),
+                format!("bastim +{plus}"),
+            ],
+            (true, false) => vec![
+                format!("yes +{plus}"),
+                format!("+{plus} finally"),
+                format!("got +{plus}"),
+            ],
+            (false, true) => owned(&[
+                "yandi ya",
+                "yandi gitti",
+                "of yandi",
+                "yine yandi",
+                "basmayacaktim",
+                "gitti item",
+            ]),
+            (false, false) => owned(&[
+                "burned",
+                "rip item",
+                "burned again",
+                "gone",
+                "should have stopped",
+                "anvil hates me",
+            ]),
         };
-        self.say_soon(bot, line, now);
+        self.say_fresh(bot, lines, now);
     }
 
     /// A call for help is also heard.
     pub(super) fn tell_calls(&mut self, now: u64) {
-        let calling: Vec<(u16, bool)> = self
+        let calling: Vec<(u16, u8, bool)> = self
             .brains
             .iter()
             .filter(|b| {
@@ -396,18 +598,38 @@ impl Squad {
                     .as_ref()
                     .is_some_and(|w| b.hp > 0 && w.instinct.called_at(now))
             })
-            .map(|b| (b.id, b.turkish()))
+            .map(|b| (b.id, b.zone, b.turkish()))
             .collect();
-        for (id, tr) in calling {
-            if self.rng.range(1, 100) <= 35 {
-                let lines: &[&str] = if tr {
-                    &["yardim", "yardim gelin", "burdalar gelin"]
-                } else {
-                    &["help", "help here", "enemies here"]
-                };
-                let line = pick(&mut self.rng, lines).to_owned();
-                self.say_soon(id, line, now);
+        for (id, zone, tr) in calling {
+            if self.rng.range(1, 100) > 35
+                || self.talk.rests(zone, "#help".to_owned(), CALL_GAP_MS, now)
+            {
+                continue;
             }
+            let lines: &[&str] = if tr {
+                &[
+                    "yardim",
+                    "yardim gelin",
+                    "burdalar gelin",
+                    "bana giriyolar",
+                    "kosun",
+                    "cok kisiler",
+                    "arkamdalar",
+                    "heal pls",
+                ]
+            } else {
+                &[
+                    "help",
+                    "help here",
+                    "enemies here",
+                    "they are on me",
+                    "come here",
+                    "too many",
+                    "behind us",
+                    "need heal",
+                ]
+            };
+            self.say_fresh(id, owned(lines), now);
         }
     }
 }
@@ -457,6 +679,28 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_words_are_not_heard_again_for_a_while() {
+        let mut talk = Talk::default();
+        let mut rng = Rng::new(7);
+        let lines = || owned(&["a", "b", "c"]);
+        let mut heard: Vec<String> = (0..3)
+            .map(|n| talk.fresh(&mut rng, 21, lines(), 1_000 + n).unwrap())
+            .collect();
+        heard.sort();
+        assert_eq!(heard, lines());
+        assert_eq!(talk.fresh(&mut rng, 21, lines(), 2_000), None);
+        assert!(
+            talk.fresh(&mut rng, 1, lines(), 2_000).is_some(),
+            "elsewhere"
+        );
+        let later = 2_000 + SAME_MS;
+        assert!(talk.fresh(&mut rng, 21, lines(), later).is_some());
+        assert!(!talk.rests(21, "#priest".to_owned(), TOPIC_MS, 1_000));
+        assert!(talk.rests(21, "#priest".to_owned(), TOPIC_MS, 2_000));
+        assert!(!talk.rests(21, "#priest".to_owned(), TOPIC_MS, 1_000 + TOPIC_MS));
+    }
 
     #[test]
     fn a_few_words_of_players_are_understood() {

@@ -623,7 +623,7 @@ impl Brain {
     }
 
     /// What it looks like now, for everybody near.
-    fn form_packet(&self) -> Out {
+    pub(super) fn form_packet(&self) -> Out {
         let mut packet = vec![0x29];
         packet.extend(self.id.to_le_bytes());
         packet.push(3);
@@ -637,6 +637,7 @@ impl Brain {
 
     /// Who comes near later sees the disguise too.
     pub(super) fn show_disguise(&self, session: &mut Session) {
+        session.blink_until = self.war_blinks_until();
         let buffs = &mut session.skills.buffs;
         match self.disguise {
             Some((skill, until)) => {

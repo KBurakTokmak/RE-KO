@@ -111,6 +111,8 @@ pub(super) struct Warrior {
     pub home: (u8, f32, f32),
     stunned_until: u64,
     slowed_until: u64,
+    /// Back from the dead, it neither fights nor is fought until then.
+    blink_until: u64,
     /// Back from the dead, it waits for others until then.
     pub gather_until: u64,
     /// The last points of its path that lie on the bank (`war_descend`).
@@ -137,6 +139,7 @@ impl Warrior {
             home,
             stunned_until: 0,
             slowed_until: 0,
+            blink_until: 0,
             gather_until: 0,
             bank: 0,
             lasting: Vec::new(),
@@ -330,7 +333,7 @@ impl Brain {
         now: u64,
         acts: &mut Acts,
     ) -> bool {
-        if self.job != 3 || self.war_descends() {
+        if self.job != 3 || self.war_descends() || self.war_blinks(now) {
             return false;
         }
         let trip = self.trip().map(|t| t.zone);
@@ -359,6 +362,29 @@ impl Brain {
     /// Whether a stun holds it.
     pub(super) fn war_stunned(&self, now: u64) -> bool {
         self.war.as_ref().is_some_and(|w| now < w.stunned_until)
+    }
+
+    /// Until when it blinks after its return to life (0: it does not).
+    pub(super) fn war_blinks_until(&self) -> u64 {
+        self.war.as_ref().map_or(0, |w| w.blink_until)
+    }
+
+    pub(super) fn war_blinks(&self, now: u64) -> bool {
+        now < self.war_blinks_until()
+    }
+
+    /// While it blinks it may walk, buff and heal, but strikes nobody. Those
+    /// near are told when it ends.
+    pub(super) fn war_blink_step(&mut self, now: u64, out: &mut Vec<Out>) {
+        let until = self.war_blinks_until();
+        if now < until {
+            self.next_swing = self.next_swing.max(until);
+        } else if until != 0 {
+            if let Some(w) = self.war.as_mut() {
+                w.blink_until = 0;
+            }
+            out.push(self.form_packet());
+        }
     }
 
     /// The share of its speed a slow leaves it.
@@ -391,6 +417,9 @@ impl Brain {
             w.stunned_until = 0;
             w.slowed_until = 0;
             w.gather_until = now + GATHER_MS;
+            if pvp::blinks_in(zone) {
+                w.blink_until = now + pvp::BLINK_MS;
+            }
             w.lasting.clear();
         }
         true
@@ -635,7 +664,7 @@ impl Squad {
         self.war_blows(lobby, now);
         self.leave_rooms(config, lobby, now);
         self.seat_players(lobby);
-        self.look_around(lobby);
+        self.look_around(lobby, now);
     }
 
     /// Whether the bot may be called to the war: hunting at an ordinary spot,
@@ -1229,7 +1258,7 @@ impl Squad {
     }
 
     /// What each side of a fighting room sees.
-    fn look_around(&mut self, lobby: &Lobby) {
+    fn look_around(&mut self, lobby: &Lobby, tick: u64) {
         self.war.views.clear();
         if !self.brains.iter().any(|b| b.war.is_some()) {
             return;
@@ -1268,15 +1297,15 @@ impl Squad {
             .brains
             .iter()
             .filter(|b| b.war.is_some())
-            .filter_map(|b| hub.hunters.get(&b.id))
-            .map(|h| &h.session);
+            .filter_map(|b| Some((&hub.hunters.get(&b.id)?.session, b.war_blinks(tick))));
         let players = hub.players.values().map(|p| &p.s).filter(|s| {
             s.entered
                 && !s.zone_loading
                 && !s.is_admin
                 && s.skills.buffs.get(&91).is_none_or(|b| now >= b.until)
         });
-        for s in players.chain(bots) {
+        let players = players.map(|s| (s, pvp::blinking(s, now)));
+        for (s, blinks) in players.chain(bots) {
             let nation = s.character.nation();
             // Ardream, Ronark Land and Bifrost are one open room each.
             let zone = s.position.zone;
@@ -1305,6 +1334,10 @@ impl Squad {
                     s.player_id,
                     (f32::from(at.x) / 10.0, f32::from(at.z) / 10.0),
                 ));
+            }
+            // (Nobody can attack who just came back.)
+            if blinks {
+                continue;
             }
             self.war
                 .views
@@ -1360,7 +1393,7 @@ impl Squad {
             let slot = Self::slot(strike.bot);
             let b = &self.brains[slot];
             let nation = b.nation;
-            let Some(war) = b.war.as_ref().filter(|_| b.hp > 0) else {
+            let Some(war) = b.war.as_ref().filter(|_| b.hp > 0 && !b.war_blinks(now)) else {
                 continue;
             };
             let (room, trip) = (war.room, war.trip.is_some());
@@ -1476,6 +1509,7 @@ impl Squad {
         let reach = metres(strike.reach + 2.0);
         let far = (v.x - f32::from(strike.from.x)).hypot(v.z - f32::from(strike.from.z));
         if v.hp == 0
+            || v.war_blinks(now)
             || v.nation == caster.character.nation()
             || v.war.as_ref().is_none_or(|w| w.room != room)
             || far > reach
@@ -1629,6 +1663,25 @@ impl Squad {
                 )
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    /// Brings a bot back to life in its room; who the other side then sees.
+    pub(crate) fn war_return_for_test(&mut self, config: &Config, id: u16, now: u64) {
+        assert!(self.brains[Self::slot(id)].war_respawn(config, now));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn war_seen_for_test(
+        &mut self,
+        lobby: &Lobby,
+        room: u16,
+        id: u16,
+        now: u64,
+    ) -> bool {
+        self.look_around(lobby, now);
+        let mut views = self.war.views.iter().filter(|(key, _)| key.0 == room);
+        views.any(|(_, v)| v.iter().any(|m| m.id == id))
     }
 
     #[cfg(test)]

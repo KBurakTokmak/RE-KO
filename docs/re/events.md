@@ -328,6 +328,11 @@ Owner rule: monuments weaken late in the fight. With 10 minutes left they keep
 notice announces each step). The steps are `BDW_RULE` `monument_decay`
 (`[[minutes_left, percent], ...]`, default `[[10,75],[5,50]]`, `[]` disables).
 `op event start bdw` also opens sign-up.
+Whoever dies comes back at the side's start and blinks for 15 seconds (`pvp::BLINK_MS`,
+the 1453 `BLINK_TIME`): nobody can attack it and it can attack neither enemies nor the
+monument, but it may walk, buff and heal. Others see it by state 3 value 4
+(`transformation::shown`). A priest's resurrection gives no such time. As in 1453 there
+is none in Ardream, Ronark Land and Bifrost, where the nations always fight.
 
 - Sign-up (10 min, `signup_minutes`): each player types `cmd bdw` (or the 1453
   `+bdw`) to join or leave; a server announcement repeats 5 minutes in

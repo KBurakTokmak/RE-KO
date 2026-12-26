@@ -54,6 +54,9 @@ pub(crate) struct Session {
     pub np_rank: [u8; 2],
     /// Border Defence War room (0 outside the event); see `events::same_room`.
     pub event_room: u16,
+    /// Just back to life in the Border Defence War: it neither fights nor is
+    /// fought until then (ms), see `pvp::blinking`.
+    pub blink_until: u64,
     pub rewards: crate::quest_rewards::Totals,
     pub max_exp: u32,
     pub gate: Option<crate::travel::Gate>,
@@ -125,6 +128,7 @@ impl Session {
             is_admin: false,
             np_rank: [crate::np_ranks::UNRANKED; 2],
             event_room: 0,
+            blink_until: 0,
             rewards: crate::quest_rewards::Totals::default(),
             max_exp: 0,
             gate: None,
@@ -360,6 +364,7 @@ mod tests {
             is_admin: false,
             np_rank: [crate::np_ranks::UNRANKED; 2],
             event_room: 0,
+            blink_until: 0,
             rewards: crate::quest_rewards::Totals::default(),
             max_exp: 0,
             gate: None,

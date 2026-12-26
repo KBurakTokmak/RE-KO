@@ -852,7 +852,7 @@ impl Hub {
                 1
             },
         ]);
-        p.extend(crate::transformation::appearance(s).to_le_bytes());
+        p.extend(crate::transformation::shown(s).to_le_bytes());
         p.extend([
             1,
             1,

@@ -1266,6 +1266,18 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
     {
         let hub = lobby.social.lock().unwrap();
         assert!(crate::pvp::is_hostile(&hub, &k, &e));
+        // Who just came back neither attacks nor is attacked, and blinks.
+        let now = crate::skills::now_ms();
+        let mut back = k.clone();
+        back.blink_until = now + crate::pvp::BLINK_MS;
+        assert!(!crate::pvp::is_hostile(&hub, &back, &e));
+        assert!(!crate::pvp::is_hostile(&hub, &e, &back));
+        assert_eq!(crate::transformation::shown(&back), 4);
+        back.blink_until = now - 1;
+        assert!(crate::pvp::is_hostile(&hub, &e, &back));
+        assert_eq!(crate::transformation::shown(&back), 1);
+        // Ardream, Ronark Land and Bifrost know no such time.
+        assert!([31, 71, 72].iter().all(|&z| !crate::pvp::blinks_in(z)));
     }
     // A death respawns at the own side's start inside the same room.
     let mut dead = k.clone();
@@ -1298,7 +1310,7 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
             .map(|p| u16::from_le_bytes([p[2], p[3]]))
             .find(|id| *id >= 30000)
             .expect("El Morad monument");
-        let strike = crate::monsters::Attack {
+        let strike = || crate::monsters::Attack {
             position: Position {
                 zone: BDW_ZONE,
                 x: 2120,
@@ -1316,9 +1328,20 @@ fn live_flow_joins_teleports_respawns_in_room_rewards_and_evicts() {
             hit: None,
             magic: None,
         };
+        let blink = |until: u64| {
+            let mut hub = lobby.social.lock().unwrap();
+            hub.players.get_mut(&k.player_id).unwrap().s.blink_until = until;
+        };
+        blink(u64::MAX);
         assert!(
             world
-                .hit_owned(enemy, strike, Some("livek"), || Ok(()))
+                .hit_owned(enemy, strike(), Some("livek"), || Ok(()))
+                .is_err()
+        );
+        blink(0);
+        assert!(
+            world
+                .hit_owned(enemy, strike(), Some("livek"), || Ok(()))
                 .unwrap()
                 .dead
         );

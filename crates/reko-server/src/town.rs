@@ -197,6 +197,9 @@ pub(crate) async fn respawn(
     s.skills = next;
     s.combat = stats;
     s.position = position;
+    if crate::pvp::blinks_in(position.zone) {
+        s.blink_until = skills::now_ms() + crate::pvp::BLINK_MS;
+    }
     s.movement = movement::Validator::default();
     s.pending_cast = None;
     s.magic_projectiles.clear();

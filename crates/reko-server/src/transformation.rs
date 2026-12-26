@@ -35,6 +35,18 @@ pub(crate) fn appearance(s: &Session) -> u32 {
         .map_or(1, |b| b.skill)
 }
 
+/// The state in which others see the character blink.
+const BLINK: u32 = 4;
+
+/// What it looks like: its form, or blinking after its return to life.
+pub(crate) fn shown(s: &Session) -> u32 {
+    if s.skills.hp > 0 && crate::pvp::blinking(s, skills::now_ms()) {
+        BLINK
+    } else {
+        appearance(s)
+    }
+}
+
 fn usable(
     s: &Session,
     catalog: &skills::Catalog,
@@ -94,14 +106,15 @@ pub(crate) async fn refresh(
         let Ok(next) = result else { return };
         s.skills = next;
     }
-    let form = appearance(s);
+    let form = shown(s);
     if s.transformation_visual == form {
         return;
     }
-    if form == 1 {
+    let transformed = !matches!(form, 1 | BLINK);
+    if !transformed && !matches!(s.transformation_visual, 1 | BLINK) {
         crate::send_response(sock, peer, &None, &[0x31, 7], "TRANSFORMATION_ENDED").await;
     }
-    if form != 1 && s.is_admin {
+    if transformed && s.is_admin {
         let mut visible = vec![0x29];
         visible.extend(s.player_id.to_le_bytes());
         visible.push(5);
@@ -113,7 +126,7 @@ pub(crate) async fn refresh(
     packet.push(3);
     packet.extend(form.to_le_bytes());
     crate::send_response(sock, peer, &None, &packet, "TRANSFORMATION_APPEARANCE").await;
-    if form != 1 {
+    if transformed {
         let mut effect = skills::effect(form, s.player_id);
         effect[16..18].copy_from_slice(
             &(s.skills.buffs[&CATEGORY]

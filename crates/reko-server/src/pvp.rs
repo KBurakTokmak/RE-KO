@@ -82,6 +82,20 @@ pub(crate) const fn open_war_zone(zone: u8) -> bool {
     matches!(zone, 31 | 71 | 72)
 }
 
+/// How long the returned dead blink (the 1453 `BLINK_TIME`).
+pub(crate) const BLINK_MS: u64 = 15_000;
+
+/// The zones where they do. As in 1453 not in those where the nations always
+/// fight (Ardream, Ronark Land, Bifrost).
+pub(crate) const fn blinks_in(zone: u8) -> bool {
+    zone == crate::events::BDW_ZONE
+}
+
+/// Whether it just came back to life: it cannot attack nor be attacked.
+pub(crate) fn blinking(s: &Session, now: u64) -> bool {
+    now < s.blink_until && blinks_in(s.position.zone)
+}
+
 /// Session of a player, or of a bot that can be fought.
 pub(crate) fn opponent(hub: &Hub, id: u16) -> Option<&Session> {
     hub.players
@@ -151,6 +165,10 @@ pub(crate) fn is_hostile(hub: &Hub, caster: &Session, target: &Session) -> bool 
         || target.is_admin
         || !crate::events::same_room(caster, target)
     {
+        return false;
+    }
+    let now = skills::now_ms();
+    if blinking(caster, now) || blinking(target, now) {
         return false;
     }
     if in_safety_area(caster.position, caster.character.nation())

@@ -4893,6 +4893,7 @@ impl Brain {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
         }
+        self.war_blink_step(now, acts.out);
         let step = f32::from(self.speed(s)) * tick * self.war_pace(now);
         let support_priest = self.support_priest(info) && self.fielding();
         if support_priest && let State::Fight { mob } = self.state {

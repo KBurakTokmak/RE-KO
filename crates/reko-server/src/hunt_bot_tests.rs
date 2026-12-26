@@ -3805,6 +3805,12 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
     log_natural_in(&env, &mut squad, &mut now, 1);
     let id = squad.natural_ids()[0];
     let name = squad.natural_names()[0].clone();
+    // (Its own day may end within minutes at this hour: then it is the next.)
+    let left = hunt_bot::DAY_MS - (now + hunt_bot::day_offset(&name)) % hunt_bot::DAY_MS;
+    if left < 2 * 3_600_000 {
+        now += left + 60_000;
+    }
+    squad.natural_same_day_for_test(id, now);
     squad.natural_spend_budget(id);
     squad.clock(now, 1_000);
     // It walks to an exit first; a long walk takes more than one batch.
@@ -3850,9 +3856,19 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
             .any(|h| h.session.character.name == name),
         "it left the world"
     );
-    // It is still a character: it comes back when the day has changed.
+    // It is still a character: it comes back when the day has changed. (Whoever
+    // took its place may still play, or another be quicker: they stop.)
     now = ident.next_login + 1;
-    run(&env, &mut squad, &mut now, 6);
+    for _ in 0..200 {
+        run(&env, &mut squad, &mut now, 6);
+        if online(&squad) {
+            break;
+        }
+        for id in squad.natural_ids() {
+            squad.natural_same_day_for_test(id, now);
+            squad.natural_spend_budget(id);
+        }
+    }
     // (The level-1 account that took its place may be on its way out: its
     // own session can end by the time this one returns.)
     let playing: Vec<u16> = squad
@@ -3867,7 +3883,15 @@ fn a_natural_bot_that_spent_its_budget_logs_out_and_comes_back_the_next_day() {
         .find(|i| i.name == name)
         .unwrap();
     let fresh = again.nat.unwrap();
-    assert!(fresh.played_ms < 60_000, "with a fresh budget");
+    assert!(
+        fresh.played_ms < 60_000,
+        "with a fresh budget: {} of {} ms on day {}, {name} at {now}, playing {:?}, benched {}",
+        fresh.played_ms,
+        fresh.budget_ms,
+        fresh.day,
+        squad.natural_names(),
+        squad.benched().iter().any(|i| i.name == name)
+    );
     assert_eq!(fresh.day, (now + hunt_bot::day_offset(&name)) / 86_400_000);
 }
 
@@ -6430,6 +6454,26 @@ fn bots_enter_their_room_of_the_war_and_hunt_on_with_their_reward() {
         let (_, plan, in_party, _) = squad.war_place_for_test(&env.config, id);
         assert_eq!((plan, in_party), ("war", true), "the bots stay in it");
     }
+
+    // Back from the dead a bot is no target for fifteen seconds.
+    let gate = |fighting| {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.events.gates.bdw = Some(crate::events::BdwGate {
+            signup: false,
+            fighting,
+        });
+    };
+    gate(vec![5]);
+    let blink = crate::pvp::BLINK_MS;
+    // (So is one that just entered the room.)
+    let died = now + blink;
+    assert!(!squad.war_seen_for_test(&env.lobby, 5, ids[0], now));
+    assert!(squad.war_seen_for_test(&env.lobby, 5, ids[0], died));
+    squad.war_return_for_test(&env.config, ids[0], died);
+    assert!(!squad.war_seen_for_test(&env.lobby, 5, ids[0], died + blink - 1));
+    assert!(squad.war_seen_for_test(&env.lobby, 5, ids[1], died));
+    assert!(squad.war_seen_for_test(&env.lobby, 5, ids[0], died + blink));
+    gate(vec![]);
 
     // Kills pay national points: 16 alone, a share each in a party of three
     // (two bots and the player).
@@ -9783,7 +9827,7 @@ fn a_kill_stealer_hears_about_it_and_a_greeting_is_answered() {
     };
     let mut lines = 0;
     for n in 0..4u16 {
-        now += 31_000;
+        now += 46_000;
         let hub = env.lobby.social.lock().unwrap();
         squad.rob_for_test(&hub, bot, hit(MONSTER + n % 2, u32::from(n)), now);
         // The same life again is not another theft.

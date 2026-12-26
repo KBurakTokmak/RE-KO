@@ -1499,13 +1499,14 @@ Migration `059-natural-builds` re-rolls the
     an accessory is enchanted with the stat of the job and an alteration scroll that adds
     a stat or element is used; two-ingredient conversions are not done by bots.
 - Bots talk in all chat (`hunt_talk.rs`, owner rule), in Turkish or English by bot
-  and only near a real player: a line every 25 to 70 s per player, the same bot at most
-  every six minutes. They look for a priest, members or a party, name what their stall
+  and only near a real player: a line every 90 to 240 s per player, the same bot at most
+  every 20 minutes. The same words are not heard again in a zone for 45 minutes, nor the
+  same request in other words for 12; with nothing new to say they are silent. They look for a priest, members or a party, name what their stall
   sells, tell a result from +6 on and call for help in a war zone. The nearest bot
   answers a player's greeting, "how are you" and "slot full?" (`talk::heard`).
   Whoever takes the monster a group is fighting hears about it
   (`Squad::note_thieves`): the first one in a minute politely, further ones with mild
-  insults, every 14 to 30 s at most. Bots cannot be whispered to and do not trade.
+  insults, every 20 to 45 s at most. Bots cannot be whispered to and do not trade.
 
 
 #### Owner rules of the December 2026 pass
@@ -1631,7 +1632,9 @@ Migration `059-natural-builds` re-rolls the
     the enemies near it by two pushes on to the monument. Mages cast their single
     spells first; an area spell (Nova, Inferno and the ice ones) takes four enemies or more
     together, or two while the good single spells are on recast (owner rule). The dead return
-    at their side's start and go down in threes, or after six seconds.
+    at their side's start and go down in threes, or after six seconds. For 15 seconds they
+    blink like a player: no target for anybody, and they strike nobody
+    (`Brain::war_blink_step`).
   - Damage, misses, spells and lasting damage follow the player-against-player rules
     (`pvp`), for bots against bots as well. A player can hit a bot only in a room of zone 84
     and in Ardream, Ronark Land and Bifrost (`pvp::opponent`); everywhere else bots stay out of reach. A bot killed by a player pays
