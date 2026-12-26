@@ -39,7 +39,7 @@ Options: `-Db <path>`, `-Port <n>`, `-NoBrowser`, `-SkipBuild`. Close the consol
   The name filter ignores case, spaces and punctuation ("elf metal" finds "Elf-Metal Earring"). Other
   filters: base id, kind, worn-on slot, class, nation, race, required level, attack, defence and
   stackability. Picking a row lists its upgrade levels.
-- **Account** tab: set the password (Argon2id, identical to the server's, so the native client logs in
+- **Account** tab: set the password (up to 16 characters, encoded as the client sends it, so the native client logs in
   with it at once), reset the seal password, set the inn Noah, ban/unban, list the account's characters and
   search other accounts.
 

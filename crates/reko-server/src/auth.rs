@@ -60,10 +60,43 @@ fn credentials(payload: &[u8]) -> Option<(String, Vec<u8>)> {
     parse_credentials(payload, 0xf3, false)
 }
 
-/// Confirms an account password (character deletion re-asks for it).
+/// Longest typed password: its encoded form fills the 28-byte login field.
+pub(crate) const TYPED_MAX: usize = 16;
+
+/// The form in which the native client sends a typed password at login: every
+/// four bytes (little endian, zero padded) plus 1000, their bits moved by a
+/// fixed table, written as seven base-36 digits, lowest first. The stored hash
+/// is of this text, so whoever starts from a typed password encodes it first.
+pub(crate) fn native_form(typed: &[u8]) -> Vec<u8> {
+    const BIT: [u32; 32] = [
+        26, 31, 17, 10, 30, 16, 24, 2, 29, 8, 20, 15, 28, 11, 13, 4, 19, 23, 0, 12, 14, 27, 6, 18,
+        21, 3, 9, 7, 22, 1, 25, 5,
+    ];
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut out = Vec::with_capacity(typed.len().div_ceil(4) * 7);
+    for block in typed.chunks(4) {
+        let mut bytes = [0; 4];
+        bytes[..block.len()].copy_from_slice(block);
+        let value = u32::from_le_bytes(bytes).wrapping_add(1000);
+        let mut mixed = (0..32).fold(0u32, |sum, i| sum | (value >> i & 1) << BIT[i as usize]);
+        for _ in 0..7 {
+            out.push(DIGITS[(mixed % 36) as usize]);
+            mixed /= 36;
+        }
+    }
+    out
+}
+
+/// Confirms an account password (character deletion re-asks for it), typed
+/// as it is or already in the login's form.
 pub(crate) fn confirm(lobby: &Lobby, account: &str, password: &[u8]) -> bool {
+    let check = || -> anyhow::Result<bool> {
+        Ok((password.len() <= TYPED_MAX
+            && verify_existing(lobby, account, &native_form(password))?)
+            || verify_existing(lobby, account, password)?)
+    };
     !password.is_empty()
-        && verify_existing(lobby, account, password).unwrap_or_else(|error| {
+        && check().unwrap_or_else(|error| {
             tracing::error!(%error, "password confirmation unavailable");
             false
         })
@@ -126,7 +159,8 @@ fn stored(db: &Connection, account: &str) -> rusqlite::Result<Option<String>> {
     )
     .optional()
 }
-/// Argon2id PHC hash with a fresh salt (first login and admin password reset).
+/// Argon2id PHC hash with a fresh salt, of the password as the client sends it
+/// (first login and admin password reset, see `native_form`).
 pub(crate) fn hash(password: &[u8]) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     Ok(Argon2::default()
@@ -272,6 +306,15 @@ mod tests {
         p.extend(password);
         p
     }
+    #[test]
+    fn typed_passwords_take_the_native_login_form() {
+        // Worked out from the native client's own encoder.
+        assert_eq!(native_form(b"1234"), b"EHHERP0");
+        assert_eq!(native_form(b"Hunter22"), b"73L62Y0AWSV980");
+        assert_eq!(native_form(&[b'~'; TYPED_MAX]).len(), 28);
+        assert_eq!(native_form(b"12345").len(), 14);
+    }
+
     #[tokio::test]
     async fn first_password_is_persisted_case_sensitive_and_failed_login_cannot_claim() {
         let unique = std::time::SystemTime::now()
@@ -328,6 +371,29 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+    #[tokio::test]
+    async fn an_admin_set_password_works_at_the_native_login_and_deletion() {
+        let l = lobby(Connection::open_in_memory().unwrap());
+        let ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(login(l.clone(), ip, &packet("Admin", b"OLD")).await, 1);
+        l.db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE account_passwords SET password_hash=?1",
+                [crate::admin_api::hash_password(b"Hunter22").unwrap()],
+            )
+            .unwrap();
+        // What the native client sends for a typed "Hunter22".
+        let sent = b"73L62Y0AWSV980";
+        assert_eq!(login(l.clone(), ip, &packet("Admin", sent)).await, 1);
+        assert_eq!(login(l.clone(), ip, &packet("Admin", b"Hunter22")).await, 3);
+        assert_eq!(login(l.clone(), ip, &packet("Admin", b"OLD")).await, 3);
+        // Character deletion sends the text as typed.
+        assert!(confirm(&l, "admin", b"Hunter22"));
+        assert!(confirm(&l, "admin", sent));
+        assert!(!confirm(&l, "admin", b"hunter22"));
+        assert!(!confirm(&l, "admin", b""));
     }
     #[tokio::test]
     async fn invalid_packets_register_nothing_and_concurrent_registration_never_overwrites() {

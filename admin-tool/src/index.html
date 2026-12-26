@@ -664,7 +664,7 @@ function adminSection(d) {
 // ----------------------------------------------------------------- account
 function renderAccount(ed) {
   const a = detail.account_info;
-  const pw = el('input', { type: 'text', placeholder: 'new password (1-28 printable ASCII chars)', autocomplete: 'off' });
+  const pw = el('input', { type: 'text', placeholder: 'new password (1-16 printable ASCII chars)', autocomplete: 'off' });
   const bank = el('input', { type: 'number', min: 0, max: 2100000000, value: a.bank_noah });
   const reason = el('input', { placeholder: 'ban reason', style: 'width:220px' });
   const hours = el('input', { type: 'number', min: 1, placeholder: 'hours (blank = permanent)', style: 'width:170px' });

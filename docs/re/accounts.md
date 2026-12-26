@@ -7,6 +7,11 @@ are case-sensitive, 1..28 bytes with no embedded NUL. The first accepted login
 registers a password. Later attempts must verify it; wrong credentials receive
 native failure 3.
 
+The native client never sends the typed password at login: it encodes every four
+characters into seven base-36 characters (`auth::native_form`), so the 28-byte
+limit is 16 typed characters. The stored hash is of that encoded text. Code that
+starts from a typed password (the admin tool) must encode it first.
+
 `account_passwords` stores a salted Argon2id PHC hash, never the plaintext
 password. Random salts and verification use the
 [RustCrypto Argon2 API](https://docs.rs/argon2/0.5.3/argon2/).
@@ -114,7 +119,8 @@ is no interface scan or startup prompt. See [setup](../setup.md).
 `WIZ_DEL_CHAR` (`03`, slot u8, name u16+bytes, confirmation u16+bytes) from the
 select screen deletes the named character of that slot. The supplied 1453
 server checks the confirmation string in its database; RE-KO accounts have no
-ID number, so it must equal the account password. Clan chiefs are refused
+ID number, so it must equal the account password, typed as it is or in the
+login's encoded form. Clan chiefs are refused
 (native text 1515: disband first), as are characters online or already selected
 on the connection. One transaction removes every table keyed by account and
 slot (inventory, equipment, skills, buffs, quests, wallet, skillbar, rewards,

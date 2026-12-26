@@ -703,7 +703,7 @@ fn passwords_are_printable_ascii() {
     let db = db();
     character(&db, "alice", 0, "Aria", 12, 208, 70);
     set_password(&db, "alice", "Pass word~1").unwrap();
-    for bad in ["caf\u{e9}", "tab\t", "", &"a".repeat(29), "\u{20ac}uro"] {
+    for bad in ["caf\u{e9}", "tab\t", "", &"a".repeat(17), "\u{20ac}uro"] {
         assert!(set_password(&db, "alice", bad).is_err(), "{bad:?}");
     }
 }

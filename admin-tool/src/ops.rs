@@ -1267,7 +1267,7 @@ fn canonical_account(conn: &Connection, account: &str) -> Result<String> {
 
 pub fn set_password(conn: &Connection, account: &str, password: &str) -> Result<()> {
     let account = canonical_account(conn, account)?;
-    // The native client sends the typed password as ANSI bytes.
+    // The native client encodes the typed ANSI bytes (`hash_password` does too).
     ensure!(
         password.bytes().all(|b| (0x20..=0x7E).contains(&b)),
         "Password may only contain printable ASCII characters (no accents or symbols outside the keyboard basics)"

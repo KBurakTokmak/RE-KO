@@ -52,8 +52,8 @@ pub const FLAG_SEALED: u8 = starter::FLAG_SEALED;
 pub const LEVEL_CAP: u8 = crate::progress::LEVEL_CAP;
 /// Port the game server listens on (probed to tell whether one is running).
 pub const DEFAULT_GAME_PORT: u16 = crate::DEFAULT_GAME_PORT;
-/// Longest account password the native login field carries.
-pub const PASSWORD_MAX: usize = 28;
+/// Longest typed account password whose encoded form the login accepts.
+pub const PASSWORD_MAX: usize = crate::auth::TYPED_MAX;
 
 /// Equipment slot names, indexed like `character_equipment.equipment_slot`.
 /// The index order is the native inventory panel read row by row, three per
@@ -779,19 +779,20 @@ pub fn level_thresholds(game_dir: &Path) -> anyhow::Result<BTreeMap<u8, u32>> {
         .collect()
 }
 
-/// Hashes an account password exactly as the server does on first login
-/// (Argon2id, PHC string). The password must fit the native login field.
+/// Hashes a typed account password as the server does on first login (Argon2id,
+/// PHC string): the native client encodes it before sending, so the hash is of
+/// that form.
 pub fn hash_password(password: &[u8]) -> anyhow::Result<String> {
     anyhow::ensure!(
         (1..=PASSWORD_MAX).contains(&password.len()) && !password.contains(&0),
         "password must be 1 to {PASSWORD_MAX} bytes"
     );
-    crate::auth::hash(password)
+    crate::auth::hash(&crate::auth::native_form(password))
 }
 
-/// Checks a password against a stored hash with the server's verifier.
+/// Checks a typed password against a stored hash with the server's verifier.
 pub fn verify_password(hash: &str, password: &[u8]) -> anyhow::Result<bool> {
-    crate::auth::verify(hash, password)
+    crate::auth::verify(hash, &crate::auth::native_form(password))
 }
 
 /// Whether an account name is one the login accepts (stored lower-cased).
@@ -810,7 +811,8 @@ mod tests {
         assert!(verify_password(&hash, b"Secret1").unwrap());
         assert!(!verify_password(&hash, b"secret1").unwrap());
         assert!(hash_password(b"").is_err());
-        assert!(hash_password(&[b'a'; 29]).is_err());
+        assert!(hash_password(&[b'a'; PASSWORD_MAX]).is_ok());
+        assert!(hash_password(&[b'a'; PASSWORD_MAX + 1]).is_err());
         assert!(hash_password(b"a\0b").is_err());
         assert!(valid_account_name("Admin_1"));
         assert!(!valid_account_name("bad name"));
