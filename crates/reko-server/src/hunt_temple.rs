@@ -1,7 +1,8 @@
 //! Natural bots in the Forgotten Temple (owner rule). While its gate is open
 //! bots of its levels that hunt at an ordinary spot go in, in full parties with
 //! a priest each: late, so that players find room first, and never more than
-//! the temple holds. They pay no fee (owner rule). Who was there or in the Border
+//! the temple holds. The strongest free bots of each class are asked (`strongest`):
+//! a temple full of its lowest levels falls. They pay no fee (owner rule). Who was there or in the Border
 //! Defence War lately stands back for others (`turns`), because both pay chests.
 //!
 //! Inside all of them fight the waves until the last monster is gone; nobody is
@@ -36,6 +37,9 @@ const POST_M: f32 = 9.0;
 const REACH_M: f32 = 24.0;
 /// Followers keep this near to their leader when they have nothing to fight.
 const NEAR_M: f32 = 6.0;
+/// For each seat of a class this many of its strongest bots are considered, so
+/// that turns and the lot still have a choice.
+const CHOICE: usize = 4;
 /// Visits to an event count for this many days.
 const TURN_DAYS: i64 = 5;
 
@@ -103,6 +107,15 @@ pub(super) fn turn_key(turns: &HashMap<String, u32>, name: &str, seed: u64) -> (
         });
     lot = (lot ^ (lot >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (turns.get(&name).copied().unwrap_or(0), lot ^ (lot >> 29))
+}
+
+/// Keeps the highest levels of a list of (level, bot): `least` of them, and all
+/// others of the lowest level that is kept.
+fn strongest(list: &mut Vec<(u8, usize)>, least: usize) {
+    list.sort_by_key(|b| std::cmp::Reverse(b.0));
+    if let Some(&(cut, _)) = least.checked_sub(1).and_then(|n| list.get(n)) {
+        list.retain(|b| b.0 >= cut);
+    }
 }
 
 fn apart(a: At, b: At) -> f32 {
@@ -267,12 +280,21 @@ impl Squad {
         let turns = turns(lobby, "temple");
         let seed = self.rng.next();
         let level = [gate.level_min, gate.level_max];
-        // By nation: priests and fighters, those whose turn it is first.
+        // By nation: priests and fighters, those whose turn it is first among the
+        // strongest of their class.
+        let parties = seats.div_ceil(2 * PARTY);
         let mut free = [1u8, 2].map(|nation| {
-            let mut list: Vec<usize> = (0..self.brains.len())
-                .filter(|&i| self.brains[i].nation == nation)
-                .filter(|&i| self.may_roam(config, i, u64::MAX / 2, level, now))
-                .collect();
+            let mut list: Vec<usize> = Vec::new();
+            for job in 1..=4u8 {
+                let mut of: Vec<(u8, usize)> = (0..self.brains.len())
+                    .filter(|&i| self.brains[i].nation == nation && self.brains[i].job == job)
+                    .filter(|&i| self.may_roam(config, i, u64::MAX / 2, level, now))
+                    .map(|i| (self.brains[i].level, i))
+                    .collect();
+                let seats = MIX.iter().filter(|&&j| j == job).count().max(1);
+                strongest(&mut of, seats * parties * CHOICE);
+                list.extend(of.into_iter().map(|b| b.1));
+            }
             list.sort_by_key(|&i| turn_key(&turns, &self.brains[i].name, seed));
             let (priests, fighters): (Vec<usize>, Vec<usize>) =
                 list.into_iter().partition(|&i| self.brains[i].job == 4);
@@ -364,6 +386,7 @@ impl Squad {
             elmorad = sides[1],
             parties = self.temple.parties.len() - before,
             players,
+            levels = ?self.temple_levels(before),
             "natural bots enter the Forgotten Temple"
         );
         let mut hub = lobby.social.lock().unwrap();
@@ -373,6 +396,21 @@ impl Squad {
             }
         }
         true
+    }
+
+    /// How many of each level are in the parties from this one on.
+    fn temple_levels(&self, from: usize) -> std::collections::BTreeMap<u8, u32> {
+        let mut levels = std::collections::BTreeMap::new();
+        for (slot, _) in self
+            .temple
+            .parties
+            .iter()
+            .skip(from)
+            .flat_map(|p| &p.members)
+        {
+            *levels.entry(self.brains[*slot].level).or_default() += 1;
+        }
+        levels
     }
 
     /// Takes out who fell, everybody when the temple is over (`all`).
@@ -451,10 +489,12 @@ impl Squad {
                 .map(|&(i, _)| {
                     let b = &self.brains[i];
                     format!(
-                        "n{} j{} l{} {}%/{}% {}",
+                        "n{} j{} l{} hp{} r{} {}%/{}% {}",
                         b.nation,
                         b.job,
                         b.level,
+                        b.max_hp,
+                        b.stats.resistance[3],
                         u32::from(b.hp) * 100 / u32::from(b.max_hp).max(1),
                         u32::from(b.supplies.mana) * 100 / u32::from(b.supplies.max_mana).max(1),
                         match b.state {
@@ -483,6 +523,21 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strongest_are_asked_with_all_of_the_last_level() {
+        let levels = [60, 63, 61, 62, 60, 62, 62, 61, 60];
+        let list = || -> Vec<(u8, usize)> { levels.into_iter().zip(0..).collect() };
+        let kept = |least: usize| {
+            let mut l = list();
+            strongest(&mut l, least);
+            l.iter().map(|b| b.0).collect::<Vec<u8>>()
+        };
+        assert_eq!(kept(1), [63]);
+        assert_eq!(kept(2), [63, 62, 62, 62]);
+        assert_eq!(kept(5), [63, 62, 62, 62, 61, 61]);
+        assert_eq!(kept(50).len(), 9, "too few: all of them may go");
+    }
 
     #[test]
     fn those_who_were_not_there_lately_come_first_and_the_lot_changes() {

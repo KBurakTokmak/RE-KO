@@ -8692,7 +8692,12 @@ fn a_bot_with_noah_fills_its_empty_armour_slots_and_spends_at_most_its_share() {
         .iter()
         .filter(|&&s| nat.equip[s].id != 0)
         .count();
-    assert!(nat.equip[6].id != 0, "a weapon: {:?}", nat.equip);
+    // (A bow is held in the left hand.)
+    assert!(
+        nat.equip[6].id != 0 || nat.equip[8].id != 0,
+        "a weapon: {:?}",
+        nat.equip
+    );
     assert!(
         armour >= 4,
         "armour slots filled: {armour} of {:?}",
@@ -13856,6 +13861,16 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                     let mut events = lobby.events.lock().unwrap();
                     *events = rules;
                     events.schedule.clear();
+                    // (Only the last waves: a quick look at the end.)
+                    if let Some(last) = std::env::var("SIM_TEMPLE_LAST")
+                        .ok()
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        for waves in events.waves.values_mut() {
+                            let skip = waves.len().saturating_sub(last);
+                            waves.drain(..skip);
+                        }
+                    }
                 }
                 if tick == 240 {
                     let rules = crate::event_runtime::load(&lobby.db.lock().unwrap()).unwrap();
@@ -13881,13 +13896,13 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 if tick % 2 == 0 {
                     crate::event_runtime::tick(&lobby, clock);
                 }
-                if tick % 120 == 0 {
+                if tick % 40 == 0 {
                     let (alive, lines) = squad.temple_report_for_test();
                     let status = lobby.events.lock().unwrap().status(clock);
                     let mobs: Vec<_> = world.hunt_view(&[crate::events::TEMPLE_ZONE]);
                     let health: u64 = mobs.iter().map(|m| u64::from(m.hp)).sum();
                     println!(
-                        "TEMPLE {:.0} min [{:?}] bots {alive}, monsters {} with {health} health; {status:?}",
+                        "TEMPLE {:.1} min [{:?}] bots {alive}, monsters {} with {health} health; {status:?}",
                         tick as f64 / 120.0,
                         wall.elapsed(),
                         mobs.len()

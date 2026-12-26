@@ -1738,8 +1738,11 @@ Migration `059-natural-builds` re-rolls the
   that players come first, bots of the bracket's levels that hunt or idle fill the free seats
   with parties of five to eight, each with a priest. Seats left are offered again every 15 s.
   Bots pay no entry fee, keep no player out (the player limit counts players alone) and
-  never attack one. The choice is that of the Border Defence War above: who was there least
-  often lately, then the lot (`natural_bot_events`). Mages cast on areas where several
+  never attack one. Only the highest free levels of each class and nation are considered,
+  four bots for each seat and everybody of the last level among them (`strongest`), because
+  a temple full of the bracket's lowest levels falls. Among them the choice is that of the
+  Border Defence War above: who was there least often lately, then the lot
+  (`natural_bot_events`). Mages cast on areas where several
   monsters stand together. The fallen go home; the living get the chest as players do.
 - Accessories (`hunt_compound.rs`, owner rule): a bot collects three of an accessory it
   would wear one plus higher, from its loot and from stalls, and compounds them at
