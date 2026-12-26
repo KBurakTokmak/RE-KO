@@ -181,6 +181,8 @@ pub(crate) struct NatData {
     /// last `equip_better` saw them: the spare pieces the anvil may risk
     /// (owner: never the worn ones). Never stored in the save.
     pub spares: Vec<u32>,
+    /// The accessory it collects copies of to compound them (0: none).
+    pub compound: u32,
     /// The stat scrolls that cannot fail on a plain piece of armour, as (scroll, result)
     /// (`Economy::alterations`, shared by all bots); empty without a market.
     /// Never saved.
@@ -1719,7 +1721,7 @@ pub(super) fn fit(
     if std::mem::take(&mut brain.sell_requested) {
         if brain.field_visit {
             // At a shop NPC in the field: supplies only.
-            economy::supply_visit(config, catalog, brain, now);
+            economy::supply_visit(config, catalog, brain, false, now);
         } else {
             economy::town_visit(config, catalog, brain, &session.character, now);
         }

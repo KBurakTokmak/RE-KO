@@ -32,6 +32,8 @@ pub(crate) struct Lasting {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BotBlow {
     pub bot: u16,
+    /// Who dealt it.
+    pub by: u16,
     pub damage: u32,
     /// The blow killed it (and the kill is already credited).
     pub dead: bool,
@@ -42,9 +44,10 @@ pub(crate) struct BotBlow {
 }
 
 impl BotBlow {
-    fn new(bot: u16) -> Self {
+    fn new(bot: u16, by: u16) -> Self {
         Self {
             bot,
+            by,
             damage: 0,
             dead: false,
             stunned_until: 0,
@@ -893,7 +896,7 @@ fn hit_bot(
         u32::from(utility::damage_received(raw.min(65535) as u16, &victim)).min(u32::from(hp));
     let left = hp - damage as u16;
     let dead = left == 0;
-    let mut blow = BotBlow::new(id);
+    let mut blow = BotBlow::new(id, caster.player_id);
     blow.damage = damage;
     blow.dead = dead;
     if !dead && (attack.attack == 0 || damage > 0) {
@@ -1362,7 +1365,7 @@ pub(crate) fn hit_player(
         if armor {
             hub.send(target_id, vec![0x31, 5, 25]);
         }
-        let mut blow = BotBlow::new(caster.player_id);
+        let mut blow = BotBlow::new(caster.player_id, target_id);
         blow.damage = returned;
         hub.events.bot_blows.push(blow);
     }
@@ -1605,7 +1608,7 @@ pub(crate) fn curse_player_roll(
         // (Stuns and slows hold a bot; the other curses do nothing to it.)
         hub.events
             .bot_blows
-            .push(BotBlow::new(target_id).cursed(category, now + duration_ms));
+            .push(BotBlow::new(target_id, caster.player_id).cursed(category, now + duration_ms));
         return Ok(());
     }
     let Some(target_player) = hub.players.get(&target_id).cloned() else {

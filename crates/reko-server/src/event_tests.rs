@@ -879,6 +879,51 @@ fn temple_entry_checks_window_capacity_and_fee() {
     assert_eq!(crate::event_runtime::temple_window(&lobby, &other).1, 1);
 }
 
+/// The summon radius reaches behind the arena's walls; a monster there could
+/// never be killed and the temple never be cleared.
+#[test]
+fn temple_monsters_appear_only_where_they_can_be_reached() {
+    if !reko_common::game_dir().join("Data/Zones.tbl").exists() {
+        return;
+    }
+    assert!(crate::event_runtime::temple_floor(1260, 1260));
+    // Corners of the summon square, behind the walls.
+    assert!(!crate::event_runtime::temple_floor(820, 1700));
+    assert!(!crate::event_runtime::temple_floor(1700, 820));
+}
+
+/// Owner: real players must always get in. The bots inside take no seat, and
+/// a player pays the fee, whatever the bots do.
+#[test]
+fn bots_in_the_temple_never_keep_a_player_out() {
+    let gate = TempleGate {
+        level_min: 45,
+        level_max: 59,
+        fee: 100000,
+        capacity: 33,
+        entry_open: true,
+    };
+    let lobby = crate::social::tests::lobby();
+    let s = crate::social::tests::player(&lobby, "templeguest", 1, 50);
+    {
+        let mut hub = lobby.social.lock().unwrap();
+        hub.events.gates.temple = Some(gate);
+        for id in 0..40u16 {
+            let mut session = s.clone();
+            session.player_id = crate::bots::HUNTER_FIRST + id;
+            session.position.zone = TEMPLE_ZONE;
+            hub.hunters
+                .insert(session.player_id, crate::hunt_bot::Hunter { session });
+        }
+    }
+    let (open, inside) = crate::event_runtime::temple_window(&lobby, &s);
+    assert_eq!(inside, 0);
+    assert_eq!(
+        crate::event_runtime::temple_entry(open.as_ref(), inside, 150_000),
+        (0, 100_000)
+    );
+}
+
 #[test]
 fn operator_event_commands_require_an_admin_character() {
     let lobby = crate::social::tests::lobby();

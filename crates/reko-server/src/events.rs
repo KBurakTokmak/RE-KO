@@ -1622,7 +1622,7 @@ impl Controller {
             .collect()
     }
 
-    fn status(&self, now: NaiveDateTime) -> Vec<String> {
+    pub(crate) fn status(&self, now: NaiveDateTime) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(t) = &self.temple {
             let phase = match t.phase {

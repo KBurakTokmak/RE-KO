@@ -9674,6 +9674,135 @@ fn human_tick(env: &Env, squad: &mut Squad, now: u64) {
     squad.human_tick(&env.config, &env.lobby, now);
 }
 
+/// Owner rule: a hunter that waits for its party does not stand about.
+#[test]
+fn who_waits_at_the_edge_hunts_beside_the_spot_but_not_in_it() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let mut mob = env.world.hunt_view(&[21])[0].clone();
+    let area = &env.config.areas[0];
+    let edge = area.x + area.radius;
+    let bot = (id, edge * 10.0, area.z * 10.0);
+    mob.level = squad.level_of(id);
+    (mob.hp, mob.chasing) = (mob.max_hp, None);
+    let at = |mob: &crate::monsters::MobView, x: f32| {
+        let mut m = mob.clone();
+        (m.x, m.z) = ((x * 10.0) as u16, (area.z * 10.0) as u16);
+        m
+    };
+    let (inside, outside) = (at(&mob, edge - 10.0), at(&mob, edge + 25.0));
+    let c = &env.config;
+    assert_eq!(
+        squad.beside_for_test(c, bot, &[&inside], 20_000, now),
+        (None, true)
+    );
+    assert_eq!(
+        squad.beside_for_test(c, bot, &[&outside], 2_000, now),
+        (None, true)
+    );
+    let taken = (Some(mob.id), true);
+    assert_eq!(
+        squad.beside_for_test(c, bot, &[&outside], 20_000, now),
+        taken
+    );
+    let mut other = outside.clone();
+    other.chasing = Some(1);
+    assert_eq!(
+        squad.beside_for_test(c, bot, &[&other], 20_000, now),
+        (None, true)
+    );
+}
+
+/// Owner rule: nearly dead it runs to its friends, but some never do, and a lone
+/// enemy that is worse off is finished.
+#[test]
+fn a_bot_that_is_nearly_dead_runs_to_its_friends() {
+    let Some(env) = natural_env(0, 1) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 1);
+    let id = squad.natural_ids()[0];
+    let two = [((5.0, 0.0), 90), ((6.0, 3.0), 90)];
+    let mut run = |seed: u64, percent: u16, foes: &[((f32, f32), u32)]| {
+        squad.flight_for_test(&env.config, id, seed, percent, foes, now)
+    };
+    let to = run(6, 20, &two).expect("it runs");
+    assert!(to.0 < -10.0, "away from them, to its friend: {to:?}");
+    assert_eq!(run(6, 80, &two), None, "healthy enough");
+    assert_eq!(run(7, 20, &two), None, "one that never runs");
+    assert_eq!(
+        run(6, 20, &[((5.0, 0.0), 5)]),
+        None,
+        "the enemy is worse off"
+    );
+}
+
+/// Owner rule: whoever takes a group's monsters is asked to stop, then sworn at;
+/// nobody is for a monster the group does not fight, and a player who
+/// greets is answered.
+#[test]
+fn a_kill_stealer_hears_about_it_and_a_greeting_is_answered() {
+    let Some(env) = natural_env(0, 3) else {
+        return;
+    };
+    let mut squad = env.spawn();
+    squad.wake();
+    let mut now = skills::now_ms();
+    log_natural_in(&env, &mut squad, &mut now, 3);
+    let bot = squad.natural_ids()[0];
+    let (owner, at) = {
+        let hub = env.lobby.social.lock().unwrap();
+        let s = &hub.players[&env.player].s;
+        (s.character.name.clone(), s.position)
+    };
+    let hit = |mob: u16, life: u32| crate::monsters::PlayerHit {
+        owner: owner.clone(),
+        mob,
+        life,
+        prototype: 1,
+        zone: at.zone,
+        x: at.x,
+        z: at.z,
+    };
+    let mut lines = 0;
+    for n in 0..4u16 {
+        now += 31_000;
+        let hub = env.lobby.social.lock().unwrap();
+        squad.rob_for_test(&hub, bot, hit(MONSTER + n % 2, u32::from(n)), now);
+        // The same life again is not another theft.
+        squad.rob_for_test(&hub, bot, hit(MONSTER + n % 2, u32::from(n)), now + 1);
+        lines += 1;
+        assert_eq!(squad.typing_for_test().len(), lines);
+    }
+    assert!(
+        squad
+            .typing_for_test()
+            .iter()
+            .all(|t| t.0 == bot && t.1.is_ascii())
+    );
+    now += 10_000;
+    squad.talk_tick(&env.config, &env.lobby, now);
+    assert!(squad.typing_for_test().is_empty(), "said by now");
+    env.lobby
+        .social
+        .lock()
+        .unwrap()
+        .bot_link
+        .ask(env.player, 1, b"slm");
+    squad.talk_tick(&env.config, &env.lobby, now + 1);
+    let typing = squad.typing_for_test();
+    assert_eq!(typing.len(), 1);
+}
+
 /// Bots in one forced party next to the player (who is level matched).
 fn bot_party(env: &Env, count: usize) -> (Squad, u64, u32, Vec<u16>) {
     let mut squad = env.spawn();
@@ -13711,6 +13840,60 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                     lobby.events.lock().unwrap().bdw_status(clock, &mut lines);
                     for line in lines.into_iter().chain(squad.war_report_for_test()) {
                         println!("WAR   {line}");
+                    }
+                }
+            }
+            if let Some(level) = std::env::var("SIM_TEMPLE")
+                .ok()
+                .and_then(|z| z.parse::<u8>().ok())
+            {
+                // A whole Forgotten Temple for this level once the bots are in.
+                let clock = chrono::DateTime::from_timestamp_millis(now as i64)
+                    .unwrap()
+                    .naive_utc();
+                if tick == 0 {
+                    let rules = crate::event_runtime::load(&lobby.db.lock().unwrap()).unwrap();
+                    let mut events = lobby.events.lock().unwrap();
+                    *events = rules;
+                    events.schedule.clear();
+                }
+                if tick == 240 {
+                    let rules = crate::event_runtime::load(&lobby.db.lock().unwrap()).unwrap();
+                    let rule = rules
+                        .schedule
+                        .iter()
+                        .find_map(|e| match &e.rule {
+                            crate::events::Rule::Temple(r)
+                                if (r.level_min..=r.level_max).contains(&level) =>
+                            {
+                                Some(r.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    lobby
+                        .events
+                        .lock()
+                        .unwrap()
+                        .start_temple(rule, clock)
+                        .unwrap();
+                }
+                if tick % 2 == 0 {
+                    crate::event_runtime::tick(&lobby, clock);
+                }
+                if tick % 120 == 0 {
+                    let (alive, lines) = squad.temple_report_for_test();
+                    let status = lobby.events.lock().unwrap().status(clock);
+                    let mobs: Vec<_> = world.hunt_view(&[crate::events::TEMPLE_ZONE]);
+                    let health: u64 = mobs.iter().map(|m| u64::from(m.hp)).sum();
+                    println!(
+                        "TEMPLE {:.0} min [{:?}] bots {alive}, monsters {} with {health} health; {status:?}",
+                        tick as f64 / 120.0,
+                        wall.elapsed(),
+                        mobs.len()
+                    );
+                    for line in lines {
+                        println!("TEMPLE   {line}");
                     }
                 }
             }

@@ -72,12 +72,16 @@ pub(crate) fn upgrade_attempts() -> u64 {
 }
 #[path = "hunt_bifrost.rs"]
 mod bifrost;
+#[path = "hunt_compound.rs"]
+mod compound;
 #[path = "hunt_fields.rs"]
 mod fields;
 #[path = "hunt_gates.rs"]
 mod gates;
 #[path = "hunt_humans.rs"]
 mod humans;
+#[path = "hunt_instinct.rs"]
+mod instinct;
 #[path = "hunt_life.rs"]
 mod life;
 #[path = "hunt_load.rs"]
@@ -96,6 +100,10 @@ mod raids;
 mod search;
 #[path = "hunt_support.rs"]
 mod support;
+#[path = "hunt_talk.rs"]
+mod talk;
+#[path = "hunt_temple.rs"]
+mod temple;
 #[path = "hunt_war.rs"]
 mod war;
 pub(crate) use life::{Closed, Counters, Deps};
@@ -563,6 +571,9 @@ const SPOT_MARGIN_M: f32 = 8.0;
 /// monster than the second.
 const EDGE_M: f32 = 22.0;
 const EDGE_CLEAR_M: f32 = 18.0;
+/// After this long at the edge it hunts what is near, up to so far (metres).
+const BESIDE_AFTER_MS: u64 = 10_000;
+const BESIDE_REACH_M: f32 = 32.0;
 /// How far (decimetres) a party member still turns to its party's focus
 /// target, leaving its own fight or ignoring an attacker.
 const FOCUS_REACH: f32 = 300.0;
@@ -919,7 +930,13 @@ impl Config {
             zones
         };
         let mut walked = zones.clone();
-        walked.extend([crate::events::BDW_ZONE, bifrost::ZONE, 71, 72]);
+        walked.extend([
+            crate::events::BDW_ZONE,
+            crate::events::TEMPLE_ZONE,
+            bifrost::ZONE,
+            71,
+            72,
+        ]);
         let mut terrain = Terrain::load(&reko_common::game_dir(), &walked);
         war::open_gaps(&mut terrain);
         bifrost::open_roads(&mut terrain);
@@ -2024,6 +2041,9 @@ struct Brain {
     /// (since, area, party) of a wait, and the (area, party) a wait timed out in:
     /// the party then hunts there until the area or its members change.
     party_wait: Option<(u64, usize, u32)>,
+    /// It fights beside its spot while it waits for its party: no sign that the
+    /// party has begun.
+    beside: bool,
     party_release: Option<(usize, u32)>,
     /// The spot and party it went in with: it does not wait for the priest there
     /// again until it was away itself.
@@ -2265,6 +2285,7 @@ impl Brain {
             hunt_empty_since: None,
             beat_until: 0,
             party_wait: None,
+            beside: false,
             party_release: None,
             party_entered: None,
             hold_until: 0,
@@ -2399,6 +2420,8 @@ pub(crate) struct Squad {
     raids: raids::Raids,
     war: war::War,
     fields: fields::Fields,
+    temple: temple::Temple,
+    talk: talk::Talk,
     mages: mages::MageParties,
     /// Seed of the random spot choice (`Squad::best_spot` works on `&self`).
     pick: std::sync::atomic::AtomicU64,
@@ -3364,6 +3387,7 @@ fn realize(
         hunt_empty_since: None,
         beat_until: 0,
         party_wait: None,
+        beside: false,
         party_release: None,
         party_entered: None,
         hold_until: 0,
@@ -3542,6 +3566,8 @@ pub(crate) fn spawn(
         raids: raids::Raids::default(),
         war: war::War::default(),
         fields: fields::Fields::default(),
+        temple: temple::Temple::default(),
+        talk: talk::Talk::default(),
         mages: mages::MageParties::default(),
         pick: std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15),
         regroups: Vec::new(),
@@ -3729,6 +3755,7 @@ impl Brain {
         self.chase_at = None;
         self.waited = 0;
         self.party_wait = None;
+        self.beside = false;
     }
 
     /// Forgets the party wait and its release (death, a new plan, leaving the
@@ -3909,6 +3936,85 @@ impl Brain {
             self.packet_due = true;
         }
         true
+    }
+
+    /// What it fights after waiting so long at the edge, and whether it still
+    /// waits for its party.
+    #[cfg(test)]
+    fn beside_for_test(
+        &mut self,
+        config: &Config,
+        view: &[&MobView],
+        waited: u64,
+        now: u64,
+    ) -> (Option<u16>, bool) {
+        self.pause_for(now, 0);
+        self.beside = false;
+        self.party_wait = Some((now - waited, 1, 0));
+        self.hunt_beside(config, view, &mut HashMap::new(), None, now);
+        let mob = match self.state {
+            State::Fight { mob } => Some(mob),
+            _ => None,
+        };
+        (
+            mob,
+            self.party_wait.is_some() && self.beside == mob.is_some(),
+        )
+    }
+
+    /// While it waits for its party it takes on ordinary monsters near it that
+    /// are outside the spot, no stronger than itself, one nobody else has.
+    fn hunt_beside(
+        &mut self,
+        config: &Config,
+        view: &[&MobView],
+        claims: &mut HashMap<u16, u8>,
+        info: Option<&life::PartyInfo>,
+        now: u64,
+    ) {
+        let Some((since, _, _)) = self.party_wait else {
+            return;
+        };
+        let area = &config.areas[self.area];
+        let s = &config.settings;
+        if now < since + BESIDE_AFTER_MS
+            || self.support_priest(info)
+            || !matches!(self.state, State::Idle { .. })
+            || u32::from(self.hp) * 100 < u32::from(self.max_hp) * 70
+            || self.unsupplied(config)
+        {
+            return;
+        }
+        let here = self.at();
+        let at = |m: &MobView| (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0);
+        let far = |m: &MobView| (at(m).0 - here.0).hypot(at(m).1 - here.1);
+        let ours = |id: u16| info.is_some_and(|i| i.members.iter().any(|m| m.id == id));
+        let target = view
+            .iter()
+            .filter(|m| m.hp > 0 && m.zone == self.zone && far(m) <= BESIDE_REACH_M)
+            .filter(|m| m.respawn_seconds <= s.max_respawn_seconds)
+            .filter(|m| m.level <= self.level && m.level.saturating_add(25) >= self.level)
+            .filter(|m| (at(m).0 - area.x).hypot(at(m).1 - area.z) > area.radius + SPOT_MARGIN_M)
+            .filter(|m| match m.chasing {
+                Some(id) => id == self.id || ours(id),
+                None => m.hp == m.max_hp && !claims.contains_key(&m.id),
+            })
+            .filter(|m| self.avoid.is_none_or(|a| now >= a.1 || a.0 != m.id))
+            .filter(|m| !self.barred_mob(m))
+            .filter(|m| {
+                config.terrain.walkable(self.zone, at(m).0, at(m).1)
+                    && config.terrain.connected(self.zone, here, at(m))
+            })
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .map(|m| m.id);
+        if let Some(mob) = target {
+            *claims.entry(mob).or_default() += 1;
+            // (The wait goes on: its party is not there yet.)
+            let wait = self.party_wait;
+            self.engage(s, mob, now);
+            self.party_wait = wait;
+            self.beside = true;
+        }
     }
 
     /// A hunter that stands still and is hit fights back. A resting hunter
@@ -5594,6 +5700,7 @@ impl Brain {
             return;
         }
         if self.edge_wait(config, info, view, now) {
+            self.hunt_beside(config, view, claims, info, now);
             return;
         }
         if let Some(l) = leader.filter(|_| self.anchor.is_none()) {
@@ -5870,6 +5977,7 @@ pub(crate) fn step(
             .collect();
         zones.sort_unstable();
         zones.dedup();
+        squad.note_thieves(&hub, &hits, now);
         squad.update_claims(config, &hub, hits, now);
         (zones, hub.events.gates.clone())
     };
@@ -6621,6 +6729,7 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         );
         squad.load.lap(load::PRE, &mut mark);
         squad.field_tick(world, config, lobby, now);
+        squad.temple_tick(world, config, lobby, now);
         squad.war_tick(config, lobby, now);
         step(world, &lobby.social, config, &deps, squad, now);
         squad.war_strikes(config, lobby, now);
@@ -6628,6 +6737,8 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         mark = std::time::Instant::now();
         squad.clan_tick(config, lobby, now);
         squad.human_tick(config, lobby, now);
+        squad.tell_calls(now);
+        squad.talk_tick(config, lobby, now);
         squad.load.lap(load::SOCIAL, &mut mark);
         // Bots always autoloot: the boxes of their parties are
         // distributed within a tick of the drop.

@@ -11,8 +11,10 @@
 //! the player-against-player rules (`pvp`).
 
 use super::fields::{self, Trip};
+use super::instinct::Instinct;
 use super::life::{Party, PartyInfo};
 use super::support::HP;
+use super::temple;
 use super::{
     Acts, Brain, Config, Found, HUNTER_FIRST, Out, Plan, Rng, Role, Squad, State, Terrain,
     attack_packet, metres, release,
@@ -40,7 +42,7 @@ const SIGN_MS: u64 = 5_000;
 /// rooms are announced (ms).
 const GRACE_MS: u64 = 15_000;
 /// An enemy this near is fought before the monument (metres).
-const ENEMY_M: f32 = 30.0;
+pub(super) const ENEMY_M: f32 = 30.0;
 /// The returned dead wait for each other on their terrace: this many go down
 /// together, or whoever is there after the time (ms).
 const GROUP: usize = 3;
@@ -117,6 +119,7 @@ pub(super) struct Warrior {
     lasting: Vec<(u16, u64, u64, u16)>,
     /// The living fighters of its side, players too (id, metres).
     pub friends: Friends,
+    pub instinct: Instinct,
     /// Out in Ardream, Ronark Land or Bifrost, not in the war.
     pub trip: Option<Trip>,
 }
@@ -138,6 +141,7 @@ impl Warrior {
             bank: 0,
             lasting: Vec::new(),
             friends: Friends::default(),
+            instinct: Instinct::default(),
             trip,
         }
     }
@@ -153,6 +157,9 @@ pub(super) struct War {
     /// Bots signed up: id and name.
     pub queued: HashMap<u16, String>,
     queued_until: u64,
+    /// How often each bot was in the war lately, and the lot of this one
+    /// (`temple::turn_key`).
+    turns: (HashMap<String, u32>, u64),
     next: u64,
     /// The bots' parties, one per room and nation.
     pub parties: HashSet<u32>,
@@ -189,7 +196,7 @@ pub(super) fn open_gaps(terrain: &mut Terrain) {
 
 /// The way from `here` to `goal` (metres): `None` when there is none, else the
 /// bank to go down first, if any (its edge, unless already past it, and foot).
-fn way_down(
+pub(super) fn way_down(
     terrain: &Terrain,
     here: (f32, f32),
     goal: (f32, f32),
@@ -327,14 +334,16 @@ impl Brain {
             return false;
         }
         let trip = self.trip().map(|t| t.zone);
+        // In the temple the monsters are what it fights.
+        let temple = trip == Some(crate::events::TEMPLE_ZONE);
         // (Out in the open it does not start a fight with one.)
-        if trip.is_some() && self.area_cast.is_none() && !self.on_enemy() {
+        if trip.is_some() && !temple && self.area_cast.is_none() && !self.on_enemy() {
             return false;
         }
         let me = self.at();
         let foes: Vec<(u16, (f32, f32))> = view
             .iter()
-            .filter(|m| m.id < WORLD_IDS && m.hp > 0)
+            .filter(|m| (m.id >= WORLD_IDS) == temple && m.hp > 0)
             .map(|m| (m.id, (f32::from(m.x) / 10.0, f32::from(m.z) / 10.0)))
             .filter(|&(_, at)| {
                 (at.0 - me.0).hypot(at.1 - me.1) <= ENEMY_M
@@ -454,6 +463,11 @@ impl Brain {
         if let Some((_, until)) = self.avoid.as_mut() {
             *until = (*until).min(now + 3_000);
         }
+        let foes = self.foes_in(view);
+        if self.runs_away(config, &foes, claims, now) {
+            return;
+        }
+        let grudge = self.grudge(now);
         let avoided = self.avoid.filter(|a| now < a.1).map(|a| a.0);
         let current = match self.state {
             State::Fight { mob } => Some(mob),
@@ -493,7 +507,8 @@ impl Brain {
                 let health = m.hp as f32 / m.max_hp.max(1) as f32;
                 let mates = claims.get(&m.id).copied().unwrap_or(0).min(4);
                 let kept = if current == Some(m.id) { 6.0 } else { 0.0 };
-                far + 15.0 * health - 3.0 * f32::from(mates) - kept
+                let wanted = if grudge == Some(m.id) { 10.0 } else { 0.0 };
+                far + 15.0 * health - 3.0 * f32::from(mates) - kept - wanted
             } else if defender && (x - home.0).hypot(z - home.1) / 10.0 <= GUARD_M * 3.5 {
                 60.0 + far / 10.0
             } else {
@@ -605,6 +620,9 @@ impl Squad {
             return;
         }
         if gate.as_ref().is_some_and(|g| g.signup) {
+            if now >= self.war.queued_until {
+                self.war.turns = (temple::turns(lobby, "bdw"), self.rng.next());
+            }
             self.war.queued_until = now + GRACE_MS;
             if now >= self.war.next {
                 self.war.next = now + SIGN_MS;
@@ -698,12 +716,10 @@ impl Squad {
                             && (bracket.level[0]..=bracket.level[1]).contains(&b.level)
                     })
                     .collect();
-                list.sort_by_key(|&i| {
-                    let b = &self.brains[i];
-                    (std::cmp::Reverse(b.level), b.id)
-                });
-                // Warriors, rogues and mages in turn, the highest levels first:
-                // the rooms get mixed parties that match each other.
+                // (Others each time, owner rule: the war pays chests.)
+                let (turns, lot) = &self.war.turns;
+                list.sort_by_key(|&i| temple::turn_key(turns, &self.brains[i].name, *lot));
+                // Warriors, rogues and mages in turn: the rooms get mixed parties.
                 let mut turn = [0usize; 5];
                 let mut order: Vec<(usize, u8, usize)> = list
                     .into_iter()
@@ -809,6 +825,12 @@ impl Squad {
             b.pause_for(now, wait);
             groups.entry((room, b.nation)).or_default().push(slot);
         }
+        let names: Vec<&str> = groups
+            .values()
+            .flatten()
+            .map(|&i| self.brains[i].name.as_str())
+            .collect();
+        temple::note_turns(lobby, "bdw", &names);
         for ((room, nation), slots) in groups {
             tracing::info!(
                 room,
@@ -910,9 +932,14 @@ impl Squad {
         let mut kills = Vec::new();
         for blow in blows {
             let b = &mut self.brains[Self::slot(blow.bot)];
+            let at = b.at();
             let Some(w) = b.war.as_mut().filter(|_| b.hp > 0) else {
                 continue;
             };
+            w.instinct.struck(blow.by, now);
+            if blow.dead {
+                w.instinct.killed(blow.by, at, now);
+            }
             if let Some(t) = w.trip.as_mut() {
                 t.angry_until = now + fields::ANGRY_MS;
             }
@@ -962,6 +989,11 @@ impl Squad {
         if !kills.is_empty() {
             let mut hub = lobby.social.lock().unwrap();
             for (bot, by) in kills {
+                let b = &mut self.brains[Self::slot(bot)];
+                let at = b.at();
+                if let (Some(w), Some(by)) = (b.war.as_mut(), by) {
+                    w.instinct.killed(by, at, now);
+                }
                 let b = &self.brains[Self::slot(bot)];
                 let killer = by.and_then(|id| pvp::opponent(&hub, id).cloned());
                 if let Some(killer) = &killer
@@ -1124,7 +1156,7 @@ impl Squad {
                         id,
                         count,
                         kept,
-                        "natural bot rewarded for the Border Defence War"
+                        "natural bot rewarded for an event"
                     );
                 }
             }
@@ -1395,6 +1427,9 @@ impl Squad {
                 continue;
             };
             b.supplies.progress = now;
+            if dead && let Some(w) = b.war.as_mut() {
+                w.instinct.avenged(target);
+            }
             if trip {
                 b.supplies.pursuit = Some((target, now));
             }
@@ -1455,6 +1490,13 @@ impl Squad {
         let damage = (raw * v.received_percent() / 100).min(u32::from(v.hp));
         v.hurt(damage);
         let dead = v.hp == 0;
+        let at = v.at();
+        if let Some(w) = v.war.as_mut() {
+            w.instinct.struck(strike.bot, now);
+            if dead {
+                w.instinct.killed(strike.bot, at, now);
+            }
+        }
         if let Some(t) = v.war.as_mut().and_then(|w| w.trip.as_mut()) {
             t.angry_until = now + fields::ANGRY_MS;
         }

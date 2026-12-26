@@ -875,7 +875,24 @@ fn random(seed: &mut u64) -> u64 {
     *seed >> 33
 }
 
-/// Scatters a temple wave within its radius of the summon point.
+/// Whether a monster of the temple can be reached from its middle: the summon
+/// radius goes beyond the arena's walls, and one monster behind them would keep
+/// the temple from ever being cleared. Without the zone's map: everywhere.
+pub(crate) fn temple_floor(x: u16, z: u16) -> bool {
+    static MAP: std::sync::LazyLock<crate::terrain::Terrain> = std::sync::LazyLock::new(|| {
+        crate::terrain::Terrain::load(&reko_common::game_dir(), &[events::TEMPLE_ZONE])
+    });
+    let at = (f32::from(x) / 10.0, f32::from(z) / 10.0);
+    !MAP.has_zone(events::TEMPLE_ZONE)
+        || MAP.walkable(events::TEMPLE_ZONE, at.0, at.1)
+            && MAP.connected(events::TEMPLE_ZONE, TEMPLE_MIDDLE, at)
+}
+
+/// The middle of the temple's arena (metres).
+const TEMPLE_MIDDLE: (f32, f32) = (126.0, 126.0);
+
+/// Scatters a temple wave within its radius of the summon point, on ground the
+/// fighters can reach.
 fn spawn_wave(lobby: &Lobby, wave: events::Wave) -> anyhow::Result<()> {
     let world = lobby
         .monsters
@@ -899,10 +916,15 @@ fn spawn_wave(lobby: &Lobby, wave: events::Wave) -> anyhow::Result<()> {
     let mut spawned = 0;
     for _ in 0..wave.count {
         let mut s = template.clone();
-        let dx = (random(&mut seed) % (2 * radius as u64 + 1)) as i64 - radius;
-        let dz = (random(&mut seed) % (2 * radius as u64 + 1)) as i64 - radius;
-        s.position.x = (i64::from(center.x) + dx).clamp(0, 65535) as u16;
-        s.position.z = (i64::from(center.z) + dz).clamp(0, 65535) as u16;
+        for _ in 0..64 {
+            let dx = (random(&mut seed) % (2 * radius as u64 + 1)) as i64 - radius;
+            let dz = (random(&mut seed) % (2 * radius as u64 + 1)) as i64 - radius;
+            s.position.x = (i64::from(center.x) + dx).clamp(0, 65535) as u16;
+            s.position.z = (i64::from(center.z) + dz).clamp(0, 65535) as u16;
+            if temple_floor(s.position.x, s.position.z) {
+                break;
+            }
+        }
         s.bounds = [s.position.x, s.position.z, s.position.x, s.position.z];
         world.summon_with(s, &reserved, Some(EventTag::Temple), None, true)?;
         spawned += 1;
@@ -926,7 +948,13 @@ fn reward(
     let recipients: Vec<(String, u8, String)> = {
         let mut hub = lobby.social.lock().unwrap();
         // (Bots have no account: their squad hands them their share.)
+        let temple = hub
+            .hunters
+            .values()
+            .map(|h| &h.session)
+            .filter(|s| s.position.zone == events::TEMPLE_ZONE);
         let bots: Vec<String> = war_bots(&hub)
+            .chain(temple)
             .filter(|s| eligible(s))
             .map(|s| s.character.name.to_ascii_lowercase())
             .collect();

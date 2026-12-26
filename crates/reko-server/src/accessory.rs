@@ -92,6 +92,72 @@ pub(crate) fn rate(level: u8) -> Option<u32> {
     }
 }
 
+/// One step of an accessory as the bots plan it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub upgraded: u32,
+    pub coins: u32,
+    /// Of 10,000.
+    pub rate: u32,
+}
+
+/// The recipes by the last five digits of the accessory.
+#[derive(Default)]
+pub(crate) struct Book(std::collections::HashMap<u32, Vec<(Recipe, u8)>>);
+
+impl Book {
+    pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
+        let all = recipes(db)?;
+        let mut book = Self::default();
+        for r in &all {
+            let entry = (r.clone(), level(&all, r));
+            book.0.entry(r.origin).or_default().push(entry);
+        }
+        Ok(book)
+    }
+
+    /// What three of this accessory make at an anvil (`object`).
+    pub(crate) fn step(&self, catalog: &combat::Catalog, origin: u32, object: u16) -> Option<Step> {
+        let list = self.0.get(&(origin % 100_000))?;
+        let (base, ext) = catalog.item(origin)?;
+        if !compoundable(base, ext?) {
+            return None;
+        }
+        let fits = |r: &Recipe| {
+            r.scroll == COMPOUND_SCROLL
+                && (r.npc == 0 || r.npc == object)
+                && raises(catalog, origin, r)
+        };
+        let own = i64::from(combat::integer(base, 1));
+        let (recipe, level) = list
+            .iter()
+            .find(|(r, _)| r.origin_type == own && fits(r))
+            .or_else(|| list.iter().find(|(r, _)| fits(r)))?;
+        Some(Step {
+            upgraded: u32::try_from(i64::from(origin) + recipe.give).ok()?,
+            coins: recipe.coins,
+            rate: rate(*level)?,
+        })
+    }
+}
+
+fn compoundable(base: &[reko_assets::CellValue], ext: &[reko_assets::CellValue]) -> bool {
+    (91..=94).contains(&combat::integer(base, 10)) && matches!(combat::integer(ext, 7), 4 | 5)
+}
+
+/// Whether the recipe's result is this very accessory one level up.
+fn raises(catalog: &combat::Catalog, origin: u32, recipe: &Recipe) -> bool {
+    let name = |id: u32| Some(header(catalog.item(id)?.1?));
+    let Some(old) = name(origin) else {
+        return false;
+    };
+    u32::try_from(i64::from(origin) + recipe.give)
+        .ok()
+        .filter(|id| id / 1000 == origin / 1000)
+        .and_then(name)
+        .is_some_and(|new| new != old && family(new) == family(old))
+}
+
 pub(crate) type Outcome = ([starter::Item; 28], u32, Vec<u8>, u8);
 
 fn refuse(code: u8, reason: &str) -> (u8, String) {
@@ -162,8 +228,7 @@ pub(crate) fn attempt(
         .item(origin)
         .ok_or_else(|| refuse(NO_MATCH, "unknown accessory"))?;
     let ext = ext.ok_or_else(|| refuse(NO_MATCH, "unknown accessory extension"))?;
-    if !(91..=94).contains(&combat::integer(base, 10)) || !matches!(combat::integer(ext, 7), 4 | 5)
-    {
+    if !compoundable(base, ext) {
         return Err(refuse(NO_MATCH, "not a compoundable accessory"));
     }
     let [(scroll, scroll_pos), second] = materials;
@@ -181,24 +246,13 @@ pub(crate) fn attempt(
     }
     let all = recipes(&tx).map_err(|e| refuse(CANNOT_UPGRADE, &e.to_string()))?;
     let origin_type = combat::integer(base, 1);
-    let origin_name = header(ext);
     // The recipes are supplementary 2086 rows whose `nOriginType` uses 2086
     // extension numbers; many 1453 accessories (Kekuri Ring: 2086 type 20,
     // 1453 extension 23) sit in another table, and `nOriginItem` (the id's
     // last five digits) repeats across tables. Only a recipe whose result is
     // this very accessory one level up (same extension name without its
     // "(+N)" suffix) applies; an exact type match is preferred among those.
-    let upgrades_this = |r: &Recipe| {
-        u32::try_from(i64::from(origin) + r.give)
-            .ok()
-            .filter(|id| id / 1000 == origin / 1000)
-            .and_then(|id| catalog.item(id))
-            .and_then(|(_, ext)| ext)
-            .is_some_and(|ext| {
-                let name = header(ext);
-                name != origin_name && family(name) == family(origin_name)
-            })
-    };
+    let upgrades_this = |r: &Recipe| raises(catalog, origin, r);
     let candidates: Vec<&Recipe> = all
         .iter()
         .filter(|r| {

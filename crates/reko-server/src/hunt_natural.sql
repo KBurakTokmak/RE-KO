@@ -76,6 +76,13 @@ CREATE TABLE IF NOT EXISTS natural_bot_away (
     x REAL NOT NULL,
     z REAL NOT NULL
 );
+-- Events with a prize ('temple', 'bdw') natural bots took part in lately, so that others
+-- get their turn (`hunt_temple.rs`, old rows are deleted).
+CREATE TABLE IF NOT EXISTS natural_bot_events (
+    name TEXT NOT NULL COLLATE NOCASE,
+    event TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
 -- National points of natural bots (a bot without a row has the 300 of a new character).
 CREATE TABLE IF NOT EXISTS natural_bot_points (
     name TEXT PRIMARY KEY COLLATE NOCASE,

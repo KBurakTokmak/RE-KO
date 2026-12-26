@@ -20,7 +20,10 @@ use super::humans::{Want, spell_for};
 use super::life::PartyInfo;
 use super::support::HP;
 use super::war::{WORLD_IDS, Warrior};
-use super::{Brain, Config, Found, LONG_SEARCH, Plan, Rng, Squad, State, Terrain, metres, release};
+use super::{
+    Brain, Config, Found, HUNTER_FIRST, LONG_SEARCH, Plan, Rng, Squad, State, Terrain, metres,
+    release,
+};
 use crate::lobby::Lobby;
 use crate::monsters::{MobView, World};
 use std::collections::{HashMap, HashSet};
@@ -37,7 +40,7 @@ const STEP_OUT_M: f32 = 16.0;
 /// towers hit up to 30 m from a ring of 80 m.
 const KEEP_OUT_M: f32 = 125.0;
 /// A bot takes on enemies it sees this near (metres).
-const SIGHT_M: f32 = 35.0;
+pub(super) const SIGHT_M: f32 = 35.0;
 /// Friends this near count when it weighs up a fight.
 const BESIDE_M: f32 = 40.0;
 /// Whom a party on its way through Bifrost attacks (metres).
@@ -46,6 +49,13 @@ const PASSING_M: f32 = 18.0;
 const ODDS: usize = 2;
 /// A party that was hit fights back this long (ms).
 pub(super) const ANGRY_MS: u64 = 20_000;
+/// A call for help is heard this far (metres), so many groups go there, each
+/// this seldom (ms).
+const AID_M: f32 = 130.0;
+const AID_MOST: usize = 2;
+const AID_REST_MS: u64 = 90_000;
+/// How often a beaten party goes back for whoever killed it.
+const REVENGE_PERCENT: u64 = 80;
 /// A member this far behind is waited for, one farther off is on its own way
 /// back (metres), and the wait at most (ms).
 const BEHIND_M: [f32; 2] = [22.0, 150.0];
@@ -292,6 +302,48 @@ pub(super) struct Trip {
     bosses: Arc<[At]>,
 }
 
+impl Trip {
+    /// A stay in a zone without enemies.
+    pub(super) fn inside(zone: u8, goal: At, level: u8) -> Self {
+        Self {
+            zone,
+            goal,
+            camp: true,
+            level,
+            holds: false,
+            back: None,
+            waits: false,
+            fallen: 0,
+            lead: None,
+            rank: 0,
+            hold: false,
+            press_until: 0,
+            angry_until: 0,
+            boss: None,
+            deaths: 0,
+            // (Nowhere: `roam_to` keeps off it.)
+            enemy: (-10_000.0, -10_000.0),
+            lost: false,
+            danger: Arc::new([]),
+            bosses: Arc::new([]),
+        }
+    }
+
+    pub(super) fn goal(&self) -> At {
+        self.goal
+    }
+
+    /// Where the one it follows is.
+    pub(super) fn lead_place(&self) -> Option<At> {
+        self.lead.map(|l| l.1)
+    }
+
+    pub(super) fn follow(&mut self, goal: At, lead: Option<(u16, At)>) {
+        self.goal = goal;
+        self.lead = lead;
+    }
+}
+
 struct Group {
     nation: u8,
     camp: bool,
@@ -329,6 +381,8 @@ struct Group {
     tracks: bool,
     /// No enemy is left: it goes home.
     through: bool,
+    /// Before then it answers no other call for help.
+    aid_next: u64,
 }
 
 struct Outing {
@@ -367,6 +421,9 @@ pub(super) struct Fields {
     /// Kills between bots, deaths, summons and boss attacks (simulations).
     #[cfg(test)]
     pub(super) seen: [usize; 6],
+    /// Calls for help answered and trips for revenge.
+    #[cfg(test)]
+    pub(super) instinct: [usize; 2],
 }
 
 impl Terrain {
@@ -416,10 +473,11 @@ impl Terrain {
 
 impl Brain {
     /// Buys potions and arrows as on a visit to Moradon, wherever it is.
-    fn shop_in_town(&mut self, config: &Config, lobby: &Lobby, now: u64) {
+    /// `long`: for an hour without a shop.
+    pub(super) fn shop_in_town(&mut self, config: &Config, lobby: &Lobby, long: bool, now: u64) {
         if let Some(catalog) = lobby.combat.as_ref() {
             let zone = std::mem::replace(&mut self.zone, MORADON);
-            super::economy::supply_visit(config, catalog, self, now);
+            super::economy::supply_visit(config, catalog, self, long, now);
             self.zone = zone;
         }
     }
@@ -435,7 +493,7 @@ impl Brain {
     }
 
     /// Goes to `goal` (metres), up to `near` of it. `false`: no way leads there.
-    fn roam_to(&mut self, config: &Config, goal: At, near: f32, now: u64) -> bool {
+    pub(super) fn roam_to(&mut self, config: &Config, goal: At, near: f32, now: u64) -> bool {
         let Some((zone, enemy)) = self.trip().map(|t| (t.zone, t.enemy)) else {
             return false;
         };
@@ -548,6 +606,10 @@ impl Brain {
         let Some(trip) = war.trip.clone() else {
             return;
         };
+        if trip.zone == crate::events::TEMPLE_ZONE {
+            self.temple_pick(config, view, claims, now, info, &trip);
+            return;
+        }
         let (start, gathers) = (war.home_start(), now < war.gather_until);
         let friends = war
             .friends
@@ -566,6 +628,12 @@ impl Brain {
             self.keep_by(config, info, &trip, now);
             return;
         }
+        let near = self.foes_in(view);
+        self.call_for_help(near.len(), friends, now);
+        if self.runs_away(config, &near, claims, now) {
+            return;
+        }
+        let grudge = self.grudge(now);
         let current = match self.state {
             State::Fight { mob } => Some(mob),
             _ => None,
@@ -592,16 +660,21 @@ impl Brain {
         let passing = trip.zone == bifrost::ZONE && !trip.holds;
         let close = |m: &MobView| !passing || angry || apart(place(m), me) <= PASSING_M;
         let more = if passing { 0 } else { ODDS };
+        // (Whoever killed it is worth a risk.)
+        let wronged = foes.iter().any(|m| grudge == Some(m.id));
+        let more = more + if wronged { ODDS } else { 0 };
         let willing = angry || trip.holds || foes.len() <= friends + 1 + more;
         let foe = foes
             .iter()
-            .filter(|m| willing && close(m))
+            .filter(|m| willing && (close(m) || grudge == Some(m.id)))
             .map(|m| {
                 // The near and the weak first, and together.
                 let health = m.hp as f32 / m.max_hp.max(1) as f32;
                 let mates = claims.get(&m.id).copied().unwrap_or(0).min(4);
                 let kept = if current == Some(m.id) { 6.0 } else { 0.0 };
-                let score = apart(place(m), me) + 15.0 * health - 3.0 * f32::from(mates) - kept;
+                let wanted = if grudge == Some(m.id) { 12.0 } else { 0.0 };
+                let score =
+                    apart(place(m), me) + 15.0 * health - 3.0 * f32::from(mates) - kept - wanted;
                 (score, m.id)
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -801,7 +874,13 @@ impl Brain {
     }
 
     /// Keeps a priest near most of its party's fighters.
-    fn keep_by(&mut self, config: &Config, info: Option<&PartyInfo>, trip: &Trip, now: u64) {
+    pub(super) fn keep_by(
+        &mut self,
+        config: &Config,
+        info: Option<&PartyInfo>,
+        trip: &Trip,
+        now: u64,
+    ) {
         let me = self.at();
         let mates: Vec<At> = info
             .into_iter()
@@ -940,7 +1019,15 @@ impl Squad {
 
     /// Whether the bot may go now: its break is due, it hunts at an ordinary
     /// spot alone or with bots, on no errand and with potions.
-    fn may_roam(&self, config: &Config, slot: usize, f: &Field, level: [u8; 2], now: u64) -> bool {
+    /// `ahead`: its session ends within this (ms).
+    pub(super) fn may_roam(
+        &self,
+        config: &Config,
+        slot: usize,
+        ahead: u64,
+        level: [u8; 2],
+        now: u64,
+    ) -> bool {
         let b = &self.brains[slot];
         b.natural()
             && (level[0]..=level[1]).contains(&b.level)
@@ -952,7 +1039,7 @@ impl Squad {
             && b.room_until == 0
             && !b.trip_member
             && !b.quest_stay
-            && b.session_end <= now + f.ahead
+            && b.session_end <= now + ahead
             && !config.areas[b.area].mages
             && b.nat
                 .as_ref()
@@ -990,7 +1077,7 @@ impl Squad {
         let mut sides = [1u8, 2].map(|nation| {
             let mut list: Vec<usize> = (0..self.brains.len())
                 .filter(|&i| self.brains[i].nation == nation)
-                .filter(|&i| self.may_roam(config, i, f, f.level, now))
+                .filter(|&i| self.may_roam(config, i, f.ahead, f.level, now))
                 .collect();
             list.sort_by_key(|&i| (self.brains[i].session_end, i));
             list
@@ -1100,7 +1187,7 @@ impl Squad {
                         f.level[0]
                     };
                     let level = [least, f.level[1]];
-                    self.may_roam(config, i, f, level, now)
+                    self.may_roam(config, i, f.ahead, level, now)
                         || self.brains[i].level >= least && self.may_go_on(config, i)
                 })
                 .collect();
@@ -1116,7 +1203,7 @@ impl Squad {
                 }
                 *side += members.len();
                 for &i in &members {
-                    self.brains[i].shop_in_town(config, lobby, now);
+                    self.brains[i].shop_in_town(config, lobby, false, now);
                 }
                 groups.push(self.send_group(config, f, nation, true, &members, now));
             }
@@ -1328,6 +1415,7 @@ impl Squad {
             rally: None,
             tracks: false,
             through: false,
+            aid_next: 0,
         }
     }
 
@@ -1404,13 +1492,26 @@ impl Squad {
             return;
         }
         for &slot in &leaving {
-            self.leave_party(slot, now, false);
-            self.brains[slot].back = None;
             // The break it was due: its session ends here.
             let b = &mut self.brains[slot];
             b.session_end = b.session_end.min(now);
         }
-        self.end_war(config, &leaving, now);
+        self.send_home(config, lobby, &leaving, now);
+    }
+
+    /// Ends the trip of these bots: out of their parties, back to their spots.
+    pub(super) fn send_home(
+        &mut self,
+        config: &Config,
+        lobby: &Lobby,
+        leaving: &[usize],
+        now: u64,
+    ) {
+        for &slot in leaving {
+            self.leave_party(slot, now, false);
+            self.brains[slot].back = None;
+        }
+        self.end_war(config, leaving, now);
         let empty: Vec<u32> = self
             .war
             .parties
@@ -1422,14 +1523,14 @@ impl Squad {
             self.parties.remove(&p);
             self.war.parties.remove(&p);
         }
-        self.show_home(&mut lobby.social.lock().unwrap(), &leaving);
+        self.show_home(&mut lobby.social.lock().unwrap(), leaving);
     }
 
     /// Out of potions or arrows in Bifrost: to town for more, by its own Noah,
     /// and in again by the entrance. (Who cannot pay goes home.)
     fn shop_from_bifrost(&mut self, config: &Config, lobby: &Lobby, slot: usize, now: u64) {
         let b = &mut self.brains[slot];
-        b.shop_in_town(config, lobby, now);
+        b.shop_in_town(config, lobby, false, now);
         if b.unsupplied(config) {
             return;
         }
@@ -1548,6 +1649,19 @@ impl Squad {
                 (g.nation, [at, g.goal, g.via.unwrap_or(g.goal)])
             })
             .collect();
+        // Who calls for help, and how many go there.
+        let mut calls: Vec<(usize, u8, At, usize)> =
+            o.groups
+                .iter()
+                .enumerate()
+                .filter(|_| !cave)
+                .filter_map(|(n, g)| {
+                    let one = g.members.iter().map(|m| &self.brains[m.0]).find(|b| {
+                        b.hp > 0 && b.war.as_ref().is_some_and(|w| w.instinct.calls(now))
+                    })?;
+                    Some((n, g.nation, one.at(), 0))
+                })
+                .collect();
         for (n, g) in o.groups.iter_mut().enumerate() {
             let own = starts[usize::from(g.nation == 2)];
             let enemy = starts[usize::from(g.nation == 1)];
@@ -1683,6 +1797,21 @@ impl Squad {
             let given_up = g.reached.is_none() && now >= g.goal_since + patience;
             let bare = g.camp && now >= g.prey_at + if cave { CAVE_BARE_MS } else { 60_000 };
             let boss = g.rally.and_then(|r| bosses.iter().find(|b| b.id == r.0));
+            // Friends in need that are near, unless it has its own fight.
+            let busy = g.regroups
+                || g.rally.is_some()
+                || up.len() < 3
+                || up.iter().any(|&i| self.brains[i].on_enemy());
+            let aid = calls
+                .iter_mut()
+                .filter(|_| !busy && now >= g.aid_next)
+                .filter(|c| c.0 != n && c.1 == g.nation && c.3 < AID_MOST)
+                .filter(|c| (SIGHT_M..=AID_M).contains(&apart(c.2, at)))
+                .min_by(|a, b| apart(a.2, at).total_cmp(&apart(b.2, at)))
+                .map(|c| {
+                    c.3 += 1;
+                    c.2
+                });
             let next = if beaten && !g.regroups && g.rally.is_none() && g.goal_since < now {
                 g.regroups = true;
                 let front = f.fronts[usize::from(g.nation == 2)];
@@ -1690,6 +1819,18 @@ impl Squad {
                 config
                     .terrain
                     .spot_near(o.zone, to, 15.0, own, &mut self.rng)
+            } else if let Some(p) = aid {
+                g.aid_next = now + AID_REST_MS;
+                let to = config
+                    .terrain
+                    .spot_near(o.zone, p, 8.0, own, &mut self.rng)
+                    .filter(|&p| apart(p, enemy) > KEEP_OUT_M + 10.0);
+                g.tracks |= to.is_some();
+                #[cfg(test)]
+                {
+                    self.fields.instinct[0] += usize::from(to.is_some());
+                }
+                to
             } else if let Some(boss) = boss {
                 // Short of it, all of them on their own town's side.
                 let b = place(boss);
@@ -1704,7 +1845,18 @@ impl Squad {
                     .flatten()
             } else if stayed || given_up || lost || bare || chased || moved || beyond.is_some() {
                 g.refused = if lost { g.refused.saturating_add(1) } else { 0 };
-                g.regroups = false;
+                // Beaten and gathered again they go back for those who did it.
+                let revenge = (std::mem::take(&mut g.regroups)
+                    && !cave
+                    && !lost
+                    && self.rng.range(1, 100) <= REVENGE_PERCENT)
+                    .then(|| self.killer_of(&up, o.zone, now))
+                    .flatten()
+                    .and_then(|p| self.near_foe(config, f.zone, p, own, enemy, &calm, &danger));
+                #[cfg(test)]
+                {
+                    self.fields.instinct[1] += usize::from(revenge.is_some());
+                }
                 let level = {
                     let sum: usize = up.iter().map(|&i| usize::from(self.brains[i].level)).sum();
                     (sum / up.len()) as u8
@@ -1718,8 +1870,8 @@ impl Squad {
                 };
                 // (No pack for them: they look for enemies.)
                 g.camp &= pack.is_some();
-                g.tracks = false;
-                pack.map(|p| p.0).or_else(|| {
+                g.tracks = revenge.is_some();
+                revenge.or(pack.map(|p| p.0)).or_else(|| {
                     // (After a way that was refused another place is tried.)
                     let track = !lost && (moved || self.rng.range(1, 100) <= TRACK_PERCENT);
                     let found = foe
@@ -1873,6 +2025,22 @@ impl Squad {
             .terrain
             .spot_near(bifrost::ZONE, slot.at, 12.0, own, &mut self.rng);
         (spot.unwrap_or(slot.at), slot.level)
+    }
+
+    /// Where the one is who killed most of these bots, as far as they know: a
+    /// bot of the zone where it stands, anyone else where they fell.
+    fn killer_of(&self, group: &[usize], zone: u8, now: u64) -> Option<At> {
+        let grudges: Vec<(u16, At)> = group
+            .iter()
+            .filter_map(|&i| self.brains[i].war.as_ref()?.instinct.grudge(now))
+            .collect();
+        let often = |id: u16| grudges.iter().filter(|g| g.0 == id).count();
+        let &(id, fell) = grudges.iter().max_by_key(|g| often(g.0))?;
+        let there = (id >= HUNTER_FIRST)
+            .then(|| &self.brains[Self::slot(id)])
+            .filter(|b| b.hp > 0 && b.trip().is_some_and(|t| t.zone == zone))
+            .map(|b| b.at());
+        Some(there.unwrap_or(fell))
     }
 
     /// Whether parties of this nation fight this boss now.
@@ -2355,12 +2523,13 @@ impl Squad {
     /// One line per group (simulations).
     pub(crate) fn field_report_for_test(&self) -> Vec<String> {
         let mut lines = vec![format!(
-            "kills {:?} by monsters {} summons {} boss ticks {} bad {}",
+            "kills {:?} by monsters {} summons {} boss ticks {} bad {} aid, revenge {:?}",
             &self.fields.seen[..1],
             self.fields.seen[1],
             self.fields.seen[2],
             self.fields.seen[3],
             self.fields.seen[4],
+            self.fields.instinct,
         )];
         for o in &self.fields.outings {
             for g in &o.groups {

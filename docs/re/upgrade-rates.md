@@ -80,6 +80,8 @@ request builder `004B7AE0` and reply parser `004B7890`.
 
 - Three identical earrings, pendants, rings or belts (item kind 91–94, unique
   extension 4/5) and one Accessory Compound Scroll 379159000 are required.
+  No shop sells the scroll, and the one drop table with it (6602) belongs to no
+  monster, so players can get it only from an operator.
   Enchant scrolls 379160000–379164000 are refused here; see below.
 - The 1453 data has no accessory recipes. Item chains, costs (500,000 Noah for
   +0→+1, 240,000 after) and the scroll come from supplementary 2086 rows

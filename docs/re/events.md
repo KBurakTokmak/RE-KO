@@ -121,7 +121,9 @@ sign-up window, the bracket's levels, fewer than 33 players inside and the
 100,000 Noah fee, then moves to (150,150). Timeline from the start time:
 sign-up 5 min (notice 199), wave notice (200), first stage at 6:15, then one
 stage every 45 s up to 56 stages. Only the first summon-list row of each stage
-spawns, as in the 1453 loop; rows scatter within their radius of (126,126).
+spawns, as in the 1453 loop; rows scatter within their radius of (126,126), on ground
+that can be reached from there (`temple_floor`): the radius goes beyond the arena's walls,
+and a monster behind them kept the temple from ever being cleared.
 When every stage has spawned and every temple monster is dead, every living
 player in zone 55 receives the bracket's chest, and the zone clears 30 s later.
 Otherwise the run fails at 50 min: no chests, notice 202 after 30 s, monsters

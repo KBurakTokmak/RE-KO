@@ -1178,6 +1178,10 @@ impl Brain {
     /// An ordinary monster hunting bots may fight (see `World::hunt_view`);
     /// rare-boss pool members are excluded by `exempt` and by the world.
     pub fn huntable(&self, mob: &Mob) -> bool {
+        // (Everything the Forgotten Temple sends must be killed there.)
+        if mob.role == Role::Monster && mob.event.tag == Some(super::EventTag::Temple) {
+            return true;
+        }
         mob.role == Role::Monster
             && mob.event.tag.is_none()
             && !mob.event.summoned

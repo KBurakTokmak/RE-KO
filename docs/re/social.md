@@ -656,7 +656,7 @@ It shares the movement, combat, party and support code of the seeded hunters
   shortest budget, 15 h). A new account is only made with a name whose day
   still has its window open, so it can play at once. Only bots that are online
   when their window closes stand at a stall; a benched one simply rests. The rest is town time, not play: the
-  bot first does a town visit of 3 to 8 minutes (`rest_visit`: selling, buying
+  bot first does a town visit of 2 to 4 minutes, strolling about (`rest_visit`: selling, buying
   from other stalls and upgrade scrolls, the anvil, all through the existing
   visit, `browse_stalls` and `upgrade_at_anvils` paths), then a bot with
   sellable goods always stands as a merchant for the remaining rest (a bot
@@ -973,7 +973,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     value plus the attempt's cost, unless that loss is at most 10 % of the
     bot's Noah (`UPGRADE_GAMBLE_PERCENT`, a rich bot tries either way); a
     certain attempt only needs to make the item stronger. Owner rule: a
-    worn piece is never risked. Only a certain attempt (rate 10000: the
+    worn piece is risked only a little, so that nobody ends up with neither gear nor
+    Noah: never a unique, with a chance of at least 60 %, below +7, and only while the
+    piece and the attempt are worth at most 12 % of the bot's Noah
+    (`WORN_STAKE_PERCENT`). Otherwise only a certain attempt (rate 10000: the
     elemental and stat-bonus alterations, low plus steps) is made on worn
     gear; an attempt that can burn the item is made only on a spare copy in
     the bag or inn (`NatData::spares`: a piece it may wear now or within
@@ -1495,8 +1498,14 @@ Migration `059-natural-builds` re-rolls the
     the dearest. Anvil upgrades (`next_upgrade`) are taken when the job's score rises, so
     an accessory is enchanted with the stat of the job and an alteration scroll that adds
     a stat or element is used; two-ingredient conversions are not done by bots.
-- Chat interactions of natural bots are not implemented: the bench
-  identities (`Squad::nat_bench`) are the hook.
+- Bots talk in all chat (`hunt_talk.rs`, owner rule), in Turkish or English by bot
+  and only near a real player: a line every 25 to 70 s per player, the same bot at most
+  every six minutes. They look for a priest, members or a party, name what their stall
+  sells, tell a result from +6 on and call for help in a war zone. The nearest bot
+  answers a player's greeting, "how are you" and "slot full?" (`talk::heard`).
+  Whoever takes the monster a group is fighting hears about it
+  (`Squad::note_thieves`): the first one in a minute politely, further ones with mild
+  insults, every 14 to 30 s at most. Bots cannot be whispered to and do not trade.
 
 
 #### Owner rules of the December 2026 pass
@@ -1606,8 +1615,9 @@ Migration `059-natural-builds` re-rolls the
   ordinary spot are taken: not on a quest spot, a boss hunt, a mage party, a town trip or
   in a party with a player, and with potions left. Both sides get the same number, at most
   64 per bracket (eight rooms of eight), at least four when no player waits; every room side
-  has a priest, two when there are enough, and warriors, rogues and mages in turn, the
-  highest levels first. The list is renewed every five seconds until sign-up closes.
+  has a priest, two when there are enough, and warriors, rogues and mages in turn. Who was
+  there least often in the last five days comes first, then the lot decides (owner rule:
+  the chests are not always for the same bots). The list is renewed every five seconds until sign-up closes.
   - In the room the bots of a side form a party of their own, and a player of that side
     without a party gets a place in it as soon as its client has loaded the map (once: who
     leaves is not asked again). The party ends with the war. Bots answer a player's party
@@ -1712,6 +1722,29 @@ Migration `059-natural-builds` re-rolls the
   - Log lines: `natural bots enter Bifrost`, `a place in Bifrost is too hard for a party`.
   - A bot's row keeps the place it returns to; `natural_bot_away` holds where the bots on a
     trip or in the Border Defence War are now, for the admin tool (every 5 s, cleared at start).
+
+- Instinct against people (`hunt_instinct.rs`, owner rule: like a real player), in the war
+  zones, Bifrost and the Border Defence War. A bot that is hit and nearly dead (below 19 to
+  34 % by bot; one in seven never runs) runs up to 9 s to friends who stand farther from the
+  enemy, else towards its town, drinks and turns round at 55 %; then it stands its
+  ground for 35 s. It finishes a lone enemy that is worse off instead. It remembers its
+  killer for ten minutes, prefers it as a target, and a beaten party that has gathered again
+  goes back for it four times in five. A bot hit by more than it and its friends can take
+  calls for help: up to two parties of its nation within 130 m that have no fight of their
+  own go there.
+- Waiting at the edge of a spot for its party for more than 10 s, a hunter takes on free
+  ordinary monsters near it, outside the spot and no stronger than itself (`hunt_beside`).
+- Forgotten Temple (`hunt_temple.rs`, owner rules): 150 to 190 s after the gate opens, so
+  that players come first, bots of the bracket's levels that hunt or idle fill the free seats
+  with parties of five to eight, each with a priest. Seats left are offered again every 15 s.
+  Bots pay no entry fee, keep no player out (the player limit counts players alone) and
+  never attack one. The choice is that of the Border Defence War above: who was there least
+  often lately, then the lot (`natural_bot_events`). Mages cast on areas where several
+  monsters stand together. The fallen go home; the living get the chest as players do.
+- Accessories (`hunt_compound.rs`, owner rule): a bot collects three of an accessory it
+  would wear one plus higher, from its loot and from stalls, and compounds them at
+  Moradon's anvil by the player's recipe. Only the certain steps up to +3 are done. The
+  compound scroll has no source in the world, so bots pay the price in its item row.
 
 ### Hunting bots
 

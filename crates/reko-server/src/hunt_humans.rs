@@ -20,7 +20,7 @@ const INVITE_MS: u64 = 60_000;
 pub(super) const MAKE_ROOM_MS: u64 = 30_000;
 /// Range (metres) within which a bot answers a party request (all chat
 /// itself carries 50 m; owner choice: only bots close by invite).
-const HEAR_M: u16 = 30;
+pub(super) const HEAR_M: u16 = 30;
 /// The same player may ask for a party this often.
 const PLAYER_COOLDOWN: u64 = 5_000;
 /// How long the parties that invited a player are remembered for the round.
@@ -98,6 +98,8 @@ pub(crate) fn classify(channel: u8, text: &[u8]) -> Option<Kind> {
 #[derive(Default)]
 pub(crate) struct Link {
     asks: Vec<(u16, Kind)>,
+    /// What players said in all chat that a bot may answer.
+    heard: Vec<(u16, talk::Heard)>,
     /// Invited player -> (inviting hunter, its party, expiry ms).
     invites: HashMap<u16, (u16, u32, u64)>,
     answers: Vec<(u16, bool)>,
@@ -119,6 +121,15 @@ impl Link {
         {
             self.asks.push((player, kind));
         }
+        if channel == 1
+            && let Some(what) = talk::heard(text)
+            && self.heard.len() < MAX_ASKS
+        {
+            self.heard.push((player, what));
+        }
+    }
+    pub(super) fn take_heard(&mut self) -> Vec<(u16, talk::Heard)> {
+        std::mem::take(&mut self.heard)
     }
     pub(crate) fn invited(&self, id: u16) -> bool {
         self.invites

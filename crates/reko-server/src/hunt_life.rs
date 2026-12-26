@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 const NATURAL_TOWN_SECONDS: [u64; 2] = [20, 50];
 /// Minutes a natural bot whose day's play is spent spends in town (selling,
 /// other stalls, anvil) before it logs out or stands at its stall.
-const REST_VISIT_MINUTES: [u64; 2] = [3, 8];
+const REST_VISIT_MINUTES: [u64; 2] = [2, 4];
+/// Meanwhile it walks about: this far from its town's start at most (metres).
+const STROLL_M: f32 = 45.0;
 
 // ---- Roster table --------------------------------------------------------
 
@@ -730,7 +732,7 @@ impl Brain {
             alive: self.hp > 0 && !matches!(self.state, State::Dead { .. } | State::Away),
             resting: matches!(self.state, State::Rest),
             fighting: match self.state {
-                State::Fight { mob } => Some(mob),
+                State::Fight { mob } if !self.beside => Some(mob),
                 _ => None,
             },
             // A member on a trip of its own (walking back included) is no
@@ -1483,7 +1485,9 @@ impl Brain {
                     self.plan = Plan::Hunt;
                     return false;
                 }
-                self.pause(config, now, false);
+                if !(self.rest_visit && self.stroll(config, now)) {
+                    self.pause(config, now, false);
+                }
                 true
             }
             Plan::Shelter | Plan::Visit(None) | Plan::Logout => {
@@ -1503,6 +1507,39 @@ impl Brain {
                 true
             }
         }
+    }
+
+    /// Now and then a few steps through the town, as people do before they
+    /// leave. `false`: it stands on.
+    fn stroll(&mut self, config: &Config, now: u64) -> bool {
+        if self.anvil_due || self.rng.range(1, 100) > 30 {
+            return false;
+        }
+        let Some(route) = config.route(self.zone, self.nation) else {
+            return false;
+        };
+        let (start, here) = (config.start_of(route), self.at());
+        let near = |p: (f32, f32)| (p.0 - start.0).hypot(p.1 - start.1) <= STROLL_M;
+        if !near(here) {
+            return false;
+        }
+        let Some(to) = config
+            .terrain
+            .spot_near(self.zone, here, 18.0, here, &mut self.rng)
+            .filter(|&p| near(p))
+        else {
+            return false;
+        };
+        let Found::Path(leg) = config.find_path(self.zone, here, to, 2_500) else {
+            return false;
+        };
+        self.set_path(&leg);
+        self.state = State::Walk;
+        self.packet_due = true;
+        self.chase_at = None;
+        self.walk_tag = search::EDGE;
+        let _ = now;
+        true
     }
 
     /// Walks to a loose spot around the leader.

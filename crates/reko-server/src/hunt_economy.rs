@@ -47,6 +47,10 @@ const UPGRADE_CHAIN: u64 = 9;
 /// Owner rule: a worn weapon or piece of armour is brought up to this plus at
 /// first (before elements and stats) while the attempts cannot fail.
 const SAFE_PLUS: u32 = 3;
+/// A worn piece is risked with at least this chance, and only while it and the
+/// attempt are worth at most this share (percent) of the bot's Noah.
+const WORN_CHANCE: f64 = 0.6;
+const WORN_STAKE_PERCENT: u64 = 12;
 /// Largest share (percent) of the Noah it had when a visit's upgrading began
 /// that a bot spends on upgrades there (scrolls and the anvil's Noah).
 pub(super) const UPGRADE_PERCENT: u64 = 45;
@@ -67,6 +71,8 @@ const PRIZE_ROUNDS: usize = 10;
 /// Potions and arrows a bot tries to carry.
 const HP_TARGET: u32 = 15;
 const MP_TARGET: u32 = 10;
+/// Potions of each kind for an hour without a shop.
+const LONG_STOCK: u32 = 150;
 
 /// The large potion stock of a job (owner rules): the most it carries and the
 /// share (percent) of its Noah it may cost a visit; never fewer than the usual
@@ -177,6 +183,7 @@ struct Offer {
 pub(crate) struct Economy {
     market: Option<Market>,
     upgrades: upgrading::Book,
+    accessories: crate::accessory::Book,
     /// Per plain piece of armour the market lists: the alterations that cannot
     /// fail at Moradon's anvil, as (scroll, result).
     alterations: std::sync::Arc<HashMap<u32, Vec<(u32, u32)>>>,
@@ -483,9 +490,11 @@ impl Economy {
             link_fragments(market, &prizes, catalog);
         }
         let alterations = alterations(catalog, market.as_ref(), &upgrades, anvils.get(&21));
+        let accessories = crate::accessory::Book::load(db).unwrap_or_default();
         Self {
             market,
             upgrades,
+            accessories,
             alterations: std::sync::Arc::new(alterations),
             quest_gear: std::sync::OnceLock::new(),
             prizes,
@@ -560,6 +569,32 @@ impl Economy {
             .copied()
             .unwrap_or(crate::castle_tax::NEUTRAL);
         Some(crate::castle_tax::adjust(unit, tariff))
+    }
+
+    /// What three of an accessory make at Moradon's anvil.
+    pub(super) fn compound_step(
+        &self,
+        catalog: &Catalog,
+        id: u32,
+    ) -> Option<crate::accessory::Step> {
+        if id == 0 {
+            return None;
+        }
+        self.anvils
+            .get(&21)?
+            .iter()
+            .find_map(|&object| self.accessories.step(catalog, id, object))
+    }
+
+    /// The compound scroll's price in Moradon, and the tariff in it. No shop
+    /// and no monster of the world has the scroll, so bots pay the price its item
+    /// row names (owner rule: they compound accessories).
+    pub(super) fn compound_scroll(&self, catalog: &Catalog) -> Option<(u64, u64)> {
+        let id = crate::accessory::COMPOUND_SCROLL;
+        self.quote(catalog, 21, id).or_else(|| {
+            let (row, _) = catalog.item(id)?;
+            Some((u64::try_from(integer(row, 20)).ok()?, 0)).filter(|p| p.0 > 0)
+        })
     }
 
     /// The shop price of an item in a town (without the tariff).
@@ -1172,6 +1207,7 @@ impl NatData {
             id == item.id && self.count_of(id).saturating_sub(u32::from(item.count)) < need
         }) || self.gear.grows_into(catalog, character, level, item.id)
             || self.keeps_partner(catalog, character, level, item.id)
+            || item.id == self.compound
             || catalog.level_bound(item.id).is_some_and(|(low, _)| {
                 low > level
                     && low <= level.saturating_add(5)
@@ -1718,7 +1754,7 @@ impl NatData {
     }
 
     /// Pays `price` (and notes the surcharge in it) for a purchase.
-    fn pay(&mut self, econ: &Economy, zone: u8, price: u64, tax: u64) {
+    pub(super) fn pay(&mut self, econ: &Economy, zone: u8, price: u64, tax: u64) {
         self.coins = self
             .coins
             .saturating_sub(u32::try_from(price).unwrap_or(u32::MAX));
@@ -1919,6 +1955,7 @@ impl NatData {
         catalog: &Catalog,
         book: &support::Book,
         brain: &Brain,
+        long: bool,
     ) {
         let zone = brain.zone;
         let mut budget = u64::from(self.coins) * SUPPLY_PERCENT / 100;
@@ -1929,6 +1966,11 @@ impl NatData {
             wants.sort_by_key(|&(item, _, _)| !mana.iter().any(|&(id, _)| id == item));
         }
         for (item, target, have) in wants {
+            let target = if long && item / 1_000_000 == POTION_FAMILY {
+                target.max(LONG_STOCK)
+            } else {
+                target
+            };
             let need = target.saturating_sub(have);
             let Some((unit, tax)) = econ.quote(catalog, zone, item) else {
                 continue;
@@ -2226,7 +2268,19 @@ impl NatData {
                 let cost = scroll + coins;
                 let safe = upgrading::success_chance(plan.rate, false) >= 1.0;
                 let score = self.upgrade_score(catalog, plan.upgraded);
-                ((safe || (floor.is_some() && !prize))
+                // What it wears is risked only when the loss is small next to
+                // its Noah, so that it can buy such a piece again (owner rule: no
+                // bot may end up with neither gear nor Noah), and never a unique.
+                let careful = floor.is_none()
+                    && !crate::unique_notice::is_unique(catalog, item.id)
+                    && upgrading::success_chance(plan.rate, false) >= WORN_CHANCE
+                    && upgrading::plus_level(catalog, plan.upgraded) < upgrading::HIGH_PLUS
+                    && econ
+                        .high_plus_value(catalog, item.id)
+                        .saturating_add(cost)
+                        .saturating_mul(100)
+                        <= u64::from(self.coins) * WORN_STAKE_PERCENT;
+                ((safe || careful || (floor.is_some() && !prize))
                     // (The +1 of a unique is no stronger, but opens the plus levels.)
                     && (score > self.upgrade_score(catalog, item.id)
                         || upgrading::is_unlock(catalog, item.id, &plan))
@@ -2236,6 +2290,7 @@ impl NatData {
                         || pays_to_sell(econ, catalog, item.id, &plan, cost))
                     && cost <= budget
                     && (safe
+                        || careful
                         || (stakes
                             && !poor_odds(&plan)
                             && upgrading::plus_level(catalog, plan.upgraded)
@@ -2511,7 +2566,7 @@ impl NatData {
 
     /// Whether it has a scroll it may use, in the bag or at the inn (the anvil
     /// town's inn hands it over).
-    fn owns_scroll(&self, id: u32) -> bool {
+    pub(super) fn owns_scroll(&self, id: u32) -> bool {
         self.carries_scroll(id)
             || self
                 .inn
@@ -2520,7 +2575,7 @@ impl NatData {
     }
 
     /// Uses up one scroll of its own, one it carries first.
-    fn use_scroll(&mut self, id: u32) {
+    pub(super) fn use_scroll(&mut self, id: u32) {
         if self.take_where(1, |i| i.id == id && !i.sealed()) {
             return;
         }
@@ -2547,7 +2602,7 @@ impl NatData {
     /// Noah one visit may put into upgrades: `UPGRADE_PERCENT` of its Noah,
     /// or what is above the reserve if that is less. The town trip check and
     /// the attempts use this same figure.
-    fn upgrade_budget(&self, reserve: u64) -> u64 {
+    pub(super) fn upgrade_budget(&self, reserve: u64) -> u64 {
         let coins = u64::from(self.coins);
         (coins * UPGRADE_PERCENT / 100).min(coins.saturating_sub(reserve))
     }
@@ -2556,17 +2611,19 @@ impl NatData {
     /// with a carried scroll or the town's shop (the town trip of a bot with
     /// Noah to spend on its gear).
     pub(super) fn upgrade_wanted(&self, econ: &Economy, catalog: &Catalog, at: &Anvil) -> bool {
-        self.targets().into_iter().any(|target| {
-            self.next_upgrade(
-                econ,
-                catalog,
-                at,
-                target,
-                self.upgrade_budget(at.reserve),
-                &[],
-            )
-            .is_some()
-        })
+        let budget = self.upgrade_budget(at.reserve);
+        at.zone == 21 && self.compounds(econ, catalog, budget)
+            || self.targets().into_iter().any(|target| {
+                self.next_upgrade(
+                    econ,
+                    catalog,
+                    at,
+                    target,
+                    self.upgrade_budget(at.reserve),
+                    &[],
+                )
+                .is_some()
+            })
     }
 
     /// Upgrades the worn items it keeps using at the anvil of `zone`, by the
@@ -2589,7 +2646,7 @@ impl NatData {
             reserve,
             ..
         } = *at;
-        let mut changed = false;
+        let mut changed = at.zone == 21 && self.compound_copies(econ, catalog, at, rng);
         let cap = self.upgrade_budget(reserve);
         let mut spent = 0u64;
         for target in self.targets() {
@@ -2787,6 +2844,7 @@ impl NatData {
             .filter(|&s| {
                 let item = &self.inn[s];
                 item.id != 0
+                    && item.id != self.compound
                     && !own.contains(&item.id)
                     && (!prizes::is_prize(item.id) || self.sells_prize(item.id))
                     && !self.keeps_backup(econ, catalog, character, level, item)
@@ -2964,6 +3022,9 @@ pub(super) fn town_visit(
             nat.upgrade_reserve(econ, catalog, &config.support, &Pool::of(brain), brain.zone);
         nat.fetch_unlock_scroll(econ, catalog, brain.zone, reserve);
     }
+    if let Some(econ) = econ {
+        nat.plan_compound(econ, catalog, character, level);
+    }
     let planned = scrolls(&nat, brain);
     nat.dispose_with(econ, catalog, character, level, &planned);
     nat.tidy_supplies(catalog, &config.support);
@@ -2980,7 +3041,7 @@ pub(super) fn town_visit(
                 nat.dispose_with(Some(econ), catalog, character, level, &planned);
             }
         }
-        nat.shop_supplies(econ, catalog, &config.support, brain);
+        nat.shop_supplies(econ, catalog, &config.support, brain, false);
         if nat.shop_gear(econ, catalog, character, level, brain.zone, archer) {
             let planned = scrolls(&nat, brain);
             nat.dispose_with(Some(econ), catalog, character, level, &planned);
@@ -3034,12 +3095,19 @@ pub(super) fn town_visit(
 
 /// A natural bot's visit at a shop NPC in the field: potions and arrows only
 /// (no selling, gear, quests, inn or anvil: those need the town).
-pub(super) fn supply_visit(config: &Config, catalog: &Catalog, brain: &mut Brain, now: u64) {
+/// `long`: with potions for a stay that has no shop (the temple).
+pub(super) fn supply_visit(
+    config: &Config,
+    catalog: &Catalog,
+    brain: &mut Brain,
+    long: bool,
+    now: u64,
+) {
     let Some(mut nat) = brain.nat.take() else {
         return;
     };
     if let Some(econ) = config.economy() {
-        nat.shop_supplies(econ, catalog, &config.support, brain);
+        nat.shop_supplies(econ, catalog, &config.support, brain, long);
     }
     brain.supply_check = now + RESTOCK_MINUTES * 60_000;
     brain.nat = Some(nat);
@@ -3093,6 +3161,9 @@ fn wants(
                 (coins - price) * UPGRADE_PERCENT / 100,
             ))
     {
+        return Some(true);
+    }
+    if nat.collects(econ, catalog, character, level, item.id, price) {
         return Some(true);
     }
     // Resale only from players and other natural bots: the merchant bots'
@@ -3432,6 +3503,7 @@ impl Squad {
             }
             for r in results {
                 let notice = upgrading::upgrade_notice(catalog, &name, r.origin, r.target, r.ok);
+                self.tell_upgrade(id, upgrading::plus_level(catalog, r.target), r.ok, now);
                 self.item_log.push(crate::item_log::Entry {
                     bot: true,
                     zone,
@@ -4563,7 +4635,10 @@ mod tests {
                     .unwrap()
                 {
                     if table == "world_reference_rules"
-                        && !matches!(row[0].as_str(), Some("ITEM_UPGRADE" | "MERCHANT_BOT"))
+                        && !matches!(
+                            row[0].as_str(),
+                            Some("ITEM_UPGRADE" | "MERCHANT_BOT" | "ACCESSORY_UPGRADE")
+                        )
                     {
                         continue;
                     }
@@ -5866,6 +5941,101 @@ mod tests {
             .expect("a step for the spare bow");
         assert_eq!(upgrading::success_chance(step.plan.rate, false), 1.0);
         assert!(bot.upgrade_score(catalog, step.plan.upgraded) > bot.upgrade_score(catalog, horn));
+    }
+
+    #[test]
+    fn three_copies_of_an_accessory_make_a_better_one_and_two_are_kept() {
+        let Some((lobby, econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        let ch = Character {
+            race: 12,
+            class: 208,
+            stats: [60, 92, 192, 50, 50],
+            slot: 0,
+            name: "Rogue".into(),
+            face: 0,
+            hair: 0,
+        };
+        // Silver Earring: Dexterity, and its +1.
+        let (silver, better) = (310_110_102, 310_110_211);
+        let step = econ.compound_step(catalog, silver).expect("a recipe");
+        assert_eq!((step.upgraded, step.rate), (better, 10_000));
+        let price = econ.unit_value(catalog, silver);
+        let bot = |spare: usize, coins: u64| {
+            let mut bot = NatData {
+                coins: u32::try_from(coins.min(2_000_000_000)).unwrap(),
+                gear: super::super::builds::GearPref::for_bot(2, 1)
+                    .with_base([60, 92, 192, 50, 50]),
+                bag: [Item::default(); 28],
+                inn: vec![sword(silver); spare],
+                enchants: econ.enchants(),
+                ..NatData::default()
+            };
+            bot.equip[0] = sword(silver);
+            bot.bag[0] = sword(crate::accessory::COMPOUND_SCROLL);
+            bot.plan_compound(&econ, catalog, &ch, 60);
+            bot
+        };
+        // It wears one and has two more: they become one, on its ear.
+        let mut three = bot(2, 5_000_000);
+        assert_eq!(three.compound, silver);
+        assert!(three.needed_soon(catalog, &ch, 60, &sword(silver)));
+        assert!(three.compound_copies(&econ, catalog, &at("Rogue", 21), &mut Rng::new(3)));
+        assert_eq!(three.equip[0].id, better);
+        assert_eq!(three.coins, 5_000_000 - step.coins);
+        assert!(three.inn.iter().chain(&three.bag).all(|i| i.id == 0));
+        assert_eq!(three.compound, 0);
+        // One that lacks a copy buys it only with the Noah for all of it.
+        let rich = bot(1, price * 4 + 4_000_000);
+        assert_eq!(rich.compound, silver);
+        assert!(rich.collects(&econ, catalog, &ch, 60, silver, price));
+        assert!(!rich.collects(&econ, catalog, &ch, 60, silver, price * 2));
+        assert!(!rich.collects(&econ, catalog, &ch, 60, 310_110_103, 1));
+        assert!(!rich.compounds(&econ, catalog, u64::MAX), "two are too few");
+        assert_eq!(bot(1, 600_000).compound, 0);
+        // Two worn ones are not melted down: a slot would stay empty.
+        let mut worn = bot(1, 5_000_000);
+        worn.equip[2] = sword(silver);
+        assert!(!worn.compounds(&econ, catalog, u64::MAX));
+    }
+
+    #[test]
+    fn a_worn_piece_is_risked_only_when_the_bot_can_buy_another() {
+        let Some((lobby, mut econ)) = shipped() else {
+            return;
+        };
+        let catalog = lobby.combat.as_ref().unwrap();
+        econ.shops.entry(21).or_default().insert(379205000, 100_000);
+        let cleaver = 111010003;
+        let step = |coins: u32, id: u32| {
+            let mut bot = NatData {
+                coins,
+                gear: super::super::builds::GearPref::for_bot(2, 1),
+                bag: [Item::default(); 28],
+                ..NatData::default()
+            };
+            bot.equip[6] = sword(id);
+            bot.next_upgrade(
+                &econ,
+                catalog,
+                &at("Rogue", 21),
+                Target::Worn(6),
+                bot.upgrade_budget(RESERVE),
+                &[],
+            )
+            .map(|s| {
+                (
+                    s.plan.upgraded,
+                    upgrading::success_chance(s.plan.rate, false),
+                )
+            })
+        };
+        let stake = econ.high_plus_value(catalog, cleaver) as u32 + 200_000;
+        assert!(step(stake * 3, cleaver).is_none_or(|s| s.1 >= 1.0));
+        let rich = step(stake * 12, cleaver);
+        assert!(rich.is_some_and(|s| s.1 >= WORN_CHANCE), "{rich:?}");
     }
 
     #[test]
