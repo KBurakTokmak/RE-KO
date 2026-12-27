@@ -3636,6 +3636,7 @@ impl Squad {
         let size = members.len();
         let mut out = Vec::new();
         let healed = members.iter().any(|&m| self.brains[m].job == 4);
+        let open = |a: &Area| healed && super::quests::open_to_parties(a, level);
         // Spots a rare boss stands near: used only when nothing else suits.
         let mut marked = Vec::new();
         // Each member's gear-quest monsters, worked out once for all areas.
@@ -3644,7 +3645,7 @@ impl Squad {
             if !zones.contains(&a.zone)
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
-                || a.mages
+                || (a.mages && !open(a))
                 || self.claims.claimed(i)
                 || occ
                     .get(i)
@@ -3659,7 +3660,9 @@ impl Squad {
             {
                 continue;
             }
-            if level < a.level[0] || level > a.level[1].saturating_add(GEAR_QUEST_OVER) {
+            if (level < a.level[0] && !open(a))
+                || level > a.level[1].saturating_add(GEAR_QUEST_OVER)
+            {
                 continue;
             }
             let (safe, mobs) = match self.profiles.get(&i) {
@@ -3704,7 +3707,10 @@ impl Squad {
                 gear_wanted: gear_wanting,
                 overflow: a.quest
                     && gear_wanting < members.len()
-                    && !(healed && super::quests::open_to_parties(a, level)),
+                    // (Owner rule: every party hunts at every spot; Eslant's
+                    // from the level it can live there.)
+                    && !(size > 1 && matches!(a.zone, 1 | 2))
+                    && !open(a),
             };
             if self.boss_areas.iter().any(|&(area, _)| area == i) {
                 marked.push(candidate);
@@ -4080,10 +4086,12 @@ impl Squad {
             // (Too few came for the spot: they choose another at once.)
             let short =
                 config.areas[r.area].eslant_quest() && here.len() < config.areas[r.area].min_party;
+            let quest_stay =
+                !short && config.areas[r.area].quest && self.quest_wanted_at(config, &here, r.area);
             for &m in &here {
                 self.brains[m].area = r.area;
                 self.brains[m].area_until = if short { now } else { until };
-                self.brains[m].quest_stay = config.areas[r.area].quest && !short;
+                self.brains[m].quest_stay = quest_stay;
             }
             if config.areas[r.area].eslant_quest()
                 && !short
@@ -4094,6 +4102,9 @@ impl Squad {
                 party.until = party.until.max(now + quests::ESLANT_TOGETHER_MS);
             }
             self.settle(&here, &r.safe, r.area);
+            if config.areas[r.area].mages {
+                self.mages_arrived(config, &here, r.area, now);
+            }
         }
     }
 

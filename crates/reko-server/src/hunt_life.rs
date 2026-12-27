@@ -2649,7 +2649,10 @@ impl Squad {
                 safe = spot.as_ref().map(|c| c.safe.clone());
                 quest_stay = spot
                     .as_ref()
-                    .is_some_and(|c| config.areas[c.area].quest && !c.overflow);
+                    // (Without a quest there it stays like at any other spot.)
+                    .is_some_and(|c| {
+                        config.areas[c.area].quest && self.quest_wanted_at(config, &members, c.area)
+                    });
                 pick = spot.map(|c| c.area);
                 if pick.is_none()
                     && !members

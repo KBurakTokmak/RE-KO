@@ -55,13 +55,37 @@ const ESLANT_OPEN: [(u16, [u8; 2]); 4] = [
     (8007, [66, 66]),
 ];
 
-/// Whether a party of this level may hunt there without a quest.
+/// Monsters that every party of six with a priest hunts from this level on in
+/// Luferson, El Morad, Karus' Eslant and El Morad's (owner rule: every spot is
+/// open to every party), at the mage spots (`mages::mage_areas`) and below the bands
+/// of the ordinary ones. The levels are simulated ones: below them such parties die
+/// too often. (A Giant golem kills them at every level tried, up to 64, and so does
+/// Karus' Uruk Tron: their own bands stay.)
+const PARTY_OPEN: [(&[u16], [u8; 4]); 5] = [
+    (&[2251, 2201], [57, 57, 61, 61]), // Harpy
+    (&[2252, 2202], [60, 57, 65, 65]), // Raven Harpy
+    (&[1693], [62, 57, 80, 80]),       // Uruk Blade
+    (&[1694], [72, 60, 80, 80]),       // Uruk Tron
+    (&[2451], [57, 57, 65, 65]),       // Stone golem
+];
+
+/// Whether a party of six with a priest and of this level may hunt there without
+/// a quest, whatever the spot's own band and kind say.
 pub(super) fn open_to_parties(area: &Area, level: u8) -> bool {
-    area.eslant_quest()
-        && ESLANT_OPEN.iter().any(|&(proto, low)| {
-            area.protos == [proto] && level >= low[usize::from(area.zone == 12)]
+    let side = usize::from(matches!(area.zone, 2 | 12));
+    if area.quest {
+        return area.eslant_quest()
+            && ESLANT_OPEN
+                .iter()
+                .any(|&(proto, low)| area.protos == [proto] && level >= low[side]);
+    }
+    area.min_party >= ESLANT_PARTY
+        && PARTY_OPEN.iter().any(|&(protos, low)| {
+            matches!(area.protos[..], [proto] if protos.contains(&proto))
+                && level >= low[side + 2 * usize::from(area.zone > 10)]
         })
 }
+
 /// Eslant monsters whose quest is open earlier than a party can live there:
 /// the level their quest spots begin at (simulated level by level: below it
 /// the deaths cost more experience than the kills pay).
@@ -2017,6 +2041,19 @@ mod spot_tests {
         assert!(!open(11, 8007, ESLANT_PARTY, 65) && open(11, 8007, ESLANT_PARTY, 66));
         assert!(!open(11, 2253, ESLANT_PARTY, 80));
         assert!(!open(1, 1721, ESLANT_PARTY, 80));
+
+        // The mage spots too, in the homelands and there, but not the hardest.
+        let mages = |zone, proto, level| {
+            let spot = Area {
+                quest: false,
+                mages: true,
+                ..area(zone, proto, ESLANT_PARTY)
+            };
+            open_to_parties(&spot, level)
+        };
+        assert!(mages(11, 2251, 80) && mages(12, 2252, 80) && mages(2, 2201, 80));
+        assert!(!mages(1, 2251, 50) && !mages(11, 2254, 80));
+        assert!(mages(2, 2202, 57) && !mages(12, 2202, 64) && mages(12, 2252, 65));
     }
 
     #[test]

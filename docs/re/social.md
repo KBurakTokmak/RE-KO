@@ -774,14 +774,16 @@ It shares the movement, combat, party and support code of the seeded hunters
   are made at start from the spawns: up to four per monster and nation for every
   monster a gear quest wants where no `HUNT_BOT` spot covers its spawns at the
   quest's level (`Area::quest`, natural-only, party of four, centre on the
-  densest spawns). Only a party whose members all have the quest goes there, and
+  densest spawns). A party with the quest goes there first, and
   it returns to an ordinary spot once no member needs the monster
-  (`Brain::quest_stay`). Another party may take one of its level only when no
-  ordinary spot has room (`Candidate::overflow`); lone bots, seeded hunters and
+  (`Brain::quest_stay`). In the homelands every other party chooses among those of its
+  level as among the ordinary spots (owner rule: every spot is open to every party); in
+  Eslant only the ones in `ESLANT_OPEN`, the rest only when no
+  ordinary spot has room (`Candidate::overflow`). Lone bots, seeded hunters and
   the fallback never use them. Burning Skeletons spawn over some 100 by 100
   metres, so their spots cover the whole field (migration 073), in Karus also
   the field beside the Death Knights; they are quest spots too
-  (`"quest":true` in the rule), never grinding spots.
+  (`"quest":true` in the rule).
   A zone change walks to the exit of the zone's route (where no gate is mapped,
   as in Eslant, the arrival point). 6 % of area changes of homeland bots from
   level 25 are a visit to Moradon (1 to 2 minutes) and back. Natural-only areas
@@ -1409,7 +1411,15 @@ It shares the movement, combat, party and support code of the seeded hunters
     ends after an hour, at a death or with the party. These levels are
     the mage parties' own (`PREY`), below the spots' bands for ordinary parties. Packs
     that no hunting spot of the data covers become spots at the start (`mage_areas`,
-    `Area::mages`), used by mage parties only. The monster a nation's mage party
+    `Area::mages`). Owner rule: every spot is open to every party. So a party of six with a
+    priest hunts at these too, and below the band of the ordinary spots of the same monsters,
+    from the level where the simulated deaths no longer cost more than the kills pay
+    (`PARTY_OPEN` in `hunt_quests.rs`). One pack is no spot: the way to it kills them
+    (`NO_WAY`). A mage
+    party for Eslant is made of those already there, or else called from the homeland and
+    Moradon and formed when they have arrived; not to a spot where a party hunts (in the
+    homelands such spots come last).
+    The monster a nation's mage party
     hunted longest ago comes first, and of its spots the one visited longest ago. A
     nation has up to three such parties at a time, each at a spot of its own; the next
     one is made 8 to 20 minutes after

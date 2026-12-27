@@ -36,6 +36,10 @@ const FORM_MS: u64 = 3_600_000;
 /// Harpies want one of this level at least in the party (owner rule).
 const LED: [u16; 4] = [2251, 2201, 2252, 2202];
 const LED_BY: u8 = 60;
+/// Packs that are no spot (zone, metres): the way to this one, the Raven
+/// Harpies in the south of El Morad's Eslant, kills the parties before they
+/// are there (every simulated one).
+const NO_WAY: [(u8, (f32, f32)); 1] = [(12, (411.0, 270.0))];
 /// Fewest monsters of a pack worth a spot of its own.
 const PACK_MOBS: usize = 4;
 /// Mages of a party made for this, and the fewest it goes on with.
@@ -254,7 +258,12 @@ pub(super) fn mage_areas(db: &Connection, areas: &[Area]) -> Vec<Area> {
                     None => packs.push((*at, 1)),
                 }
             }
-            packs.retain(|p| p.1 >= PACK_MOBS);
+            let closed = |at| {
+                NO_WAY
+                    .iter()
+                    .any(|n| n.0 == zone && apart(n.1, at) <= HOME_M)
+            };
+            packs.retain(|p| p.1 >= PACK_MOBS && !closed(p.0));
             let mut number = 0;
             while let Some((first, _)) = packs.pop() {
                 // Packs near one another are hunted in turn: one spot for them.
@@ -1038,7 +1047,13 @@ impl Squad {
                     .get(id)
                     .is_some_and(|p| self.brains[Self::slot(p.leader)].nation == nation)
             };
-            if self.mages.list.keys().filter(of_nation).count() >= PARTIES
+            // (Those on their way to Eslant count too.)
+            let coming = self
+                .regroups
+                .iter()
+                .filter(|r| config.areas[r.area].mages && config.areas[r.area].nation == nation)
+                .count();
+            if self.mages.list.keys().filter(of_nation).count() + coming >= PARTIES
                 || now < self.mages.due[n]
             {
                 continue;
@@ -1046,9 +1061,13 @@ impl Squad {
             // The monster hunted longest ago first, and of its spots the one
             // where they were longest ago, the new ones in any order: every spot
             // has its turn.
+            // A pack of Eslant is not shared with a party that hunts there.
+            let groups = self.groups_per_area(config, &[]);
             let mut spots: Vec<usize> = (0..config.areas.len())
                 .filter(|&i| {
                     fits(i)
+                        && !(matches!(config.areas[i].zone, 11 | 12) && groups[i] > 0)
+                        && !self.regroups.iter().any(|r| r.area == i)
                         && !self.claims.claimed(i)
                         && !self.mages.list.values().any(|p| p.area == i)
                         && !self.boss_areas.iter().any(|&(a, _)| a == i)
@@ -1057,16 +1076,46 @@ impl Squad {
             for i in (1..spots.len()).rev() {
                 spots.swap(i, self.rng.range(0, i as u64) as usize);
             }
+            // (Those an ordinary party hunts at come last.)
             spots.sort_by_key(|&i| {
                 let last = prey(&config.areas[i].protos)
                     .and_then(|(proto, _)| self.mages.hunted.get(&(nation, proto)).copied());
-                (last, self.mages.been.get(&(nation, i)).copied())
+                let been = self.mages.been.get(&(nation, i)).copied();
+                (groups[i] > 0, last, been)
             });
             if spots
                 .into_iter()
                 .any(|area| self.make_mage_party(config, area, nation, now))
             {
                 self.mages.due[n] = now + self.rng.range(PAUSE_MS[0], PAUSE_MS[1]);
+            }
+        }
+    }
+
+    /// A mage party called to Eslant from outside is there: it begins, or (too
+    /// few of them came) its members look for other spots at once. An ordinary
+    /// party that chose the spot just hunts.
+    pub(super) fn mages_arrived(
+        &mut self,
+        config: &Config,
+        members: &[usize],
+        area: usize,
+        now: u64,
+    ) {
+        let Some(id) = self.brains[members[0]].party else {
+            return;
+        };
+        let party = &self.parties[&id];
+        if self.all_mages(party, MAGES_LEAST, 0) {
+            self.lead_mages(config, id, area, now);
+        } else if members.len() < config.areas[area].min_party
+            || party
+                .members
+                .iter()
+                .all(|&m| self.brains[Self::slot(m)].job != 4)
+        {
+            for &m in members {
+                self.brains[m].area_until = now;
             }
         }
     }
@@ -1124,12 +1173,24 @@ impl Squad {
         // (Owner rule: company of another job only in the homelands.)
         let home = matches!(area.zone, 1 | 2);
         let disguised = DISGUISED.contains(&proto);
-        let free: Vec<usize> = (0..self.brains.len())
+        // To Eslant they are also called from the homeland and Moradon, and walk
+        // there together: all of them there already, or all from outside.
+        let abroad = |b: &Brain| {
+            !home
+                && b.zone != area.zone
+                && b.transfer_cd <= now
+                && Self::natural_zones(nation, b.level).contains(&area.zone)
+                && matches!(
+                    b.state,
+                    State::Idle { .. } | State::Rest | State::Fight { .. }
+                )
+        };
+        let mut free: Vec<usize> = (0..self.brains.len())
             .filter(|&i| {
                 let b = &self.brains[i];
                 (matches!(b.job, 3 | 4) || home)
                     && b.nation == nation
-                    && b.zone == area.zone
+                    && (b.zone == area.zone || abroad(b))
                     && (levels[0]..=levels[1]).contains(&b.level)
                     && (b.job != 3 || b.slows())
                     && (!disguised
@@ -1144,6 +1205,15 @@ impl Squad {
                     && self.may_be_called(i, now)
             })
             .collect();
+        if !home {
+            let there = |i: usize| self.brains[i].zone == area.zone;
+            let of = |job: u8| {
+                let of_job = free.iter().filter(|&&i| self.brains[i].job == job);
+                of_job.filter(|&&i| there(i)).count()
+            };
+            let inside = of(3) >= MAGES[0] && of(4) > 0;
+            free.retain(|&i| there(i) == inside);
+        }
         let (mut mages, others): (Vec<usize>, Vec<usize>) =
             free.into_iter().partition(|&i| self.brains[i].job == 3);
         let (mut priests, mut guests): (Vec<usize>, Vec<usize>) =
@@ -1204,10 +1274,18 @@ impl Squad {
             self.brains[m].party_cd = 0;
             self.brains[m].interrupt(now);
         }
-        self.make_party(config, &mages, now);
-        // (Not `first`: with more equal mages than places it may be left out.)
-        let id = self.brains[mages[0]].party.expect("a party");
-        self.lead_mages(config, id, at, now);
+        if self.brains[mages[0]].zone == area.zone {
+            self.make_party(config, &mages, now);
+            // (Not `first`: with more equal mages than places it may be left out.)
+            let id = self.brains[mages[0]].party.expect("a party");
+            self.lead_mages(config, id, at, now);
+        } else {
+            for &m in &mages {
+                let name = self.brains[m].name.clone();
+                self.mages.called.insert(name, now + CALL_CD_MS);
+            }
+            self.regroup_to(config, &mages, at, area.protos.clone(), now);
+        }
         self.mages.hunted.insert((nation, proto), now);
         self.mages.been.insert((nation, at), now);
         tracing::info!(
@@ -1687,6 +1765,41 @@ impl Squad {
             assert_eq!((of(3), of(4)), (MAGES[1], 1));
             assert_eq!(self.mages.been.get(&(1, 0)), Some(&now));
         }
+
+        // Nobody in Eslant: they are called from the homeland, walk there and
+        // begin as a mage party once they have arrived.
+        self.parties.clear();
+        self.mages = MageParties::default();
+        for &id in &ids {
+            let b = &mut self.brains[Self::slot(id)];
+            (b.zone, b.level) = (1, 62);
+            (b.party, b.gather_cd, b.transfer_cd, b.hp) = (None, 0, 0, b.max_hp);
+            b.plan = Plan::Hunt;
+            b.state = State::Idle { until: now };
+        }
+        config.areas[0].mages = true;
+        assert!(self.make_mage_party(config, 0, 1, now));
+        assert!(self.parties.is_empty() && self.mages.list.is_empty());
+        let going: Vec<usize> = self.regroups[0].members.iter().map(|m| m.0).collect();
+        assert_eq!(going.len(), MAGES[1] + 1);
+        assert!(
+            going
+                .iter()
+                .all(|&m| self.brains[m].plan == Plan::Transfer && self.brains[m].transfer_to == 11)
+        );
+        assert!(!self.make_mage_party(config, 0, 1, now), "not called twice");
+        for &m in &going {
+            self.brains[m].zone = 11;
+            self.brains[m].plan = Plan::Hunt;
+        }
+        self.gather_regroups(config, now);
+        assert!(self.regroups.is_empty());
+        assert_eq!(
+            self.mages.list.values().map(|p| p.area).collect::<Vec<_>>(),
+            [0]
+        );
+        assert!(going.iter().all(|&m| self.brains[m].area == 0));
+        config.areas[0].mages = false;
     }
 
     /// One guest of another job may come along, two not; a disguise costs a
