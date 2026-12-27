@@ -1284,7 +1284,7 @@ It shares the movement, combat, party and support code of the seeded hunters
     2.5 hours; when too few arrive they choose another spot at once. An Eslant
     quest is not given up while its monster is dead, and takes none of the
     three (or eight) slots of the other quests. The spots of `ESLANT_OPEN` (Dragon
-    Tooth commander, Troll and Apostle from level 61, Karus' Apostle from 64 and Doom
+    Tooth commander, Troll and Apostle from level 61 and Doom
     Soldier from 66, as simulated parties below died too often there) are also among the spots any party of
     six with a priest chooses from at random (`open_to_parties`).
   - Startup: `natural::load` also requires migration 057 (and 058, below) and fails loudly
@@ -1408,11 +1408,16 @@ It shares the movement, combat, party and support code of the seeded hunters
     Transformation Scroll at the spot (Skeleton knight or Burning skeleton; it gives up its
     buffs for it, `Brain::wear_form`), so that no monster wakes that they did not strike.
     The disguise ends after an hour, at a death or with the party. Ordinary parties of six
-    with a priest hunt Giant golems the same way from level 60 on (`party_disguises`;
-    without a disguise from 72): these stand three to five together and a few hits kill a bot,
+    with a priest hunt the monsters that hit hardest the same way (`party_disguises`): Giant
+    golem from level 60, Stone golem and Paramun from 62, Dark stone from 70 and Titan from
+    79; without a disguise only from the levels of `PARTY_OPEN` or the spot's band. These
+    stand three to five together and a few hits kill a bot,
     but no monster calls the others for help, so only the one they strike comes. Scrolls for
-    everybody in the party are enough, who has two gives one to a mate; near the golems the
-    disguise outlives the party, and nobody goes back to them alone. Everybody from level 60 carries two scrolls, for at most a
+    everybody in the party are enough, who has two gives one to a mate; near such monsters the
+    disguise outlives the party. Apostle, Brahman, Troll and Doom Soldier are hunted without.
+    In Eslant a bot whose party is over (fewer than three left) never goes to a party's
+    spot: it returns to the entrance and waits for another party or zone
+    (`lone_in_eslant`). Everybody from level 60 carries two scrolls, for at most a
     tenth of its Noah. These levels are
     the mage parties' own (`PREY`), below the spots' bands for ordinary parties. Packs
     that no hunting spot of the data covers become spots at the start (`mage_areas`,

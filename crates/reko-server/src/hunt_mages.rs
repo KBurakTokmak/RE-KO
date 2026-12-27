@@ -29,11 +29,20 @@ const PREY: [(u16, [u8; 2]); 11] = [
 /// everybody looks like a monster (Transformation Scroll, owner rule), and only
 /// what they strike wakes.
 const DISGUISED: [u16; 2] = [2253, 2254];
-/// The same for ordinary parties, from this level on (owner rule): these stand
+/// The same for ordinary parties, each from its level on (owner rule): these stand
 /// together and one hit nearly kills, but no monster calls the others for help.
 /// In disguise a party has only the one it strikes after it, else the whole pack.
-const PARTY_DISGUISED: [u16; 1] = [2452]; // Giant golem
+const PARTY_DISGUISED: [(u16, u8); 6] = [
+    (2452, 60), // Giant golem
+    (2451, 62), // Stone golem
+    (2154, 62), // Paramun
+    (2403, 70), // Dark stone (its hits kill at once at 62)
+    (2453, 70),
+    (2404, 79), // Titan
+];
 pub(super) const PARTY_FORM_LEVEL: u8 = 60;
+/// A party of fewer is none at a spot of Eslant.
+pub(super) const FEW: usize = 3;
 /// Metres to the spot from which such a party goes in disguise.
 const FORM_M: f32 = 200.0;
 /// This near to such a spot nobody puts it off.
@@ -230,7 +239,14 @@ pub(super) fn disguises(level: u8) -> bool {
 
 /// Whether an ordinary party hunts at this spot in disguise.
 pub(super) fn party_disguise(area: &Area) -> bool {
-    matches!(area.protos[..], [proto] if PARTY_DISGUISED.contains(&proto))
+    party_form_level(area).is_some()
+}
+
+/// The level from which a party in disguise may hunt there.
+pub(super) fn party_form_level(area: &Area) -> Option<u8> {
+    let low = |p: &u16| PARTY_DISGUISED.iter().find(|d| d.0 == *p).map(|d| d.1);
+    let lows: Option<Vec<u8>> = area.protos.iter().map(low).collect();
+    lows?.into_iter().max()
 }
 
 /// What a mage party hunts at a spot of these monsters, and its levels for it.
@@ -467,6 +483,13 @@ fn area_packet(stage: u8, skill: u32, caster: u16, at: (f32, f32)) -> Vec<u8> {
 }
 
 impl Brain {
+    /// Alone in Eslant with a spot for a whole party.
+    pub(super) fn lone_in_eslant(&self, area: &Area) -> bool {
+        matches!(self.zone, 11 | 12)
+            && area.zone == self.zone
+            && area.min_party >= quests::ESLANT_PARTY
+    }
+
     /// Transformation Scrolls to spare for the party: less than none when it
     /// needs one itself.
     pub(super) fn spare_forms(&self) -> i64 {
@@ -1026,14 +1049,16 @@ impl Squad {
                     });
                     self.brains[m].form_given = paid;
                 }
-            } else if !quests::open_to_parties(
-                area,
-                slots
-                    .iter()
-                    .map(|&m| self.brains[m].level)
-                    .max()
-                    .unwrap_or(0),
-            ) {
+            } else if slots.iter().all(|&m| self.brains[m].level < area.level[0])
+                && !quests::open_to_parties(
+                    area,
+                    slots
+                        .iter()
+                        .map(|&m| self.brains[m].level)
+                        .max()
+                        .unwrap_or(0),
+                )
+            {
                 for m in slots {
                     let b = &mut self.brains[m];
                     b.area_until = b.area_until.min(now);
@@ -1979,7 +2004,7 @@ impl Squad {
         let members = self.parties[&party].members.clone();
         let slots: Vec<usize> = members.iter().map(|&m| Self::slot(m)).collect();
         let at = self.brains[slots[0]].area;
-        let protos = std::mem::replace(&mut config.areas[at].protos, PARTY_DISGUISED.to_vec());
+        let protos = std::mem::replace(&mut config.areas[at].protos, vec![2452]);
         let level = std::mem::replace(&mut config.areas[at].level, [72, 80]);
         let spot = &config.areas[at];
         let kept: Vec<_> = slots

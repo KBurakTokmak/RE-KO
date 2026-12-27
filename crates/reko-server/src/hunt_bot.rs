@@ -5652,11 +5652,19 @@ impl Brain {
             self.state = State::Rest;
             return;
         }
-        if info.is_none() && self.natural() && self.anchor.is_none() && mages::party_disguise(area)
-        {
-            // Its party ended: it never goes back to the golems alone, but
-            // waits where it is for another spot or party.
-            self.pause_for(now, 2_000);
+        let few = info.is_none_or(|i| i.members.len() < mages::FEW);
+        if few && self.natural() && self.anchor.is_none() && self.lone_in_eslant(area) {
+            // Its party ended (or next to nobody is left of it): it never
+            // hunts there alone, but goes back to the entrance and waits for
+            // another party or zone.
+            let start = config
+                .route(self.zone, self.nation)
+                .map(|r| config.start_of(r));
+            let (x, z) = self.at();
+            let there = start.is_none_or(|s| (s.0 - x).hypot(s.1 - z) <= 15.0);
+            if there || !self.go_town(config, now) {
+                self.pause_for(now, 2_000);
+            }
             return;
         }
         // The party's own: the leader, and the members' slot among them.

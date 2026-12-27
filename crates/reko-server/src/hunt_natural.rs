@@ -3655,8 +3655,7 @@ impl Squad {
             healed
                 && (super::quests::open_to_parties(a, level)
                     || (size >= super::quests::ESLANT_PARTY
-                        && level >= super::mages::PARTY_FORM_LEVEL
-                        && super::mages::party_disguise(a)
+                        && super::mages::party_form_level(a).is_some_and(|low| level >= low)
                         && formed()))
         };
         // Spots a rare boss stands near: used only when nothing else suits.

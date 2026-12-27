@@ -51,7 +51,7 @@ pub(super) const ESLANT_RARE_PARTY: usize = 8;
 const ESLANT_OPEN: [(u16, [u8; 2]); 4] = [
     (8003, [61, 61]),
     (1721, [61, 61]),
-    (2152, [64, 61]),
+    (2152, [61, 61]),
     (8007, [66, 66]),
 ];
 
@@ -60,13 +60,14 @@ const ESLANT_OPEN: [(u16, [u8; 2]); 4] = [
 /// open to every party), at the mage spots (`mages::mage_areas`) and below the bands
 /// of the ordinary ones. The levels are simulated ones: below them such parties die
 /// too often. Both nations' are the same (owner rule), as the monsters are.
-const PARTY_OPEN: [(&[u16], [u8; 4]); 6] = [
+const PARTY_OPEN: [(&[u16], [u8; 4]); 7] = [
     (&[2251, 2201], [57, 57, 61, 61]), // Harpy
     (&[2252, 2202], [57, 57, 65, 65]), // Raven Harpy
     (&[1693], [57, 57, 80, 80]),       // Uruk Blade
     (&[1694], [60, 60, 80, 80]),       // Uruk Tron
     (&[2451], [57, 57, 65, 65]),       // Stone golem
     (&[2452], [72, 72, 72, 72]),       // Giant golem
+    (&[2153], [62, 62, 62, 62]),       // Brahman
 ];
 
 /// Whether a party of six with a priest and of this level may hunt there without
@@ -2036,7 +2037,7 @@ mod spot_tests {
         };
         let open = |zone, proto, party, level| open_to_parties(&area(zone, proto, party), level);
         assert!(open(11, 1721, ESLANT_PARTY, 61) && open(12, 2152, ESLANT_PARTY, 64));
-        assert!(!open(11, 2152, ESLANT_PARTY, 63) && open(11, 2152, ESLANT_PARTY, 64));
+        assert!(!open(11, 2152, ESLANT_PARTY, 60) && open(11, 2152, ESLANT_PARTY, 61));
         // Too hard at that level, a monster not in the list, and the homeland.
         assert!(!open(11, 8007, ESLANT_PARTY, 65) && open(11, 8007, ESLANT_PARTY, 66));
         assert!(!open(11, 2253, ESLANT_PARTY, 80));
@@ -2054,6 +2055,24 @@ mod spot_tests {
         assert!(mages(11, 2251, 80) && mages(12, 2252, 80) && mages(2, 2201, 80));
         assert!(!mages(1, 2251, 50) && !mages(11, 2254, 80));
         assert!(mages(2, 2202, 57) && !mages(12, 2202, 64) && mages(12, 2252, 65));
+        assert!(mages(11, 2153, 62) && mages(12, 2153, 62) && !mages(11, 2154, 72));
+
+        // In disguise the hard hitters are open, each from its level.
+        let form = |protos: &[u16]| {
+            let mut spot = area(11, 0, ESLANT_PARTY);
+            spot.protos = protos.to_vec();
+            super::super::mages::party_form_level(&spot)
+        };
+        assert_eq!(form(&[2154]), Some(62));
+        assert_eq!(form(&[2403, 2453]), Some(70));
+        assert_eq!((form(&[2153]), form(&[2451, 2153])), (None, None));
+
+        // Nobody goes to a party's spot of Eslant alone.
+        let mut bot = Brain::vacant(1);
+        bot.zone = 11;
+        assert!(bot.lone_in_eslant(&area(11, 2152, ESLANT_PARTY)));
+        assert!(!bot.lone_in_eslant(&area(11, 2152, 1)));
+        assert!(!bot.lone_in_eslant(&area(1, 2152, ESLANT_PARTY)));
     }
 
     #[test]
