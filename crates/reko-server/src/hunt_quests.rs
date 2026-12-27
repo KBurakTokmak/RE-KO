@@ -44,6 +44,24 @@ const MAX_ACTIVE_GEAR: usize = 8;
 /// the quest monsters there that stand alone (each as strong as a boss).
 pub(super) const ESLANT_PARTY: usize = 6;
 pub(super) const ESLANT_RARE_PARTY: usize = 8;
+/// Quest monsters of Eslant that any party with a priest hunts too, chosen like
+/// the ordinary spots, from this level on in Karus' Eslant and in El Morad's (owner
+/// rule: some of those above 60 go there, not to the hardest): Dragon Tooth
+/// commander, Troll, Apostle, Doom Soldier.
+const ESLANT_OPEN: [(u16, [u8; 2]); 4] = [
+    (8003, [61, 61]),
+    (1721, [61, 61]),
+    (2152, [64, 61]),
+    (8007, [66, 66]),
+];
+
+/// Whether a party of this level may hunt there without a quest.
+pub(super) fn open_to_parties(area: &Area, level: u8) -> bool {
+    area.eslant_quest()
+        && ESLANT_OPEN.iter().any(|&(proto, low)| {
+            area.protos == [proto] && level >= low[usize::from(area.zone == 12)]
+        })
+}
 /// Eslant monsters whose quest is open earlier than a party can live there:
 /// the level their quest spots begin at (simulated level by level: below it
 /// the deaths cost more experience than the kills pay).
@@ -1982,6 +2000,25 @@ mod spot_tests {
 
     /// A quest of Eslant is kept while its monster is dead (it is gone for
     /// hours) and takes no slot of the others, which are given up as before.
+    #[test]
+    fn some_quest_spots_of_eslant_are_open_to_every_party() {
+        let area = |zone: u8, proto: u16, min_party: usize| -> Area {
+            serde_json::from_value(serde_json::json!({
+                "name": "Quest", "zone": zone, "nation": 1, "x": 1.0, "z": 1.0,
+                "radius": 30.0, "level": [61, 80], "hunters": [0, 0], "protos": [proto],
+                "natural": true, "min_party": min_party, "quest": true
+            }))
+            .unwrap()
+        };
+        let open = |zone, proto, party, level| open_to_parties(&area(zone, proto, party), level);
+        assert!(open(11, 1721, ESLANT_PARTY, 61) && open(12, 2152, ESLANT_PARTY, 64));
+        assert!(!open(11, 2152, ESLANT_PARTY, 63) && open(11, 2152, ESLANT_PARTY, 64));
+        // Too hard at that level, a monster not in the list, and the homeland.
+        assert!(!open(11, 8007, ESLANT_PARTY, 65) && open(11, 8007, ESLANT_PARTY, 66));
+        assert!(!open(11, 2253, ESLANT_PARTY, 80));
+        assert!(!open(1, 1721, ESLANT_PARTY, 80));
+    }
+
     #[test]
     fn eslant_quests_wait_for_their_monster_and_take_no_slot() {
         let def = |flag: u16, zone: u8| Def {

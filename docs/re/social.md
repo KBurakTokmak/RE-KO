@@ -1281,7 +1281,10 @@ It shares the movement, combat, party and support code of the seeded hunters
     a priest, and it goes there as one (`regroup_to`) and stays together for
     2.5 hours; when too few arrive they choose another spot at once. An Eslant
     quest is not given up while its monster is dead, and takes none of the
-    three (or eight) slots of the other quests.
+    three (or eight) slots of the other quests. The spots of `ESLANT_OPEN` (Dragon
+    Tooth commander, Troll and Apostle from level 61, Karus' Apostle from 64 and Doom
+    Soldier from 66, as simulated parties below died too often there) are also among the spots any party of
+    six with a priest chooses from at random (`open_to_parties`).
   - Startup: `natural::load` also requires migration 057 (and 058, below) and fails loudly
     otherwise.
 - Clans (`hunt_clans.rs`, tables `natural_bot_clans` and `natural_bot_pals`,
@@ -1658,15 +1661,23 @@ Migration `059-natural-builds` re-rolls the
   - Log lines: `natural bots sign up for the Border Defence War`, `natural bots enter the
     Border Defence War`, `natural bot rewarded for the Border Defence War`.
 - Ardream (72) and Ronark Land (71) (owner rule, `hunt_fields.rs`): natural bots go there
-  only in the break at the end of their session, those of level 60 and above to Ronark Land,
+  in the break at the end of their session, those of level 60 and above to Ronark Land,
   those of 50 to 59 to Ardream (weaker ones died at once there). Every so often (Ardream 25 to 60 minutes after the last
   outing, Ronark Land 35 to 80, never in the first 20 minutes of a server run) as many of
   each nation leave their ordinary spots together, those nearest to their break first (it
   may be up to five hours off, ten for Ronark Land, so that a fresh server run fills an
   outing too), at least three and at most 60 (Ardream) or 150 (Ronark Land) a side, stay
-  20 to 35 minutes and take their logout after it, so nobody lives there. They
+  20 to 35 minutes and take their logout after it. They
   come home early when out of potions, after ten deaths or when a war closes the zone.
   Nothing starts while the Border Defence War is announced or fought.
+  - Owner rule: not everybody above level 60 hunts in one place. Up to five parties of each
+    nation (`send_grinders`, `Group::grinds`) hunt Ronark Land's monsters for 60 to 120
+    minutes, outing or not: whole parties of six to eight of level 60 and above with a
+    priest, taken from their spots one at a time, 15 to 30 minutes at a pack. They fight
+    whoever comes near, a death there costs no experience, and they go back to their spots
+    without a break, sooner with fewer than four left or when `op pvp off` closes the zone.
+    In a simulation of 45 minutes they won about three times as much an hour as in the
+    homelands. Log line: `a natural party goes to hunt for experience`.
   - Each side forms parties around its priests; a few, rogues first, go alone. About a third
     of the full parties hunt a pack of monsters of their level, another one after five to ten
     minutes and often one that the enemy hunts (no pack belongs to anybody); the others look for enemies: in the middle of the zone, before the towns, at the

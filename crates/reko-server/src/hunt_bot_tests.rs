@@ -6720,6 +6720,52 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
 }
 
 #[test]
+fn a_whole_party_hunts_in_ronark_land_for_experience_and_goes_back_to_its_spots() {
+    // Owner rule: not everybody of level 60 and more in one place.
+    let Some((env, mut squad, ids, now)) = ronark_env_of(8, 8) else {
+        return;
+    };
+    for (n, &id) in ids.iter().enumerate() {
+        squad.set_nation_for_test(id, 1);
+        squad.field_job_for_test(id, if n == 0 { 4 } else { 1 });
+        squad.field_session_for_test(id, now + 5 * 3_600_000);
+    }
+    let there = |squad: &Squad| {
+        ids.iter()
+            .filter(|&&id| squad.war_place_for_test(&env.config, id).0 == 71)
+            .count()
+    };
+    // Bots alone do not go, nor anybody while the bots' PvP is off.
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    squad.grind_soon_for_test();
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 31_000);
+    assert_eq!(there(&squad), 0);
+    squad.make_party_for_test(&env.config, &ids, now);
+    let switch = |off: bool| env.lobby.social.lock().unwrap().events.gates.bot_pvp_off = off;
+    switch(true);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 62_000);
+    assert_eq!(there(&squad), 0);
+    switch(false);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 93_000);
+    assert_eq!(there(&squad), 8, "{:?}", squad.field_report_for_test());
+    let parties = squad.grinders_for_test();
+    assert_eq!(parties.len(), 1);
+    let (nation, members, until) = parties[0];
+    assert_eq!((nation, members), (1, 8));
+    assert!((60 * 60_000..=120 * 60_000).contains(&(until - now - 93_000)));
+    // No enemy is about: it stays all the same.
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 300_000);
+    assert_eq!(there(&squad), 8);
+    // Its time is up: home, and its session goes on.
+    squad.field_tick(&env.world, &env.config, &env.lobby, until + 61_000);
+    assert_eq!(there(&squad), 0);
+    for &id in &ids {
+        assert_eq!(squad.field_after_for_test(id).3, now + 5 * 3_600_000);
+    }
+    assert!(squad.grinders_for_test().is_empty());
+}
+
+#[test]
 fn a_party_with_a_priest_goes_to_bifrost_even_from_ronark_land() {
     let Some((mut env, mut squad, ids, now)) = ronark_env() else {
         return;
@@ -14016,6 +14062,9 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                         println!("TEMPLE   {line}");
                     }
                 }
+            }
+            if tick == 300 && std::env::var("SIM_GRIND").is_ok() {
+                squad.grind_soon_for_test();
             }
             if let Some(zone) = std::env::var("SIM_FIELD")
                 .ok()

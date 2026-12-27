@@ -3,6 +3,9 @@
 //! whose break is due leave together, as many of each nation, spend half an
 //! hour there and then take their logout as always.
 //!
+//! Besides them a few parties hunt at Ronark Land's monsters all day for
+//! experience, as others do in their homeland (`send_grinders`).
+//!
 //! Some go as a party after the enemy, some alone, and some parties hunt a
 //! pack of monsters and fight only who attacks them. Nobody goes near the
 //! other nation's town and its towers. Two parties near a boss may take it on
@@ -108,6 +111,17 @@ const RALLY_MS: u64 = 8 * 60_000;
 const RALLY_M: f32 = 350.0;
 /// How often a party that hunts monsters goes to a pack the enemy hunts (%).
 const TAKE_PERCENT: u64 = 40;
+/// Parties of a nation that hunt in Ronark Land for experience, outing or not,
+/// how many set out together at least, how long they stay (minutes) and at one
+/// pack (minutes), and how often they go to one the enemy hunts (%).
+const GRIND_ZONE: u8 = 71;
+const GRIND_PARTIES: usize = 5;
+const GRIND_LEAST: usize = 6;
+const GRIND_MINUTES: [u64; 2] = [60, 120];
+const GRIND_STAY: [u64; 2] = [15, 30];
+const GRIND_TAKE_PERCENT: u64 = 5;
+/// With fewer left such a party goes home.
+const GRIND_FEWEST: usize = 4;
 /// A monster that returns later than this is a boss (seconds).
 const BOSS_SECONDS: u64 = 1_200;
 /// Fewest and most of a side.
@@ -347,6 +361,9 @@ impl Trip {
 struct Group {
     nation: u8,
     camp: bool,
+    /// It came for experience, not in its break: it goes back to its spots.
+    grinds: bool,
+    until: u64,
     /// Average level when it set out. In Bifrost it falls below that of a
     /// place whose monsters were too much for the party.
     level: u8,
@@ -387,7 +404,8 @@ struct Group {
 
 struct Outing {
     zone: u8,
-    until: u64,
+    /// Bots in their break are (or were just) out, not only `Group::grinds`.
+    breaks: bool,
     groups: Vec<Group>,
     /// Where most of them look for each other now, and until when.
     hot: (At, u64),
@@ -405,6 +423,8 @@ pub(super) struct Fields {
     outings: Vec<Outing>,
     next: HashMap<u8, u64>,
     next_look: u64,
+    /// No party goes to hunt for experience before then.
+    next_grind: u64,
     /// `op pvp off` held at the last tick.
     pvp_off: bool,
     next_rally: u64,
@@ -923,6 +943,7 @@ impl Squad {
         if self.fields.next_look == 0 {
             // (Not together, and never right after the start.)
             self.fields.next_look = now;
+            self.fields.next_grind = now + QUIET_MS;
             for f in &FIELDS {
                 // (Bifrost waits for its hour anyway.)
                 let more = if f.zone == bifrost::ZONE { 0 } else { 25 };
@@ -943,7 +964,11 @@ impl Squad {
             self.fields.next_look = now + LOOK_MS;
             for f in &FIELDS {
                 if now >= self.fields.next[&f.zone]
-                    && self.fields.outings.iter().all(|o| o.zone != f.zone)
+                    && !self
+                        .fields
+                        .outings
+                        .iter()
+                        .any(|o| o.zone == f.zone && o.breaks)
                 {
                     let gone = if f.zone != bifrost::ZONE {
                         self.set_out(world, config, lobby, f, now)
@@ -955,6 +980,9 @@ impl Squad {
                     let wait = if gone { 0 } else { 5 * 60_000 };
                     self.fields.next.insert(f.zone, now + wait);
                 }
+            }
+            if now >= self.fields.next_grind {
+                self.send_grinders(world, config, lobby, now);
             }
         }
         if self.fields.outings.is_empty() {
@@ -975,15 +1003,15 @@ impl Squad {
             self.lead_groups(world, config, o, now);
         }
         self.war.parties.retain(|p| self.parties.contains_key(p));
-        outings.retain(|o| {
-            let over = o.groups.is_empty();
-            if over {
+        outings.retain_mut(|o| {
+            if o.breaks && o.groups.iter().all(|g| g.grinds) {
+                o.breaks = false;
                 let [lo, hi] = field(o.zone).gap;
                 let wait = self.rng.range(lo, hi) * 60_000;
                 self.fields.next.insert(o.zone, now + wait);
                 tracing::info!(zone = o.zone, "the natural bots' outing is over");
             }
-            !over
+            !o.groups.is_empty()
         });
         self.fields.outings = outings;
         if self.fields.outings.is_empty() {
@@ -1128,8 +1156,78 @@ impl Squad {
             groups = groups.len(),
             "natural bots go out in their break"
         );
-        self.start_outing(lobby, f, groups, until, rallies);
+        for g in &mut groups {
+            g.until = until;
+        }
+        self.start_outing(lobby, f, groups, true, rallies);
         true
+    }
+
+    /// Now and then a party that hunts together in its homeland or Eslant goes on
+    /// to Ronark Land's monsters for an hour or two (owner rule: not everybody in
+    /// one place), one of each nation at a time.
+    fn send_grinders(&mut self, world: &World, config: &Config, lobby: &Lobby, now: u64) {
+        let f = field(GRIND_ZONE);
+        if !config.terrain.has_zone(f.zone) || config.economy().is_none() {
+            return;
+        }
+        let gates = lobby.social.lock().unwrap().events.gates.clone();
+        if shut(&gates, f.zone) || gates.bdw.is_some() || !self.know_field(world, lobby, f.zone) {
+            return;
+        }
+        let mut groups = Vec::new();
+        for nation in [1u8, 2] {
+            let there = self
+                .fields
+                .outings
+                .iter()
+                .flat_map(|o| &o.groups)
+                .filter(|g| g.grinds && g.nation == nation)
+                .count();
+            if there >= GRIND_PARTIES {
+                continue;
+            }
+            let stay = self.rng.range(GRIND_MINUTES[0], GRIND_MINUTES[1]) * 60_000;
+            let mut ready: Vec<Vec<usize>> = Vec::new();
+            for p in self.parties.values() {
+                let members: Vec<usize> = p
+                    .members
+                    .iter()
+                    .map(|&id| Self::slot(id))
+                    .filter(|&i| self.brains[i].nation == nation)
+                    .filter(|&i| self.brains[i].session_end > now + GRIND_MINUTES[0] * 30_000)
+                    .filter(|&i| self.may_roam(config, i, u64::MAX / 4, f.level, now))
+                    .take(PARTY)
+                    .collect();
+                if members.len() >= GRIND_LEAST && members.iter().any(|&i| self.brains[i].job == 4)
+                {
+                    ready.push(members);
+                }
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            // (The map has no order of its own.)
+            ready.sort();
+            let members = ready.swap_remove(self.rng.range(0, ready.len() as u64 - 1) as usize);
+            // (Whose break comes sooner takes the others along.)
+            let ends = members.iter().map(|&i| self.brains[i].session_end).min();
+            let mut g = self.send_group(config, f, nation, true, &members, now);
+            g.grinds = true;
+            g.until = (now + stay).min(ends.unwrap_or(u64::MAX));
+            tracing::info!(
+                zone = f.zone,
+                nation,
+                level = g.level,
+                bots = members.len(),
+                minutes = (g.until - now) / 60_000,
+                "a natural party goes to hunt for experience"
+            );
+            groups.push(g);
+        }
+        if !groups.is_empty() {
+            self.start_outing(lobby, f, groups, false, [false; 2]);
+        }
     }
 
     /// Reads the towns and the monsters of a zone once. `false`: it has no towns.
@@ -1229,7 +1327,10 @@ impl Squad {
             minutes = left / 60_000,
             "natural bots enter Bifrost"
         );
-        self.start_outing(lobby, f, groups, now + left, [false; 2]);
+        for g in &mut groups {
+            g.until = now + left;
+        }
+        self.start_outing(lobby, f, groups, true, [false; 2]);
         true
     }
 
@@ -1238,18 +1339,26 @@ impl Squad {
         lobby: &Lobby,
         f: &'static Field,
         groups: Vec<Group>,
-        until: u64,
+        breaks: bool,
         rallies: [bool; 2],
     ) {
         self.war.busy = true;
-        self.fields.outings.push(Outing {
-            zone: f.zone,
-            until,
-            groups,
-            hot: (f.middle[0], 0),
-            rallies,
-            alone: [None; 2],
-        });
+        if let Some(o) = self.fields.outings.iter_mut().find(|o| o.zone == f.zone) {
+            // Among those who are there already.
+            o.groups.extend(groups);
+            if breaks {
+                (o.breaks, o.rallies, o.alone) = (true, rallies, [None; 2]);
+            }
+        } else {
+            self.fields.outings.push(Outing {
+                zone: f.zone,
+                breaks,
+                groups,
+                hot: (f.middle[0], 0),
+                rallies,
+                alone: [None; 2],
+            });
+        }
         let mut hub = lobby.social.lock().unwrap();
         for b in &self.brains {
             if b.trip().is_some_and(|t| t.zone == f.zone) {
@@ -1399,6 +1508,8 @@ impl Squad {
         Group {
             nation,
             camp,
+            grinds: false,
+            until: u64::MAX,
             level: if cave && members.len() < PARTY {
                 f.level[0]
             } else {
@@ -1466,9 +1577,10 @@ impl Squad {
         } else {
             MAX_DEATHS
         };
-        let mut leaving = Vec::new();
-        if o.zone == bifrost::ZONE && !shut && now + CAVE_SHOP_MS < o.until {
-            for (slot, _) in o.groups.iter().flat_map(|g| &g.members) {
+        let (mut leaving, mut breaks) = (Vec::new(), Vec::new());
+        if o.zone == bifrost::ZONE && !shut {
+            let open = |g: &&Group| now + CAVE_SHOP_MS < g.until;
+            for (slot, _) in o.groups.iter().filter(open).flat_map(|g| &g.members) {
                 let b = &self.brains[*slot];
                 let there = b.trip().is_some_and(|t| t.zone == o.zone);
                 let busy = matches!(b.state, State::Fight { .. } | State::Dead { .. });
@@ -1479,6 +1591,9 @@ impl Squad {
         }
         for g in &mut o.groups {
             let brains = &self.brains;
+            // (Nor does it stay without a pack to hunt.)
+            g.through |= g.grinds && (g.members.len() < GRIND_FEWEST || !g.camp);
+            let (until, grinds) = (g.until, g.grinds);
             g.members.retain(|(slot, name)| {
                 let b = &brains[*slot];
                 let Some(trip) = b
@@ -1489,11 +1604,14 @@ impl Squad {
                 };
                 let busy = matches!(b.state, State::Fight { .. } | State::Dead { .. });
                 let over = shut
-                    || now >= o.until + 60_000
+                    || now >= until + 60_000
                     || !busy && g.through
-                    || !busy && (now >= o.until || trip.deaths >= most || b.unsupplied(config));
+                    || !busy && (now >= until || trip.deaths >= most || b.unsupplied(config));
                 if over {
                     leaving.push(*slot);
+                    if !grinds {
+                        breaks.push(*slot);
+                    }
                 }
                 !over
             });
@@ -1502,7 +1620,7 @@ impl Squad {
         if leaving.is_empty() {
             return;
         }
-        for &slot in &leaving {
+        for &slot in &breaks {
             // The break it was due: its session ends here.
             let b = &mut self.brains[slot];
             b.session_end = b.session_end.min(now);
@@ -1773,6 +1891,7 @@ impl Squad {
                 g.stay = match (g.regroups, g.camp) {
                     (true, _) if cave => CAVE_WAVE_MS,
                     (true, _) => 45_000,
+                    _ if g.grinds => self.rng.range(GRIND_STAY[0], GRIND_STAY[1]) * 60_000,
                     // (Elsewhere than in Bifrost they try another pack then.)
                     (_, true) if !cave => self.rng.range(5, 10) * 60_000,
                     (_, true) => u64::MAX / 2,
@@ -1876,7 +1995,14 @@ impl Squad {
                     Some(self.pick_slot(config, g, own, &camps))
                 } else {
                     g.camp
-                        .then(|| self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &calm))
+                        .then(|| {
+                            let take = if g.grinds {
+                                GRIND_TAKE_PERCENT
+                            } else {
+                                TAKE_PERCENT
+                            };
+                            self.pick_pack(o.zone, level, own, enemy, &camps, g.nation, &calm, take)
+                        })
                         .flatten()
                 };
                 // (No pack for them: they look for enemies.)
@@ -2134,7 +2260,10 @@ impl Squad {
                     }
                 }
             }
-            if !o.rallies[side] || now + RALLY_MS > o.until {
+            // (By the time of those in their break.)
+            let breaks = o.groups.iter().filter(|g| !g.grinds);
+            let until = breaks.map(|g| g.until).max().unwrap_or(0);
+            if !o.rallies[side] || now + RALLY_MS > until {
                 continue;
             }
             let enemy = starts[1 - side];
@@ -2293,6 +2422,7 @@ impl Squad {
     /// A pack for a party of this level that none of its nation has. One the
     /// enemy hunts is as good as any (owner rule): often they go to take it.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn pick_pack(
         &mut self,
         zone: u8,
@@ -2302,6 +2432,7 @@ impl Squad {
         camps: &[(u8, At)],
         nation: u8,
         bosses: &[MobView],
+        take: u64,
     ) -> Option<Pack> {
         let mut fit: Vec<Pack> = self.fields.packs[&zone]
             .iter()
@@ -2319,7 +2450,7 @@ impl Squad {
                 .iter()
                 .any(|c| c.0 != nation && apart(c.1, p.0) < 60.0)
         };
-        if self.rng.range(1, 100) <= TAKE_PERCENT && fit.iter().any(theirs) {
+        if self.rng.range(1, 100) <= take && fit.iter().any(theirs) {
             fit.retain(theirs);
         }
         // One of the nearest, not always the same.
@@ -2500,6 +2631,25 @@ impl Squad {
             self.fields.next.insert(f.zone, at);
         }
         self.fields.next_look = 1;
+        self.fields.next_grind = if zone == GRIND_ZONE { 1 } else { u64::MAX };
+    }
+
+    pub(crate) fn field_session_for_test(&mut self, id: u16, ends: u64) {
+        self.brains[Self::slot(id)].session_end = ends;
+    }
+
+    /// Lets parties go for experience from now on (simulations).
+    pub(crate) fn grind_soon_for_test(&mut self) {
+        self.fields.next_grind = 1;
+    }
+
+    /// Parties that are out for experience: nation, members and end.
+    pub(crate) fn grinders_for_test(&self) -> Vec<(u8, usize, u64)> {
+        let groups = self.fields.outings.iter().flat_map(|o| &o.groups);
+        groups
+            .filter(|g| g.grinds)
+            .map(|g| (g.nation, g.members.len(), g.until))
+            .collect()
     }
 
     pub(crate) fn field_level_for_test(&mut self, id: u16, nation: u8, level: u8, now: u64) {
@@ -2557,7 +2707,11 @@ impl Squad {
                     "zone {} n{} {} jobs {:?} up {} lead {at:.0?} goal {:.0?} {} apart {far:?} on foes {} on mobs {} walk {} rest {} buffed {} deaths {}{}",
                     o.zone,
                     g.nation,
-                    if g.camp { "camp" } else { "hunt" },
+                    match (g.grinds, g.camp) {
+                        (true, _) => "grind",
+                        (_, true) => "camp",
+                        _ => "hunt",
+                    },
                     [1, 2, 3, 4].map(|j| of(&|b| b.job == j)),
                     of(&|b| b.hp > 0),
                     g.goal,

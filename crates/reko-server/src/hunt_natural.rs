@@ -1735,7 +1735,7 @@ impl Brain {
         {
             let mut log = super::SPOT_LOG.lock().unwrap();
             let row = log
-                .entry((config.areas[self.area].name.clone(), self.level))
+                .entry((self.spot_for_test(config), self.level))
                 .or_default();
             row[0] += 1.0;
             row[1] += f64::from(lost);
@@ -3635,6 +3635,7 @@ impl Squad {
         let level = Self::group_level(&group);
         let size = members.len();
         let mut out = Vec::new();
+        let healed = members.iter().any(|&m| self.brains[m].job == 4);
         // Spots a rare boss stands near: used only when nothing else suits.
         let mut marked = Vec::new();
         // Each member's gear-quest monsters, worked out once for all areas.
@@ -3701,7 +3702,9 @@ impl Squad {
                 mobs,
                 wanted: wanting,
                 gear_wanted: gear_wanting,
-                overflow: a.quest && gear_wanting < members.len(),
+                overflow: a.quest
+                    && gear_wanting < members.len()
+                    && !(healed && super::quests::open_to_parties(a, level)),
             };
             if self.boss_areas.iter().any(|&(area, _)| area == i) {
                 marked.push(candidate);
@@ -4752,10 +4755,10 @@ impl Squad {
         for b in self
             .brains
             .iter()
-            .filter(|b| b.natural() && b.plan == Plan::Hunt && !matches!(b.state, State::Away))
+            .filter(|b| b.natural() && matches!(b.plan, Plan::Hunt | Plan::War))
+            .filter(|b| !matches!(b.state, State::Away))
         {
-            log.entry((config.areas[b.area].name.clone(), b.level))
-                .or_default()[3] += 1.0;
+            log.entry((b.spot_for_test(config), b.level)).or_default()[3] += 1.0;
         }
     }
 

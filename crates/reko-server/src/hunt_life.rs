@@ -535,17 +535,25 @@ const NPC_WALK_SHARE: f32 = 1.3;
 const CATCH_UP_M: f32 = 120.0;
 
 impl Brain {
+    /// Where it hunts, for the report of a simulation.
+    #[cfg(test)]
+    pub(super) fn spot_for_test(&self, config: &Config) -> String {
+        match self.trip() {
+            Some(trip) => format!("trip to {}", trip.zone),
+            None => format!("{} {}", self.zone, config.areas[self.area].name),
+        }
+    }
+
     /// Adds experience; returns whether the level changed.
     pub(super) fn gain(&mut self, config: &Config, amount: f64) -> bool {
         if !config.levelling() || amount <= 0.0 {
             return false;
         }
         #[cfg(test)]
-        if self.nat.is_some()
-            && let Some(area) = config.areas.get(self.area)
-        {
+        if self.nat.is_some() && self.area < config.areas.len() {
             let mut log = super::SPOT_LOG.lock().unwrap();
-            log.entry((area.name.clone(), self.level)).or_default()[2] += amount;
+            log.entry((self.spot_for_test(config), self.level))
+                .or_default()[2] += amount;
         }
         self.xp_frac += amount;
         let whole = self.xp_frac.floor();
