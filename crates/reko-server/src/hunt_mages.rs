@@ -47,9 +47,13 @@ pub(super) const FEW: usize = 3;
 const FORM_M: f32 = 200.0;
 /// This near to such a spot nobody puts it off.
 const AMONG_M: f32 = 80.0;
-/// The monsters they turn into (owner rule: Skeleton knight and Burning
-/// skeleton only), and for how long (ms).
-const FORMS: [u32; 2] = [472110, 472202];
+/// The monsters they turn into, each as likely, and for how long (ms). Owner rule:
+/// no big ones, and an archer always as the Orc bandit officer with the bow.
+const KOBOLD: u32 = 472090;
+const SKELETONS: [u32; 2] = [472110, 472202];
+const ORC_SORCERER: u32 = 472300;
+const ORC_ARCHER: u32 = 472310;
+const ORC_WARRIOR: u32 = 472320;
 const FORM_MS: u64 = 3_600_000;
 /// Harpies want one of this level at least in the party (owner rule).
 const LED: [u16; 4] = [2251, 2201, 2252, 2202];
@@ -235,6 +239,21 @@ fn sim_spot(_: &str) -> bool {
 /// Whether a bot of this level carries Transformation Scrolls for its parties.
 pub(super) fn disguises(level: u8) -> bool {
     level >= PARTY_FORM_LEVEL
+}
+
+/// The monsters a bot of this job may turn into.
+fn forms(job: u8, archer: bool) -> Vec<u32> {
+    if archer {
+        return vec![ORC_ARCHER];
+    }
+    let mut forms = vec![KOBOLD];
+    forms.extend(SKELETONS);
+    match job {
+        1 => forms.push(ORC_WARRIOR),
+        3 => forms.push(ORC_SORCERER),
+        _ => {}
+    }
+    forms
 }
 
 /// Whether an ordinary party hunts at this spot in disguise.
@@ -685,7 +704,8 @@ impl Brain {
         {
             return false;
         }
-        let form = FORMS[self.rng.range(0, FORMS.len() as u64 - 1) as usize];
+        let forms = forms(self.job, self.role == Role::Archer);
+        let form = forms[self.rng.range(0, forms.len() as u64 - 1) as usize];
         self.disguise = Some((form, now + FORM_MS));
         for buff in &mut self.supplies.buffs {
             buff.1 = buff.1.min(now);
@@ -1984,7 +2004,10 @@ impl Squad {
             b.supplies.buffs[1] = (100, now + 60_000);
             let mut out = Vec::new();
             assert!(b.wear_form(now, &mut out));
-            assert!(FORMS.contains(&b.disguise.unwrap().0));
+            let archer = b.role == Role::Archer;
+            assert!(forms(b.job, archer).contains(&b.disguise.unwrap().0));
+            assert_eq!(forms(2, true), [ORC_ARCHER]);
+            assert!(!forms(2, false).contains(&ORC_ARCHER) && forms(4, false).contains(&KOBOLD));
             assert_eq!(b.nat.as_ref().unwrap().count_of(economy::DISGUISE), 0);
             assert!(b.supplies.buffs[1].1 <= now, "its buffs end");
             assert!(!b.wear_form(now, &mut out), "once");

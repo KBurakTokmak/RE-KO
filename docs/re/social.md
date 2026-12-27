@@ -1405,7 +1405,8 @@ It shares the movement, combat, party and support code of the seeded hunters
     Harpy and Stone golem (55-74), Uruk Tron and Raven Harpy (55-80), Giant golem
     (62-80), in the homelands and in Eslant (from 60). For Harpies one member at least is 60 or
     more. Crimson Wing (72-80) and Falcon (75-80) only in disguise: every member uses a
-    Transformation Scroll at the spot (Skeleton knight or Burning skeleton; it gives up its
+    Transformation Scroll at the spot (`forms`: Kobold, Skeleton knight or Burning skeleton, a warrior or mage also
+    the Orc bandit officer of its kind, an archer always the one with the bow; it gives up its
     buffs for it, `Brain::wear_form`), so that no monster wakes that they did not strike.
     The disguise ends after an hour, at a death or with the party. Ordinary parties of six
     with a priest hunt the monsters that hit hardest the same way (`party_disguises`): Giant
