@@ -1324,6 +1324,7 @@ mod swift_tests {
                 human_target: None,
                 focus: None,
                 mages: None,
+                disguised: None,
             };
             let near = |m: &&life::Ally| m.x <= 100.0 && m.covered & (1 << SWIFT) == 0;
             rogue.swift_first(&group, near).map(|m| m.id)

@@ -14063,6 +14063,9 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                     }
                 }
             }
+            if tick == 60 && std::env::var("SIM_FORMS").is_ok() {
+                squad.give_forms_for_test();
+            }
             if tick == 300 && std::env::var("SIM_GRIND").is_ok() {
                 squad.grind_soon_for_test();
             }

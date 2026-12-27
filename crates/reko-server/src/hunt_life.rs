@@ -218,6 +218,8 @@ pub(super) struct PartyInfo {
     pub focus: Option<u16>,
     /// A mage party's plan of this tick.
     pub mages: Option<std::sync::Arc<mages::Order>>,
+    /// The spot an ordinary party hunts at in disguise.
+    pub disguised: Option<usize>,
 }
 
 impl PartyInfo {
@@ -3776,6 +3778,7 @@ impl Squad {
                         human_target: self.humans.targets.get(&id).copied(),
                         focus: None,
                         mages: None,
+                        disguised: None,
                         members: party
                             .members
                             .iter()

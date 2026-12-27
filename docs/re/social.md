@@ -1407,8 +1407,13 @@ It shares the movement, combat, party and support code of the seeded hunters
     more. Crimson Wing (72-80) and Falcon (75-80) only in disguise: every member uses a
     Transformation Scroll at the spot (Skeleton knight or Burning skeleton; it gives up its
     buffs for it, `Brain::wear_form`), so that no monster wakes that they did not strike.
-    Mages and priests from level 72 carry two of them, for at most a tenth of their Noah. The disguise
-    ends after an hour, at a death or with the party. These levels are
+    The disguise ends after an hour, at a death or with the party. Ordinary parties of six
+    with a priest hunt Giant golems the same way from level 60 on (`party_disguises`;
+    without a disguise from 72): these stand three to five together and a few hits kill a bot,
+    but no monster calls the others for help, so only the one they strike comes. Scrolls for
+    everybody in the party are enough, who has two gives one to a mate; near the golems the
+    disguise outlives the party, and nobody goes back to them alone. Everybody from level 60 carries two scrolls, for at most a
+    tenth of its Noah. These levels are
     the mage parties' own (`PREY`), below the spots' bands for ordinary parties. Packs
     that no hunting spot of the data covers become spots at the start (`mage_areas`,
     `Area::mages`). Owner rule: every spot is open to every party. So a party of six with a

@@ -59,14 +59,14 @@ const ESLANT_OPEN: [(u16, [u8; 2]); 4] = [
 /// Luferson, El Morad, Karus' Eslant and El Morad's (owner rule: every spot is
 /// open to every party), at the mage spots (`mages::mage_areas`) and below the bands
 /// of the ordinary ones. The levels are simulated ones: below them such parties die
-/// too often. (A Giant golem kills them at every level tried, up to 64, and so does
-/// Karus' Uruk Tron: their own bands stay.)
-const PARTY_OPEN: [(&[u16], [u8; 4]); 5] = [
+/// too often. Both nations' are the same (owner rule), as the monsters are.
+const PARTY_OPEN: [(&[u16], [u8; 4]); 6] = [
     (&[2251, 2201], [57, 57, 61, 61]), // Harpy
-    (&[2252, 2202], [60, 57, 65, 65]), // Raven Harpy
-    (&[1693], [62, 57, 80, 80]),       // Uruk Blade
-    (&[1694], [72, 60, 80, 80]),       // Uruk Tron
+    (&[2252, 2202], [57, 57, 65, 65]), // Raven Harpy
+    (&[1693], [57, 57, 80, 80]),       // Uruk Blade
+    (&[1694], [60, 60, 80, 80]),       // Uruk Tron
     (&[2451], [57, 57, 65, 65]),       // Stone golem
+    (&[2452], [72, 72, 72, 72]),       // Giant golem
 ];
 
 /// Whether a party of six with a priest and of this level may hunt there without

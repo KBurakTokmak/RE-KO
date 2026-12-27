@@ -29,6 +29,15 @@ const PREY: [(u16, [u8; 2]); 11] = [
 /// everybody looks like a monster (Transformation Scroll, owner rule), and only
 /// what they strike wakes.
 const DISGUISED: [u16; 2] = [2253, 2254];
+/// The same for ordinary parties, from this level on (owner rule): these stand
+/// together and one hit nearly kills, but no monster calls the others for help.
+/// In disguise a party has only the one it strikes after it, else the whole pack.
+const PARTY_DISGUISED: [u16; 1] = [2452]; // Giant golem
+pub(super) const PARTY_FORM_LEVEL: u8 = 60;
+/// Metres to the spot from which such a party goes in disguise.
+const FORM_M: f32 = 200.0;
+/// This near to such a spot nobody puts it off.
+const AMONG_M: f32 = 80.0;
 /// The monsters they turn into (owner rule: Skeleton knight and Burning
 /// skeleton only), and for how long (ms).
 const FORMS: [u32; 2] = [472110, 472202];
@@ -214,10 +223,14 @@ fn sim_spot(_: &str) -> bool {
     true
 }
 
-/// Whether a bot may be in a mage party that goes in disguise.
-pub(super) fn disguises(job: u8, level: u8) -> bool {
-    let least = PREY.iter().filter(|p| DISGUISED.contains(&p.0));
-    matches!(job, 3 | 4) && least.map(|p| p.1[0]).min().is_some_and(|l| level >= l)
+/// Whether a bot of this level carries Transformation Scrolls for its parties.
+pub(super) fn disguises(level: u8) -> bool {
+    level >= PARTY_FORM_LEVEL
+}
+
+/// Whether an ordinary party hunts at this spot in disguise.
+pub(super) fn party_disguise(area: &Area) -> bool {
+    matches!(area.protos[..], [proto] if PARTY_DISGUISED.contains(&proto))
 }
 
 /// What a mage party hunts at a spot of these monsters, and its levels for it.
@@ -454,6 +467,34 @@ fn area_packet(stage: u8, skill: u32, caster: u16, at: (f32, f32)) -> Vec<u8> {
 }
 
 impl Brain {
+    /// Transformation Scrolls to spare for the party: less than none when it
+    /// needs one itself.
+    pub(super) fn spare_forms(&self) -> i64 {
+        let have = self
+            .nat
+            .as_ref()
+            .map_or(0, |n| n.count_of(economy::DISGUISE));
+        i64::from(have) + i64::from(self.form_given) - i64::from(self.disguise.is_none())
+    }
+
+    /// In a party that hunts in disguise: puts it on before the pack sees it.
+    pub(super) fn party_form(
+        &mut self,
+        config: &Config,
+        info: Option<&life::PartyInfo>,
+        now: u64,
+        out: &mut Vec<Out>,
+    ) -> bool {
+        let area = &config.areas[self.area];
+        self.disguise.is_none()
+            && info.is_some_and(|i| i.disguised == Some(self.area))
+            && self.plan == Plan::Hunt
+            && self.anchor.is_none()
+            && self.zone == area.zone
+            && apart(self.at(), (area.x, area.z)) <= FORM_M
+            && self.wear_form(now, out)
+    }
+
     fn slows(&self) -> bool {
         self.area_spells.iter().any(|s| s.slow.is_some())
     }
@@ -613,10 +654,11 @@ impl Brain {
             || self.area_cast.is_some()
             || self.cast.is_some()
             || !crate::transformation::permitted_zone(self.zone)
-            || !self
-                .nat
-                .as_mut()
-                .is_some_and(|n| n.take_item(economy::DISGUISE, 1))
+            || !(std::mem::take(&mut self.form_given)
+                || self
+                    .nat
+                    .as_mut()
+                    .is_some_and(|n| n.take_item(economy::DISGUISE, 1)))
         {
             return false;
         }
@@ -936,10 +978,75 @@ impl Squad {
         party.is_some_and(|p| self.mages.list.contains_key(&p))
     }
 
+    /// The ordinary parties that hunt in disguise: there is one or a scroll for
+    /// everybody, and at the spot who has two gives one to a mate without. A
+    /// party too low for its spot without them leaves it.
+    pub(super) fn party_disguises(
+        &mut self,
+        config: &Config,
+        views: &mut HashMap<u32, life::PartyInfo>,
+        now: u64,
+    ) {
+        for (id, info) in views {
+            let Some(party) = self.parties.get(id) else {
+                continue;
+            };
+            // An emptied party has no leader (0) until it is dropped.
+            if !party.members.contains(&party.leader) {
+                continue;
+            }
+            let at = self.brains[Self::slot(party.leader)].area;
+            let area = &config.areas[at];
+            if !party_disguise(area) || info.mages.is_some() {
+                continue;
+            }
+            let slots: Vec<usize> = party.members.iter().map(|&m| Self::slot(m)).collect();
+            if slots
+                .iter()
+                .map(|&m| self.brains[m].spare_forms())
+                .sum::<i64>()
+                >= 0
+            {
+                info.disguised = Some(at);
+                for &m in &slots {
+                    let b = &self.brains[m];
+                    if b.spare_forms() >= 0
+                        || b.zone != area.zone
+                        || apart(b.at(), (area.x, area.z)) > FORM_M
+                    {
+                        continue;
+                    }
+                    let paid = slots.iter().any(|&g| {
+                        let giver = &mut self.brains[g];
+                        giver.spare_forms() > 0
+                            && giver
+                                .nat
+                                .as_mut()
+                                .is_some_and(|n| n.take_item(economy::DISGUISE, 1))
+                    });
+                    self.brains[m].form_given = paid;
+                }
+            } else if !quests::open_to_parties(
+                area,
+                slots
+                    .iter()
+                    .map(|&m| self.brains[m].level)
+                    .max()
+                    .unwrap_or(0),
+            ) {
+                for m in slots {
+                    let b = &mut self.brains[m];
+                    b.area_until = b.area_until.min(now);
+                }
+            }
+        }
+    }
+
     /// Ends the disguises that ran out, and those of the dead and of bots no
-    /// longer in a party that needs them.
+    /// longer in a party that needs them (not among the monsters, though).
     pub(super) fn end_disguises(
         &mut self,
+        config: &Config,
         views: &HashMap<u32, life::PartyInfo>,
         now: u64,
         out: &mut Vec<Out>,
@@ -948,11 +1055,18 @@ impl Squad {
             let Some((_, until)) = b.disguise else {
                 continue;
             };
-            let needed = b
-                .party
-                .and_then(|p| views.get(&p)?.mages.as_deref())
-                .is_some_and(|o| o.disguised && b.area == o.area);
-            if now >= until || b.hp == 0 || !needed {
+            let needed = b.party.and_then(|p| views.get(&p)).is_some_and(|i| {
+                i.disguised == Some(b.area)
+                    || i.mages
+                        .as_deref()
+                        .is_some_and(|o| o.disguised && b.area == o.area)
+            });
+            let among = || {
+                config.areas.iter().any(|a| {
+                    a.zone == b.zone && party_disguise(a) && apart(b.at(), (a.x, a.z)) <= AMONG_M
+                })
+            };
+            if now >= until || b.hp == 0 || !(needed || among()) {
                 b.disguise = None;
                 out.push(b.form_packet());
             }
@@ -1737,7 +1851,8 @@ impl Squad {
         assert_eq!(led.len(), 1);
         assert_eq!(self.parties[&led[0]].members.len(), MAGES[1] + 1);
         self.check_waiting_for_a_pack(config, led[0], now);
-        self.check_guests_and_disguise(led[0], now);
+        self.check_guests_and_disguise(config, led[0], now);
+        self.check_party_disguise(config, led[0], now);
 
         // One priest, a warrior and a rogue about: one of the two comes along
         // in the homelands, neither in Eslant; the spot is not given twice.
@@ -1804,7 +1919,7 @@ impl Squad {
 
     /// One guest of another job may come along, two not; a disguise costs a
     /// scroll and the buffs, and ends with the party, a death or its hour.
-    fn check_guests_and_disguise(&mut self, party: u32, now: u64) {
+    fn check_guests_and_disguise(&mut self, config: &Config, party: u32, now: u64) {
         let members = self.parties[&party].members.clone();
         let of = |s: &Self, guests: usize| s.all_mages(&s.parties[&party], MAGES_LEAST, guests);
         assert!(of(self, 0) && of(self, 1));
@@ -1849,13 +1964,86 @@ impl Squad {
             assert!(b.supplies.buffs[1].1 <= now, "its buffs end");
             assert!(!b.wear_form(now, &mut out), "once");
             assert_eq!(out[0].packet[3], 3);
-            self.end_disguises(&with, now, &mut out);
+            self.end_disguises(config, &with, now, &mut out);
             assert!(self.brains[slot].disguise.is_some() && out.len() == 1);
             self.brains[slot].hp = hp;
-            self.end_disguises(views, at, &mut out);
+            self.end_disguises(config, views, at, &mut out);
             assert!(self.brains[slot].disguise.is_none());
             assert_eq!(out[1].packet[4..8], 1u32.to_le_bytes(), "itself again");
         }
+    }
+
+    /// An ordinary party at Giant golems: scrolls for all are enough, whoever
+    /// holds them, and among the golems the disguise outlives the party.
+    fn check_party_disguise(&mut self, config: &mut Config, party: u32, now: u64) {
+        let members = self.parties[&party].members.clone();
+        let slots: Vec<usize> = members.iter().map(|&m| Self::slot(m)).collect();
+        let at = self.brains[slots[0]].area;
+        let protos = std::mem::replace(&mut config.areas[at].protos, PARTY_DISGUISED.to_vec());
+        let level = std::mem::replace(&mut config.areas[at].level, [72, 80]);
+        let spot = &config.areas[at];
+        let kept: Vec<_> = slots
+            .iter()
+            .map(|&m| {
+                let b = &self.brains[m];
+                (b.x, b.z, b.zone, b.area, b.hp, b.level, b.area_until)
+            })
+            .collect();
+        for &m in &slots {
+            let b = &mut self.brains[m];
+            (b.x, b.z, b.zone) = (spot.x * 10.0, spot.z * 10.0, spot.zone);
+            (b.area, b.hp, b.level, b.area_until) = (at, 50, 62, now + 60_000);
+            b.nat.as_mut().unwrap().bag[0] = Default::default();
+        }
+        let scrolls = |s: &mut Self, count: usize| {
+            s.brains[slots[0]].nat.as_mut().unwrap().bag[0] = crate::starter::Item {
+                id: economy::DISGUISE,
+                durability: 1,
+                count: count as u16,
+                flag: 0,
+            };
+        };
+        scrolls(self, slots.len() - 1);
+        let mut views = self.party_views();
+        self.party_disguises(config, &mut views, now);
+        assert_eq!(views[&party].disguised, None, "one too few");
+        assert!(slots.iter().all(|&m| self.brains[m].area_until == now));
+        scrolls(self, slots.len());
+        self.party_disguises(config, &mut views, now);
+        assert_eq!(views[&party].disguised, Some(at));
+        let mut out = Vec::new();
+        for &m in &slots {
+            assert_eq!(self.brains[m].spare_forms(), 0, "one each");
+            assert!(self.brains[m].wear_form(now, &mut out));
+        }
+        let mut views = self.party_views();
+        self.party_disguises(config, &mut views, now);
+        assert_eq!(views[&party].disguised, Some(at), "all have theirs on");
+        // The party is over: it stays on among the golems, not elsewhere.
+        views.clear();
+        self.end_disguises(config, &views, now, &mut out);
+        assert!(slots.iter().all(|&m| self.brains[m].disguise.is_some()));
+        for &m in &slots {
+            self.brains[m].x += 10.0 * (AMONG_M + 1.0);
+        }
+        self.end_disguises(config, &views, now, &mut out);
+        assert!(slots.iter().all(|&m| self.brains[m].disguise.is_none()));
+        // An emptied party (leader 0) is passed over.
+        let was = self.parties[&party].leader;
+        let mut views = self.party_views();
+        let emptied = self.parties.get_mut(&party).unwrap();
+        (emptied.leader, emptied.members) = (0, Vec::new());
+        self.party_disguises(config, &mut views, now);
+        assert_eq!(views[&party].disguised, None);
+        let back = self.parties.get_mut(&party).unwrap();
+        (back.leader, back.members) = (was, members);
+        for (&m, k) in slots.iter().zip(kept) {
+            let b = &mut self.brains[m];
+            (b.x, b.z, b.zone, b.area, b.hp, b.level, b.area_until) = k;
+            b.nat.as_mut().unwrap().bag[0] = Default::default();
+        }
+        config.areas[at].protos = protos;
+        config.areas[at].level = level;
     }
 
     /// A party that waits for its pack to come back does not count as stuck, and
@@ -1894,6 +2082,23 @@ impl Squad {
     }
 
     /// Looks for mage parties at the next tick (simulation).
+    /// Two Transformation Scrolls for everybody of a level that uses them.
+    pub(crate) fn give_forms_for_test(&mut self) {
+        for b in &mut self.brains {
+            let level = b.level;
+            if let Some(nat) = b.nat.as_mut().filter(|_| disguises(level))
+                && let Some(slot) = nat.bag.iter_mut().find(|i| i.id == 0)
+            {
+                *slot = crate::starter::Item {
+                    id: economy::DISGUISE,
+                    durability: 1,
+                    count: 2,
+                    flag: 0,
+                };
+            }
+        }
+    }
+
     pub(crate) fn gather_mages_soon_for_test(&mut self) {
         self.mages.next = 0;
         self.mages.due = [1, 1];

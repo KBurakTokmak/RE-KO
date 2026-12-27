@@ -3461,6 +3461,17 @@ pub(crate) struct Candidate {
     pub overflow: bool,
 }
 
+/// Simulation: big parties hunt only where the spot's name holds one of
+/// `SIM_ONLY` (`|` between).
+#[cfg(test)]
+fn sim_only(name: &str) -> bool {
+    std::env::var("SIM_ONLY").map_or(true, |v| v.split('|').any(|v| name.contains(v)))
+}
+#[cfg(not(test))]
+fn sim_only(_: &str) -> bool {
+    true
+}
+
 /// Whether two bots (or parties) belong in one party by their gear-upgrade
 /// quests (owner rule: those with the quest form a quest party and hunt until
 /// it is done, the others form their own): both hold none, or they share a
@@ -3636,7 +3647,18 @@ impl Squad {
         let size = members.len();
         let mut out = Vec::new();
         let healed = members.iter().any(|&m| self.brains[m].job == 4);
-        let open = |a: &Area| healed && super::quests::open_to_parties(a, level);
+        let formed = || {
+            let spare = members.iter().map(|&m| self.brains[m].spare_forms());
+            spare.sum::<i64>() >= 0
+        };
+        let open = |a: &Area| {
+            healed
+                && (super::quests::open_to_parties(a, level)
+                    || (size >= super::quests::ESLANT_PARTY
+                        && level >= super::mages::PARTY_FORM_LEVEL
+                        && super::mages::party_disguise(a)
+                        && formed()))
+        };
         // Spots a rare boss stands near: used only when nothing else suits.
         let mut marked = Vec::new();
         // Each member's gear-quest monsters, worked out once for all areas.
@@ -3646,6 +3668,7 @@ impl Squad {
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
                 || (a.mages && !open(a))
+                || (size >= BIG_PARTY[0] && !sim_only(&a.name))
                 || self.claims.claimed(i)
                 || occ
                     .get(i)

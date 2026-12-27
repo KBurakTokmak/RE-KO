@@ -2012,6 +2012,8 @@ struct Brain {
     steps_back: bool,
     /// The monster it looks like under a Transformation Scroll, and until when.
     disguise: Option<(u32, u64)>,
+    /// A mate gave it a Transformation Scroll to use now.
+    form_given: bool,
     step_plan_at: u64,
     /// A mage's opened Instantly Magic, when it is off recast, and until when
     /// its next spell is free of cast and recast time.
@@ -2270,6 +2272,7 @@ impl Brain {
             area_cast: None,
             steps_back: false,
             disguise: None,
+            form_given: false,
             step_plan_at: 0,
             instant: None,
             instant_at: 0,
@@ -3372,6 +3375,7 @@ fn realize(
         area_cast: None,
         steps_back: false,
         disguise: None,
+        form_given: false,
         step_plan_at: 0,
         instant,
         instant_at: 0,
@@ -4973,6 +4977,10 @@ impl Brain {
             self.flush_motion(s, was_moving, now, acts.out);
             return;
         }
+        if self.party_form(config, info, now, acts.out) {
+            self.flush_motion(s, was_moving, now, acts.out);
+            return;
+        }
         if self.war.is_some() {
             if self.war_cast(config, view, now, acts) {
                 self.flush_motion(s, was_moving, now, acts.out);
@@ -5644,6 +5652,13 @@ impl Brain {
             self.state = State::Rest;
             return;
         }
+        if info.is_none() && self.natural() && self.anchor.is_none() && mages::party_disguise(area)
+        {
+            // Its party ended: it never goes back to the golems alone, but
+            // waits where it is for another spot or party.
+            self.pause_for(now, 2_000);
+            return;
+        }
         // The party's own: the leader, and the members' slot among them.
         let slot = info
             .and_then(|i| i.members.iter().position(|m| m.id == self.id))
@@ -6171,7 +6186,8 @@ pub(crate) fn step(
                 info.mages = Some(order);
             }
         }
-        squad.end_disguises(&views, now, &mut out);
+        squad.party_disguises(config, &mut views, now);
+        squad.end_disguises(config, &views, now, &mut out);
         squad.focus_prev = views
             .iter()
             .filter_map(|(&id, i)| i.focus.map(|f| (id, f)))
@@ -6479,6 +6495,39 @@ pub(crate) fn step(
             let Some((by, area)) = squad.brains[index].died_to.take() else {
                 continue;
             };
+            // `SIM_DEATHS`: where and to what everybody died.
+            #[cfg(test)]
+            if std::env::var("SIM_DEATHS").is_ok() {
+                let b = &squad.brains[index];
+                let near: Vec<_> = by_zone
+                    .get(&b.zone)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| (f32::from(m.x) - b.x).hypot(f32::from(m.z) - b.z) < 200.0)
+                    .collect();
+                let mob = by.and_then(|id| near.iter().find(|m| m.id == id));
+                let spot = &config.areas[area];
+                let party = b.party.and_then(|p| squad.parties.get(&p));
+                println!(
+                    "DIED zone {} n{} job {} lv {} hp {} spot '{}' {:.0} m away, party {}, near {} mobs, by {:?} form {} scrolls {} mates {}",
+                    b.zone,
+                    b.nation,
+                    b.job,
+                    b.level,
+                    b.max_hp,
+                    spot.name,
+                    (b.at().0 - spot.x).hypot(b.at().1 - spot.z),
+                    party.map_or(1, |p| p.members.len()),
+                    near.len(),
+                    mob.map(|m| m.prototype),
+                    b.disguise.is_some(),
+                    b.nat.as_ref().map_or(0, |n| n.count_of(economy::DISGUISE)),
+                    party.map_or(0, |p| {
+                        let formed = |m: &&u16| squad.brains[Squad::slot(**m)].disguise.is_some();
+                        p.members.iter().filter(formed).count()
+                    }),
+                );
+            }
             #[cfg(test)]
             {
                 let b = &squad.brains[index];
