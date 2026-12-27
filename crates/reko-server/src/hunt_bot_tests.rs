@@ -3622,6 +3622,7 @@ fn natural_loot_and_coins_enter_the_bag_and_are_refitted() {
         &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
+            taken: false,
             bot: id,
             items: vec![(crate::loot::GOLD, 500), (389010000, 7)],
         }],
@@ -3638,6 +3639,7 @@ fn natural_loot_and_coins_enter_the_bag_and_are_refitted() {
         &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
+            taken: false,
             bot: crate::bots::HUNTER_FIRST,
             items: vec![(crate::loot::GOLD, 500)],
         }],
@@ -4369,6 +4371,7 @@ fn an_unwatched_party_kills_together_and_splits_experience_and_coins() {
         &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
+            taken: false,
             bot: ids[0],
             items: vec![(crate::loot::GOLD, 1000)],
         }],
@@ -8161,6 +8164,7 @@ fn collected_items_are_kept_and_a_turn_in_pays_the_rewards_once() {
     let deps = natural_deps(&env);
     let drop = |n: u16| {
         vec![crate::monsters::NaturalLoot {
+            taken: false,
             bot: id,
             items: vec![(SCROLL, n)],
         }]
@@ -16234,6 +16238,79 @@ fn a_merchant_pool_price_keeps_a_cheap_to_npc_item_but_a_generic_price_does_not(
 }
 
 #[test]
+fn loot_is_shared_in_turn_in_a_bot_party() {
+    const FRAGMENT: u32 = 389_160_000;
+    let Some((env, mut squad, ids)) = trip_party(5, 5) else {
+        return;
+    };
+    let deps = natural_deps(&env);
+    let at = squad.probe().into_iter().find(|p| p.id == ids[0]).unwrap();
+    for &id in &ids {
+        squad.nat_mut(id).bag = [crate::starter::Item::default(); 28];
+        squad.teleport(
+            usize::from(id - HUNTER_FIRST),
+            at_metres(at.x),
+            at_metres(at.z),
+        );
+    }
+    let held =
+        |squad: &Squad| -> Vec<u32> { ids.iter().map(|&id| have(squad, id, FRAGMENT)).collect() };
+    let win = |squad: &mut Squad, taken: bool| {
+        squad.deliver(
+            &env.config,
+            &deps,
+            vec![crate::monsters::NaturalLoot {
+                taken,
+                bot: ids[0],
+                items: vec![(FRAGMENT, 1), (crate::loot::GOLD, 500)],
+            }],
+        );
+    };
+    // One bot wins every kill, all get the same.
+    for _ in 0..10 {
+        win(&mut squad, false);
+    }
+    assert_eq!(held(&squad), vec![2; 5]);
+    // What a bot took in a player's party stays with it.
+    win(&mut squad, true);
+    win(&mut squad, true);
+    assert_eq!(held(&squad), vec![4, 2, 2, 2, 2]);
+    // Who is far away gets none.
+    squad.teleport(
+        usize::from(ids[1] - HUNTER_FIRST),
+        at_metres(at.x + 80.0),
+        at_metres(at.z),
+    );
+    for _ in 0..3 {
+        win(&mut squad, false);
+    }
+    assert_eq!(held(&squad), vec![4, 2, 3, 3, 3]);
+    // Any other item goes round: to each once before the first gets another.
+    squad.teleport(
+        usize::from(ids[1] - HUNTER_FIRST),
+        at_metres(at.x),
+        at_metres(at.z),
+    );
+    let stack = stack_item(env.lobby.combat.as_ref().unwrap());
+    for turn in 1..=2 {
+        for _ in 0..5 {
+            squad.deliver(
+                &env.config,
+                &deps,
+                vec![crate::monsters::NaturalLoot {
+                    taken: false,
+                    bot: ids[0],
+                    items: vec![(stack, 1)],
+                }],
+            );
+        }
+        for &id in &ids {
+            assert_eq!(have(&squad, id, stack), turn, "round {turn}");
+        }
+    }
+}
+
+#[test]
 fn natural_loot_that_is_binned_takes_no_slot_and_no_refit() {
     let Some(env) = natural_env(0, 1) else {
         return;
@@ -16261,6 +16338,7 @@ fn natural_loot_that_is_binned_takes_no_slot_and_no_refit() {
         &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
+            taken: false,
             bot: id,
             items: vec![(cheap, 1), (crate::loot::GOLD, 40)],
         }],
@@ -16271,6 +16349,7 @@ fn natural_loot_that_is_binned_takes_no_slot_and_no_refit() {
         &env.config,
         &deps,
         vec![crate::monsters::NaturalLoot {
+            taken: false,
             bot: id,
             items: vec![(stack, 3)],
         }],

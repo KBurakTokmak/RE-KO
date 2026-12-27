@@ -899,6 +899,7 @@ impl Squad {
         self.parties.insert(
             id,
             Party {
+                looted: 0,
                 leader: self.brains[leader].id,
                 members: slots.iter().map(|&m| self.brains[m].id).collect(),
                 until: now + 3 * 3_600_000,

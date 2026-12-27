@@ -588,7 +588,9 @@ It shares the movement, combat, party and support code of the seeded hunters
   NPC price only in a town: on arriving through a gate, on a town visit and on the
   walk to log out. A bag with 24 or more used slots sends a bot hunting alone to
   the town of its zone (Moradon from Eslant) and back. Party coins are split by
-  level between the members, items go to the winner. A rogue is an archer or an
+  level between the members, and items go round the members within 50 m that
+  have room, whoever did the damage (owner rule); a fragment goes to the one with the
+  fewest (`Squad::loot_taker`). A rogue is an archer or an
   assassin by build; an archer fights as an archer only with a bow worn (it wears
   a bow it loots and may use, otherwise it fights as an assassin). Tier 2: potions
   and arrows stay virtual and free, durability and repair are not simulated, and

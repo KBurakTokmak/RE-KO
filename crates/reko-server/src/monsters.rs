@@ -57,6 +57,8 @@ pub(crate) struct NaturalCredit {
 pub(crate) struct NaturalLoot {
     pub bot: u16,
     pub items: Vec<(u32, u16)>,
+    /// The bot took it in the loot rotation of a player's party: it keeps it.
+    pub taken: bool,
 }
 
 #[derive(Default)]
@@ -3570,7 +3572,11 @@ impl World {
     /// squad puts it in its bag like any loot it won).
     pub(crate) fn give_natural_loot(&self, bot: u16, items: Vec<(u32, u16)>) {
         let mut queue = self.natural.lock().unwrap();
-        queue.loot.push(NaturalLoot { bot, items });
+        queue.loot.push(NaturalLoot {
+            bot,
+            items,
+            taken: true,
+        });
         let extra = queue.loot.len().saturating_sub(MAX_NATURAL_QUEUE);
         queue.loot.drain(..extra);
     }
@@ -3774,7 +3780,11 @@ impl World {
         let items = self.roll_bot_loot(definition.prototype, nation);
         if !items.is_empty() {
             let mut queue = self.natural.lock().unwrap();
-            queue.loot.push(NaturalLoot { bot, items });
+            queue.loot.push(NaturalLoot {
+                bot,
+                items,
+                taken: false,
+            });
             let extra = queue.loot.len().saturating_sub(MAX_NATURAL_QUEUE);
             queue.loot.drain(..extra);
         }

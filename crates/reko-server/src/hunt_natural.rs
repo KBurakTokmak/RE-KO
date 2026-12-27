@@ -2184,9 +2184,56 @@ impl Squad {
                 .get(slot)
                 .is_some_and(|b| b.natural() && !matches!(b.state, State::Away))
             {
-                self.distribute(config, deps, slot, &loot.items);
+                if loot.taken {
+                    self.distribute(config, deps, slot, &loot.items);
+                    continue;
+                }
+                let (coins, items): (Vec<_>, Vec<_>) =
+                    loot.items.iter().partition(|&&(id, _)| id == GOLD);
+                if !coins.is_empty() {
+                    self.distribute(config, deps, slot, &coins);
+                }
+                for item in items {
+                    let taker = self.loot_taker(slot, item.0);
+                    self.distribute(config, deps, taker, &[item]);
+                }
             }
         }
+    }
+
+    /// Who of the winner's party gets an item, whoever did the damage (a mage's
+    /// area spells would win nearly everything): the members near with room for it
+    /// take turns, and a fragment goes to the one with the fewest.
+    fn loot_taker(&mut self, winner: usize, id: u32) -> usize {
+        let Some(party) = self.brains[winner].party else {
+            return winner;
+        };
+        let last = self.parties.get(&party).map_or(0, |p| p.looted);
+        let fragment = prizes::is_fragment(id);
+        let (x, z) = (self.brains[winner].x, self.brains[winner].z);
+        let taker = self
+            .party_slots(winner)
+            .into_iter()
+            .filter_map(|m| {
+                let b = &self.brains[m];
+                let bag = &b.nat.as_ref()?.bag;
+                let near = (b.x - x).hypot(b.z - z) <= 500.0;
+                let room = bag.iter().any(|i| i.id == 0 || fragment && i.id == id);
+                let held: u32 = bag
+                    .iter()
+                    .filter(|i| fragment && prizes::is_fragment(i.id))
+                    .map(|i| u32::from(i.count))
+                    .sum();
+                (near && room).then_some((held, b.id <= last, b.id, m))
+            })
+            .min();
+        let Some((_, _, id, slot)) = taker else {
+            return winner;
+        };
+        if !fragment && let Some(party) = self.parties.get_mut(&party) {
+            party.looted = id;
+        }
+        slot
     }
 
     /// The members of the party of a natural bot (just itself without one):
@@ -4390,6 +4437,7 @@ impl Squad {
         self.parties.insert(
             key,
             life::Party {
+                looted: 0,
                 leader: ids[0],
                 members: ids.to_vec(),
                 until,

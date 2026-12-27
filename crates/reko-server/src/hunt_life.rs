@@ -278,6 +278,8 @@ pub(super) struct Party {
     pub leader: u16,
     pub members: Vec<u16>,
     pub until: u64,
+    /// Who got the last item of its loot: the next one goes to the member after.
+    pub looted: u16,
 }
 
 /// Most priests a natural party of `size` members takes (owner rule): one up
@@ -3555,6 +3557,7 @@ impl Squad {
         self.parties.insert(
             id,
             Party {
+                looted: 0,
                 leader: self.brains[leader].id,
                 members: members.iter().map(|&m| self.brains[m].id).collect(),
                 until: now + self.rng.range(pa, pz) * 60_000,
@@ -4128,6 +4131,7 @@ impl Squad {
         self.parties.insert(
             party,
             Party {
+                looted: 0,
                 leader: ids[0],
                 members: ids.to_vec(),
                 until: u64::MAX,
