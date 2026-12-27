@@ -43,6 +43,8 @@ try {
     $env:RUST_LOG = $RustLog
     $env:REKO_ADVERTISE_IP = if ($advertisedAddress) { $advertisedAddress.ToString() } else { $null }
     $serverProcess = Start-Process -FilePath (Join-Path $projectRoot 'target/debug/reko-serverd.exe') -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir "$captureName.stdout.log") -RedirectStandardError (Join-Path $logDir "$captureName.stderr.log") -PassThru
+    # A busy program on the same PC must not slow the world down for everybody.
+    try { $serverProcess.PriorityClass = 'AboveNormal' } catch { Write-Warning "Server priority not raised: $_" }
     $serverProcess.Id | Set-Content (Join-Path $logDir 'server.pid')
     $env:REKO_LOG_FILE | Set-Content (Join-Path $logDir 'latest-capture.txt')
     $readyDeadline = (Get-Date).AddSeconds(30)

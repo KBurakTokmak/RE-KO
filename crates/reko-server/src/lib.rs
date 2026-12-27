@@ -172,6 +172,12 @@ pub fn open_db(cfg: &Config) -> rusqlite::Result<rusqlite::Connection> {
     let db = rusqlite::Connection::open(&cfg.db_path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "foreign_keys", "ON")?;
+    // Everybody waits while a save is written. With the write-ahead log this level
+    // cannot damage the file and a stopped server loses nothing; only a power cut
+    // may lose the last moments.
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    // (64 MB: the save is larger than the default 2 MB by far.)
+    db.pragma_update(None, "cache_size", -65_536)?;
     Ok(db)
 }
 

@@ -493,6 +493,104 @@ pub(super) fn load(
     Ok(good)
 }
 
+/// One of the tables with several rows a bot. Only the rows that differ from the
+/// saved ones are written: the players wait while thousands of bots are saved.
+struct Rows<'a, const N: usize> {
+    read: rusqlite::Statement<'a>,
+    put: rusqlite::Statement<'a>,
+    drop: rusqlite::Statement<'a>,
+}
+
+/// Where a row is (0 the bag, 1 worn; else 0) and its slot or quest.
+type RowKey = (i64, i64);
+
+impl<'a> Rows<'a, 4> {
+    fn items(db: &'a Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            read: db.prepare(
+                "SELECT place='equip',slot,item_id,durability,count,flag
+                 FROM natural_bot_items WHERE name=?1",
+            )?,
+            put: db.prepare(
+                "INSERT INTO natural_bot_items(name,place,slot,item_id,durability,count,flag)
+                 VALUES (?1,iif(?2,'equip','bag'),?3,?4,?5,?6,?7)
+                 ON CONFLICT(name,place,slot) DO UPDATE
+                 SET item_id=?4,durability=?5,count=?6,flag=?7",
+            )?,
+            drop: db.prepare(
+                "DELETE FROM natural_bot_items
+                 WHERE name=?1 AND place=iif(?2,'equip','bag') AND slot=?3",
+            )?,
+        })
+    }
+
+    fn inn(db: &'a Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            read: db.prepare(
+                "SELECT 0,slot,item_id,durability,count,flag FROM natural_bot_inn WHERE name=?1",
+            )?,
+            put: db.prepare(
+                "INSERT INTO natural_bot_inn(name,slot,item_id,durability,count,flag)
+                 SELECT ?1,?3,?4,?5,?6,?7 WHERE ?2=0
+                 ON CONFLICT(name,slot) DO UPDATE
+                 SET item_id=?4,durability=?5,count=?6,flag=?7",
+            )?,
+            drop: db.prepare("DELETE FROM natural_bot_inn WHERE name=?1 AND ?2=0 AND slot=?3")?,
+        })
+    }
+}
+
+impl<'a> Rows<'a, 5> {
+    fn quests(db: &'a Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            read: db.prepare(
+                "SELECT 0,quest,state,c1,c2,c3,c4 FROM natural_bot_quests WHERE name=?1",
+            )?,
+            put: db.prepare(
+                "INSERT INTO natural_bot_quests(name,quest,state,c1,c2,c3,c4)
+                 SELECT ?1,?3,?4,?5,?6,?7,?8 WHERE ?2=0
+                 ON CONFLICT(name,quest) DO UPDATE SET state=?4,c1=?5,c2=?6,c3=?7,c4=?8",
+            )?,
+            drop: db
+                .prepare("DELETE FROM natural_bot_quests WHERE name=?1 AND ?2=0 AND quest=?3")?,
+        })
+    }
+}
+
+impl<const N: usize> Rows<'_, N> {
+    /// Makes the bot's saved rows these.
+    fn write(
+        &mut self,
+        name: &str,
+        new: impl Iterator<Item = (RowKey, [i64; N])>,
+    ) -> rusqlite::Result<()> {
+        let mut old: HashMap<RowKey, [i64; N]> = HashMap::new();
+        let mut rows = self.read.query([name])?;
+        while let Some(row) = rows.next()? {
+            let mut what = [0; N];
+            for (n, v) in what.iter_mut().enumerate() {
+                *v = row.get(n + 2)?;
+            }
+            old.insert((row.get(0)?, row.get(1)?), what);
+        }
+        drop(rows);
+        for (key, what) in new {
+            if old.remove(&key) == Some(what) {
+                continue;
+            }
+            self.put.raw_bind_parameter(1, name)?;
+            for (n, v) in [key.0, key.1].iter().chain(&what).enumerate() {
+                self.put.raw_bind_parameter(n + 2, v)?;
+            }
+            self.put.raw_execute()?;
+        }
+        for (place, slot) in old.into_keys() {
+            self.drop.execute(params![name, place, slot])?;
+        }
+        Ok(())
+    }
+}
+
 /// Writes natural bots (one transaction owned by the caller); `online` is
 /// whether the bot is in the world now (what the admin tool shows, and whom a
 /// restart brings back first).
@@ -512,22 +610,9 @@ pub(super) fn save(
             next_login=?18,session_end=?19,born=?20,play_day=?21,play_budget_ms=?22,
             played_ms=?23,updated_at=?24,spots=?25,stall_until=?26,stall_prices=?27",
     )?;
-    let mut clear = tx.prepare("DELETE FROM natural_bot_items WHERE name=?1")?;
-    let mut put = tx.prepare(
-        "INSERT INTO natural_bot_items(name,place,slot,item_id,durability,count,flag)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-    )?;
-    // (Prepared once for all rows: a full bank is up to 192 of them a bot.)
-    let mut clear_inn = tx.prepare("DELETE FROM natural_bot_inn WHERE name=?1")?;
-    let mut put_inn = tx.prepare(
-        "INSERT INTO natural_bot_inn(name,slot,item_id,durability,count,flag)
-         VALUES (?1,?2,?3,?4,?5,?6)",
-    )?;
-    let mut clear_quests = tx.prepare("DELETE FROM natural_bot_quests WHERE name=?1")?;
-    let mut put_quest = tx.prepare(
-        "INSERT INTO natural_bot_quests(name,quest,state,c1,c2,c3,c4)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-    )?;
+    let mut items = Rows::items(tx)?;
+    let mut inn = Rows::inn(tx)?;
+    let mut quests = Rows::quests(tx)?;
     let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     for &(i, online) in rows {
         let Some(nat) = i.nat.as_deref() else {
@@ -565,58 +650,34 @@ pub(super) fn save(
                 .map(StallRec::prices_text)
                 .unwrap_or_default(),
         ])?;
+        let stored = |place: i64, slot: usize, it: &Item, count: u16| {
+            let what = [
+                i64::from(it.id),
+                i64::from(it.durability),
+                i64::from(count),
+                i64::from(it.flag),
+            ];
+            ((place, slot as i64), what)
+        };
+        let held = |it: &(usize, &Item)| it.1.id != 0;
         if nat.inn_dirty {
-            clear_inn.execute([&i.name])?;
-            for (slot, item) in nat.inn.iter().enumerate().filter(|(_, it)| it.id != 0) {
-                put_inn.execute(params![
-                    i.name,
-                    slot,
-                    item.id,
-                    item.durability,
-                    item.count,
-                    item.flag
-                ])?;
-            }
+            let new = nat.inn.iter().enumerate().filter(held);
+            inn.write(&i.name, new.map(|(n, it)| stored(0, n, it, it.count)))?;
         }
         if nat.quests_dirty {
-            clear_quests.execute([&i.name])?;
-            for q in &nat.quests {
-                put_quest.execute(params![
-                    i.name,
-                    q.flag,
-                    q.state,
-                    q.counts[0],
-                    q.counts[1],
-                    q.counts[2],
-                    q.counts[3]
-                ])?;
-            }
+            let new = nat.quests.iter().map(|q| {
+                let [a, b, c, d] = q.counts.map(i64::from);
+                ((0, i64::from(q.flag)), [i64::from(q.state), a, b, c, d])
+            });
+            quests.write(&i.name, new)?;
         }
-        if !nat.items_dirty {
-            continue;
-        }
-        clear.execute([&i.name])?;
-        for (slot, item) in nat.bag.iter().enumerate().filter(|(_, it)| it.id != 0) {
-            put.execute(params![
-                i.name,
-                "bag",
-                slot,
-                item.id,
-                item.durability,
-                item.count,
-                item.flag
-            ])?;
-        }
-        for (slot, item) in nat.equip.iter().enumerate().filter(|(_, it)| it.id != 0) {
-            put.execute(params![
-                i.name,
-                "equip",
-                slot,
-                item.id,
-                item.durability,
-                1,
-                item.flag
-            ])?;
+        if nat.items_dirty {
+            let bag = nat.bag.iter().enumerate().filter(held);
+            let worn = nat.equip.iter().enumerate().filter(held);
+            let new = bag
+                .map(|(n, it)| stored(0, n, it, it.count))
+                .chain(worn.map(|(n, it)| stored(1, n, it, 1)));
+            items.write(&i.name, new)?;
         }
     }
     Ok(())
@@ -4649,6 +4710,78 @@ mod tests {
             level,
             attack: 500.0,
             spell: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_save_leaves_exactly_the_rows_the_bot_has() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE natural_bot_items(name TEXT COLLATE NOCASE,place TEXT,slot INTEGER,
+                item_id INTEGER,durability INTEGER,count INTEGER,flag INTEGER,
+                PRIMARY KEY(name,place,slot));
+             CREATE TABLE natural_bot_quests(name TEXT COLLATE NOCASE,quest INTEGER,state INTEGER,
+                c1 INTEGER,c2 INTEGER,c3 INTEGER,c4 INTEGER,PRIMARY KEY(name,quest));
+             CREATE TABLE natural_bot_inn(name TEXT COLLATE NOCASE,slot INTEGER,item_id INTEGER,
+                durability INTEGER,count INTEGER,flag INTEGER,PRIMARY KEY(name,slot));",
+        )
+        .unwrap();
+        let read = |sql: &str, name: &str| -> Vec<Vec<i64>> {
+            let mut find = db.prepare(sql).unwrap();
+            let n = find.column_count();
+            find.query_map([name], |r| (0..n).map(|c| r.get(c)).collect())
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let mut rng = Rng::new(7);
+        let mut last = std::collections::BTreeMap::new();
+        for round in 0..300 {
+            // (Few places and values, so rows stay, change, go and come back.)
+            let mut have = std::collections::BTreeMap::new();
+            for _ in 0..rng.range(0, 12) {
+                let key = (rng.range(0, 1) as i64, rng.range(0, 5) as i64);
+                have.insert(key, [0; 4].map(|_: i32| rng.range(0, 1) as i64));
+            }
+            let mut items = Rows::items(&db).unwrap();
+            items.write("Bot", have.clone().into_iter()).unwrap();
+            if round % 2 == 0 {
+                items.write("Other", have.clone().into_iter()).unwrap();
+                last = have.clone();
+            }
+            let sql = "SELECT place='equip',slot,item_id,durability,count,flag
+                       FROM natural_bot_items WHERE name=?1 ORDER BY 1,2";
+            for (name, want) in [("Bot", &have), ("Other", &last)] {
+                let want: Vec<Vec<i64>> = want
+                    .iter()
+                    .map(|(k, v)| [k.0, k.1].iter().chain(v).copied().collect())
+                    .collect();
+                assert_eq!(read(sql, name), want, "round {round}");
+            }
+            let bank = have.iter().filter(|(k, _)| k.0 == 0);
+            let bank: Vec<_> = bank.map(|(k, v)| (*k, *v)).collect();
+            Rows::inn(&db)
+                .unwrap()
+                .write("Bot", bank.iter().copied())
+                .unwrap();
+            let want: Vec<Vec<i64>> = bank
+                .iter()
+                .map(|(k, v)| [k.1].iter().chain(v).copied().collect())
+                .collect();
+            let sql = "SELECT slot,item_id,durability,count,flag FROM natural_bot_inn
+                       WHERE name=?1 ORDER BY 1";
+            assert_eq!(read(sql, "Bot"), want, "round {round}");
+            let todo = bank
+                .iter()
+                .map(|(k, [a, b, c, d])| (*k, [1, *a, *b, *c, *d]));
+            Rows::quests(&db).unwrap().write("Bot", todo).unwrap();
+            let want: Vec<Vec<i64>> = bank
+                .iter()
+                .map(|(k, v)| [k.1, 1].iter().chain(v).copied().collect())
+                .collect();
+            let sql = "SELECT quest,state,c1,c2,c3,c4 FROM natural_bot_quests
+                       WHERE name=?1 ORDER BY 1";
+            assert_eq!(read(sql, "Bot"), want, "round {round}");
         }
     }
 

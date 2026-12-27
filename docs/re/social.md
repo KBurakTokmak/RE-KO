@@ -861,6 +861,10 @@ It shares the movement, combat, party and support code of the seeded hunters
 - Saving: natural rows are written on the 15 s cadence and at logout or level-up;
   seeded rows keep the slow `save_seconds` cadence. A bot's item rows are only
   rewritten when its bag or worn items changed (`NatData::items_dirty`).
+  Of these only the rows that differ from the saved ones are written (`natural::Rows`):
+  players wait for the database meanwhile (about 60 ms for 3,500 bots, 375 ms before).
+  `open_db` uses `synchronous=NORMAL`: a stopped server loses nothing, a power cut at
+  most the last moments. `Start-ServerWatch.ps1` runs the server above normal priority.
 - Economy (`hunt_economy.rs`, tables `natural_bot_inn` and the `stall_*` columns of
   `natural_bots`, migration `056-natural-economy`; natural bots only, the seeded
   hunters keep their free supply). Everything a bot does with items happens in a

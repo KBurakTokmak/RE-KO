@@ -16859,3 +16859,60 @@ fn two_rival_players_both_hold_a_spot_and_neither_bot_party_is_moved() {
     );
     assert_eq!(areas_of(&squad, &ids), vec![0, 0, 0, 0]);
 }
+
+/// How long the fifteen-second save of thousands of bots holds the database.
+#[test]
+#[ignore = "timing probe on a save copy: run with --ignored --nocapture"]
+fn timing_probe_of_the_natural_save() {
+    let Ok(path) = std::env::var("SIM_DB") else {
+        return;
+    };
+    let game = reko_common::game_dir();
+    let rules = std::path::Path::new("../../logs/reference-coefficients.csv");
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    for (name, value) in [
+        ("synchronous", "SIM_SYNCHRONOUS"),
+        ("cache_size", "SIM_CACHE"),
+    ] {
+        if let Ok(v) = std::env::var(value) {
+            db.pragma_update(None, name, v).unwrap();
+        }
+    }
+    let creation = CreationRules::load(&game).unwrap();
+    let mut catalog = crate::combat::Catalog::load(&game, rules).unwrap();
+    catalog.load_level_bounds(&db).unwrap();
+    catalog.load_item_economy(&db).unwrap();
+    let spells = skills::Catalog::load(&game).unwrap();
+    let config = Config::load(&db, &catalog, &creation, &spells)
+        .unwrap()
+        .unwrap();
+    let mut rows = hunt_bot::load_for_test(&db, &config, &creation);
+    rows.sort_by_key(|r| std::cmp::Reverse(r.level));
+    rows.truncate(3500);
+    let mut took = Vec::new();
+    for round in 0..12u32 {
+        for (n, row) in rows.iter_mut().enumerate() {
+            row.xp += 1;
+            let nat = row.nat.as_mut().unwrap();
+            // A third fights: a stack of its bag and a quest counter change.
+            let busy = n % 3 == 0 && std::env::var("SIM_CALM").is_err();
+            nat.items_dirty = busy;
+            nat.quests_dirty = busy;
+            nat.inn_dirty = false;
+            if busy {
+                nat.coins += 1;
+                if let Some(it) = nat.bag.iter_mut().find(|it| it.id != 0) {
+                    it.durability = it.durability.wrapping_add(1);
+                }
+                if let Some(q) = nat.quests.last_mut() {
+                    q.counts[0] = (round % 7) as _;
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        hunt_bot::save_for_test(&db, &rows).unwrap();
+        took.push(started.elapsed().as_millis());
+    }
+    println!("SAVE ms {took:?}");
+}
