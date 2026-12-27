@@ -2738,6 +2738,18 @@ impl Squad {
                 .position(|a| a.zone == zone && a.open(nation, true));
         }
         let Some(area) = area else {
+            let from = self.brains[slot].zone;
+            if from == 21 && zone != nation && Self::natural_zones(nation, level).contains(&nation)
+            {
+                // Back from a trip to Eslant, whose spots take parties only: on to
+                // its homeland, where it finds a spot and a party.
+                self.set_plan(slot, Plan::Transfer, now);
+                let b = &mut self.brains[slot];
+                b.transfer_to = nation;
+                b.after = None;
+                b.stall_trip = false;
+                return false;
+            }
             let b = &mut self.brains[slot];
             b.transfer_cd = now + 10 * 60_000;
             b.after = None;
@@ -3938,8 +3950,15 @@ impl Squad {
         let b = &self.brains[slot];
         let (nation, level, zone) = (b.nation, b.level, b.zone);
         // (A claimed spot is given up by `yield_claimed`, not by a zone move.)
+        // No zone has a spot of its level for it alone: rather the nearest one of
+        // its homeland (`fallback_spot`) than Moradon's beginners.
+        let by_level = |low: u8| {
+            config.best_zone(nation, level, zone).or_else(|| {
+                (zone == 21 && Self::natural_zones(nation, low).contains(&nation)).then_some(nation)
+            })
+        };
         if self.profiles.is_empty() && !self.claims.claimed(b.area) {
-            return config.best_zone(nation, level, zone);
+            return by_level(level);
         }
         if self.claims.claimed(b.area) {
             return Some(zone);
@@ -3968,7 +3987,7 @@ impl Squad {
                 self.best_spot(config, nation, &[z], &members, &occ)
                     .is_some()
             })
-            .or_else(|| config.best_zone(nation, level, zone))
+            .or_else(|| by_level(low))
     }
 
     /// Whether the bot walks to another zone with its party and waits to
@@ -4338,6 +4357,25 @@ impl Squad {
         zone: u8,
     ) -> Option<(usize, Vec<u16>)> {
         self.natural_spot_with(config, id, zone, &vec![0; config.areas.len()])
+    }
+
+    /// The zone a bot belongs in, and where it goes on to when its way from
+    /// Moradon to `zone` ends (its zone, and the target while it is still on the way).
+    pub(crate) fn way_home_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        zone: u8,
+        now: u64,
+    ) -> (Option<u8>, u8, Option<u8>) {
+        let slot = Self::slot(id);
+        let belongs = self.natural_zone(config, slot);
+        self.set_plan(slot, Plan::Transfer, now);
+        self.brains[slot].transfer_to = zone;
+        self.finish_transfer_for_test(config, id, now);
+        let b = &self.brains[slot];
+        let on = (b.plan == Plan::Transfer).then_some(b.transfer_to);
+        (belongs, b.zone, on)
     }
 
     /// Puts a bot in an area, hunting alone (tests).

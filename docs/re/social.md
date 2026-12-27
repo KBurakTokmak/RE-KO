@@ -1065,7 +1065,9 @@ It shares the movement, combat, party and support code of the seeded hunters
     the arrival's restock (the potions and arrows it lacks, within their share
     of its Noah); a visit or trip that upgraded nothing backs the bot off
     `ANVIL_BACKOFF_CHECKS` gear checks, so near the cap it cannot travel in a
-    loop. The visit only marks the bot (`Brain::anvil_due`, set when
+    loop. A bot from Eslant, whose spots take parties only, goes on from such a trip to
+    its homeland (`natural_arrival`), and one no zone has a spot for alone belongs there
+    too (`natural_zone`), never among Moradon's beginners. The visit only marks the bot (`Brain::anvil_due`, set when
     `upgrade_wanted` holds); `Squad::upgrade_at_anvils` (every tick) runs
     `NatData::upgrade_gear` with no lock held (the stall snapshot takes the hub
     lock briefly; only a purchase takes the database lock and then the hub

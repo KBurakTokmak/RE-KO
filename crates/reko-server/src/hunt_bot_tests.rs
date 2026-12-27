@@ -6706,7 +6706,9 @@ fn bots_spend_their_break_in_ronark_land_and_come_home_unharmed() {
         lockout: vec![71],
     });
     squad.field_tick(&env.world, &env.config, &env.lobby, now);
-    assert_eq!(places(&squad), home);
+    // (The two that stayed may be on their way to their homeland by now: no spot
+    // here is of their level.)
+    assert_eq!(places(&squad)[..6], home[..6]);
     assert_eq!(away(&mut squad, now + 60_000), 0);
     for (n, &id) in ids.iter().enumerate() {
         assert_eq!(squad.nat_mut(id).coins, coins[n]);
@@ -16097,6 +16099,32 @@ fn a_bot_whose_play_window_closes_stands_as_a_merchant() {
         );
     }
     assert!(standing >= 1, "some bot stands at a stall");
+}
+
+#[test]
+fn a_high_bot_without_a_spot_of_its_own_leaves_moradon_for_its_homeland() {
+    // Owner report: bots of level 60 and more stayed among Moradon's beginners
+    // after breaking their fragments there.
+    let Some((env, mut squad, now, id)) = supply_env(&[10.0]) else {
+        return;
+    };
+    let nation = squad
+        .probe()
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.nation)
+        .unwrap();
+    squad.set_place_for_test(id, 21, 65);
+    // Eslant has no spot for a bot alone: on to the homeland, at once.
+    assert_eq!(
+        squad.way_home_for_test(&env.config, id, 10 + nation, now),
+        (Some(nation), 21, Some(nation))
+    );
+    // Below the homeland's entry level it stays.
+    squad.set_place_for_test(id, 21, 20);
+    let (belongs, zone, on) = squad.way_home_for_test(&env.config, id, 10 + nation, now);
+    assert_ne!(belongs, Some(nation));
+    assert_eq!((zone, on), (21, None));
 }
 
 #[test]
