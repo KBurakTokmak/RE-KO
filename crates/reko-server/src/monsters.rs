@@ -65,6 +65,24 @@ pub(crate) struct NaturalLoot {
 struct NaturalQueue {
     credits: Vec<NaturalCredit>,
     loot: Vec<NaturalLoot>,
+    /// The party of each natural bot that has one, as of the squad's last tick.
+    parties: HashMap<u16, u32>,
+}
+
+/// The natural bots that did the most damage, a party counting as one: its best
+/// member and the damage of all together. A tie goes to the lowest id.
+fn best_bots(bots: &[(u16, u32)], parties: &HashMap<u16, u32>) -> Option<(u16, u64)> {
+    // By party, or by the bot itself: (damage of all, best member's damage, its id).
+    let mut groups: HashMap<Result<u32, u16>, (u64, u32, std::cmp::Reverse<u16>)> = HashMap::new();
+    for &(bot, damage) in bots {
+        let group = groups
+            .entry(parties.get(&bot).copied().ok_or(bot))
+            .or_insert((0, 0, std::cmp::Reverse(bot)));
+        group.0 += u64::from(damage);
+        (group.1, group.2) = (group.1, group.2).max((damage, std::cmp::Reverse(bot)));
+    }
+    let (total, _, bot) = groups.into_values().max()?;
+    Some((bot.0, total))
 }
 
 /// Most queued natural credits or loot entries (a stalled squad loses the oldest).
@@ -3592,12 +3610,11 @@ impl World {
         let total = rewarded.values().map(|&n| u64::from(n)).sum::<u64>() + mob.hunter_damage();
         let (hunter_top, players_top) =
             (mob.top_hunter_damage(), self.best_candidate(mob, rewarded));
-        // One bot is the top dealer (a tie goes to the lowest id).
-        let top_bot = bots
-            .iter()
-            .max_by_key(|&&(id, damage)| (damage, std::cmp::Reverse(id)))
-            .map(|&(id, _)| id);
         let mut queue = self.natural.lock().unwrap();
+        // One bot is the top dealer, for its party.
+        let top_bot = best_bots(&bots, &queue.parties)
+            .filter(|&(_, damage)| damage >= u64::from(hunter_top) && damage > players_top)
+            .map(|(bot, _)| bot);
         for (bot, damage) in bots {
             queue.credits.push(NaturalCredit {
                 bot,
@@ -3606,9 +3623,7 @@ impl World {
                 position: mob.position,
                 damage,
                 total_damage: total,
-                top: Some(bot) == top_bot
-                    && damage >= hunter_top
-                    && u64::from(damage) > players_top,
+                top: Some(bot) == top_bot,
             });
         }
         let extra = queue.credits.len().saturating_sub(MAX_NATURAL_QUEUE);
@@ -3737,6 +3752,10 @@ impl World {
             .into_values()
             .collect()
     }
+    /// Notes who is in which bot party, for the damage of a party as a whole.
+    pub(crate) fn set_bot_parties(&self, parties: HashMap<u16, u32>) {
+        self.natural.lock().unwrap().parties = parties;
+    }
     /// Takes what natural bots earned since the last call.
     pub(crate) fn take_natural(&self) -> (Vec<NaturalCredit>, Vec<NaturalLoot>) {
         let mut queue = self.natural.lock().unwrap();
@@ -3752,17 +3771,19 @@ impl World {
             .as_ref()
             .map_or_else(Vec::new, |book| book.roll_for_bot(prototype, nation))
     }
-    /// A natural bot that out-damaged every player (and party) takes the loot
-    /// like a player would: rolled here, delivered through the queue. Natural
-    /// bots count as players for this, ahead of the other hunters.
+    /// A natural bot or its party, by the damage of all its bots together, that
+    /// out-damaged every player (and party) takes the loot like players would:
+    /// rolled here, delivered through the queue. Natural bots count as players
+    /// for this, ahead of the other hunters.
     fn natural_loot(&self, mob: &Mob, rewarded: &HashMap<String, u32>, now: u64) -> bool {
-        let Some((bot, damage)) = mob.natural_damage().into_iter().max_by_key(|&(_, d)| d) else {
+        let best = best_bots(&mob.natural_damage(), &self.natural.lock().unwrap().parties);
+        let Some((bot, damage)) = best else {
             return false;
         };
         let Some(definition) = &mob.definition else {
             return false;
         };
-        if u64::from(damage) <= self.best_candidate(mob, rewarded) {
+        if damage <= self.best_candidate(mob, rewarded) {
             return false;
         }
         let nation = match &self.social {

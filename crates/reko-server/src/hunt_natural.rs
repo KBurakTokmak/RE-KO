@@ -2201,6 +2201,15 @@ impl Squad {
         }
     }
 
+    /// The party of every natural bot that has one.
+    pub(super) fn natural_parties(&self) -> HashMap<u16, u32> {
+        self.brains
+            .iter()
+            .filter(|b| b.natural() && !matches!(b.state, State::Away))
+            .filter_map(|b| Some((b.id, b.party?)))
+            .collect()
+    }
+
     /// Who of the winner's party gets an item, whoever did the damage (a mage's
     /// area spells would win nearly everything): the members near with room for it
     /// take turns, and a fragment goes to the one with the fewest.

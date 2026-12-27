@@ -6004,6 +6004,7 @@ pub(crate) fn step(
     let (added, removed) = squad.decide(config, deps, &closed, now);
     squad.sync_party_command(config);
     squad.mark_barred(config);
+    world.set_bot_parties(squad.natural_parties());
     squad.load.lap(load::DECIDE, &mut mark);
     {
         let mut hub = social.lock().unwrap();

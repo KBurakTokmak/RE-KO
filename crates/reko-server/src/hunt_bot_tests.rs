@@ -176,6 +176,58 @@ fn a_hunter_that_wins_the_loot_leaves_no_drop_box() {
 }
 
 #[test]
+fn a_bot_party_competes_for_the_loot_with_the_damage_of_all_its_bots() {
+    let Some((world, _db)) = fixture() else {
+        return;
+    };
+    place(&world, MONSTER, 0, 5000);
+    let first = crate::bots::NATURAL_FIRST;
+    let key = |n: u16| format!("#{}", first + n);
+    // The bot whose party has the kill (for its quests), and whether the bots
+    // took the loot. Bots 0-2 are one party, 3-4 another, 5 is alone.
+    let kill = |player: u32, bots: &[u32]| {
+        let mob = {
+            let mut inner = world.inner.lock().unwrap();
+            let mob = inner.mobs.get_mut(&MONSTER).unwrap();
+            mob.damage_by = std::iter::once(("Tagger".to_owned(), player))
+                .chain((0..).zip(bots).map(|(n, &d)| (key(n), d)))
+                .filter(|(_, d)| *d > 0)
+                .collect();
+            mob.clone()
+        };
+        let now = skills::now_ms();
+        world.quest_death(&mob, now, true);
+        let won = world.natural_loot(&mob, &mob.reward_damage(), now);
+        let top: Vec<u16> = world
+            .take_natural()
+            .0
+            .into_iter()
+            .filter(|c| c.top)
+            .map(|c| c.bot - first)
+            .collect();
+        (top, won)
+    };
+    // Without parties the best bot counts alone.
+    assert_eq!(kill(40, &[25, 20, 15]), (vec![], false));
+    world.set_bot_parties(
+        [(0, 1), (1, 1), (2, 1), (3, 2), (4, 2)]
+            .map(|(n, p)| (first + n, p))
+            .into(),
+    );
+    // The party together beats the player who hit harder than each of its bots.
+    assert_eq!(kill(40, &[15, 25, 20]), (vec![1], true));
+    // The player who beats the whole party wins, also on a tie.
+    assert_eq!(kill(61, &[15, 25, 20]), (vec![], false));
+    assert_eq!(kill(60, &[15, 25, 20]), (vec![], false));
+    // Two parties: the higher total, not the hardest hitter.
+    assert_eq!(kill(0, &[20, 20, 25, 50, 5]), (vec![2], true));
+    assert_eq!(kill(0, &[20, 20, 10, 50, 5]), (vec![3], true));
+    // One bot alone beats a party when it did more than all of it.
+    assert_eq!(kill(0, &[20, 20, 10, 0, 0, 51]), (vec![5], true));
+    assert_eq!(kill(0, &[20, 20, 10, 0, 0, 49]), (vec![0], true));
+}
+
+#[test]
 fn mixed_kill_credits_only_the_player() {
     let Some((world, _db)) = fixture() else {
         return;

@@ -579,7 +579,8 @@ It shares the movement, combat, party and support code of the seeded hunters
   within 50 m) and the server's experience rate. Natural bots therefore count
   like players in the shares of a monster. The king experience bonus and
   national points are not applied. Seeded hunters keep their invented gains.
-- Loot: a natural bot whose damage beats the best player or party takes the loot
+- Loot: a natural bot, or a party by the damage of all its bots together (owner rule,
+  `monsters::best_bots`), that beats the best player or party takes the loot
   (`World::natural_loot`, rolled by `loot::Book::roll_for_bot` with the real
   drop tables, no drop box) ahead of seeded hunters; coins follow the Noah rate.
   It wears an item it may wear when it beats the worn one (armour by defence,
