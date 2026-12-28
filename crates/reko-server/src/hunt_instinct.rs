@@ -68,6 +68,16 @@ impl Instinct {
         self.grudge.take_if(|g| g.0 == target).is_some()
     }
 
+    /// Hit within the last seconds.
+    pub(super) fn hit_lately(&self, now: u64) -> bool {
+        self.hit.is_some_and(|h| now < h.1 + HIT_MS)
+    }
+
+    /// It calls the parties near for its own.
+    pub(super) fn call(&mut self, now: u64) {
+        self.called = now;
+    }
+
     /// Whether the call goes out this very tick.
     pub(super) fn called_at(&self, now: u64) -> bool {
         self.called == now

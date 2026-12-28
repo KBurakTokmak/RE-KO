@@ -170,6 +170,8 @@ pub(super) struct War {
     joined: HashSet<(u16, u16)>,
     /// What a side of a room sees: its enemies and their monument.
     pub views: HashMap<(u16, u8), Vec<MobView>>,
+    /// Where everybody stands in a room, players too, by nation (metres).
+    pub standing: HashMap<u16, [Vec<(f32, f32)>; 2]>,
     /// The strikes of this tick, and whether each is a skill's.
     pub strikes: Vec<(BotStrike, bool)>,
     pub busy: bool,
@@ -848,6 +850,7 @@ impl Squad {
             b.supplies.pickup = None;
             b.war = Some(Warrior::new(room, start, (b.zone, b.x, b.z), None));
             b.left_claims = true;
+            b.drop_swift();
             b.war_respawn(config, now);
             if let Some(w) = b.war.as_mut() {
                 w.gather_until = now + BUFFED_MS;
@@ -1265,6 +1268,7 @@ impl Squad {
     /// What each side of a fighting room sees.
     fn look_around(&mut self, lobby: &Lobby, tick: u64) {
         self.war.views.clear();
+        self.war.standing.clear();
         if !self.brains.iter().any(|b| b.war.is_some()) {
             return;
         }
@@ -1340,6 +1344,8 @@ impl Squad {
                     (f32::from(at.x) / 10.0, f32::from(at.z) / 10.0),
                 ));
             }
+            self.war.standing.entry(room).or_default()[usize::from(nation == 2)]
+                .push((f32::from(at.x) / 10.0, f32::from(at.z) / 10.0));
             // (Nobody can attack who just came back.)
             if blinks {
                 continue;

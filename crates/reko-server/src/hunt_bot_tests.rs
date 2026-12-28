@@ -14098,9 +14098,18 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 field_near += near;
                 if tick % 10 == 0 && std::env::var("SIM_PLACES").is_ok() {
                     let places: Vec<String> = squad
-                        .field_places_for_test()
+                        .field_places_for_test(config)
                         .iter()
-                        .map(|p| format!("{},{},{:.1},{:.1},{}", p.1, p.2, p.3, p.4, u8::from(p.5)))
+                        .filter(|p| p.0 == zone)
+                        .map(|p| {
+                            let on = u8::from(p.5);
+                            let [id, job, speed] = p.6;
+                            let (nation, party) = (p.1, p.2);
+                            format!(
+                                "{nation},{party},{:.1},{:.1},{on},{id},{job},{speed}",
+                                p.3, p.4
+                            )
+                        })
                         .collect();
                     println!("PLACES {tick} {}", places.join(" "));
                     if tick == 300 {

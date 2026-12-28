@@ -747,6 +747,7 @@ impl Brain {
             .or_else(|| {
                 let left = others().any(|m| {
                     m.alive
+                        && !self.runs_alone()
                         && (m.hunting || m.coming)
                         && m.zone == self.zone
                         && m.covered & (1 << SWIFT) == 0
@@ -759,9 +760,26 @@ impl Brain {
             })
     }
 
+    /// Among enemies a rogue makes only itself swift (owner rule): the others,
+    /// warriors above all, go at the pace of a player without Swift.
+    fn runs_alone(&self) -> bool {
+        self.war.is_some()
+            && self
+                .trip()
+                .is_none_or(|t| t.zone != crate::events::TEMPLE_ZONE)
+    }
+
+    /// Swift from before ends as it goes among enemies, but a rogue's own.
+    pub(super) fn drop_swift(&mut self) {
+        if self.job != 2 {
+            self.supplies.buffs[SWIFT] = (0, 0);
+        }
+    }
+
     fn can_buff(&self, m: &life::Ally, b: Buff) -> bool {
         m.alive
             && (m.hunting || (m.coming && b.slot == SWIFT))
+            && (b.slot != SWIFT || m.id == self.id || !self.runs_alone())
             && m.zone == self.zone
             && m.covered & (1 << b.slot) == 0
             && (m.x - self.x).hypot(m.z - self.z) <= b.range
@@ -1338,6 +1356,48 @@ mod swift_tests {
         // One a little out of reach: it waits with its own.
         assert_eq!(next(vec![me, member(2, 1, 300.0, false)]), None);
         assert_eq!(next(vec![me, member(2, 1, 900.0, false)]), Some(1));
+    }
+
+    /// Owner rule: among enemies warriors run at a player's ordinary pace; only
+    /// a rogue makes itself swift there.
+    #[test]
+    fn among_enemies_only_the_rogue_is_swift() {
+        let swift = Buff {
+            id: 107_010,
+            slot: SWIFT,
+            value: 150,
+            level: 10,
+            mana: 1,
+            range: 500.0,
+            cast: 0,
+            duration: 600_000,
+        };
+        let at_war = |b: &mut Brain| {
+            b.war = Some(war::Warrior::new(1, (0.0, 0.0), (1, 0.0, 0.0), None));
+        };
+        let someone = |id: u16, job: u8| {
+            let mut b = Brain::vacant(id);
+            (b.job, b.hp, b.max_hp, b.zone) = (job, 100, 100, 1);
+            b.state = State::Idle { until: 0 };
+            b
+        };
+        let (mut rogue, mut warrior) = (someone(1, 2), someone(2, 1));
+        let ally = |b: &Brain| {
+            let mut a = b.ally();
+            (a.alive, a.hunting, a.covered) = (true, true, 0);
+            a
+        };
+        assert!(rogue.can_buff(&ally(&warrior), swift), "at its spot");
+        at_war(&mut rogue);
+        assert!(!rogue.can_buff(&ally(&warrior), swift));
+        assert!(rogue.can_buff(&ally(&rogue), swift), "itself");
+        // What they have from before ends as they go there.
+        for b in [&mut rogue, &mut warrior] {
+            b.supplies.buffs[SWIFT] = (150, u64::MAX);
+            b.drop_swift();
+        }
+        assert_eq!(rogue.supplies.buffs[SWIFT].0, 150);
+        assert_eq!(warrior.supplies.buffs[SWIFT].0, 0);
     }
 }
 

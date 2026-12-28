@@ -1730,13 +1730,28 @@ Migration `059-natural-builds` re-rolls the
     minutes and often one that the enemy hunts (no pack belongs to anybody); the others look for enemies: in the middle of the zone, before the towns, at the
     enemy's hunting parties and now and then at the edges. The place most of them look at
     changes every four to eight minutes. Mostly, though, a group walks to where the nearest
-    enemies are, and after them when they move on.
+    enemies are (within 400 m), and after them when they move on. The heart of the zone
+    (`Field::bowl`) is not left empty: with fewer than four of a nation's groups there most
+    of its others look there next, and stay one to three minutes, walking about.
+  - Owner rule: they are people, not one army. A group that has 60 m around it at least three
+    enemies and half as many again as friends beside it does not run into them: it falls back
+    65 to 120 m, not through them and not where others of its nation are, calls for help,
+    and then stands its ground for 25 seconds at least (`fall_back`); nor does it choose such
+    a place as its goal. One on its way back to its party turns round before a crowd too; the
+    returned dead wait up to 20 seconds at their town for two others. Hit, they fight back
+    against more enemies, but not against any number. Parties side by side for eight seconds
+    with one aim part. Friends in need get one party, which goes on afterwards. Everybody
+    sees an enemy after 0.2 to 1.6 seconds, chooses its own target (not more than a few on
+    one) and keeps its own distance from the leader.
+  - Among enemies only a rogue has Swift, on itself; all others go at the ordinary pace of 45
+    (owner rule: warriors were too fast), in the Border Defence War and Bifrost too. A
+    player's Swift still works on them.
   - Owner rule: they do not crowd or walk one line. Every group of its own nation at a
-    place or on its way there makes that place 90 m farther off, and two keep others away
-    unless they are already near (`crowd_at`); a goal more than 130 m off is reached past
+    place or on its way there makes that place 90 m farther off, and enemies whom one goes
+    for are left to it unless another is already near (`crowd_at`); a goal more than 130 m off is reached past
     a place aside of the straight line, the emptiest of some (`pick_way`); the corners of a
-    long way stand 7 m off the walls (`off_the_walls`); the members walk in rings of 4.5
-    to 9.5 m around their leader. Ronark Land's sides set out over 100 seconds.
+    long way stand 7 m off the walls (`off_the_walls`); the members walk 4 to 13 m
+    from their leader, each at its own distance. Ronark Land's sides set out over 100 seconds.
   - When the other nation has nobody left in the zone for a minute, bot or player (an
     administrator does not count), those who came to fight go home; a party at its monsters stays.
   - Nobody goes within 125 m of the enemy's town and its towers, nor by a pack far above the
@@ -1744,12 +1759,13 @@ Migration `059-natural-builds` re-rolls the
     in the middle of Ronark Land is the home of nearly all of them: they stand between them
     there). A party that lost more than half gathers before its own town first.
   - They fight by the rules of the Border Defence War above (targets, buffs, healing, swift,
-    area spells). They take on two enemies more than they are themselves at most, unless
-    attacked. The dead return at their nation's town; a mage of the party summons them when
+    area spells). They take on one or two enemies more than they are themselves at most,
+    and somewhat more when attacked. The dead return at their nation's town; a mage of the party summons them when
     no enemy is near. A death costs neither experience nor Noah.
   - Bosses are left alone, but two parties of a nation near one they can beat may go for it
-    together, once in an outing at most. While they fight it every party of the other nation
-    within 350 m that is not beaten comes to take it from them. The box is for the bot
+    together, once in an outing at most. While they fight it the two nearest parties of the other
+    nation within 350 m that are not beaten come to take it from them, each from its own side
+    (all of them made one crowd). The box is for the bot
     that did the most damage, and so for its party.
   - Whoever sees an enemy within 35 m attacks, on the way, at monsters and at a boss too,
     unless the enemies are too many.
