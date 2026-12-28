@@ -21,6 +21,7 @@
 use super::bifrost;
 use super::humans::{Want, spell_for};
 use super::life::PartyInfo;
+use super::natural::MOBS_PER_GROUP;
 use super::support::HP;
 use super::temple;
 use super::veterans::TOP;
@@ -126,9 +127,9 @@ const GRIND_TAKE_PERCENT: u64 = 5;
 /// side make parties of their own.
 const VETERAN_GAP: [u64; 2] = [10, 20];
 const VETERAN_LEAST: usize = 5;
-/// Between the outings Ardream and Ronark Land are never empty (owner rule): so
-/// many of a nation at most are there by themselves, a few more come every so
-/// often (seconds), how long they stay (minutes), and how many keep to
+/// Between the outings Ardream and Ronark Land are never empty (owner rule):
+/// with fewer than so many of a nation anybody goes there by itself, a few more
+/// every so often (seconds), how long they stay (minutes), and how many keep to
 /// themselves instead of joining a party there (%).
 const STRAY_ZONES: [u8; 2] = [71, 72];
 const STRAY_SIDE: usize = 12;
@@ -137,6 +138,19 @@ const STRAY_MINUTES: [u64; 2] = [20, 45];
 const STRAY_ALONE_PERCENT: u64 = 25;
 /// A nation has at most so many more of them there than the other.
 const STRAY_LEAD: usize = 3;
+/// Beyond those everybody goes who has a reason (`Squad::drawn`), without a limit
+/// but that of the zone: how likely in an hour (%) those at the level cap with so
+/// much Noah, those whose spot has no room, whose break is this near (ms) and
+/// who have no quest to hunt for; how many parties or loners at a time, how many
+/// more than of the other nation, and the least time for it (ms).
+const DRAWN_PERCENT: [u64; 4] = [75, 60, 50, 15];
+const DRAWN_PURSE: u64 = 5_000_000;
+const DRAWN_BREAK_MS: u64 = 45 * 60_000;
+const DRAWN_AT_ONCE: u64 = 4;
+const DRAWN_LEAD: usize = 24;
+const DRAWN_LEAST_MS: u64 = 8 * 60_000;
+/// Those at the cap stay longer (minutes).
+const VETERAN_MINUTES: [u64; 2] = [60, 120];
 /// After the server started they wait this long only (ms).
 const STRAY_QUIET_MS: u64 = 5 * 60_000;
 /// With fewer left such a party goes home.
@@ -1325,9 +1339,8 @@ impl Squad {
         if shut(&gates, f.zone) || gates.bdw.is_some() || !self.know_field(world, lobby, f.zone) {
             return;
         }
-        let least = STRAY_MINUTES[0] * 60_000;
-        // (Those in their break count too: the place is full enough then.)
-        let there = [1u8, 2].map(|nation| {
+        // (Those in their break count too.)
+        let mut there = [1u8, 2].map(|nation| {
             let outings = self.fields.outings.iter().filter(|o| o.zone == f.zone);
             let groups = outings.flat_map(|o| &o.groups);
             groups
@@ -1335,79 +1348,161 @@ impl Squad {
                 .map(|g| g.members.len())
                 .sum::<usize>()
         });
+        let crowds = self.groups_per_area(config, &[]);
         for nation in [1u8, 2] {
             let side = usize::from(nation == 2);
+            // Whoever has a reason to go: parties and those without one.
+            let parties = self.parties.values().map(|p| {
+                let slots = p.members.iter().map(|&id| Self::slot(id));
+                slots.collect::<Vec<usize>>()
+            });
+            let single = |i: &usize| self.brains[*i].party.is_none();
+            let singles = (0..self.brains.len()).filter(single).map(|i| vec![i]);
+            let mut ready: Vec<Vec<usize>> = parties
+                .chain(singles)
+                .filter(|m| (1..=PARTY).contains(&m.len()))
+                .filter(|m| {
+                    m.iter().all(|&i| {
+                        let b = &self.brains[i];
+                        b.nation == nation
+                            && b.session_end > now + DRAWN_LEAST_MS
+                            && self.may_roam(config, i, u64::MAX / 4, f.level, now)
+                    })
+                })
+                .filter(|m| self.drawn(config, m, &crowds, now))
+                .collect();
+            // (The map has no order of its own.)
+            ready.sort();
+            for _ in 0..self.rng.range(1, DRAWN_AT_ONCE) {
+                let room = f
+                    .most
+                    .min(there[1 - side] + DRAWN_LEAD)
+                    .saturating_sub(there[side]);
+                ready.retain(|m| m.len() <= room);
+                if ready.is_empty() {
+                    break;
+                }
+                let at = self.rng.range(0, ready.len() as u64 - 1) as usize;
+                let members = ready.swap_remove(at);
+                there[side] += self.send_stray(config, lobby, f, nation, members, now);
+            }
+            // Nobody has, or too few: somebody is there all the same.
             let room = STRAY_SIDE
                 .min(there[1 - side] + STRAY_LEAD)
                 .saturating_sub(there[side]);
-            let count = (self.rng.range(1, 3) as usize).min(room);
-            if count == 0 {
+            if room == 0 {
                 continue;
             }
+            let count = (self.rng.range(1, 3) as usize).min(room);
+            let least = now + STRAY_MINUTES[0] * 60_000;
             let mut free: Vec<usize> = (0..self.brains.len())
                 .filter(|&i| {
                     let b = &self.brains[i];
-                    b.nation == nation && b.party.is_none() && b.session_end > now + least
+                    b.nation == nation && b.party.is_none() && b.session_end > least
                 })
                 .filter(|&i| self.may_roam(config, i, u64::MAX / 4, f.level, now))
                 .collect();
-            let alone = self.rng.range(1, 100) <= STRAY_ALONE_PERCENT;
-            let host = self
-                .fields
-                .outings
-                .iter()
-                .filter(|o| o.zone == f.zone && !alone)
-                .flat_map(|o| &o.groups)
-                .filter(|g| g.nation == nation && g.strays && g.open && g.rally.is_none())
-                .filter(|g| g.members.len() + count <= PARTY && now + least / 2 < g.until)
-                .max_by_key(|g| g.members.len())
-                .map(|g| g.members.clone());
-            // A priest goes only with others, first where there is none.
-            let healed = host.iter().flatten().any(|m| self.brains[m.0].job == 4);
-            let mut members: Vec<usize> = Vec::new();
-            while members.len() < count && !free.is_empty() {
-                let any = self.rng.range(0, free.len() as u64 - 1) as usize;
-                let wanted = host.is_some() && !healed && members.is_empty();
-                let at = wanted
-                    .then(|| free.iter().position(|&i| self.brains[i].job == 4))
-                    .flatten()
-                    .unwrap_or(any);
-                let i = free.swap_remove(at);
-                let priest = self.brains[i].job == 4;
-                let with = host.is_some() || members.iter().any(|&m| self.brains[m].job != 4);
-                if !priest || with && !members.iter().any(|&m| self.brains[m].job == 4) {
-                    members.push(i);
-                }
+            let mut came = 0;
+            while came < count && !free.is_empty() {
+                let at = self.rng.range(0, free.len() as u64 - 1) as usize;
+                let one = vec![free.swap_remove(at)];
+                came += self.send_stray(config, lobby, f, nation, one, now);
             }
             // Hardly anybody hunts alone: a party goes on there together.
-            let mut host = host;
-            if members.is_empty() {
-                members = self.free_party(config, f, nation, STRAY_SIDE - there[side], now);
-                host = None;
+            if came == 0 {
+                let members = self.free_party(config, f, nation, STRAY_SIDE - there[side], now);
+                if !members.is_empty() {
+                    came = self.send_stray(config, lobby, f, nation, members, now);
+                }
             }
-            if members.is_empty() {
-                continue;
-            }
-            let healed = members.iter().any(|&i| self.brains[i].job == 4);
-            let camp = members.len() >= 5 && healed && self.rng.range(1, 100) <= 50;
-            let mut g = self.send_group(config, f, nation, camp, &members, now);
-            let ends = members.iter().map(|&i| self.brains[i].session_end).min();
-            let stay = self.rng.range(STRAY_MINUTES[0], STRAY_MINUTES[1]) * 60_000;
-            g.strays = true;
-            g.open = !alone;
-            g.until = (now + stay).min(ends.unwrap_or(u64::MAX));
-            tracing::info!(
-                zone = f.zone,
-                nation,
-                bots = members.len(),
-                joins = host.as_ref().map_or(0, Vec::len),
-                "natural bots go out by themselves"
-            );
-            self.start_outing(lobby, f, vec![g], false, [false; 2]);
-            if let Some(host) = host {
-                self.join_strays(f.zone, &host, &members, now);
-            }
+            there[side] += came;
         }
+    }
+
+    /// Whether a party, or one without, has a reason to go to Ardream or Ronark
+    /// Land by itself this hour (owner rule): at the level cap with money, no
+    /// room at its spot, its break near, or no quest left to hunt for.
+    fn drawn(&self, config: &Config, members: &[usize], crowds: &[usize], now: u64) -> bool {
+        let all = |f: &dyn Fn(&Brain) -> bool| members.iter().all(|&i| f(&self.brains[i]));
+        let first = &self.brains[members[0]];
+        let rich = |b: &Brain| {
+            let coins = b.nat.as_ref().map_or(0, |n| u64::from(n.coins));
+            b.veteran() && coins >= DRAWN_PURSE
+        };
+        let mobs = self.spot_mobs(first.area) as usize;
+        let here = crowds.get(first.area).copied().unwrap_or(0);
+        let full = config.areas.get(first.area).is_some()
+            && mobs > 0
+            && here > 1
+            && here * MOBS_PER_GROUP as usize > mobs;
+        let percent = if all(&rich) {
+            DRAWN_PERCENT[0]
+        } else if full {
+            DRAWN_PERCENT[1]
+        } else if all(&|b| b.session_end <= now + DRAWN_BREAK_MS) {
+            DRAWN_PERCENT[2]
+        } else if all(&|b| b.nat.as_ref().is_some_and(|n| n.targets.is_empty())) {
+            DRAWN_PERCENT[3]
+        } else {
+            return false;
+        };
+        // (By a lot that holds for an hour, so that the look every minute or two
+        // does not draw everybody in the end.)
+        let seed = (now / 3_600_000) ^ 0x5EED_0000;
+        temple::turn_key(&HashMap::new(), &first.name, seed).1 % 100 < percent
+    }
+
+    /// Sends these there; one alone mostly joins a party of such bots. Returns
+    /// how many went (a priest without anybody to heal stays).
+    fn send_stray(
+        &mut self,
+        config: &Config,
+        lobby: &Lobby,
+        f: &'static Field,
+        nation: u8,
+        members: Vec<usize>,
+        now: u64,
+    ) -> usize {
+        let alone = members.len() == 1 && self.rng.range(1, 100) <= STRAY_ALONE_PERCENT;
+        let priest = members.len() == 1 && self.brains[members[0]].job == 4;
+        let host = self
+            .fields
+            .outings
+            .iter()
+            .filter(|o| o.zone == f.zone && members.len() == 1 && (!alone || priest))
+            .flat_map(|o| &o.groups)
+            .filter(|g| g.nation == nation && g.strays && g.open && g.rally.is_none())
+            .filter(|g| g.members.len() < PARTY && now + 10 * 60_000 < g.until)
+            // (A priest goes where there is none.)
+            .filter(|g| !priest || g.members.iter().all(|m| self.brains[m.0].job != 4))
+            .max_by_key(|g| g.members.len())
+            .map(|g| g.members.clone());
+        if priest && host.is_none() {
+            return 0;
+        }
+        let healed = members.iter().any(|&i| self.brains[i].job == 4);
+        let camp = members.len() >= 5 && healed && self.rng.range(1, 100) <= 50;
+        let mut g = self.send_group(config, f, nation, camp, &members, now);
+        let [lo, hi] = if members.iter().all(|&i| self.brains[i].veteran()) {
+            VETERAN_MINUTES
+        } else {
+            STRAY_MINUTES
+        };
+        g.strays = true;
+        g.open = !alone;
+        g.until = now + self.rng.range(lo, hi) * 60_000;
+        tracing::info!(
+            zone = f.zone,
+            nation,
+            bots = members.len(),
+            joins = host.as_ref().map_or(0, Vec::len),
+            "natural bots go out by themselves"
+        );
+        self.start_outing(lobby, f, vec![g], false, [false; 2]);
+        if let Some(host) = host {
+            self.join_strays(f.zone, &host, &members, now);
+        }
+        members.len()
     }
 
     /// A party of bots of at most `most`, all of whom may go to a zone and have
@@ -1461,9 +1556,7 @@ impl Squad {
                 }
                 self.seat_side(&all, now);
                 g.party = self.brains[all[0]].party;
-                // (Nobody stays past its own session.)
-                let ends = all.iter().map(|&i| self.brains[i].session_end).min();
-                g.until = g.until.max(until).min(ends.unwrap_or(u64::MAX));
+                g.until = g.until.max(until);
                 // Strong enough they hunt the monsters there, now and then.
                 let healed = all.iter().any(|&i| self.brains[i].job == 4);
                 g.camp |= all.len() >= 5 && healed && self.rng.range(1, 100) <= 50;
@@ -1870,7 +1963,8 @@ impl Squad {
             // (Nor does it stay without a pack to hunt.)
             g.through |= g.grinds && (g.members.len() < GRIND_FEWEST || !g.camp);
             // (Neither these nor those who came by themselves are in their break.)
-            let (until, grinds) = (g.until, g.grinds || g.strays);
+            let (until, strays) = (g.until, g.strays);
+            let grinds = g.grinds || strays;
             g.members.retain(|(slot, name)| {
                 let b = &brains[*slot];
                 let Some(trip) = b
@@ -1882,6 +1976,8 @@ impl Squad {
                 let busy = matches!(b.state, State::Fight { .. } | State::Dead { .. });
                 let over = shut
                     || now >= until + 60_000
+                    // (Its break; the others of its party stay.)
+                    || !busy && strays && now >= b.session_end
                     || !busy && g.through
                     || !busy && war_calls && b.veteran() && o.zone != bifrost::ZONE
                     || !busy && (now >= until || trip.deaths >= most || b.unsupplied(config));
@@ -2926,6 +3022,34 @@ impl Squad {
     pub(crate) fn strays_soon_for_test(&mut self, zone: u8) {
         self.fields.next_stray.insert(zone, 1);
         self.fields.next_look = 1;
+    }
+
+    /// In how many of 400 hours the bot has a reason to go out by itself, with
+    /// this much Noah, a quest to hunt for or not, its session ending after `left`
+    /// and so many groups at its spot.
+    pub(crate) fn drawn_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        coins: u32,
+        quest: bool,
+        left: u64,
+        groups: usize,
+    ) -> usize {
+        let slot = Self::slot(id);
+        let area = self.brains[slot].area;
+        let mut crowds = vec![0; config.areas.len()];
+        crowds[area] = groups;
+        let nat = self.brains[slot].nat.as_mut().expect("a natural bot");
+        nat.coins = coins;
+        nat.targets = if quest { vec![1] } else { Vec::new() };
+        let mut hours = 0;
+        for h in 1..=400 {
+            let now = h * 3_600_000;
+            self.brains[slot].session_end = now + left;
+            hours += usize::from(self.drawn(config, &[slot], &crowds, now));
+        }
+        hours
     }
 
     pub(crate) fn strays_stop_for_test(&mut self) {

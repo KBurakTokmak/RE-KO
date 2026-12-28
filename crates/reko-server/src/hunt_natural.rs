@@ -123,7 +123,7 @@ const MOBS_PER_BOT: f64 = 3.0;
 /// spot takes any one group, a party of eight on five monsters included (the
 /// spots are made for that; a hard spot may need only three), and a second
 /// group only joins a spot of six monsters or more.
-const MOBS_PER_GROUP: u32 = 3;
+pub(super) const MOBS_PER_GROUP: u32 = 3;
 
 /// Whether a spot of `mobs` monsters (0: unknown) with `groups` hunting
 /// groups on it admits one more group.
@@ -3613,6 +3613,12 @@ impl Squad {
             out[area] += 1;
         }
         out
+    }
+
+    /// How many monsters spawn at a spot (0: unknown).
+    pub(super) fn spot_mobs(&self, area: usize) -> u32 {
+        let kinds = self.profiles.get(&area);
+        kinds.map_or(0, |k| k.iter().map(|k| k.count).sum())
     }
 
     /// A random number for the spot choice (a splitmix64 step of the seed).

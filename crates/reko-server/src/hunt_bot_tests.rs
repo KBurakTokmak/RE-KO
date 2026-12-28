@@ -17241,8 +17241,7 @@ fn ronark_land_is_not_left_empty_between_the_outings() {
         squad.strays_soon_for_test(71);
         squad.field_tick(&env.world, &env.config, &env.lobby, now);
         let sides = [count(&squad, 1), count(&squad, 2)];
-        assert!(sides.iter().all(|&n| n <= 12), "{sides:?}");
-        assert!(sides[0].abs_diff(sides[1]) <= 3, "{sides:?}");
+        assert!(sides.iter().all(|&n| n <= 8), "{sides:?}");
         assert!(squad.strays_for_test().iter().all(|g| g.1 <= 8));
         most = most.max(
             squad
@@ -17296,7 +17295,27 @@ fn a_party_goes_out_between_the_outings_when_nobody_hunts_alone() {
     squad.force_party(&side(1));
     squad.strays_soon_for_test(71);
     squad.field_tick(&env.world, &env.config, &env.lobby, now);
-    let mut out: Vec<(u8, usize)> = squad.strays_for_test().iter().map(|g| (g.0, g.1)).collect();
-    out.sort();
-    assert!(matches!(out[..], [(1, 2 | 6), (2, 8)]), "{out:?}");
+    let out: Vec<(u8, usize)> = squad.strays_for_test().iter().map(|g| (g.0, g.1)).collect();
+    assert!(out.contains(&(2, 8)), "{out:?}");
+    assert!(out.contains(&(1, 2)) || out.contains(&(1, 6)), "{out:?}");
+}
+
+#[test]
+fn bots_go_out_by_themselves_when_they_have_a_reason() {
+    let Some((env, mut squad, ids, _)) = ronark_env_of(2, 2) else {
+        return;
+    };
+    let (hour, id) = (3_600_000, ids[0]);
+    let mut hours = |level: u8, coins, quest, left, groups| {
+        squad.field_raise_for_test(id, level);
+        squad.drawn_for_test(&env.config, id, coins, quest, left, groups)
+    };
+    // A quest to hunt for, a long day and room at its spot: it stays there.
+    assert_eq!(hours(62, 0, true, 5 * hour, 1), 0);
+    // At the cap mostly, with money only.
+    assert!((260..=340).contains(&hours(80, 6_000_000, true, 5 * hour, 1)));
+    assert_eq!(hours(80, 1_000_000, true, 5 * hour, 1), 0);
+    // Its break is near; no quest is left.
+    assert!((160..=240).contains(&hours(62, 0, true, hour / 2, 1)));
+    assert!((30..=95).contains(&hours(62, 0, false, 5 * hour, 1)));
 }

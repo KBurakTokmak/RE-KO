@@ -1695,13 +1695,18 @@ Migration `059-natural-builds` re-rolls the
   kill), quests aside, and goes to a quest spot of Eslant only with six or more. In about
   every fourth hour one without a party joins a party in its zone with a lower member of its
   clan, all of whose members are 54 or above.
-- Between those outings Ardream and Ronark Land are not left empty (owner rule,
-  `send_strays`): from 5 minutes after the server's start, every 60 to 150 seconds, one to
-  three bots of each nation that hunt without a party go there by themselves while fewer than
-  12 of it are there (parties that hunt for experience aside), at most 3 more than of the
-  other nation. When nobody hunts without a party, a whole party that fits in goes instead. A quarter keep to themselves; the others join a party of such bots, up to 8,
-  a priest first where there is none; from five with a priest it may hunt monsters. They stay
-  20 to 45 minutes, enemies there or not, and then go on with their session.
+- Between those outings bots go to Ardream and Ronark Land by themselves (owner rule,
+  `send_strays`), from 5 minutes after the server's start, one to four parties or loners of
+  each nation every 60 to 150 seconds. Who has a reason goes (`drawn`, by a lot per hour): at
+  the level cap with 5 million Noah (75 %), more groups at its spot than it has monsters for
+  (60 %), its break within 45 minutes (50 %), no quest left to hunt for (15 %); a party when it
+  holds for all members. Their number has no limit but the zone's 60 or 150 a side and 24 more
+  than of the other nation. With fewer than 12 of a nation there anybody goes, a whole party
+  when nobody hunts alone. Of the loners a quarter keep to themselves, the others join a party
+  of such bots, up to 8, a priest where there is none; from five with a priest it may hunt
+  monsters. They stay 20 to 45 minutes, those at the cap 60 to 120, enemies there or not, at
+  most to their break, and then go on with their session. The parties that hunt for experience
+  there are apart from all this.
 - Ardream (72) and Ronark Land (71) (owner rule, `hunt_fields.rs`): natural bots go there
   in the break at the end of their session, those of level 60 and above to Ronark Land,
   those of 50 to 59 to Ardream (weaker ones died at once there). Every so often (Ardream 25 to 60 minutes after the last
