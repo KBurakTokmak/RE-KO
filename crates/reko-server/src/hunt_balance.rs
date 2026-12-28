@@ -362,7 +362,14 @@ impl Squad {
                     }
                 })
                 .map_or(weights[0].0, |w| w.0);
-            let at = lists[band][self.rng.range(0, lists[band].len() as u64 - 1) as usize];
+            // (Those at the level cap first: they are to be at every event.)
+            let top: Vec<usize> = lists[band]
+                .iter()
+                .copied()
+                .filter(|&i| self.nat_bench[i].level >= super::veterans::TOP)
+                .collect();
+            let among = if top.is_empty() { &lists[band] } else { &top };
+            let at = among[self.rng.range(0, among.len() as u64 - 1) as usize];
             budget -= 1;
             // Its day's budget starts now when the day changed (rows of
             // benched accounts are never rewritten just for a new day).

@@ -680,8 +680,8 @@ impl Squad {
             && b.anchor.is_none()
             && b.room_until == 0
             && !b.trip_member
-            && !b.quest_stay
-            && !config.areas[b.area].quest
+            // (Those at the level cap come to every war.)
+            && (b.veteran() || !b.quest_stay && !config.areas[b.area].quest)
             && !config.areas[b.area].mages
             && matches!(
                 b.state,
@@ -747,20 +747,23 @@ impl Squad {
                     .collect();
                 // (Others each time, owner rule: the war pays chests.)
                 let (turns, lot) = &self.war.turns;
-                list.sort_by_key(|&i| temple::turn_key(turns, &self.brains[i].name, *lot));
+                list.sort_by_key(|&i| {
+                    let b = &self.brains[i];
+                    (!b.veteran(), temple::turn_key(turns, &b.name, *lot))
+                });
                 // Warriors, rogues and mages in turn: the rooms get mixed parties.
                 let mut turn = [0usize; 5];
-                let mut order: Vec<(usize, u8, usize)> = list
+                let mut order: Vec<(bool, usize, u8, usize)> = list
                     .into_iter()
                     .map(|i| {
                         let job = self.brains[i].job;
                         let nth = &mut turn[usize::from(job.min(4))];
                         *nth += 1;
-                        (*nth, job, i)
+                        (!self.brains[i].veteran(), *nth, job, i)
                     })
                     .collect();
                 order.sort_unstable();
-                order.into_iter().map(|(_, _, i)| i).collect::<Vec<_>>()
+                order.into_iter().map(|(_, _, _, i)| i).collect::<Vec<_>>()
             };
             let lists = [1u8, 2].map(|n| [of(n, true), of(n, false)]);
             let counts = lists.each_ref().map(|l| l.each_ref().map(Vec::len));

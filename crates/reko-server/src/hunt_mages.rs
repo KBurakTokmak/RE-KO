@@ -1706,7 +1706,7 @@ impl Squad {
             if ready == 0 || order.foes.is_empty() || !whole {
                 state.waiting = None;
             } else {
-                let waited = now - *state.waiting.get_or_insert(now);
+                let waited = now.saturating_sub(*state.waiting.get_or_insert(now));
                 let healer = here
                     .iter()
                     .any(|b| b.job == 4 && apart(b.at(), crowd) <= 35.0);

@@ -542,6 +542,44 @@ impl Book {
         let mut inner = self.inner.lock().unwrap();
         self.roll_bundle(&mut inner, prototype, nation)
     }
+    /// What one kill brings on average (Noah), at these item prices. The drawn
+    /// equipment is sampled.
+    pub(crate) fn worth(&self, prototype: u16, price: &dyn Fn(u32) -> u64) -> u64 {
+        const DRAWS: u32 = 60;
+        let Some(&(money, drop)) = self.monsters.get(&prototype) else {
+            return 0;
+        };
+        let level = self.levels.get(&prototype).copied().unwrap_or(0);
+        let mut seed = u64::from(prototype) + 1;
+        let mut total = f64::from(coin_amount(money, 85));
+        for &(slot, item, chance) in self.rules.get(&drop).into_iter().flatten() {
+            if item == 0 || chance == 0 {
+                continue;
+            }
+            let of = |id: u32| {
+                if self.valid.contains(&id) {
+                    price(id) as f64
+                } else {
+                    0.0
+                }
+            };
+            let value = if slot >= 2 {
+                of(item)
+            } else if item < 100 {
+                let drawn = (0..DRAWS).map(|n| {
+                    let nation = 1 + (n % 2) as u8;
+                    of(self.generator.generate(item, level, nation, &mut seed))
+                });
+                drawn.sum::<f64>() / f64::from(DRAWS)
+            } else if let Some(group) = self.groups.get(&item).filter(|g| g.len() == 30) {
+                group.iter().map(|&id| of(id)).sum::<f64>() / 30.0
+            } else {
+                0.0
+            };
+            total += value * slot_probability(chance);
+        }
+        total as u64
+    }
     pub fn visible(&self, id: u32, name: &str) -> bool {
         self.inner
             .lock()

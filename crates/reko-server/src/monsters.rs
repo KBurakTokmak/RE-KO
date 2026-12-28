@@ -3771,6 +3771,12 @@ impl World {
             .as_ref()
             .map_or_else(Vec::new, |book| book.roll_for_bot(prototype, nation))
     }
+    /// What the loot of one kill is worth on average (`loot::Book::worth`).
+    pub(crate) fn loot_worth(&self, prototype: u16, price: &dyn Fn(u32) -> u64) -> u64 {
+        self.loot
+            .as_ref()
+            .map_or(0, |book| book.worth(prototype, price))
+    }
     /// A natural bot or its party, by the damage of all its bots together, that
     /// out-damaged every player (and party) takes the loot like players would:
     /// rolled here, delivered through the queue. Natural bots count as players

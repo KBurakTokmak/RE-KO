@@ -383,7 +383,7 @@ pub(super) fn load(
             nat: Some(Box::new(NatData {
                 coins: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
                 day: ms(19)?,
-                offset: day_offset(&r.get::<_, String>(0)?),
+                offset: super::veterans::day_offset(&r.get::<_, String>(0)?, r.get(7)?),
                 budget_ms: ms(20)?,
                 played_ms: ms(21)?,
                 spots: NatData::spots_from(&r.get::<_, String>(22)?),
@@ -3658,6 +3658,9 @@ impl Squad {
                         && super::mages::party_form_level(a).is_some_and(|low| level >= low)
                         && formed()))
         };
+        // (Those at the cap have no quest to risk their lives for.)
+        let few_at_the_cap =
+            size < super::quests::ESLANT_PARTY && members.iter().all(|&m| self.brains[m].veteran());
         // Spots a rare boss stands near: used only when nothing else suits.
         let mut marked = Vec::new();
         // Each member's gear-quest monsters, worked out once for all areas.
@@ -3667,6 +3670,7 @@ impl Squad {
                 || !members.iter().all(|&m| a.open(self.brains[m].nation, true))
                 || a.min_party > size
                 || (a.mages && !open(a))
+                || (few_at_the_cap && a.quest && matches!(a.zone, 11 | 12))
                 || (size >= BIG_PARTY[0] && !sim_only(&a.name))
                 || self.claims.claimed(i)
                 || occ
@@ -3948,6 +3952,11 @@ impl Squad {
             // Every spot is taken: the ones with the fewest groups, never a
             // random one.
             spots.retain(|c| groups[c.area] == least);
+        }
+        // (At the level cap the loot counts, not the quests.)
+        if self.keep_rich(members, &mut spots) {
+            let at = (self.pick_roll() % spots.len() as u64) as usize;
+            return Some(spots.swap_remove(at));
         }
         // A party goes where every one of its members has a gear quest before
         // a spot only some of them need.

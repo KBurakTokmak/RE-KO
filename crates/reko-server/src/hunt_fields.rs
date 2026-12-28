@@ -22,6 +22,8 @@ use super::bifrost;
 use super::humans::{Want, spell_for};
 use super::life::PartyInfo;
 use super::support::HP;
+use super::temple;
+use super::veterans::TOP;
 use super::war::{WORLD_IDS, Warrior};
 use super::{
     Brain, Config, Found, HUNTER_FIRST, LONG_SEARCH, Plan, Rng, Squad, State, Terrain, metres,
@@ -120,6 +122,10 @@ const GRIND_LEAST: usize = 6;
 const GRIND_MINUTES: [u64; 2] = [60, 120];
 const GRIND_STAY: [u64; 2] = [15, 30];
 const GRIND_TAKE_PERCENT: u64 = 5;
+/// Minutes between two outings for those at the level cap, and how many of a
+/// side make parties of their own.
+const VETERAN_GAP: [u64; 2] = [10, 20];
+const VETERAN_LEAST: usize = 5;
 /// With fewer left such a party goes home.
 const GRIND_FEWEST: usize = 4;
 /// A monster that returns later than this is a boss (seconds).
@@ -423,6 +429,10 @@ pub(super) struct Fields {
     outings: Vec<Outing>,
     next: HashMap<u8, u64>,
     next_look: u64,
+    /// Those at the level cap go out by themselves from then on, and whether the
+    /// outing under way is such a one.
+    next_veterans: u64,
+    veterans_out: bool,
     /// No party goes to hunt for experience before then.
     next_grind: u64,
     /// `op pvp off` held at the last tick.
@@ -944,6 +954,7 @@ impl Squad {
             // (Not together, and never right after the start.)
             self.fields.next_look = now;
             self.fields.next_grind = now + QUIET_MS;
+            self.fields.next_veterans = now + QUIET_MS;
             for f in &FIELDS {
                 // (Bifrost waits for its hour anyway.)
                 let more = if f.zone == bifrost::ZONE { 0 } else { 25 };
@@ -963,15 +974,17 @@ impl Squad {
         if now >= self.fields.next_look {
             self.fields.next_look = now + LOOK_MS;
             for f in &FIELDS {
-                if now >= self.fields.next[&f.zone]
-                    && !self
-                        .fields
-                        .outings
-                        .iter()
-                        .any(|o| o.zone == f.zone && o.breaks)
+                if self
+                    .fields
+                    .outings
+                    .iter()
+                    .any(|o| o.zone == f.zone && o.breaks)
                 {
+                    continue;
+                }
+                if now >= self.fields.next[&f.zone] {
                     let gone = if f.zone != bifrost::ZONE {
-                        self.set_out(world, config, lobby, f, now)
+                        self.set_out(world, config, lobby, f, f.level, now)
                     } else if let Some(left) = self.fields.cave_left() {
                         self.enter_bifrost(world, config, lobby, f, now, left)
                     } else {
@@ -979,6 +992,11 @@ impl Squad {
                     };
                     let wait = if gone { 0 } else { 5 * 60_000 };
                     self.fields.next.insert(f.zone, now + wait);
+                } else if f.zone == GRIND_ZONE && now >= self.fields.next_veterans {
+                    // Between the outings of all those at the cap go (owner rule).
+                    self.fields.next_veterans = now + 5 * 60_000;
+                    let level = [TOP, u8::MAX];
+                    self.fields.veterans_out = self.set_out(world, config, lobby, f, level, now);
                 }
             }
             if now >= self.fields.next_grind {
@@ -989,6 +1007,7 @@ impl Squad {
             return;
         }
         let gates = lobby.social.lock().unwrap().events.gates.clone();
+        let war_calls = gates.bdw.as_ref().is_some_and(|g| g.signup);
         let mut outings = std::mem::take(&mut self.fields.outings);
         for o in &mut outings {
             let shut = shut(&gates, o.zone);
@@ -999,7 +1018,7 @@ impl Squad {
                 o.hot = (f.middle[place], now + self.rng.range(4, 8) * 60_000);
             }
             self.look_for_foes(lobby, o, now);
-            self.go_home(config, lobby, o, shut, now);
+            self.go_home(config, lobby, o, shut, war_calls, now);
             self.lead_groups(world, config, o, now);
         }
         self.war.parties.retain(|p| self.parties.contains_key(p));
@@ -1008,7 +1027,14 @@ impl Squad {
                 o.breaks = false;
                 let [lo, hi] = field(o.zone).gap;
                 let wait = self.rng.range(lo, hi) * 60_000;
-                self.fields.next.insert(o.zone, now + wait);
+                if o.zone == GRIND_ZONE {
+                    let soon = self.rng.range(VETERAN_GAP[0], VETERAN_GAP[1]);
+                    self.fields.next_veterans = now + soon * 60_000;
+                }
+                // (An outing of those at the cap does not put off the others'.)
+                if o.zone != GRIND_ZONE || !std::mem::take(&mut self.fields.veterans_out) {
+                    self.fields.next.insert(o.zone, now + wait);
+                }
                 tracing::info!(zone = o.zone, "the natural bots' outing is over");
             }
             !o.groups.is_empty()
@@ -1093,13 +1119,15 @@ impl Squad {
                 .is_none_or(|p| !self.held_party(Some(p)) && self.humans_in(p) == 0)
     }
 
-    /// Sends the bots whose break is due to a zone, as many of each nation.
+    /// Sends the bots of these levels whose break is due to a zone, as many of
+    /// each nation; those at the level cap first.
     fn set_out(
         &mut self,
         world: &World,
         config: &Config,
         lobby: &Lobby,
         f: &'static Field,
+        level: [u8; 2],
         now: u64,
     ) -> bool {
         if !config.terrain.has_zone(f.zone) || config.economy().is_none() {
@@ -1116,9 +1144,12 @@ impl Squad {
         let mut sides = [1u8, 2].map(|nation| {
             let mut list: Vec<usize> = (0..self.brains.len())
                 .filter(|&i| self.brains[i].nation == nation)
-                .filter(|&i| self.may_roam(config, i, f.ahead, f.level, now))
+                .filter(|&i| self.may_roam(config, i, f.ahead, level, now))
                 .collect();
-            list.sort_by_key(|&i| (self.brains[i].session_end, i));
+            list.sort_by_key(|&i| {
+                let b = &self.brains[i];
+                (!b.veteran(), b.session_end, i)
+            });
             list
         });
         let each = sides[0].len().min(sides[1].len()).min(f.most);
@@ -1145,20 +1176,36 @@ impl Squad {
         let mut groups = Vec::new();
         for (side, nation) in sides.iter_mut().zip([1u8, 2]) {
             side.truncate(each);
-            for (camp, members) in self.split(side) {
-                groups.push(self.send_group(config, f, nation, camp, &members, now));
+            // Those at the cap keep together and stay longer, when they can fill
+            // a party with a priest.
+            let (top, rest): (Vec<usize>, Vec<usize>) =
+                side.iter().partition(|&&i| self.brains[i].veteran());
+            let healed = top.iter().any(|&i| self.brains[i].job == 4);
+            let teams = if top.len() >= VETERAN_LEAST && healed {
+                vec![(true, top), (false, rest)]
+            } else {
+                vec![(false, std::mem::take(side))]
+            };
+            for (longer, team) in teams.into_iter().filter(|t| !t.1.is_empty()) {
+                for (camp, members) in self.split(&team) {
+                    let mut g = self.send_group(config, f, nation, camp, &members, now);
+                    g.until = if longer { until + (until - now) } else { until };
+                    groups.push(g);
+                }
             }
         }
-        let rallies = [0, 1].map(|_| self.rng.range(1, 100) <= 50);
+        // (With those at the cap a side always goes for a boss it can beat.)
+        let rallies = [1u8, 2].map(|nation| {
+            let mut out = groups.iter().filter(|g| g.nation == nation);
+            out.any(|g| g.members.iter().any(|m| self.brains[m.0].veteran()))
+                || self.rng.range(1, 100) <= 50
+        });
         tracing::info!(
             zone = f.zone,
             each,
             groups = groups.len(),
             "natural bots go out in their break"
         );
-        for g in &mut groups {
-            g.until = until;
-        }
         self.start_outing(lobby, f, groups, true, rallies);
         true
     }
@@ -1284,6 +1331,8 @@ impl Squad {
         if shut(&gates, f.zone) || !self.know_field(world, lobby, f.zone) {
             return false;
         }
+        let turns = temple::turns(lobby, "bifrost");
+        let lot = self.rng.next();
         let mut groups = Vec::new();
         let mut sides = [0usize; 2];
         for nation in [1u8, 2] {
@@ -1300,7 +1349,12 @@ impl Squad {
                         || self.brains[i].level >= least && self.may_go_on(config, i)
                 })
                 .collect();
-            list.sort_by_key(|&i| (std::cmp::Reverse(self.brains[i].level), i));
+            // (Among equals who was there least often.)
+            list.sort_by_key(|&i| {
+                let b = &self.brains[i];
+                let turn = temple::turn_key(&turns, &b.name, lot);
+                (std::cmp::Reverse(b.level), turn)
+            });
             let (priests, fighters): (Vec<usize>, Vec<usize>) =
                 list.into_iter().partition(|&i| self.brains[i].job == 4);
             for (priest, others) in priests.into_iter().zip(fighters.chunks(PARTY - 1)) {
@@ -1327,6 +1381,12 @@ impl Squad {
             minutes = left / 60_000,
             "natural bots enter Bifrost"
         );
+        let names: Vec<&str> = groups
+            .iter()
+            .flat_map(|g: &Group| &g.members)
+            .map(|m| m.1.as_str())
+            .collect();
+        temple::note_turns(lobby, "bifrost", &names);
         for g in &mut groups {
             g.until = now + left;
         }
@@ -1570,7 +1630,17 @@ impl Squad {
 
     /// Sends home who is through: the time is up, it died too often, has no
     /// potions left, or the zone closed.
-    fn go_home(&mut self, config: &Config, lobby: &Lobby, o: &mut Outing, shut: bool, now: u64) {
+    /// `war_calls`: the Border Defence War signs up, and those at the level cap
+    /// go home for it.
+    fn go_home(
+        &mut self,
+        config: &Config,
+        lobby: &Lobby,
+        o: &mut Outing,
+        shut: bool,
+        war_calls: bool,
+        now: u64,
+    ) {
         // (In Bifrost who dies comes back, as often as it takes.)
         let most = if o.zone == bifrost::ZONE {
             u8::MAX
@@ -1606,10 +1676,12 @@ impl Squad {
                 let over = shut
                     || now >= until + 60_000
                     || !busy && g.through
+                    || !busy && war_calls && b.veteran() && o.zone != bifrost::ZONE
                     || !busy && (now >= until || trip.deaths >= most || b.unsupplied(config));
                 if over {
                     leaving.push(*slot);
-                    if !grinds {
+                    // (Those at the cap hunt on and go again later.)
+                    if !grinds && !b.veteran() {
                         breaks.push(*slot);
                     }
                 }
@@ -2632,6 +2704,11 @@ impl Squad {
         }
         self.fields.next_look = 1;
         self.fields.next_grind = if zone == GRIND_ZONE { 1 } else { u64::MAX };
+    }
+
+    /// When the next outing of all to a zone is due.
+    pub(crate) fn field_gap_for_test(&mut self, zone: u8, at: u64) {
+        self.fields.next.insert(zone, at);
     }
 
     pub(crate) fn field_session_for_test(&mut self, id: u16, ends: u64) {

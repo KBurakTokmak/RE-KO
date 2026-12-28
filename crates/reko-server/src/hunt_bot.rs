@@ -104,6 +104,8 @@ mod support;
 mod talk;
 #[path = "hunt_temple.rs"]
 mod temple;
+#[path = "hunt_veterans.rs"]
+mod veterans;
 #[path = "hunt_war.rs"]
 mod war;
 pub(crate) use life::{Closed, Counters, Deps};
@@ -2414,6 +2416,7 @@ pub(crate) struct Squad {
     /// every five minutes) and when to read them again.
     profiles: HashMap<usize, Vec<natural::PoolMob>>,
     next_profiles: u64,
+    riches: veterans::Riches,
     /// Next look at the rare bosses near the spots (`avoid_bosses`).
     next_boss_scan: u64,
     /// Spots a living rare boss stands near, or hit a bot at, with the time the
@@ -3565,6 +3568,7 @@ pub(crate) fn spawn(
         nat_allowed: HashSet::new(),
         profiles: HashMap::new(),
         next_profiles: 0,
+        riches: veterans::Riches::default(),
         next_boss_scan: 0,
         boss_areas: Vec::new(),
         raids: raids::Raids::default(),
@@ -6773,6 +6777,9 @@ pub(crate) fn tick_once(lobby: &Lobby, squad: &mut Squad, now: u64) {
         squad.nat_exp = deps.exp_percent;
         squad.run_reset(config, lobby, now);
         squad.refresh_profiles(world, config, now);
+        if let Some(econ) = config.economy() {
+            squad.refresh_riches(world, config, econ, catalog, now);
+        }
         squad.avoid_bosses(world, config, now);
         squad.gather_mages(config, now);
         let clock = chrono::Local::now().naive_local();

@@ -14153,6 +14153,11 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                     }
                 }
             }
+            if tick == 600 {
+                for (worth, name) in squad.riches_for_test(config) {
+                    println!("RICH {worth} {name}");
+                }
+            }
             if std::env::var("SIM_RAID").is_ok() && tick >= 360 && tick % 20 == 0 {
                 squad.raid_tick_for_test(world, config, &lobby.db, now, 1);
                 if tick % 120 == 0 {
@@ -17126,4 +17131,85 @@ fn timing_probe_of_the_natural_save() {
         took.push(started.elapsed().as_millis());
     }
     println!("SAVE ms {took:?}");
+}
+
+#[test]
+fn bots_at_the_cap_go_out_between_the_outings_and_come_home_for_the_war() {
+    let Some((env, mut squad, ids, now)) = ronark_env_of(14, 14) else {
+        return;
+    };
+    let out = |squad: &Squad| -> Vec<usize> {
+        (0..ids.len())
+            .filter(|&n| squad.war_place_for_test(&env.config, ids[n]).0 == 71)
+            .collect()
+    };
+    for (n, &id) in ids.iter().enumerate() {
+        squad.field_job_for_test(id, if n < 2 { 4 } else { 1 });
+        squad.field_raise_for_test(id, if n < 10 { 80 } else { 62 });
+    }
+    squad.fields_soon_for_test(71, now);
+    // The outing of all is not due for long.
+    squad.field_gap_for_test(71, now + 40 * 60_000);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    assert_eq!(out(&squad), (0..10).collect::<Vec<_>>());
+    let ends = squad.field_after_for_test(ids[0]).3;
+    let signup = crate::events::BdwGate {
+        signup: true,
+        ..Default::default()
+    };
+    env.lobby.social.lock().unwrap().events.gates.bdw = Some(signup);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now + 90_000);
+    assert_eq!(out(&squad), Vec::<usize>::new());
+    assert_eq!(
+        squad.field_after_for_test(ids[0]).3,
+        ends,
+        "it goes on playing"
+    );
+}
+
+#[test]
+fn a_bot_at_the_cap_joins_the_party_of_a_lower_clan_mate_now_and_then() {
+    let Some((env, mut squad, ids, now)) = ronark_env_of(6, 6) else {
+        return;
+    };
+    let ids = &ids[..4];
+    for (n, &id) in ids.iter().enumerate() {
+        squad.field_level_for_test(id, 1, if n == 3 { 80 } else { 62 }, now);
+        squad.field_job_for_test(id, 1);
+        squad.clan_for_test(id, if n == 1 || n == 3 { 7 } else { 0 });
+    }
+    squad.force_party(&ids[..3]);
+    let party = squad.party_of_for_test(ids[0]).expect("a party");
+    let helper = Squad::slot_for_test(ids[3]);
+    assert!(squad.clan_party_for_test(helper, party));
+    // Not with a member it may not party with, nor without its clan.
+    squad.field_raise_for_test(ids[0], 50);
+    assert!(!squad.clan_party_for_test(helper, party));
+    squad.field_raise_for_test(ids[0], 62);
+    squad.clan_for_test(ids[1], 8);
+    assert!(!squad.clan_party_for_test(helper, party));
+    squad.clan_for_test(ids[1], 7);
+    // In about every fourth hour it looks for one.
+    let hours = (0..400u64)
+        .filter(|h| squad.helps_clan_for_test(helper, now + h * 3_600_000))
+        .count();
+    assert!((60..=140).contains(&hours), "{hours} of 400");
+    let _ = env;
+}
+
+#[test]
+fn bots_at_the_cap_choose_the_spots_with_the_best_loot() {
+    let Some((_env, mut squad, ids, _)) = ronark_env_of(2, 2) else {
+        return;
+    };
+    squad.set_riches_for_test([(1, 100), (2, 60), (3, 20)].into());
+    assert_eq!(squad.rich_for_test(ids[0], &[1, 2, 3]), [1, 2, 3]);
+    squad.field_raise_for_test(ids[0], 80);
+    assert_eq!(squad.rich_for_test(ids[0], &[1, 2, 3]), [1, 2]);
+    assert_eq!(squad.rich_for_test(ids[0], &[3, 4]), [3]);
+    assert_eq!(
+        squad.rich_for_test(ids[0], &[4, 5]),
+        [4, 5],
+        "none is known"
+    );
 }

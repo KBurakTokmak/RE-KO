@@ -1681,6 +1681,19 @@ Migration `059-natural-builds` re-rolls the
     a restart during it brings the bot back where it was called from.
   - Log lines: `natural bots sign up for the Border Defence War`, `natural bots enter the
     Border Defence War`, `natural bot rewarded for the Border Defence War`.
+- Natural bots at the level cap (80; owner rule, `hunt_veterans.rs`): experience is of no use
+  to them. Between the outings of all to Ronark Land they go by themselves, 10 to 20 minutes
+  after the last one, as many of each nation; from five of a side with a priest they make
+  parties of their own, which stay twice as long, and a side with one of them always goes for
+  a boss it can beat. Their session does not end with the outing. When the Border Defence War
+  signs up they come home for it; they are first in line for the war, Bifrost and the boss
+  hunts (among equals the lot, and for the war and Bifrost who was there least often). Their
+  day starts between 08:00 and 09:00 local time, so that its 15 hours or more hold all of
+  these. A group of them chooses among the spots whose loot is worth at least half of the
+  best one's in an hour (`refresh_riches`: average loot at market prices, respawn and time to
+  kill), quests aside, and goes to a quest spot of Eslant only with six or more. In about
+  every fourth hour one without a party joins a party in its zone with a lower member of its
+  clan, all of whose members are 54 or above.
 - Ardream (72) and Ronark Land (71) (owner rule, `hunt_fields.rs`): natural bots go there
   in the break at the end of their session, those of level 60 and above to Ronark Land,
   those of 50 to 59 to Ardream (weaker ones died at once there). Every so often (Ardream 25 to 60 minutes after the last

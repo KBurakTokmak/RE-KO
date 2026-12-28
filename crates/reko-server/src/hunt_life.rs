@@ -590,6 +590,13 @@ impl Brain {
         }
         if changed {
             self.leveled = true;
+            if self.veteran()
+                && let Some(nat) = self.nat.as_mut()
+            {
+                // Its day covers the events from now on.
+                nat.offset = super::veterans::day_offset(&self.name, self.level);
+                nat.day = nat.today(crate::skills::now_ms());
+            }
         }
         changed
     }
@@ -3281,6 +3288,8 @@ impl Squad {
                 (b.zone, b.nation, b.level)
             };
             let mine = &gear[i];
+            // (Now and then one at the level cap helps out in its clan.)
+            let helps = self.brains[i].helps_clan(now);
             let best = open
                 .iter()
                 .enumerate()
@@ -3294,12 +3303,13 @@ impl Squad {
                                 < priest_cap(self.parties[id].members.len() + 1))
                         && l.zone == zone
                         && humans::nations_ok(zone, l.nation, nation)
-                        && l.level.abs_diff(level) <= spread
+                        && (l.level.abs_diff(level) <= spread || helps && self.clan_party(i, *id))
                         && (!*pure || natural::quest_kin(mine, theirs))
                 })
                 .min_by_key(|(_, (id, leader, _))| {
                     let l = &self.brains[*leader];
                     (
+                        !(helps && self.clan_party(i, *id)),
                         !natural::quest_kin(mine, &gears[id].0),
                         l.level.abs_diff(level),
                         l.area != self.brains[i].area,

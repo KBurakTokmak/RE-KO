@@ -374,8 +374,14 @@ impl Squad {
         let mut free: Vec<usize> = (0..self.brains.len())
             .filter(|&i| self.may_raid(config, i, boss.zone, nation, need.level))
             .collect();
-        // The highest levels first.
-        free.sort_by_key(|&i| (std::cmp::Reverse(self.brains[i].level), self.brains[i].id));
+        // The highest levels first, by lot among equals (owner rule: not always
+        // the same ones get rich).
+        let lot = self.rng.next();
+        free.sort_by_key(|&i| {
+            let b = &self.brains[i];
+            let turn = super::temple::turn_key(&HashMap::new(), &b.name, lot);
+            (std::cmp::Reverse(b.level), turn)
+        });
         let (mut priests, mut fighters): (Vec<usize>, Vec<usize>) =
             free.into_iter().partition(|&i| self.brains[i].job == 4);
         // One party more than the least when it can be filled.
