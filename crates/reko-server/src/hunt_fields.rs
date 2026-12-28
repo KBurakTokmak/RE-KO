@@ -66,6 +66,15 @@ const AID_REST_MS: u64 = 150_000;
 /// back so far (metres) for so long, and then stands its ground a while (ms).
 const WARY_M: f32 = 60.0;
 const WARY_LEAST: usize = 3;
+/// Whoever is hit, or has an enemy this near (metres), fights back whatever the
+/// odds: nobody stands there to be killed.
+const CORNERED_M: f32 = 12.0;
+/// Who shoots at it is seen from farther than others.
+const SHOT_M: f32 = 55.0;
+/// A priest who is hit by someone this near steps this far aside (metres), and
+/// again after this long (ms).
+const DODGE_M: [f32; 3] = [11.0, 8.0, 5.0];
+const DODGE_MS: u64 = 3_000;
 const FALL_BACK_M: [f32; 3] = [120.0, 90.0, 65.0];
 const FALL_BACK_MS: u64 = 15_000;
 const NERVE_MS: u64 = 25_000;
@@ -763,6 +772,8 @@ impl Brain {
             }
             return;
         }
+        let hitter = war.instinct.hitter(now);
+        let hit = hitter.is_some();
         // Too many of them for its group: away, together, but for whoever
         // finds one right before it.
         if trip.flees {
@@ -786,12 +797,16 @@ impl Brain {
                     self.supplies.pursuit = None;
                     self.pause_for(now, 0);
                 }
-                if self.roam_to(config, to, 4.0, now) {
+                // (No way yet, and hit: it does not stand there meanwhile.)
+                if self.roam_to(config, to, 4.0, now) && (!self.path.is_empty() || !hit) {
                     return;
                 }
             }
         }
         if self.support_priest(info) {
+            if hit && self.dodge(config, view, trip.zone, now) {
+                return;
+            }
             self.keep_by(config, info, &trip, now);
             return;
         }
@@ -813,8 +828,12 @@ impl Brain {
             .filter(|m| {
                 m.id < WORLD_IDS
                     && m.hp > 0
-                    && Some(m.id) != avoided
-                    && apart(place(m), me) <= SIGHT_M
+                    && {
+                        let far = apart(place(m), me);
+                        let hits = hitter == Some(m.id);
+                        (Some(m.id) != avoided || hits && far <= CORNERED_M)
+                            && far <= if hits { SHOT_M } else { SIGHT_M }
+                    }
                     && apart(place(m), trip.enemy) > KEEP_OUT_M
                     && joined(m)
             })
@@ -855,9 +874,18 @@ impl Brain {
             notices = now >= t.noticed[0] + NOTICE_MS[0] + lot || w.instinct.hit_lately(now);
         }
         let willing = willing && (notices || self.on_enemy());
+        // (Too many for it: only those upon it, and who hits it.)
+        let upon = |m: &MobView| hitter == Some(m.id) || apart(place(m), me) <= CORNERED_M;
+        let cornered = !willing && notices && foes.iter().any(|m| upon(m));
         let foe = foes
             .iter()
-            .filter(|m| willing && (close(m) || grudge == Some(m.id)))
+            .filter(|m| {
+                if cornered {
+                    upon(m)
+                } else {
+                    willing && (close(m) || grudge == Some(m.id))
+                }
+            })
             .map(|m| {
                 // The near and the weak first, and together.
                 let health = m.hp as f32 / m.max_hp.max(1) as f32;
@@ -892,10 +920,15 @@ impl Brain {
             self.pause_for(now, 0);
         }
         if matches!(self.state, State::Rest) {
-            return;
+            if !hit {
+                return;
+            }
+            self.pause_for(now, 0);
+            self.packet_due = true;
         }
         let s = &config.settings;
         if foes.is_empty()
+            && !hit
             && u32::from(self.hp) * 100 < u32::from(self.max_hp) * s.rest_below_percent
         {
             self.pause_for(now, 0);
@@ -1078,6 +1111,37 @@ impl Brain {
             })
         };
         near().any(|m| m.job == 4) && near().any(|m| m.covered & (1 << HP) == 0)
+    }
+
+    /// A priest who is hit steps aside, away from whoever is near, instead of
+    /// standing there. `false`: nobody to be seen, or no room.
+    fn dodge(&mut self, config: &Config, view: &[&MobView], zone: u8, now: u64) -> bool {
+        let me = self.at();
+        let hitter = self.war.as_ref().and_then(|w| w.instinct.hitter(now));
+        let near = view
+            .iter()
+            .filter(|m| m.id < WORLD_IDS && m.hp > 0)
+            .filter(|m| hitter == Some(m.id) || apart(place(m), me) <= CORNERED_M)
+            .map(|m| place(m))
+            .min_by(|&a, &b| apart(a, me).total_cmp(&apart(b, me)));
+        let Some(foe) = near else {
+            return false;
+        };
+        let step = (now + u64::from(self.id) * 700) / DODGE_MS;
+        let first = between([-1.0, 1.0], quirk(self.id.into(), step));
+        let away = (me.1 - foe.1).atan2(me.0 - foe.0);
+        // (One way for a while, not another each moment.)
+        if matches!(self.state, State::Walk) && !self.path.is_empty() {
+            return true;
+        }
+        let to = DODGE_M
+            .into_iter()
+            .flat_map(|far| [0.0, 1.2, -1.2, 2.2, -2.2].map(|turn| (far, away + first + turn)))
+            .map(|(far, a)| (me.0 + far * a.cos(), me.1 + far * a.sin()))
+            .find(|&p| {
+                config.terrain.walkable(zone, p.0, p.1) && config.terrain.clear(zone, me, p)
+            });
+        to.is_some_and(|p| self.roam_to(config, p, 1.5, now) && !self.path.is_empty())
     }
 
     /// Keeps a priest near most of its party's fighters.
@@ -3614,6 +3678,49 @@ impl Squad {
             self.rally(config, &mut o, std::slice::from_ref(boss), starts, now);
             [1, 2].map(|n| o.groups.iter().any(|g| g.nation == n && g.rally.is_some()))
         })
+    }
+
+    /// What one bot out there does before ten enemies this far off (metres), hit
+    /// by the first of them or not: whether it attacks, and whether it walks.
+    pub(crate) fn field_cornered_for_test(
+        &mut self,
+        config: &Config,
+        id: u16,
+        like: &MobView,
+        (far, hit): (f32, bool),
+        now: u64,
+    ) -> (bool, bool) {
+        let b = &mut self.brains[Self::slot(id)];
+        let me = b.at();
+        let foes: Vec<MobView> = (0..10u16)
+            .map(|n| MobView {
+                id: 9_000 + n,
+                zone: b.zone,
+                x: metres(me.0 + far) as u16,
+                z: metres(me.1) as u16,
+                ..like.clone()
+            })
+            .collect();
+        let view: Vec<&MobView> = foes.iter().collect();
+        let war = b.war.as_mut().expect("out there");
+        war.instinct = Default::default();
+        if hit {
+            war.instinct.struck(9_000, now);
+        }
+        let trip = war.trip.as_mut().expect("on a trip");
+        (trip.angry_until, trip.waits, trip.flees) = (0, false, false);
+        // (Seen for a while already.)
+        trip.noticed = [now.saturating_sub(5_000), now];
+        b.hp = b.max_hp;
+        (b.cast, b.heal, b.avoid) = (None, None, None);
+        b.pause_for(now, 0);
+        let (zone, mut claims) = (b.zone, HashMap::new());
+        if b.job == 4 {
+            let _ = hit && b.dodge(config, &view, zone, now);
+        } else {
+            b.roam_pick(config, &view, &mut claims, now, None);
+        }
+        (b.on_enemy(), !b.path.is_empty())
     }
 
     /// Makes the priest of each party its leader, as when it alone was left.

@@ -1738,8 +1738,9 @@ Migration `059-natural-builds` re-rolls the
     65 to 120 m, not through them and not where others of its nation are, calls for help,
     and then stands its ground for 25 seconds at least (`fall_back`); nor does it choose such
     a place as its goal. One on its way back to its party turns round before a crowd too; the
-    returned dead wait up to 20 seconds at their town for two others. Hit, they fight back
-    against more enemies, but not against any number. Parties side by side for eight seconds
+    returned dead wait up to 20 seconds at their town for two others. Nobody
+    stands there to be killed: whatever the odds, a bot fights back against who hits it (up to
+    55 m off) or comes within 12 m, and a priest who is hit steps aside (`dodge`). Parties side by side for eight seconds
     with one aim part. Friends in need get one party, which goes on afterwards. Everybody
     sees an enemy after 0.2 to 1.6 seconds, chooses its own target (not more than a few on
     one) and keeps its own distance from the leader.

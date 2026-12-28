@@ -6876,6 +6876,30 @@ fn a_party_comes_to_take_the_boss_the_enemy_fights() {
     assert_eq!(goes, [[false, true], [false, false]]);
 }
 
+/// Owner rule: nobody stands there to be killed, however many they are.
+#[test]
+fn a_bot_before_a_crowd_fights_back_and_a_priest_steps_aside() {
+    let Some((env, mut squad, ids, now)) = ronark_env_of(14, 14) else {
+        return;
+    };
+    for (n, &id) in ids.iter().enumerate() {
+        squad.field_job_for_test(id, if n < 2 { 4 } else { 1 });
+    }
+    squad.fields_soon_for_test(71, now);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    let like = env.world.hunt_view(&[21]).remove(0);
+    let mut does = |n: usize, far: f32, hit: bool| {
+        squad.field_cornered_for_test(&env.config, ids[n], &like, (far, hit), now)
+    };
+    // Ten far off are left alone, by whoever is not hit.
+    assert!(!does(2, 25.0, false).0);
+    assert!(does(2, 25.0, true).0, "it goes for who hits it");
+    assert!(does(2, 45.0, true).0, "from afar too");
+    assert!(does(2, 8.0, false).0, "they are upon it");
+    assert_eq!(does(0, 5.0, true), (false, true), "a priest steps aside");
+    assert_eq!(does(0, 40.0, true), (false, true), "from an archer too");
+}
+
 #[test]
 fn no_party_out_there_stands_still_for_good() {
     let Some((env, mut squad, ids, now)) = ronark_env_of(14, 14) else {

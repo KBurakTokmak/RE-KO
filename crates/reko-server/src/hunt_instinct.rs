@@ -73,6 +73,11 @@ impl Instinct {
         self.hit.is_some_and(|h| now < h.1 + HIT_MS)
     }
 
+    /// Who hit it within the last seconds.
+    pub(super) fn hitter(&self, now: u64) -> Option<u16> {
+        self.hit.filter(|h| now < h.1 + HIT_MS).map(|h| h.0)
+    }
+
     /// It calls the parties near for its own.
     pub(super) fn call(&mut self, now: u64) {
         self.called = now;
@@ -176,7 +181,11 @@ impl Brain {
             self.supplies.pursuit = None;
             self.pause_for(now, 0);
         }
-        if !self.run_to(config, to, now) {
+        if !self.run_to(config, to, now) || self.path.is_empty() {
+            // (Arrived, or no way yet: it fights rather than stands there.)
+            if runs && let Some(w) = self.war.as_mut() {
+                w.instinct.runs_until = 0;
+            }
             return false;
         }
         if !runs && let Some(w) = self.war.as_mut() {
