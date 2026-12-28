@@ -1,7 +1,7 @@
 //! Natural bots at the level cap (owner rule). Experience is of no use to them
-//! any more: they go to Ronark Land more often and stay longer, are first in
-//! line for the Border Defence War, Bifrost and the boss hunts (by lot among
-//! themselves), hunt where the loot is worth most, and now and then join the
+//! any more: they go to Ronark Land more often and stay longer, get
+//! half of the places in the Border Defence War, Bifrost and the boss hunts (by
+//! lot among themselves), hunt where the loot is worth most, and now and then join the
 //! party of a lower member of their clan. Their day covers all events.
 
 use super::{Brain, Config, Squad, economy::Economy, natural, natural::Candidate, temple};
@@ -37,6 +37,22 @@ pub(super) fn day_offset(name: &str, level: u8) -> u64 {
     (ahead - start as i64).rem_euclid(natural::DAY_MS as i64) as u64
 }
 
+/// Turns a list into one where those at the cap and the others alternate, both
+/// in the order they had: however many are at the cap, half of the places go to
+/// others while there are any (owner rule).
+fn alternate(list: &mut Vec<usize>, top: impl Fn(usize) -> bool) {
+    let (top, rest): (Vec<usize>, Vec<usize>) = list.iter().partition(|&&i| top(i));
+    let (mut top, mut rest) = (top.into_iter(), rest.into_iter());
+    list.clear();
+    loop {
+        let pair = [top.next(), rest.next()];
+        if pair == [None, None] {
+            return;
+        }
+        list.extend(pair.into_iter().flatten());
+    }
+}
+
 /// What the loot of the monsters and of the spots is worth.
 #[derive(Default)]
 pub(super) struct Riches {
@@ -63,6 +79,11 @@ impl Brain {
 }
 
 impl Squad {
+    /// Shares places between those at the cap and the others (`alternate`).
+    pub(super) fn share_places(&self, list: &mut Vec<usize>) {
+        alternate(list, |i| self.brains[i].veteran());
+    }
+
     /// Whether a clan mate of `slot` is in this party, whose leader's level lets
     /// a bot at the cap in.
     pub(super) fn clan_party(&self, slot: usize, party: u32) -> bool {
@@ -194,6 +215,19 @@ impl Squad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_are_shared_however_many_are_at_the_cap() {
+        let shared = |list: &[usize]| {
+            let mut list = list.to_vec();
+            alternate(&mut list, |i| i >= 80);
+            list
+        };
+        assert_eq!(shared(&[81, 82, 83, 84, 1, 2]), [81, 1, 82, 2, 83, 84]);
+        assert_eq!(shared(&[1, 2, 3, 80]), [80, 1, 2, 3]);
+        assert_eq!(shared(&[2, 1]), [2, 1]);
+        assert!(shared(&[]).is_empty());
+    }
 
     #[test]
     fn a_day_at_the_cap_holds_every_event() {

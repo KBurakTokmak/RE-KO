@@ -1120,7 +1120,7 @@ impl Squad {
     }
 
     /// Sends the bots of these levels whose break is due to a zone, as many of
-    /// each nation; those at the level cap first.
+    /// each nation; half of the places are for those at the level cap.
     fn set_out(
         &mut self,
         world: &World,
@@ -1148,8 +1148,9 @@ impl Squad {
                 .collect();
             list.sort_by_key(|&i| {
                 let b = &self.brains[i];
-                (!b.veteran(), b.session_end, i)
+                (b.session_end, i)
             });
+            self.share_places(&mut list);
             list
         });
         let each = sides[0].len().min(sides[1].len()).min(f.most);
@@ -1349,14 +1350,21 @@ impl Squad {
                         || self.brains[i].level >= least && self.may_go_on(config, i)
                 })
                 .collect();
-            // (Among equals who was there least often.)
+            // (Among those of about the same level who was there least often.)
             list.sort_by_key(|&i| {
                 let b = &self.brains[i];
                 let turn = temple::turn_key(&turns, &b.name, lot);
-                (std::cmp::Reverse(b.level), turn)
+                (std::cmp::Reverse(b.level / 5), turn)
             });
-            let (priests, fighters): (Vec<usize>, Vec<usize>) =
+            let (mut priests, mut fighters): (Vec<usize>, Vec<usize>) =
                 list.into_iter().partition(|&i| self.brains[i].job == 4);
+            let seats = [f.most.div_ceil(PARTY), f.most - f.most.div_ceil(PARTY)];
+            for (side, seats) in [&mut priests, &mut fighters].into_iter().zip(seats) {
+                // Who goes is shared out; then the strongest go together.
+                self.share_places(side);
+                side.truncate(seats);
+                side.sort_by_key(|&i| std::cmp::Reverse(self.brains[i].level));
+            }
             for (priest, others) in priests.into_iter().zip(fighters.chunks(PARTY - 1)) {
                 let side = &mut sides[usize::from(nation == 2)];
                 let mut members = vec![priest];

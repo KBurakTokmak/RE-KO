@@ -1686,8 +1686,9 @@ Migration `059-natural-builds` re-rolls the
   after the last one, as many of each nation; from five of a side with a priest they make
   parties of their own, which stay twice as long, and a side with one of them always goes for
   a boss it can beat. Their session does not end with the outing. When the Border Defence War
-  signs up they come home for it; they are first in line for the war, Bifrost and the boss
-  hunts (among equals the lot, and for the war and Bifrost who was there least often). Their
+  signs up they come home for it. In the war, Bifrost and the boss hunts every second place
+  is theirs and the others stay for lower bots (`share_places`), however many are at the cap;
+  among each it is the lot, and for the war and Bifrost who was there least often. Their
   day starts between 08:00 and 09:00 local time, so that its 15 hours or more hold all of
   these. A group of them chooses among the spots whose loot is worth at least half of the
   best one's in an hour (`refresh_riches`: average loot at market prices, respawn and time to
