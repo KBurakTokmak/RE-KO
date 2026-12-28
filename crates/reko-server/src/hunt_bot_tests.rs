@@ -14074,8 +14074,11 @@ fn natural_quests_and_gear_simulation_on_a_save_copy() {
                 .and_then(|z| z.parse::<u8>().ok())
             {
                 // An outing to Ardream or Ronark Land once the bots are in.
-                if tick == 300 {
+                if tick == 300 && std::env::var_os("SIM_STRAYS").is_none() {
                     squad.fields_soon_for_test(zone, now);
+                } else if tick == 300 {
+                    squad.strays_soon_for_test(71);
+                    squad.strays_soon_for_test(72);
                 }
                 let (out, near, worth) = squad.field_bots_for_test();
                 for (id, coins, xp, level) in worth {
@@ -17212,4 +17215,88 @@ fn bots_at_the_cap_choose_the_spots_with_the_best_loot() {
         [4, 5],
         "none is known"
     );
+}
+
+#[test]
+fn ronark_land_is_not_left_empty_between_the_outings() {
+    let Some((env, mut squad, ids, mut now)) = ronark_env_of(16, 16) else {
+        return;
+    };
+    for (n, &id) in ids.iter().enumerate() {
+        squad.field_job_for_test(id, if n < 4 { 4 } else { 1 });
+        squad.field_session_for_test(id, now + 5 * 3_600_000);
+    }
+    // No outing of all is due.
+    squad.fields_soon_for_test(72, now);
+    squad.field_gap_for_test(72, u64::MAX);
+    for &id in &ids {
+        squad.field_session_for_test(id, now + 5 * 3_600_000);
+    }
+    let count = |squad: &Squad, nation: u8| -> usize {
+        let groups = squad.strays_for_test();
+        groups.iter().filter(|g| g.0 == nation).map(|g| g.1).sum()
+    };
+    let mut most = 0;
+    for _ in 0..40 {
+        squad.strays_soon_for_test(71);
+        squad.field_tick(&env.world, &env.config, &env.lobby, now);
+        let sides = [count(&squad, 1), count(&squad, 2)];
+        assert!(sides.iter().all(|&n| n <= 12), "{sides:?}");
+        assert!(sides[0].abs_diff(sides[1]) <= 3, "{sides:?}");
+        assert!(squad.strays_for_test().iter().all(|g| g.1 <= 8));
+        most = most.max(
+            squad
+                .strays_for_test()
+                .iter()
+                .map(|g| g.1)
+                .max()
+                .unwrap_or(0),
+        );
+        now += 1_000;
+    }
+    assert!(count(&squad, 1) >= 5 && count(&squad, 2) >= 5);
+    assert!(most >= 3, "they make parties: {most}");
+    let ends = squad.strays_for_test().iter().map(|g| g.2).max().unwrap();
+    let sessions: Vec<u64> = ids
+        .iter()
+        .map(|&i| squad.field_after_for_test(i).3)
+        .collect();
+    // Their time is up: home, and they go on playing.
+    squad.fields_soon_for_test(72, now);
+    squad.field_gap_for_test(72, u64::MAX);
+    for (&id, &end) in ids.iter().zip(&sessions) {
+        squad.field_session_for_test(id, end);
+    }
+    squad.strays_stop_for_test();
+    squad.field_tick(&env.world, &env.config, &env.lobby, ends + 90_000);
+    assert!(squad.strays_for_test().is_empty());
+    let after: Vec<u64> = ids
+        .iter()
+        .map(|&i| squad.field_after_for_test(i).3)
+        .collect();
+    assert_eq!(after, sessions);
+}
+
+#[test]
+fn a_party_goes_out_between_the_outings_when_nobody_hunts_alone() {
+    let Some((env, mut squad, ids, now)) = ronark_env_of(16, 16) else {
+        return;
+    };
+    let side = |nation: usize| -> Vec<u16> {
+        let of = ids.iter().enumerate().filter(|(n, _)| n % 2 == nation);
+        of.map(|(_, &id)| id).collect()
+    };
+    squad.fields_soon_for_test(72, now);
+    squad.field_gap_for_test(72, u64::MAX);
+    for &id in &ids {
+        squad.field_session_for_test(id, now + 5 * 3_600_000);
+    }
+    squad.force_party(&side(0)[..6]);
+    squad.force_party(&side(0)[6..]);
+    squad.force_party(&side(1));
+    squad.strays_soon_for_test(71);
+    squad.field_tick(&env.world, &env.config, &env.lobby, now);
+    let mut out: Vec<(u8, usize)> = squad.strays_for_test().iter().map(|g| (g.0, g.1)).collect();
+    out.sort();
+    assert!(matches!(out[..], [(1, 2 | 6), (2, 8)]), "{out:?}");
 }
