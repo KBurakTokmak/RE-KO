@@ -188,6 +188,8 @@ fn gear_is_middle_and_high_class_and_never_plus_zero() {
     // Both classes also reach real stalls.
     let mut classes = HashSet::new();
     for stock in stocks(&lobby, 300) {
+        // Owner rule: the dearest piece first.
+        assert!(stock.lines.is_sorted_by_key(|l| std::cmp::Reverse(l.price)));
         classes.extend(
             stock
                 .lines

@@ -2931,16 +2931,20 @@ impl NatData {
     }
 
     /// The stall lines of the bot: (bag slot, item, unit price) of the
-    /// listed slots that still hold the item that was priced.
+    /// listed slots that still hold the item that was priced, the dearest
+    /// piece first (owner rule).
     pub(super) fn stall_lines(&self) -> Vec<(usize, Item, u32)> {
-        self.stall
+        let mut lines: Vec<(usize, Item, u32)> = self
+            .stall
             .iter()
             .flat_map(|s| s.prices.iter())
             .filter_map(|&(slot, id, price)| {
                 let item = *self.bag.get(slot)?;
                 (item.id == id && id != 0).then_some((slot, item, price))
             })
-            .collect()
+            .collect();
+        lines.sort_by_key(|l| std::cmp::Reverse(l.2));
+        lines
     }
 }
 
@@ -5081,6 +5085,23 @@ mod tests {
             .expect("a stall");
         let price = stall.prices.iter().find(|p| p.1 == SHIELD).unwrap().2;
         assert!((8_000_000..=12_000_000).contains(&price), "{price}");
+        // Its stall shows the dearest piece first, by the price of one.
+        bot.bag[1] = Item {
+            count: 9_000,
+            ..ring(389160000)
+        };
+        bot.bag[2] = ring(125350258);
+        bot.stall = Some(StallRec {
+            until: 1,
+            prices: vec![
+                (1, 389160000, 9_000),
+                (0, SHIELD, 5_000_000),
+                (2, 125350258, 7_000_000),
+            ],
+        });
+        let slots: Vec<usize> = bot.stall_lines().iter().map(|l| l.0).collect();
+        assert_eq!(slots, [2, 0, 1]);
+        bot.stall = None;
         // The usual gear and the accessories keep their prices. The better the
         // unique weapon the dearer, and each plus level costs more.
         let value = |id| econ.unit_value(catalog, id);

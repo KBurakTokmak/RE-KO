@@ -1483,10 +1483,9 @@ impl Market {
                 lines.push(line);
             }
         }
-        // The client shows the first four listings over the head: mix them.
-        for i in (1..lines.len()).rev() {
-            lines.swap(i, rng.range(0, i as u64) as usize);
-        }
+        // Owner rule: the dearest piece first. The client shows the first four
+        // over the head.
+        lines.sort_by_key(|l| std::cmp::Reverse(l.price));
         let advert = self.advert(&taken, rng);
         Stock { advert, lines }
     }

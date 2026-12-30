@@ -301,7 +301,8 @@ and character creation and renaming refuse it while the server runs.
   30-second tick (3 for 110 bots), so the queue never grows; the rest wait for
   the next tick (restock messages are extra but rare, as restock timers are random).
   Players entering a region get the stall icons only, no message replay.
-- A stall holds 4 to 12 listings, one per item. Category weights are materials
+- A stall holds 4 to 12 listings, one per item, the dearest piece first (owner
+  rule, by the price of one piece; natural bots' stalls too). Category weights are materials
   5, scrolls 3, normal gear 3, uniques 2, high-plus gear 1, chests 1 and fragments 1, with
   per-stall caps (6 materials, 3 normal gear, 2 uniques, 1 high-plus, 3 fragments, 2 chests).
   Pool items carry an optional `weight` (default 1) for the pick within a pool.
