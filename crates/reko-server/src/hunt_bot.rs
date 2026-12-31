@@ -4703,8 +4703,13 @@ impl Brain {
             && (self.anchor.is_some() || area.protos.contains(&mob.prototype))
             && if self.anchor.is_some() {
                 // Stay with the player and help on nearby ordinary monsters,
-                // including ones below the bot's solo levelling bracket.
+                // including ones below the bot's solo levelling bracket. The
+                // monsters its party's spot was chosen for stay fair targets
+                // whatever their level, as without the player.
                 mob.level <= self.level.saturating_add(NATURAL_LEVEL_ABOVE)
+                    || self
+                        .safe_here()
+                        .is_some_and(|safe| safe.contains(&mob.prototype))
             } else if self.natural() {
                 // The monsters of the spot its group was placed at (owner
                 // bands, any level: `Squad::best_spot`), or before that

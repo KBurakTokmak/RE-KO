@@ -2303,7 +2303,9 @@ Bots of other parties are never helped.
 
 While a player is in the party and the zone, the bots guard its position.
 They hunt ordinary monsters at most two levels above their own within 35 m of
-the player, including low-level monsters outside their solo hunting list.
+the player, including low-level monsters outside their solo hunting list, and
+the monsters their party's spot was chosen for whatever the level (Apostles by
+bots of level 65, say), as they did before the player joined.
 Targets within 18 m of the bot take priority over distant fights. Bots break
 off when the target leaves the player's range and walk back when more than
 25 m from the player. They never change area, visit town for

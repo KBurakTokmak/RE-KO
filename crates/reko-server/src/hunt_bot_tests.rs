@@ -11183,6 +11183,65 @@ fn bots_guard_the_players_slot_even_when_its_monster_is_outside_their_solo_rules
     );
 }
 
+/// Owner report: a party at an Apostle spot stopped fighting when a player joined.
+#[test]
+fn bots_with_a_player_go_on_with_the_high_monsters_of_their_spot() {
+    let Some(env) = natural_env(8, 0) else { return };
+    let (mut squad, mut now, _, ids) = bot_party(&env, 3);
+    let mut at = POST;
+    at.x += 1_500;
+    squad.wait_together(&ids, at);
+    let party = *squad.party_ids().iter().max().unwrap();
+    for &id in &ids {
+        squad.make_for_test(id, 1, 35);
+    }
+    {
+        let mut hub = env.lobby.social.lock().unwrap();
+        hub.players.get_mut(&env.player).unwrap().s.position = at;
+        hub.bot_link.join_for_test(env.player, party);
+    }
+    {
+        let mut inner = env.world.inner.lock().unwrap();
+        let mob = inner.mobs.get_mut(&MONSTER).unwrap();
+        mob.position = Position { x: at.x + 30, ..at };
+        mob.level = 45;
+        mob.hp = 100_000;
+    }
+    now += 1000;
+    human_tick(&env, &mut squad, now);
+    squad.wake();
+    assert!(ids.iter().all(|&id| squad.anchor_for_test(id).is_some()));
+    assert!(
+        env.world
+            .hunt_view(&[at.zone])
+            .iter()
+            .any(|m| m.id == MONSTER)
+    );
+    // Ten levels above them: only when the party's spot was chosen for it.
+    let view = env.world.hunt_view(&[at.zone]);
+    let proto = view.iter().find(|m| m.id == MONSTER).unwrap().prototype;
+    for &id in &ids {
+        squad.set_safe_for_test(id, &[proto + 100]);
+    }
+    for _ in 0..10 {
+        now += 500;
+        env.step(&mut squad, now);
+    }
+    assert_eq!(squad.fighting_on(MONSTER), 0, "{:?}", squad.probe());
+    for &id in &ids {
+        squad.set_safe_for_test(id, &[proto]);
+    }
+    for _ in 0..10 {
+        now += 500;
+        env.step(&mut squad, now);
+    }
+    assert!(
+        squad.fighting_on(MONSTER) >= 2,
+        "the party goes on with its spot's monster: {:?}",
+        squad.probe()
+    );
+}
+
 #[test]
 fn bots_walk_to_a_far_player_and_hunt_around_it_and_an_afk_player_frees_them() {
     let Some(env) = natural_env(8, 0) else {
