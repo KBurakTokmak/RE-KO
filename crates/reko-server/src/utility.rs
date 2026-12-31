@@ -696,6 +696,14 @@ pub(crate) async fn training_command(
     true
 }
 
+/// 1453 MagicInstance.cpp:1426: Rogue Critical Point (category 19) has a 50%
+/// chance to double Minor Healing.
+pub(crate) fn critical_point(session: &Session, skill: u32, now: u64) -> bool {
+    matches!(skill, 108705 | 208705)
+        && session.skills.buffs.get(&19).is_some_and(|b| now < b.until)
+        && now.wrapping_mul(6364136223846793005).is_multiple_of(2)
+}
+
 pub(crate) fn apply_friendly(
     lobby: &Lobby,
     session: &Session,
@@ -732,11 +740,7 @@ pub(crate) fn apply_friendly(
         }
     } else if heal {
         let mut amount = combat::integer(row, 3) as u16;
-        // 1453 MagicInstance.cpp:1426: Rogue Critical Point (category 19) has a 50% chance to double Minor Healing.
-        if matches!(spell.id, 108705 | 208705)
-            && session.skills.buffs.get(&19).is_some_and(|b| now < b.until)
-            && now.wrapping_mul(6364136223846793005).is_multiple_of(2)
-        {
+        if critical_point(session, spell.id, now) {
             amount = amount.saturating_mul(2);
         }
         recover(

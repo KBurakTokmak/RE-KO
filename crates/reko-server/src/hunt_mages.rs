@@ -707,9 +707,7 @@ impl Brain {
         let forms = forms(self.job, self.role == Role::Archer);
         let form = forms[self.rng.range(0, forms.len() as u64 - 1) as usize];
         self.disguise = Some((form, now + FORM_MS));
-        for buff in &mut self.supplies.buffs {
-            buff.1 = buff.1.min(now);
-        }
+        self.supplies.end_buffs(now);
         self.path.clear();
         self.next_swing = self.next_swing.max(now + 1_000);
         out.push(self.form_packet());

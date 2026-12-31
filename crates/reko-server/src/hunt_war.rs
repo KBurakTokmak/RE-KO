@@ -361,6 +361,28 @@ impl Brain {
         self.war_area(view, &foes, now, acts)
     }
 
+    /// A player's cure: of lasting damage (disease), or of stuns and slows.
+    pub(super) fn war_cure(&mut self, disease: bool) {
+        if let Some(w) = self.war.as_mut() {
+            if disease {
+                w.lasting.clear();
+            } else {
+                w.stunned_until = 0;
+                w.slowed_until = 0;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn war_harm(&self, now: u64) -> (bool, bool) {
+        self.war.as_ref().map_or((false, false), |w| {
+            (
+                !w.lasting.is_empty(),
+                now < w.stunned_until.max(w.slowed_until),
+            )
+        })
+    }
+
     /// Whether a stun holds it.
     pub(super) fn war_stunned(&self, now: u64) -> bool {
         self.war.as_ref().is_some_and(|w| now < w.stunned_until)
@@ -1677,7 +1699,18 @@ impl Squad {
     }
 
     #[cfg(test)]
+    /// Puts lasting damage, a stun and a slow on a bot.
+    pub(crate) fn harm_for_test(&mut self, id: u16, now: u64) {
+        let b = &mut self.brains[Self::slot(id)];
+        let mut w = Warrior::new(1, (b.x, b.z), (b.zone, b.x, b.z), None);
+        w.lasting.push((5, now + 60_000, now + 90_000, 1));
+        w.stunned_until = now + 90_000;
+        w.slowed_until = now + 90_000;
+        b.war = Some(w);
+    }
+
     /// Brings a bot back to life in its room; who the other side then sees.
+    #[cfg(test)]
     pub(crate) fn war_return_for_test(&mut self, config: &Config, id: u16, now: u64) {
         assert!(self.brains[Self::slot(id)].war_respawn(config, now));
     }

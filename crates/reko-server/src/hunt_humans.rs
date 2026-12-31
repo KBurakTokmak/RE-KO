@@ -111,6 +111,11 @@ pub(crate) struct Link {
     mates: HashMap<u32, Vec<(u16, u8)>>,
     /// Bot party -> next member in the loot rotation.
     rotation: HashMap<u32, usize>,
+    /// Heals, buffs and cures of players for the bots of their party.
+    aids: Vec<Aid>,
+    /// Bot -> the buffs (bits by slot) and restores it holds, refreshed every
+    /// tick for the parties with players.
+    aided: HashMap<u16, (u8, Vec<u32>)>,
 }
 
 impl Link {
@@ -188,6 +193,58 @@ impl Link {
             })
             .map(|(&party, _)| party)
     }
+    /// Whether a player's spell can do something for this bot now (the rules
+    /// of `utility::apply_friendly`).
+    pub(crate) fn can_aid(
+        &self,
+        bot: u16,
+        spell: &skills::Spell,
+        row: &[reko_assets::CellValue],
+    ) -> Result<(), &'static str> {
+        let held = self.aided.get(&bot);
+        match support::gift(spell, row) {
+            None => Err("This effect does nothing for a bot."),
+            Some(support::Gift::Buff { slot, .. })
+                if held.is_some_and(|h| h.0 & 1 << slot != 0) =>
+            {
+                Err("A buff of this category is already active.")
+            }
+            Some(support::Gift::Heal { ticks, .. })
+                if ticks > 0 && held.is_some_and(|h| h.1.contains(&spell.id)) =>
+            {
+                Err("This recovery effect is already active.")
+            }
+            Some(_) => Ok(()),
+        }
+    }
+    /// Queues a paid spell of a player for a bot of its party. `double`:
+    /// Critical Point doubles the heal.
+    pub(crate) fn aid(
+        &mut self,
+        bot: u16,
+        caster: u16,
+        spell: &skills::Spell,
+        row: &[reko_assets::CellValue],
+        double: bool,
+    ) {
+        let Some(mut gift) = support::gift(spell, row) else {
+            return;
+        };
+        let held = self.aided.entry(bot).or_default();
+        match &mut gift {
+            support::Gift::Buff { slot, .. } => held.0 |= 1 << *slot,
+            support::Gift::Heal { amount, ticks, .. } => {
+                if double {
+                    *amount = amount.saturating_mul(2);
+                }
+                if *ticks > 0 {
+                    held.1.push(spell.id);
+                }
+            }
+            _ => {}
+        }
+        self.aids.push(Aid { bot, caster, gift });
+    }
     pub(crate) fn mates_of(&self, party: u32) -> Vec<(u16, u8)> {
         self.mates.get(&party).cloned().unwrap_or_default()
     }
@@ -227,6 +284,7 @@ impl Link {
         !(self.asks.is_empty()
             && self.answers.is_empty()
             && self.left.is_empty()
+            && self.aids.is_empty()
             && self.members.is_empty())
     }
     #[cfg(test)]
@@ -246,6 +304,13 @@ impl Link {
     pub(crate) fn join_for_test(&mut self, player: u16, party: u32) {
         self.members.insert(player, party);
     }
+}
+
+/// A player's friendly spell on its way to a bot of its party.
+struct Aid {
+    bot: u16,
+    caster: u16,
+    gift: support::Gift,
 }
 
 /// One favour in progress: a bot casts one spell after another.
@@ -601,6 +666,7 @@ impl Squad {
             std::mem::take(&mut hub.bot_link.left),
         );
         self.humans_left(hub, left);
+        self.humans_aid(hub, now);
         for (player, accept) in answers {
             self.humans_answer(config, hub, player, accept, now);
         }
@@ -628,6 +694,18 @@ impl Squad {
         self.humans.tried.retain(|_, (_, until)| *until > now);
         self.humans.favour_cd.retain(|_, until| *until > now);
         self.humans.party_cd.retain(|_, until| *until > now);
+    }
+
+    /// Gives the bots what the players of their party cast on them.
+    fn humans_aid(&mut self, hub: &mut Hub, now: u64) {
+        for aid in std::mem::take(&mut hub.bot_link.aids) {
+            let b = &mut self.brains[Self::slot(aid.bot)];
+            if alive(b) {
+                b.receive(aid.gift, aid.caster, now, &mut self.counters);
+                // The party window shows it at once.
+                self.humans.next_health = 0;
+            }
+        }
     }
 
     fn humans_left(&mut self, hub: &mut Hub, left: Vec<(u16, u32)>) {
@@ -756,6 +834,7 @@ impl Squad {
     /// where each bot of a party with a player hunts.
     fn humans_sync(&mut self, hub: &mut Hub, now: u64) {
         let mut gone = Vec::new();
+        hub.bot_link.aided.clear();
         for pid in hub.bot_link.party_ids() {
             let bots: Vec<u16> = self
                 .parties
@@ -791,6 +870,10 @@ impl Squad {
                 .map(|&m| (m, self.brains[Self::slot(m)].level))
                 .collect();
             hub.bot_link.mates.insert(pid, levels);
+            for &m in &bots {
+                let held = self.brains[Self::slot(m)].aided();
+                hub.bot_link.aided.insert(m, held);
+            }
         }
         // Players that stand still without fighting stop holding the bots.
         let mut seen = HashSet::new();

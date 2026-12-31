@@ -2290,6 +2290,17 @@ party does. Party chat reaches the players of the party and the bots listen.
 Players cannot invite or kick in a bot party. Leaving, a disconnect or a zone
 change removes the player (and any summon still pending for it).
 
+The friendly skills of a player in a bot party also reach its bots (owner
+request, `friendly.rs`): a selected bot or, for the party-wide skills, every
+living bot in the radius, by the same morals, ranges, costs and one-of-a-kind
+rule as for players. The caster pays in its own transaction, `Link::aid` queues
+the effect and the squad gives it on its next tick (`Brain::receive`): heals at
+once and over time, the HP, armour, attack, speed and resistance buffs, and the
+cures (disease: lasting damage; curse: stuns and slows). Counter Curse, Elysian
+Web and the low Strength do nothing for a bot, and a dead bot is not
+resurrected. The players of one bot party reach each other with party skills too.
+Bots of other parties are never helped.
+
 While a player is in the party and the zone, the bots guard its position.
 They hunt ordinary monsters at most two levels above their own within 35 m of
 the player, including low-level monsters outside their solo hunting list.

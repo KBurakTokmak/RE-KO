@@ -11733,6 +11733,129 @@ fn natural_priests_heal_and_buff_the_players_of_their_party() {
     assert!(squad.tasks_for_test().is_empty(), "no heal for the dead");
 }
 
+/// Owner request: a player heals, buffs and cures the bots of its party with
+/// its normal skills, single and party-wide, and never bots of others.
+#[test]
+fn a_player_heals_and_buffs_the_bots_of_its_party() {
+    let Some(mut env) = natural_env(8, 0) else {
+        return;
+    };
+    let Some((mut squad, mut now, pid, ids)) = favours(&mut env) else {
+        return;
+    };
+    let mut s = env.session.clone();
+    s.character.class = s.character.class / 100 * 100 + 12;
+    s.progress.points = [0, 0, 0, 0, 0, 80, 80, 80, 20];
+    s.skills.set_limits(5000, 10_000);
+    skills::save(&env.lobby.db.lock().unwrap(), "test", 0, &s.skills).unwrap();
+    let side = u32::from(s.character.class / 100) * 100_000;
+    let (heal, restore, all_heal) = (side + 11_536, side + 11_512, side + 11_557);
+    let (brave, undying) = (side + 11_615, side + 11_654);
+    let (armour, resist) = (side + 11_612, side + 9_506);
+    let bot = ids[0];
+    let at = s.position;
+    let hurt = |squad: &mut Squad, hp: u16| {
+        for &id in &ids {
+            squad.set_hp(id, hp);
+            let mut hub = env.lobby.social.lock().unwrap();
+            let h = &mut hub.hunters.get_mut(&id).unwrap().session;
+            h.skills.hp = hp;
+            h.position = at;
+        }
+    };
+    now += 1_000;
+    human_tick(&env, &mut squad, now);
+    let max = squad.support_state(bot, &env.config).1;
+    // A heal on one bot, that one alone.
+    hurt(&mut squad, 10);
+    let mana = s.skills.mana;
+    let cast = |s: &mut crate::world_entry::Session, skill, target| {
+        crate::friendly::cast_for_test(&env.lobby, s, skill, target)
+    };
+    assert_eq!(cast(&mut s, heal, bot), Ok(vec![bot]));
+    let cost = env.lobby.skills.as_ref().unwrap().spells[&heal].mana;
+    assert_eq!(s.skills.mana, mana - cost, "paid once");
+    now += 100;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(squad.hp_of(bot), max.min(970));
+    assert_eq!(squad.hp_of(ids[1]), 10);
+    // A restore works over time and is not stacked.
+    hurt(&mut squad, 10);
+    cast(&mut s, restore, bot).unwrap();
+    assert!(cast(&mut s, restore, bot).is_err());
+    now += 100;
+    human_tick(&env, &mut squad, now);
+    assert!(cast(&mut s, restore, bot).is_err());
+    assert_eq!(squad.hp_of(bot), 10);
+    let start = now;
+    for _ in 0..20 {
+        now += 2_000;
+        squad.expire_support_for_test(bot, now);
+    }
+    assert_eq!(
+        squad.hp_of(bot),
+        max.min(10 + 400 / 15 * 15),
+        "from {start}"
+    );
+    // The party-wide heal reaches every bot.
+    hurt(&mut squad, 10);
+    let reached = cast(&mut s, all_heal, u16::MAX).unwrap();
+    assert!(ids.iter().all(|id| reached.contains(id)), "{reached:?}");
+    now += 100;
+    human_tick(&env, &mut squad, now);
+    assert!(ids.iter().all(|&id| squad.hp_of(id) > 10));
+    // Buffs: health, armour, resistance; one of a kind at a time.
+    let (_, _, defence, _, _) = squad.support_state(bot, &env.config);
+    let fire = squad.aid_state(bot, now).0;
+    for skill in [brave, armour, resist] {
+        cast(&mut s, skill, bot).unwrap();
+    }
+    let mana = s.skills.mana;
+    assert!(cast(&mut s, brave, bot).is_err());
+    assert_eq!(s.skills.mana, mana, "a refused buff costs nothing");
+    now += 100;
+    human_tick(&env, &mut squad, now);
+    assert!(cast(&mut s, undying, bot).is_err());
+    let (_, buffed, armoured, _, _) = squad.support_state(bot, &env.config);
+    assert_eq!((buffed, armoured), (max + 240, defence + 40));
+    assert_eq!(squad.aid_state(bot, now).0, fire + 20);
+    // Cures: lasting damage by the one, stuns and slows by the other.
+    human_tick(&env, &mut squad, now);
+    squad.harm_for_test(bot, now);
+    let harm = |squad: &Squad, now| {
+        let (_, lasting, held) = squad.aid_state(bot, now);
+        (lasting, held)
+    };
+    assert_eq!(harm(&squad, now), (true, true));
+    cast(&mut s, side + 11_535, bot).unwrap();
+    now += 100;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(harm(&squad, now), (false, true));
+    cast(&mut s, side + 11_525, bot).unwrap();
+    now += 100;
+    human_tick(&env, &mut squad, now);
+    assert_eq!(harm(&squad, now), (false, false));
+    // The dead, those out of reach and the bots of others get nothing.
+    human_tick(&env, &mut squad, now);
+    hurt(&mut squad, 10);
+    let edit = |id: u16, f: &dyn Fn(&mut crate::world_entry::Session)| {
+        let mut hub = env.lobby.social.lock().unwrap();
+        f(&mut hub.hunters.get_mut(&id).unwrap().session);
+    };
+    edit(ids[1], &|h| h.skills.hp = 0);
+    edit(ids[2], &|h| h.position.x += 2_000);
+    assert!(cast(&mut s, heal, ids[1]).is_err());
+    assert!(cast(&mut s, heal, ids[2]).is_err());
+    env.lobby.social.lock().unwrap().bot_link.leave(env.player);
+    assert!(cast(&mut s, heal, bot).is_err(), "not in party {pid} now");
+    // The buffs end by themselves.
+    now += 601_000;
+    squad.expire_support_for_test(bot, now);
+    let (_, plain, bare, _, _) = squad.support_state(bot, &env.config);
+    assert_eq!((plain, bare), (max, defence));
+    assert_eq!(squad.aid_state(bot, now).0, fire);
+}
+
 /// Adds a player of its own (account, save row, hub copy) next to the test
 /// player; `party` joins the bot party. Returns its id.
 fn add_ally(env: &Env, name: &str, party: Option<u32>, dx: i16, hp: u16) -> u16 {

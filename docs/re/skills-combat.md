@@ -45,7 +45,8 @@ moral3 excludes self, moral4 requires a selected party member (self works solo),
 and moral6 applies to eligible party members including the caster. This follows
 primary1453 `MagicInstance::CheckSkillPrerequisites`, not a class-name whitelist.
 Swift, Priest armor/healing/cures and Mage resistances can reach friendly players
-outside the party; moral4 HP buffs remain party-restricted. Arena48 and cross-nation
+outside the party; moral4 HP buffs remain party-restricted. Bots are reached only by
+the players of their own bot party (see [social](social.md)). Arena48 and cross-nation
 combat zones71/72 retain the existing hostile-player restrictions. Direct targets
 also respect viewer-specific GM visibility; party membership authorizes group effects.
 

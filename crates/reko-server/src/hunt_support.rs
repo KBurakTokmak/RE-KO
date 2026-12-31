@@ -6,6 +6,9 @@ pub(super) const HP: usize = 0;
 const AC: usize = 1;
 const WOLF: usize = 2;
 const SWIFT: usize = 3;
+/// A player's resistance buff (kept apart from `Supplies::buffs`: bots do not
+/// cast it on each other).
+const RESIST: usize = 4;
 /// A rogue is not swift itself before the members this near to it (metres).
 const SWIFT_NEAR_M: f32 = 40.0;
 
@@ -20,6 +23,82 @@ struct Buff {
     cast: u64,
     duration: u64,
 }
+/// What a player's friendly spell does for a bot of its party.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Gift {
+    /// HP at once, and `tick` more every two seconds, `ticks` times.
+    Heal {
+        id: u32,
+        amount: u16,
+        tick: u16,
+        ticks: u64,
+    },
+    /// `percent`: the value is a share of the bot's maximum health.
+    Buff {
+        id: u32,
+        slot: usize,
+        value: u16,
+        percent: bool,
+        resist: [u16; 6],
+        duration: u64,
+    },
+    /// Ends lasting damage.
+    CureDisease,
+    /// Ends stuns and slows.
+    CureCurse,
+}
+
+/// The effect rows as `utility::apply_friendly` and `utility::effective` read
+/// them; `None` for what a bot has no use for.
+pub(super) fn gift(spell: &skills::Spell, row: &[reko_assets::CellValue]) -> Option<Gift> {
+    let field = |i| crate::combat::integer(row, i).clamp(0, 32767) as u16;
+    match spell.types {
+        [3, 0] if field(2) == 1 => {
+            let ticks = u64::from(field(5)) / 2;
+            Some(Gift::Heal {
+                id: spell.id,
+                amount: field(3),
+                tick: field(4).checked_div(ticks as u16).unwrap_or(0),
+                ticks,
+            })
+        }
+        [4, 0] => {
+            let (slot, value, percent) = match field(1) {
+                1 if field(10) > 0 => (HP, field(10), false),
+                1 if field(11) > 100 => (HP, field(11) - 100, true),
+                2 => (AC, field(6), false),
+                4 => (WOLF, field(8), false),
+                6 => (SWIFT, field(5), false),
+                8 => (RESIST, 1, false),
+                _ => return None,
+            };
+            (value > 0).then(|| Gift::Buff {
+                id: spell.id,
+                slot,
+                value,
+                percent,
+                resist: std::array::from_fn(|i| if slot == RESIST { field(19 + i) } else { 0 }),
+                duration: u64::from(field(3)) * 1000,
+            })
+        }
+        [5, 0] => match field(1) {
+            1 => Some(Gift::CureDisease),
+            2 => Some(Gift::CureCurse),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A player's healing over time on a bot.
+#[derive(Clone, Copy)]
+struct Restore {
+    id: u32,
+    amount: u16,
+    next: u64,
+    left: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Potion {
     id: u32,
@@ -179,6 +258,9 @@ pub(super) struct Supplies {
     pub(super) drink_at: u64,
     drink: Option<(Potion, u64)>,
     pub(super) buffs: [(u16, u64); 4],
+    /// A player's resistance buff and its end.
+    resist: ([u16; 6], u64),
+    restores: Vec<Restore>,
     channel: Option<Channel>,
     pub(super) next_buff: u64,
     pub(super) progress: u64,
@@ -335,6 +417,18 @@ impl Supplies {
             ..Self::default()
         }
     }
+    /// A new set of supplies keeps what players gave.
+    pub(super) fn keep_gifts(&mut self, old: &mut Self) {
+        self.resist = old.resist;
+        self.restores = std::mem::take(&mut old.restores);
+    }
+    /// Its buffs end now.
+    pub(super) fn end_buffs(&mut self, now: u64) {
+        for buff in &mut self.buffs {
+            buff.1 = buff.1.min(now);
+        }
+        self.resist.1 = self.resist.1.min(now);
+    }
     pub(super) fn cancel(&mut self) {
         self.channel = None;
         self.drink = None;
@@ -387,6 +481,82 @@ impl Brain {
                 bits | (u8::from(*value > 0) << slot)
             })
     }
+    /// The buffs and restores it holds, for the players that care for it.
+    pub(super) fn aided(&self) -> (u8, Vec<u32>) {
+        let resist = u8::from(self.supplies.resist.1 > 0) << RESIST;
+        (
+            self.covered() | resist,
+            self.supplies.restores.iter().map(|r| r.id).collect(),
+        )
+    }
+    /// Takes a player's friendly spell (its packet is already out).
+    pub(super) fn receive(&mut self, gift: Gift, caster: u16, now: u64, counters: &mut Counters) {
+        match gift {
+            Gift::Heal {
+                id,
+                amount,
+                tick,
+                ticks,
+            } => {
+                self.regain(amount);
+                if ticks > 0 && !self.supplies.restores.iter().any(|r| r.id == id) {
+                    self.supplies.restores.push(Restore {
+                        id,
+                        amount: tick,
+                        next: now + 2_000,
+                        left: ticks,
+                    });
+                }
+            }
+            Gift::Buff {
+                slot: RESIST,
+                resist,
+                duration,
+                ..
+            } => {
+                if self.supplies.resist.1 == 0 {
+                    self.supplies.resist = (resist, now + duration);
+                }
+            }
+            Gift::Buff {
+                id,
+                slot,
+                value,
+                percent,
+                duration,
+                ..
+            } => {
+                let value = if percent {
+                    (u32::from(self.max_hp) * u32::from(value) / 100).min(32767) as u16
+                } else {
+                    value
+                };
+                let spell = Buff {
+                    id,
+                    slot,
+                    value,
+                    level: 0,
+                    mana: 0,
+                    range: 0.0,
+                    cast: 0,
+                    duration,
+                };
+                let grant = Grant {
+                    target: self.id,
+                    caster,
+                    spell,
+                    serial: 0,
+                };
+                self.apply_buff(grant, now, &mut Vec::new(), counters);
+            }
+            Gift::CureDisease => self.war_cure(true),
+            Gift::CureCurse => self.war_cure(false),
+        }
+    }
+    fn regain(&mut self, amount: u16) {
+        self.hp = self.hp.saturating_add(amount).min(self.max_hp);
+        self.dirty = true;
+    }
     pub(super) fn expire_support(&mut self, now: u64) {
         for (slot, (value, until)) in self.supplies.buffs.iter_mut().enumerate() {
             if *value == 0 || now < *until {
@@ -403,6 +573,21 @@ impl Brain {
                 self.packet_due = true;
             }
             *value = 0;
+        }
+        if now >= self.supplies.resist.1 {
+            self.supplies.resist = Default::default();
+        }
+        let mut restored = 0u16;
+        for r in &mut self.supplies.restores {
+            while r.left > 0 && now >= r.next {
+                r.left -= 1;
+                r.next += 2_000;
+                restored = restored.saturating_add(r.amount);
+            }
+        }
+        self.supplies.restores.retain(|r| r.left > 0);
+        if self.hp > 0 && restored > 0 {
+            self.regain(restored);
         }
         if self.hp > 0 && now >= self.supplies.regen_at {
             self.supplies.regen_at = now + 2000;
@@ -423,6 +608,9 @@ impl Brain {
     pub(super) fn defended(&self) -> Stats {
         let mut stats = self.stats;
         stats.defence = stats.defence.saturating_add(self.supplies.buffs[AC].0);
+        for (value, more) in stats.resistance.iter_mut().zip(self.supplies.resist.0) {
+            *value = value.saturating_add(more);
+        }
         stats
     }
     pub(super) fn speed(&self, s: &Settings) -> u16 {
@@ -848,6 +1036,15 @@ impl Squad {
             b.state = State::Idle { until: u64::MAX };
             b.supplies = Supplies::new(3000);
         }
+    }
+    /// Fire resistance and whether anything harmful lasts on it.
+    pub(crate) fn aid_state(&self, id: u16, now: u64) -> (u16, bool, bool) {
+        let b = &self.brains[usize::from(id - HUNTER_FIRST)];
+        let (lasting, held) = b.war_harm(now);
+        (b.defended().resistance[0], lasting, held)
+    }
+    pub(crate) fn expire_support_for_test(&mut self, id: u16, now: u64) {
+        self.brains[usize::from(id - HUNTER_FIRST)].expire_support(now);
     }
     pub(crate) fn support_state(&self, id: u16, s: &Config) -> (u16, u16, u16, u16, u64) {
         let b = &self.brains[usize::from(id - HUNTER_FIRST)];

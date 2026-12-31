@@ -169,7 +169,20 @@ fn apply(
         hub.send(target, effect.clone());
         return Ok((paid, vec![(target, effect)]));
     }
-    let members = hub.group(s.player_id);
+    // (The players of a bot party are not in a party of the hub.)
+    let members = hub
+        .bot_link
+        .humans_with(s.player_id)
+        .unwrap_or_else(|| hub.group(s.player_id));
+    let mut bots = party_bots(&hub, s, radius);
+    if group_cast {
+        bots.retain(|&id| hub.bot_link.can_aid(id, spell, row).is_ok());
+    } else if !area_friend && matches!(spell.moral, 2..=4) && bots.contains(&target) {
+        hub.bot_link.can_aid(target, spell, row)?;
+        bots = vec![target];
+    } else {
+        bots.clear();
+    }
     let mut players: Vec<_> = hub
         .players
         .values()
@@ -218,7 +231,7 @@ fn apply(
         });
     }
     players.sort_unstable_by_key(|p| p.s.player_id);
-    if players.is_empty() {
+    if players.is_empty() && bots.is_empty() {
         return Err("Select an eligible living friendly player within range.");
     }
     let tx = db
@@ -255,17 +268,14 @@ fn apply(
         }
         changes.push((player, state, removed));
     }
-    if changes.is_empty() {
+    if changes.is_empty() && bots.is_empty() {
         return Err("No party member can receive this effect; resources were not consumed.");
     }
     tx.commit()
         .map_err(|_| "Unable to commit friendly skill.")?;
     let mut effects = Vec::new();
     let now = skills::now_ms();
-    for (mut player, state, removed) in changes {
-        let id = player.s.player_id;
-        player.s.skills = state.clone();
-        utility::refresh(&mut player.s, Some(catalog), lobby.combat.as_ref());
+    let effect_on = |id: u16| {
         let mut effect = skills::effect(spell.id, s.player_id);
         effect[8..10].copy_from_slice(&id.to_le_bytes());
         effect[12..14].copy_from_slice(&1u16.to_le_bytes());
@@ -275,6 +285,19 @@ fn apply(
             effect[20..22]
                 .copy_from_slice(&(combat::integer(row, 5).clamp(0, 200) as u16).to_le_bytes());
         }
+        effect
+    };
+    // The bots' own thread gives them the effect on its next tick.
+    let double = utility::critical_point(s, spell.id, now);
+    for bot in bots {
+        hub.bot_link.aid(bot, s.player_id, spell, row, double);
+        effects.push((bot, effect_on(bot)));
+    }
+    for (mut player, state, removed) in changes {
+        let id = player.s.player_id;
+        player.s.skills = state.clone();
+        utility::refresh(&mut player.s, Some(catalog), lobby.combat.as_ref());
+        let effect = effect_on(id);
         if removed.contains(&32) {
             for slot in [6usize, 8usize] {
                 let item = player.s.equipment[slot];
@@ -344,6 +367,43 @@ fn apply(
         effects.push((id, effect));
     }
     Ok((paid, effects))
+}
+
+/// Casts a friendly spell of the test account (tests of the bots' parties).
+#[cfg(test)]
+pub(crate) fn cast_for_test(
+    lobby: &Lobby,
+    s: &mut Session,
+    skill: u32,
+    target: u16,
+) -> Result<Vec<u16>, &'static str> {
+    let mut spell = lobby.skills.as_ref().unwrap().spells[&skill].clone();
+    spell.cooldown_ms = 0;
+    spell.use_item = 0;
+    let (paid, effects) = apply(lobby, "test", s, &spell, target)?;
+    s.skills = paid.state;
+    Ok(effects.into_iter().map(|(id, _)| id).collect())
+}
+
+/// The living bots of the caster's bot party within `radius` of it.
+fn party_bots(hub: &social::Hub, s: &Session, radius: u16) -> Vec<u16> {
+    let Some(party) = hub.bot_link.party_of(s.player_id) else {
+        return Vec::new();
+    };
+    hub.bot_link
+        .mates_of(party)
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| {
+            hub.hunters.get(id).is_some_and(|h| {
+                h.session.skills.hp > 0
+                    && crate::events::same_room(s, &h.session)
+                    && radius > 0
+                    && social::near(s.position, h.session.position, radius)
+                    && friendly(hub, s, &h.session)
+            })
+        })
+        .collect()
 }
 
 /// Friendly skills never help a player the caster may fight here.

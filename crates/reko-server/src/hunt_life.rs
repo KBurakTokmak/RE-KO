@@ -690,10 +690,12 @@ pub(super) fn relevel(
     let progress = brain.supplies.progress;
     let active_buffs = brain.supplies.buffs;
     let tier = brain.supplies.tier;
+    let mut old = std::mem::take(&mut brain.supplies);
     brain.supplies = support::Supplies::new(session.skills.max_mana);
     brain.supplies.tier = tier;
     if brain.natural() && brain.hp > 0 {
         brain.supplies.buffs = active_buffs;
+        brain.supplies.keep_gifts(&mut old);
     }
     brain.supplies.pursuit = pursuit;
     brain.supplies.progress = progress;
